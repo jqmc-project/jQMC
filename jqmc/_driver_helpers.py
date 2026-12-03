@@ -42,13 +42,14 @@ See :mod:`jqmc._precision` for details.
 # ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
+import math
 import os
 import resource
 import socket
 import sys
 from collections.abc import Mapping
 from logging import DEBUG, INFO, getLogger
-from typing import Any
+from typing import Any, Literal, TypeAlias
 
 import jax
 import numpy as np
@@ -56,6 +57,7 @@ import numpy.typing as npt
 import toml
 from mpi4py import MPI
 
+from . import _output_json as jsonl
 from ._setting import ATOL_DRIVER_ELECTRON_POSITION_DISTINCTNESS
 
 # set logger
@@ -63,6 +65,39 @@ logger = getLogger("jqmc").getChild(__name__)
 
 # separator
 num_sep_line = 66
+
+
+_RUST_FLAG_FALSE_VALUES = ("0", "false", "no", "off", "")
+
+
+def rust_route_active() -> bool:
+    """Return whether the CPU Rust route is active, and refuse mixed precision on it.
+
+    The route rule: the ``JQMC_FLAG_RUST_ON_CPU`` environment override when it is
+    set (``0``, ``false``, ``no``, ``off`` or empty disable it), otherwise
+    ``_setting.flag_rust_on_CPU``; and the JAX default backend is ``cpu``.
+
+    Rust computes in fp64 only; mixed precision is a mode of the XLA route. When
+    the route is active and mixed precision is enabled this raises ``ValueError``,
+    so a caller that resolves the route before any work refuses the run before
+    it starts.
+    """
+    from . import _setting
+    from ._precision import is_mixed_precision_enabled
+
+    env_rust = os.environ.get("JQMC_FLAG_RUST_ON_CPU")
+    if env_rust is None:
+        rust_requested = _setting.flag_rust_on_CPU
+    else:
+        rust_requested = env_rust.strip().lower() not in _RUST_FLAG_FALSE_VALUES
+    active = bool(rust_requested) and jax.default_backend() == "cpu"
+    if active and is_mixed_precision_enabled():
+        raise ValueError(
+            "Mixed precision is a mode of the XLA route; the CPU Rust route computes in fp64 only. "
+            "Select the XLA route with JQMC_FLAG_RUST_ON_CPU=0 (or run on a GPU) for mixed precision, "
+            'or set [precision] mode = "full".'
+        )
+    return active
 
 
 def _init_external_control_file(toml_filename: str, world_comm: MPI.Intracomm) -> None:
@@ -79,8 +114,11 @@ def _init_external_control_file(toml_filename: str, world_comm: MPI.Intracomm) -
     Callers keep their own intra-comm ``Barrier()`` after this call (so every
     rank in a twist agrees the create attempt has happened); no world-level
     barrier is taken here, so this never deadlocks when ranks call ``run`` an
-    unequal number of times. Readers tolerate the file's temporary absence via
-    :func:`_read_external_stop_flag`.
+    unequal number of times. Readers tolerate the file's absence via
+    :func:`_read_external_stop_flag`. A twist-averaged sampling job creates
+    the file once for all its twists and removes it after the last twist has
+    finished (``jqmc._twist_average``), so no twist group polls after the
+    removal.
     """
     if world_comm.Get_rank() == 0:
         if os.path.exists(toml_filename):
@@ -91,6 +129,10 @@ def _init_external_control_file(toml_filename: str, world_comm: MPI.Intracomm) -
         logger.info("")
 
 
+SamplerStopReason: TypeAlias = Literal["max_time", "stop_flag"]
+"""Why a sampler run (``MCMC.run``, ``GFMC_t.run``, ``GFMC_n.run``) left its loop early: ``max_time`` or the stop file."""
+
+
 def _read_external_stop_flag(toml_filename: str, comm: MPI.Intracomm) -> bool:
     """Return the external-control stop flag, shared across ``comm``.
 
@@ -98,8 +140,9 @@ def _read_external_stop_flag(toml_filename: str, comm: MPI.Intracomm) -> bool:
     between ranks), then broadcasts so every rank agrees on whether to break --
     a disagreement would otherwise deadlock the next collective. EAFP: a
     missing, partially written, or malformed file is treated as "no stop
-    requested" (e.g. when the world root has already removed it while another
-    twist is still looping).
+    requested". The samplers of a twist-averaged run pass their twist group
+    as ``comm``: each group decides at its own steps, from the one file the
+    job keeps until every twist has finished.
     """
     if comm.Get_rank() == 0:
         try:
@@ -226,6 +269,29 @@ def _validate_num_mcmc_per_measurement(value: Any, *, comm: MPI.Comm | None = No
         raise ValueError(error)
 
 
+def _validate_epsilon_AS(value: Any, *, comm: MPI.Comm | None = None) -> None:
+    """Require an Attaccalite-Sorella regularization parameter in its documented domain.
+
+    ``epsilon_AS = 0`` samples ``|Psi|^2`` directly and a positive finite value
+    samples the regularized guiding distribution. A negative or NaN value would
+    silently behave as ``0`` (the guiding ratio and the walker weight branch on
+    ``epsilon_AS > 0``) and ``inf`` drives every walker weight to zero, so
+    anything but a finite real number >= 0 is rejected before sampling. On
+    checkpoint load ``comm`` makes every sampling rank raise the same error.
+    """
+    try:
+        valid = not isinstance(value, (bool, np.bool_)) and math.isfinite(value) and value >= 0
+    except (TypeError, ValueError, OverflowError):
+        valid = False
+    error = None if valid else f"epsilon_AS must be a finite number >= 0 (got {value!r})."
+    if comm is not None and comm.Get_size() > 1:
+        for rank, rank_error in enumerate(comm.allgather(error)):
+            if rank_error is not None:
+                raise ValueError(f"checkpoint load sampling_rank={rank}: {rank_error}")
+    elif error is not None:
+        raise ValueError(error)
+
+
 def _require_lrdmc_bra_num_mcmc_per_measurement(value: Any) -> None:
     """Refuse a GFMC_n run whose ``num_mcmc_per_measurement`` was not given.
 
@@ -338,20 +404,77 @@ def _raise_collective_nonfinite_observables(
     omitted = global_bad_count - min(global_bad_count, 16)
     if omitted > 0:
         details += f"\n  ... and {omitted} more non-finite value(s)"
-    from . import _setting
     from ._precision import is_mixed_precision_enabled
 
-    env_rust = os.environ.get("JQMC_FLAG_RUST_ON_CPU")
-    rust_requested = (
-        _setting.flag_rust_on_CPU if env_rust is None else env_rust.strip().lower() not in ("0", "false", "no", "off", "")
-    )
     jax_backend = jax.default_backend()
-    execution_backend = "XLA + Rust" if rust_requested and jax_backend == "cpu" else "XLA"
+    execution_backend = "XLA + Rust" if rust_route_active() else "XLA"
     precision_mode = "mixed" if is_mixed_precision_enabled() else "full"
     raise FloatingPointError(
         f"{driver} detected {global_bad_count} non-finite walker observable value(s) "
         f"at {stage} (precision={precision_mode}, backend={execution_backend}, platform={jax_backend}); "
         f"refusing to publish or checkpoint a biased/poisoned estimate.\n  {details}"
+    )
+
+
+def _raise_collective_gfmc_n_projector_gap(
+    comm: MPI.Intracomm,
+    *,
+    step: int,
+    E_scf: float,
+    min_V_diag_minus_E_scf: npt.ArrayLike,
+) -> None:
+    """Refuse a GFMC_n interval whose projector weight lost its sign (issue #1353).
+
+    The GFMC_n hop weight is ``b_x = -V_nondiag / (H_diag - E_scf)`` and the
+    estimator weight is ``w_L / (H_diag - E_scf)``, with ``H_diag`` the diagonal
+    (``V_diag``) of the fixed-node lattice Hamiltonian. Both require
+    ``H_diag > E_scf``. A violated hop makes ``b_x`` negative or infinite; an
+    even number of them leaves ``w_L`` positive, so the walker weights alone
+    cannot show it. The projection therefore returns, per walker, the minimum
+    of ``H_diag - E_scf`` over its hops and the measured configuration.
+
+    A non-positive minimum raises on every sampling rank. NaN is left to the
+    non-finite observable gate, which reports it with the walker observables.
+
+    Args:
+        comm: Per-instance sampling communicator.
+        step: Global index of the branching step being aggregated.
+        E_scf: Projection energy used in this interval.
+        min_V_diag_minus_E_scf: Per-walker minimum of ``H_diag - E_scf``,
+            ``(walkers,)``.
+
+    Raises:
+        ValueError: Collectively on every rank when any walker's minimum is
+            ``<= 0``. The message names the cause, the step, and the rank and
+            walker of the first 8 bad walkers of each rank (at most 16 in
+            all), and counts the omitted ones.
+    """
+    gaps = np.asarray(min_V_diag_minus_E_scf, dtype=np.float64).reshape(-1)
+    bad_walkers = np.flatnonzero(gaps <= 0.0)
+    local_bad_count = int(bad_walkers.size)
+    global_bad_count = int(comm.allreduce(local_bad_count, op=MPI.SUM)) if comm.Get_size() > 1 else local_bad_count
+    if global_bad_count == 0:
+        return
+    sampling_rank = int(comm.Get_rank())
+    world_rank = int(MPI.COMM_WORLD.Get_rank())
+    local_records = tuple(
+        f"sampling_rank={sampling_rank}, world_rank={world_rank}, step={int(step)}, walker={int(walker)}, "
+        f"min(H_diag - E_scf)={gaps[walker]!r}"
+        for walker in bad_walkers[:8]
+    )
+    gathered = comm.allgather(local_records) if comm.Get_size() > 1 else [local_records]
+    # Reporting limit: the first 8 bad walkers of each rank, at most 16 in all;
+    # the rest are counted, never dropped silently.
+    shown = [record for rank_records in gathered for record in rank_records][:16]
+    details = "\n  ".join(shown)
+    omitted = global_bad_count - len(shown)
+    if omitted > 0:
+        details += f"\n  ... and {omitted} more walker(s)"
+    raise ValueError(
+        f"GFMC_n requires H_diag > E_scf at every projection hop, but {global_bad_count} walker(s) had "
+        f"H_diag - E_scf <= 0 (E_scf={float(E_scf)!r}): the projector weight b_x = -V_nondiag / (H_diag - E_scf) "
+        "is then negative or infinite and the estimate is biased. Lower E_scf, reduce alat, or check the trial "
+        f"wavefunction for e_L outliers.\n  {details}"
     )
 
 
@@ -541,20 +664,9 @@ def _log_memory_usage(stage: str, comm: MPI.Intracomm | None = None) -> dict:
     # ``mpi-*`` verbosity) decides who actually emits.
     level = INFO if stage in _MEMORY_INFO_STAGES else DEBUG
     if not is_cpu and not np.isnan(jax_max_gb):
-        logger.log(
-            level,
-            "[memory] stage=%s, RSS_peak_max=%.2f GB, JAX_peak_max=%.2f GB",
-            stage,
-            rss_max_gb,
-            jax_max_gb,
-        )
+        logger.log(level, jsonl.MEMORY_WITH_DEVICE(stage=stage, rss_peak_max_gb=rss_max_gb, jax_peak_max_gb=jax_max_gb))
     else:
-        logger.log(
-            level,
-            "[memory] stage=%s, RSS_peak_max=%.2f GB",
-            stage,
-            rss_max_gb,
-        )
+        logger.log(level, jsonl.MEMORY(stage=stage, rss_peak_max_gb=rss_max_gb))
 
     return {
         "stage": stage,

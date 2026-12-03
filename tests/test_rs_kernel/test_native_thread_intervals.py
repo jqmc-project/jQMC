@@ -40,7 +40,7 @@ import jax
 import numpy as np
 import pytest
 
-from jqmc._precision import get_tolerance_min, precision_policy_snapshot
+from jqmc._precision import get_tolerance_min
 from jqmc.coulomb_potential import icosahedron_sym_mesh_Nv12
 from tests.test_rs_kernel._rs_fixtures import rs_ham
 from tests.test_rs_kernel.test_gfmc_projection import _cfg
@@ -95,7 +95,7 @@ def _assert_exact_keys(actual, expected):
     np.testing.assert_array_equal(actual, expected)
 
 
-def _interval_worker(connection, width, ham, up, down, keys, complex_, dltmove, policy):
+def _interval_worker(connection, width, ham, up, down, keys, complex_, dltmove):
     """Run four real native interval calls on a fresh, independently sized pool."""
     try:
         import jqmc_rs
@@ -103,7 +103,6 @@ def _interval_worker(connection, width, ham, up, down, keys, complex_, dltmove, 
         os.environ["JQMC_RS_NUM_THREADS"] = str(width)
         jqmc_rs.configure_threads()
         live_width = jqmc_rs.current_num_threads()
-        jqmc_rs.configure_native_precision(policy)
         wf = ham.wavefunction_data
         periodic = bool(ham.structure_data.pbc_flag)
         ctx = jqmc_rs.build_obs_ctx(
@@ -115,7 +114,6 @@ def _interval_worker(connection, width, ham, up, down, keys, complex_, dltmove, 
             periodic,
             want_force=True,
             want_gfmc=True,
-            precision_policy=policy,
         )
         weights = np.asarray(icosahedron_sym_mesh_Nv12.weights, dtype=np.float64)
         points = np.asarray(icosahedron_sym_mesh_Nv12.grid_points, dtype=np.float64)
@@ -143,11 +141,11 @@ def _interval_worker(connection, width, ham, up, down, keys, complex_, dltmove, 
         connection.close()
 
 
-def _evaluate_intervals(width, ham, up, down, keys, complex_, dltmove, policy):
+def _evaluate_intervals(width, ham, up, down, keys, complex_, dltmove):
     """Transport native results; make all pass/fail decisions in the parent process."""
     context = multiprocessing.get_context("spawn")
     parent, child = context.Pipe(duplex=False)
-    process = context.Process(target=_interval_worker, args=(child, width, ham, up, down, keys, complex_, dltmove, policy))
+    process = context.Process(target=_interval_worker, args=(child, width, ham, up, down, keys, complex_, dltmove))
     process.start()
     child.close()
     try:
@@ -192,7 +190,7 @@ def _compare_interval_batches(actual, reference, periodic, r_up, r_dn, keys):
         got, expected = actual[driver, random_mesh], reference[driver, random_mesh]
         numerical_fields = list(_NUMERICAL_FIELDS)
         if driver == "n":
-            numerical_fields.append("V_diag")
+            numerical_fields.extend(("V_diag", "min_V_diag_minus_E_scf"))
         required = set(numerical_fields) | _DISCRETE_FIELDS
         if periodic:
             required.update(("stress_HF", "stress_PP"))
@@ -244,17 +242,17 @@ def test_native_intervals_match_across_thread_counts(cell):
     With alat=.30, tau=.20 or nsub=3/E_scf=-1, the native 12-point ECP mesh
     is both fixed and random; empty injected rotations select native caches.
     Compare all coordinates, energy/weight, HF/Pulay forces, periodic stresses
-    and n-only V_diag at same-mode central strict tolerance, finite and in
-    original walker order. RNG and integer counters are exact. Reject live
-    width mismatch, missing fields, reversed energies, and a flipped RNG bit.
+    and n-only V_diag and min(V_diag - E_scf) over the hops at same-mode
+    central strict tolerance, finite and in original walker order. RNG and
+    integer counters are exact. Reject live width mismatch, missing fields,
+    reversed energies, and a flipped RNG bit.
     Full and mixed are independent required lanes; no cross-backend RNG or
     physical-oracle claim is made and no floating-point bit contract is added.
     """
     ham, r_up, r_dn, keys, complex_, dltmove = _interval_inputs(cell)
-    policy = precision_policy_snapshot()
-    reference = _evaluate_intervals(1, ham, r_up, r_dn, keys, complex_, dltmove, policy)
+    reference = _evaluate_intervals(1, ham, r_up, r_dn, keys, complex_, dltmove)
     with pytest.raises(AssertionError):
         _assert_width(1, 4)
     for width in (2, 4):
-        actual = _evaluate_intervals(width, ham, r_up, r_dn, keys, complex_, dltmove, policy)
+        actual = _evaluate_intervals(width, ham, r_up, r_dn, keys, complex_, dltmove)
         _compare_interval_batches(actual, reference, bool(ham.structure_data.pbc_flag), r_up, r_dn, keys)

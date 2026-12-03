@@ -122,7 +122,7 @@ _REVIEWED_FIELDS: dict[tuple[str, str], tuple[str, str]] = {
     ("AGPn_data", "lambda_unpaired"): ("param-name", "AGPn open-shell block, block lambda_unpaired (opt_geminal)"),
     ("MOs_data", "mo_coefficients"): (
         "param-name",
-        "blocks mo_coefficients_up/_dn for SD/AGPn (opt_geminal); frozen storage for AGP and J3 orbitals",
+        "blocks mo_coefficients_up/_dn for SD/AGPn (opt_geminal); frozen storage for AGP",
     ),
     ("AO_radial_shell_data", "exponents"): (
         "param-surgical",
@@ -163,6 +163,14 @@ _REVIEWED_FIELDS: dict[tuple[str, str], tuple[str, str]] = {
         "frozen local tiled operator; SD rejects orbital optimization and contraction stops its gradient",
     ),
     ("AOs_plane_wave_data", "phase_is_sin"): ("fixed", "constant cos/sin selector of the real plane-wave basis"),
+    ("_PlaneWaveRowChunk", "phase_is_sin"): ("fixed", "constant cos/sin selector of the real plane-wave basis"),
+    ("_PlaneWaveRowChunk", "row_millers"): ("fixed", "transient row slice of the constant Miller triplets"),
+    ("_PlaneWaveRowChunk", "row_is_sin"): ("fixed", "transient row slice of the constant cos/sin selector"),
+    ("_PlaneWaveRowChunk", "row_g_vectors"): ("fixed", "transient row slice of G, derived from the lattice"),
+    ("_ComplexPlaneWaveRowChunk", "row_gk_vectors"): (
+        "fixed",
+        "transient row slice of G + k, derived from the lattice and k_point",
+    ),
     ("AOs_cart_pgto_complex_data", "_image_phase_factors"): (
         "fixed",
         "Bloch image phases exp(i k.L), derived from k_point and the lattice",
@@ -464,7 +472,7 @@ def _load(name):
     return read_trexio_file(trexio_file=os.path.join(TREXIO_DIR, name), store_tuple=True)
 
 
-def _jastrow(sd, aos, cpd, *, j3_orb=None, dtn=False):
+def _jastrow(sd, aos, cpd, *, dtn=False):
     j1 = Jastrow_one_body_data.init_jastrow_one_body_data(
         jastrow_1b_param=1.0,
         structure_data=sd,
@@ -472,7 +480,7 @@ def _jastrow(sd, aos, cpd, *, j3_orb=None, dtn=False):
     )
     j2 = Jastrow_two_body_data.init_jastrow_two_body_data(jastrow_2b_param=1.0)
     j3 = Jastrow_three_body_data.init_jastrow_three_body_data(
-        orb_data=_phase_free_j3_orbitals(aos if j3_orb is None else j3_orb),
+        orb_data=_phase_free_j3_orbitals(aos),
         random_init=True,
         random_scale=0.05,
         seed=1,
@@ -511,10 +519,10 @@ def _fx_agp_mo_dtn():
     return sd, Wavefunction_data(jastrow_data=_jastrow(sd, aos, cpd, dtn=True), geminal_data=gem)
 
 
-def _fx_agp_ao_sphe_j3_mo():
-    sd, aos, mos_up, _md, gem, cpd = _load("H2_ae_ccpvdz_sphe.h5")
+def _fx_agp_ao_sphe_j3():
+    sd, aos, _mu, _md, gem, cpd = _load("H2_ae_ccpvdz_sphe.h5")
     gem_ao = Geminal_data.convert_from_MOs_to_AOs(to_AGP(gem))
-    return sd, Wavefunction_data(jastrow_data=_jastrow(sd, aos, cpd, j3_orb=mos_up), geminal_data=gem_ao)
+    return sd, Wavefunction_data(jastrow_data=_jastrow(sd, aos, cpd), geminal_data=gem_ao)
 
 
 def _fx_sd_open_shell():
@@ -537,7 +545,7 @@ def _fx_sd_pbc_complex():
 
 _FIXTURES = {
     "agp_mo_cart_j123_dtn": (_fx_agp_mo_dtn, {"lambda_matrix", "j3_poly_alpha", "j3_poly_beta", "j3_poly_gamma"}),
-    "agp_ao_sphe_j3_on_mos": (_fx_agp_ao_sphe_j3_mo, {"lambda_matrix", "lambda_basis_exp", "j3_matrix"}),
+    "agp_ao_sphe_j123": (_fx_agp_ao_sphe_j3, {"lambda_matrix", "lambda_basis_exp", "j3_matrix"}),
     "sd_open_shell_cart": (_fx_sd_open_shell, {"mo_coefficients_up", "mo_coefficients_dn", "j3_basis_exp"}),
     "agpn_open_shell_cart": (_fx_agpn_open_shell, {"lambda_diag", "lambda_unpaired", "mo_coefficients_dn"}),
     "sd_pbc_complex_sphe": (_fx_sd_pbc_complex, {"mo_coefficients_up", "j3_matrix", "lambda_basis_coeff"}),

@@ -57,7 +57,7 @@ import numpy as np
 import pytest
 
 from jqmc import jqmc_mcmc as mcmc
-from jqmc._precision import get_tolerance_min, is_mixed_precision_enabled, precision_policy_snapshot
+from jqmc._precision import get_tolerance_min
 from tests import _sm_large_ratio_cases as cases
 
 pytestmark = [pytest.mark.light, pytest.mark.without_chdir]
@@ -81,7 +81,6 @@ def _ctx(ham, complex_=False):
         False,
         want_force=False,
         want_gfmc=False,
-        precision_policy=precision_policy_snapshot(),
     )
 
 
@@ -428,8 +427,6 @@ def test_native_complex_2x2_update_beyond_sqrt_float_max_keeps_whole_exact_inver
     assert int(out["accepted"]) == 1, label
     actual_inverse = np.asarray(out["geminal_inv"])
     assert np.all(np.isfinite(actual_inverse)), (label, actual_inverse)
-    if is_mixed_precision_enabled():
-        return
     g_atol, g_rtol = get_tolerance_min(_G_ZONES, "strict")
     i_atol, i_rtol = get_tolerance_min(_INVERSE_ZONES, "strict")
     actual_positions = np.concatenate([np.asarray(out["r_up"]), np.asarray(out["r_dn"])])

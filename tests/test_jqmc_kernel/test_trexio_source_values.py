@@ -87,12 +87,50 @@ def _raw_fields(path):
         source.close()
 
 
+def _source_ao_norms(raw):
+    """Closed-form norm of every source AO (file order) from the raw TREXIO records (no jQMC code).
+
+    The source AO is ``sum_p b_p f_p`` with ``b_p`` the product of the basis
+    coefficient, ``prim_factor``, ``shell_factor`` and ``ao.normalization`` and
+    ``f_p`` the unnormalized Cartesian monomial (or real solid harmonic) Gaussian;
+    with the normalized-primitive weights ``w_p = b_p / N_p`` its squared norm is
+    ``w^T S w``, ``S_pq = (2 sqrt(a_p a_q) / (a_p + a_q))^(l + 3/2)``.
+    """
+    ao_shell = np.asarray(raw["ao_shell"], dtype=np.int64)
+    prim_shell = np.asarray(raw["prim_shell"], dtype=np.int64)
+    norms = np.empty(ao_shell.size, dtype=np.float64)
+    for ao, shell in enumerate(ao_shell):
+        angular = int(raw["shell_l"][shell])
+        primitives = np.flatnonzero(prim_shell == shell)
+        a = np.asarray(raw["exponents"], dtype=np.float64)[primitives]
+        b = (
+            np.asarray(raw["coefficients"], dtype=np.float64)[primitives]
+            * np.asarray(raw["prim_factor"], dtype=np.float64)[primitives]
+            * raw["shell_factor"][shell]
+            * raw["ao_normalization"][ao]
+        )
+        if raw["cartesian"]:
+            component = int(np.flatnonzero(np.flatnonzero(ao_shell == shell) == ao)[0])
+            powers = [(x, y, angular - x - y) for x in range(angular, -1, -1) for y in range(angular - x, -1, -1)]
+            double_factorials = math.prod(math.prod(range(1, 2 * n, 2)) for n in powers[component])
+            normalization = (2 * a / math.pi) ** 0.75 * np.sqrt((4 * a) ** angular / double_factorials)
+        else:
+            normalization = np.sqrt(
+                (2 * angular + 1) / (4 * math.pi) * 2 * (2 * a) ** (angular + 1.5) / math.gamma(angular + 1.5)
+            )
+        w = b / normalization
+        overlap = (2 * np.sqrt(np.outer(a, a)) / np.add.outer(a, a)) ** (angular + 1.5)
+        norms[ao] = math.sqrt(w @ overlap @ w)
+    return norms
+
+
 def _basis_reference(aos, raw):
     """Map each real kernel primitive to raw AO/shell/primitive records.
 
     The independent Gaussian L2 normalization converts the stored jQMC
     contraction back to the coefficient multiplying the unnormalized
-    Cartesian polynomial or real spherical solid harmonic. This checks
+    Cartesian polynomial or real spherical solid harmonic, for the source AO
+    divided by its norm (every jQMC AO has unit norm). This checks
     conversion/storage, not any evaluated wavefunction or physical oracle.
     """
     ao_shell = np.asarray(raw["ao_shell"], dtype=np.int64)
@@ -152,6 +190,13 @@ def _basis_reference(aos, raw):
                     (2 * angular + 1) / (4 * math.pi) * 2 * (2 * exponent) ** (angular + 1.5) / math.gamma(angular + 1.5)
                 )
             visited[target] += 1
+        # jQMC stores the unit-norm AO: the source AO divided by its norm. In
+        # normalized-primitive units w_p the squared norm is w^T S w with the
+        # closed-form overlap S_pq = (2 sqrt(a_p a_q) / (a_p + a_q))^(l + 3/2).
+        w = raw_contractions[target_primitives] / normalizations[target_primitives]
+        a = reference_exponents[target_primitives]
+        overlap = (2 * np.sqrt(np.outer(a, a)) / np.add.outer(a, a)) ** (angular + 1.5)
+        raw_contractions[target_primitives] /= math.sqrt(w @ overlap @ w)
     np.testing.assert_array_equal(visited, np.ones_like(visited))
     np.testing.assert_array_equal(exponents, reference_exponents)
     return coefficients * normalizations, raw_contractions
@@ -282,7 +327,9 @@ def test_raw_source_verdict_rejects_loader_corruption(monkeypatch, trexio_file, 
             determinant = determinant.replace(num_electron_up=determinant.num_electron_up + 1)
         elif fault in ("exponents", "coefficients"):
             value = np.asarray(getattr(aos.radial, fault)).copy()
-            value[np.argmax(np.abs(value))] *= 1 + 1e-6
+            # Every AO has unit norm, so the scale of a one-primitive contraction is no
+            # information; its sign is (the fixture has one-primitive shells only).
+            value[np.argmax(np.abs(value))] *= (1 + 1e-6) if fault == "exponents" else -(1 + 1e-6)
             aos = aos.replace(radial=aos.radial.replace(**{fault: value}))
         elif fault == "ecp":
             value = np.asarray(coulomb.coefficients).copy()

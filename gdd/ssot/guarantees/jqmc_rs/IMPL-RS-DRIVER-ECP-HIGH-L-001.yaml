@@ -26,7 +26,7 @@ required_evidence:
   - pytest_node: tests/test_rs_kernel/test_mcmc_ecp_high_l_rust.py::test_mcmc_rust_vs_xla_high_l_ecp_rejects_scaled_native_e_L
   - pytest_node: tests/test_rs_kernel/test_gfmc_ecp_high_l_rust.py::test_gfmc_rust_vs_xla_high_l_ecp_values
     executable_checks:
-      d8-n-430:
+      pair-n-430:
         site: tests/test_rs_kernel/test_gfmc_chain_modes.py::_assert_deterministic_driver_parity#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -39,10 +39,7 @@ required_evidence:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-          mixed:
-            policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-      d8-n-431:
+      pair-n-431:
         site: tests/test_rs_kernel/test_gfmc_chain_modes.py::_assert_deterministic_driver_parity#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -55,10 +52,7 @@ required_evidence:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-          mixed:
-            policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-      d8-n-432:
+      pair-n-432:
         site: tests/test_rs_kernel/test_gfmc_chain_modes.py::_assert_product_buffer_parity#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -70,11 +64,8 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-TIGHT-R-PYTHON-FP64-TIGHT-001
-          mixed:
-            policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-TIGHT-R-PYTHON-FP64-TIGHT-001
-      d8-n-433:
+            pair: TOL-PAIR-PYTHON-FP64-TIGHT-R-PYTHON-FP64-TIGHT-001
+      pair-n-433:
         site: tests/test_rs_kernel/test_gfmc_chain_modes.py::_assert_product_buffer_parity#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -86,11 +77,8 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-TIGHT-R-PYTHON-FP64-TIGHT-001
-          mixed:
-            policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-TIGHT-R-PYTHON-FP64-TIGHT-001
-    required_precision_modes: [full, mixed]
+            pair: TOL-PAIR-PYTHON-FP64-TIGHT-R-PYTHON-FP64-TIGHT-001
+    required_precision_modes: [full]
     required_parameter_cases:
     - {pos_deriv: false, driver: t, non_local_move: tmove}
     - {pos_deriv: false, driver: t, non_local_move: dltmove}

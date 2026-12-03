@@ -295,16 +295,19 @@ class TestTREXIOMultiTwist:
     @pytest.mark.light
     @pytest.mark.parametrize(
         ("j3_basis_type", "ao_conv_to", "message"),
-        [("mo", None, "twist-dependent"), ("none", "cart", "--ao-conv-to")],
+        [("mo", None, "Invalid J3 basis type"), ("none", "cart", "--ao-conv-to")],
     )
     def test_cli_twist_average_rejects_unsupported_options(self, tmp_path, j3_basis_type, ao_conv_to, message):
-        """MO J3 and AO conversion fail clearly and write no output, as on the QE twist route."""
+        """A non-AO J3 basis and AO conversion fail clearly and write no output, as on the QE twist route."""
         import click
+        import typer
 
         from jqmc.jqmc_tool import trexio_convert_to
 
         out_path = tmp_path / "rejected.h5"
-        with pytest.raises(click.ClickException, match=message):
+        # An invalid -j3 value is a parameter error; the twist-average option conflict is a ClickException.
+        expected = typer.BadParameter if j3_basis_type == "mo" else click.ClickException
+        with pytest.raises(expected, match=message):
             trexio_convert_to(
                 trexio_file=str(_FIXTURE),
                 hamiltonian_file=str(out_path),
@@ -349,6 +352,22 @@ class TestTREXIOMultiTwist:
         with pytest.raises(ValueError, match="at least two"):
             convert_trexio_to_twist_average_input(str(fixture), str(out_path))
         assert not out_path.exists()
+
+    @pytest.mark.light
+    @requires_multitwist
+    def test_kpoint_list_rejects_missing_weights(self, tmp_path):
+        """A periodic file without ``pbc_k_point_weight`` is refused; uniform weights are never supplied."""
+        import h5py
+
+        from jqmc.trexio_wrapper import read_trexio_kpoint_list
+
+        unweighted = tmp_path / "lithium_twist_222_no_weights.h5"
+        shutil.copy(_FIXTURE, unweighted)
+        with h5py.File(unweighted, "r+") as f:
+            del f["pbc"]["pbc_k_point_weight"]
+
+        with pytest.raises(ValueError, match="missing pbc_k_point_weight"):
+            read_trexio_kpoint_list(str(unweighted))
 
     @pytest.mark.light
     def test_converter_rejects_metallic_k_point_occupations(self, tmp_path):

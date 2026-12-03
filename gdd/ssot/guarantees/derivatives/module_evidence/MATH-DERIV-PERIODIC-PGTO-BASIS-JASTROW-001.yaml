@@ -4,16 +4,27 @@ name: Periodic real pGTO radial-basis derivatives with a Jastrow equal autodiff
 plain_language: >-
   On the committed ccECP Li Gamma fixture (real periodic sphe-pGTO leaf) with J1 + J2, and with J1 + J2 + J3,
   the analytical geminal radial-basis derivatives (lambda_basis_exp and lambda_basis_coeff) of ln|Psi| and of
-  the local energy equal the same-mode autodiff oracle within the strict zone policy, and every compared block
-  is nonzero above the comparison atol. For the local energy the autodiff block with the Jastrow differs from
+  the local energy equal the same-mode autodiff oracle within the strict zone policy; the exponent block is
+  nonzero above the comparison atol and, the fixture having one-primitive shells only and every AO unit norm, the
+  coefficient block is zero. With the geminal basis contracted over three primitives per shell (J1 + J2) both
+  blocks are nonzero and match. For the local energy the autodiff block with the Jastrow differs from
   the block of the same wavefunction without the Jastrow by more than atol, so the Jastrow-coupled kinetic term
   is part of what is compared. Multiplying only the Jastrow-coupled part of the analytical kinetic basis
-  derivative by 1.05 must fail the comparison. This mathematical-oracle guarantee is full-precision only; the mixed
+  derivative by 1.05 must fail the comparison. At a twist (Li k=1/4 with ccECP; all-electron H2 k=1/4) with the real
+  periodic J3 pGTO leaf of the Gamma source, the complex local-energy c-source of the J3 j_matrix and J3 radial exponents
+  and coefficients equals the same-mode autodiff source (grad Re e_L + i grad Im e_L), real and imaginary parts, within
+  the strict zone policy; the imaginary J3 exponent block is nonzero above the comparison atol. This mathematical-oracle
+  guarantee is full-precision only; the mixed
   production route has a separate numerical-fidelity guarantee against the same production route rebuilt in full.
 verdict_methods: [VM-MATH-AD-ORACLE-001]
 required_evidence:
 - verdict_method: VM-MATH-AD-ORACLE-001
   nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_jqmc_derivatives.py::test_twist_real_j3_e_l_c_source_matches_autodiff
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {twist_stem: lithium_k025.h5, gamma_stem: lithium.h5}
+    - {twist_stem: H2_pbc_ae_k025_sphe.h5, gamma_stem: H2_pbc_ae_sphe.h5}
   - pytest_node: tests/test_jqmc_kernel/test_jqmc_derivatives.py::test_pbc_real_pgto_basis_grads_with_jastrow_vs_auto
     required_precision_modes: [full]
     required_parameter_cases:
@@ -51,3 +62,31 @@ required_evidence:
   - pytest_node: tests/test_jqmc_kernel/test_jqmc_derivatives.py::test_pbc_real_pgto_basis_grads_reject_scaled_jastrow_kinetic_term
     required_precision_modes: [full]
     required_parameter_cases: [{jastrow: J1J2}, {jastrow: J1J2J3}]
+  - pytest_node: tests/test_jqmc_kernel/test_jqmc_derivatives.py::test_pbc_real_pgto_contracted_basis_grads_vs_auto
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - quantity: ln_Psi
+    - quantity: e_L
+    executable_checks:
+      strict-basis-helper-comparison-1:
+        site: tests/test_jqmc_kernel/test_jqmc_derivatives.py::_assert_pbc_basis_blocks_match#comparison-1
+        comparator: numpy.testing.assert_allclose
+        actual:
+          role: existing-test-actual
+          expression: actual
+        reference:
+          role: existing-test-reference
+          expression: expected
+        precision:
+          full:
+            policy: CMP-ZONE-ALLCLOSE-STRICT-001
+            zones:
+            - ao_eval
+            - jastrow_eval
+            - det_eval
+            - local_energy
+        iterations:
+          variable: name
+          required_values:
+          - lambda_basis_exp
+          - lambda_basis_coeff

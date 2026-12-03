@@ -48,6 +48,7 @@ from tests.test_jqmc_kernel._periodic_j3_basis_cases import (
     gaussian_lattice_reference,
     j3_leaf,
     physical_case,
+    unit_norm_coefficients,
 )
 from tests.test_jqmc_kernel.optimizer_metadata_helpers import make_test_block
 from tests.test_jqmc_kernel.test_periodic_j3_audit_optimization import _assert_same_basis
@@ -55,8 +56,8 @@ from tests.test_jqmc_kernel.test_periodic_j3_audit_optimization import _assert_s
 pytestmark = [pytest.mark.heavy, pytest.mark.with_chdir]
 
 
-def update_case(angular, wrapper, flags):
-    ham, home = physical_case(angular, wrapper)
+def update_case(angular, flags):
+    ham, home = physical_case(angular)
     wf = ham.wavefunction_data
     blocks = wf.get_variational_blocks(
         state_token=("periodic-physical-basis", 0),
@@ -67,44 +68,58 @@ def update_case(angular, wrapper, flags):
         opt_J3_basis_exp=flags in ("exp", "combined"),
         opt_J3_basis_coeff=flags in ("coeff", "combined"),
     )
-    updates = tuple(
-        BlockStorageUpdate(
-            name=b.name,
-            state_token=b.state_token,
-            delta=np.asarray(b.values) * (-0.3 if b.name.endswith("basis_exp") else 3.0 if flags == "coeff" else 0.2),
-        )
-        for b in blocks
-    )
+
+    def delta(b):
+        values = np.asarray(b.values)
+        if b.name.endswith("basis_exp"):
+            return values * -0.3
+        if b.name.endswith("basis_coeff"):
+            # Move the first primitive of each contracted s shell only: a change of
+            # shape (the scale of a contraction is no parameter).
+            factors = np.zeros_like(values)
+            factors[[0, 3]] = -0.9 if flags == "coeff" else 0.2
+            return values * factors
+        return values * 0.2
+
+    updates = tuple(BlockStorageUpdate(name=b.name, state_token=b.state_token, delta=delta(b)) for b in blocks)
     candidate = wf.apply_optimization_updates(blocks=blocks, updates=updates, expected_state_token=blocks[0].state_token)
     return ham, ham.replace(wavefunction_data=candidate), home
 
 
 @pytest.mark.parametrize("angular", ["cart", "sphe"])
-@pytest.mark.parametrize("wrapper", ["ao", "mo"])
 @pytest.mark.parametrize("flags", ["matrix", "exp", "coeff", "combined"])
 @pytest.mark.gdd_electron_configuration(
     mode="required", position_source="explicit", reason="Fixed off-nucleus coordinates without seed screening."
 )
-def test_periodic_j3_physical_updates_and_derivatives(angular, wrapper, flags, tmp_path):
+def test_periodic_j3_physical_updates_and_derivatives(angular, flags, tmp_path):
     """All flag combinations retain shell/image ties, physical derivatives and exact restart data.
 
     A contracted s shell and a p shell on each of two real Li supercell sites
-    have six physical radial primitives. Both AO/MO and Cartesian/spherical
+    have six physical radial primitives. Both Cartesian/spherical
     forms use the unchanged actual PW determinant. The reference evaluates
     normalized s/p Gaussians over an independent [-6,6]^3 lattice cube and
     explicit electron pairs; its analytic alpha/c derivatives include every
     image and angular component. HDF5 must preserve the actual physical
     parameter identity, order and image envelope exactly within each mode.
     """
-    initial, updated, home = update_case(angular, wrapper, flags)
+    initial, updated, home = update_case(angular, flags)
     old_leaf, leaf = j3_leaf(initial), j3_leaf(updated)
     np.testing.assert_array_equal(old_leaf.radial.exponents, home.radial.exponents, strict=True)
     np.testing.assert_array_equal(old_leaf.radial.coefficients, home.radial.coefficients, strict=True)
     assert len(leaf.radial.exponents) == 6
     expected_exp = np.asarray(home.radial.exponents) * (0.7 if flags in ("exp", "combined") else 1)
-    expected_coeff = np.asarray(home.radial.coefficients) * (4.0 if flags == "coeff" else 1.2 if flags == "combined" else 1)
-    if flags in ("exp", "coeff", "combined"):
+    expected_coeff = np.array(home.radial.coefficients, dtype=np.float64)
+    if flags in ("coeff", "combined"):
+        for atom in range(2):  # the contracted s shell of each site
+            expected_coeff[3 * atom] *= 0.1 if flags == "coeff" else 1.2
+    if flags != "matrix":
+        # A basis step is followed by canonicalization: unit-norm stored contractions.
+        expected_coeff = unit_norm_coefficients(expected_exp, expected_coeff)
+    if flags in ("exp", "combined"):
         assert leaf._image_indices != old_leaf._image_indices, "This update must exercise image-envelope rebuilding."
+    elif flags == "coeff":
+        # The envelope bounds unit-norm AOs; this change of contraction shape stays inside it.
+        assert leaf._image_indices == old_leaf._image_indices
     atol, rtol = get_tolerance_min(("ao_eval", "jastrow_eval"), "strict")
     np.testing.assert_allclose(leaf.radial.exponents, expected_exp, atol=atol, rtol=rtol)
     np.testing.assert_allclose(leaf.radial.coefficients, expected_coeff, atol=atol, rtol=rtol)
@@ -137,7 +152,6 @@ def test_periodic_j3_physical_updates_and_derivatives(angular, wrapper, flags, t
 
 
 @pytest.mark.parametrize("angular", ["cart", "sphe"])
-@pytest.mark.parametrize("wrapper", ["ao", "mo"])
 @pytest.mark.parametrize(
     "parameter,bad_case",
     [("exp", "zero"), ("exp", "negative"), ("exp", "nan"), ("exp", "infinity"), ("coeff", "nan"), ("coeff", "infinity")],
@@ -147,9 +161,9 @@ def test_periodic_j3_physical_updates_and_derivatives(angular, wrapper, flags, t
     position_source="explicit",
     reason="Fixed off-nucleus finite-state probes before and after a rejected candidate.",
 )
-def test_invalid_periodic_basis_candidate_is_atomic(angular, wrapper, parameter, bad_case):
+def test_invalid_periodic_basis_candidate_is_atomic(angular, parameter, bad_case):
     """Invalid raw arrays and optimizer candidates never mutate a finite accepted basis."""
-    ham, _ = physical_case(angular, wrapper)
+    ham, _ = physical_case(angular)
     wf = ham.wavefunction_data
     leaf = j3_leaf(ham)
     j3 = wf.jastrow_data.jastrow_three_body_data
@@ -189,9 +203,8 @@ def test_invalid_periodic_basis_candidate_is_atomic(angular, wrapper, parameter,
     # Direct replacement is a low-level pytree operation. Validation must
     # still reject an invalid state before a configured J3 can be accepted.
     bad_leaf = leaf.replace(radial=leaf.radial.replace(**{field: values}))
-    bad_orb = j3.orb_data.replace(aos_data=bad_leaf) if wrapper == "mo" else bad_leaf
     with pytest.raises(ValueError, match=r"finite|positive"):
-        j3.replace(orb_data=bad_orb).sanity_check()
+        j3.replace(orb_data=bad_leaf).sanity_check()
     np.testing.assert_array_equal(leaf.radial.exponents, old_exp, strict=True)
     np.testing.assert_array_equal(leaf.radial.coefficients, old_coeff, strict=True)
     np.testing.assert_array_equal(compute_Jastrow_three_body(j3, R_UP, R_DN), value, strict=True)

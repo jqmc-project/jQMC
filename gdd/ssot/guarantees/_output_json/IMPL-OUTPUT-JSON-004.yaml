@@ -1,0 +1,41 @@
+id: IMPL-OUTPUT-JSON-004
+kind: implementation
+name: A twist-averaged or MPC run writes its printed results to jqmc_output.jsonl at full precision
+plain_language: >-
+  A run of the jqmc CLI dispatched to the twist-averaged drivers, of any job type, and an MCMC or LRDMC run with
+  [coulomb] mpc = true, single-twist or twist-averaged, write jqmc_output.jsonl with the session and the records of
+  their job type, from MPI world rank 0 only: one file per run directory, whose restart = false run truncates it and
+  whose restart = true run appends a run. A twist-averaged run writes its run record just before the twist driver
+  samples and its end record after the BZ-averaged output. Merged, the records hold the fields of the rank-0 log of
+  the same run: the twist dispatch, the twists stopped early, each with its own stop reason (stopped_by max_time or
+  stop_flag, which sets that reason's top-level flag; a run with both reasons sets both flags), the BZ-averaged
+  energy with its per-twist table and the BZ-averaged force, stress and
+  pressure tables, the all-twists counts, diagnostics and twist-local signal-to-noise of the VMC steps with the
+  twist-labelled top coordinates and blocks, the MPC table setup and the single-twist or BZ-averaged MPC correction
+  and corrected energy; every line the run prints through a recorded line, formatted by its template from the values
+  the file stores for it, gives exactly the printed text, so every number is stored at full precision, and every other
+  printed line with a number is a known non-result (the header, the basis tables, the initial walker coordinates,
+  compilation times, timing-table headers, device lists and the unit line of the stress and pressure tables). The MPC
+  table setup is recorded when any of its lines is printed, each field whose line is not printed null (steps empty):
+  in a per-rank file of a rank that does not build the tables it holds the broadcast ranks and the total setup time
+  that rank prints. A fresh MPC run that fails after it is identified leaves a run and an error record.
+verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001, VM-ERROR-DISPOSITION-001]
+required_evidence:
+- verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_output_json.py::test_a_twist_averaged_run_writes_its_records_and_a_restart_appends
+  - pytest_node: tests/test_jqmc_kernel/test_output_json.py::test_the_twist_stop_report_gives_incomplete_twists_and_the_stop_reason
+  - pytest_node: tests/test_jqmc_kernel/test_output_json.py::test_the_mpc_setup_of_a_rank_that_does_not_build_the_tables_holds_its_printed_lines
+  - pytest_node: tests/test_jqmc_kernel/test_mpc_cutoff_validation.py::test_cli_accepts_mpc_cutoff_just_above_first_reciprocal_shell
+  - pytest_node: tests/test_jqmc_kernel/test_cli_restart_values.py::test_cli_restart_preserves_mpc_history_and_reporting
+  - pytest_node: tests/test_jqmc_kernel/test_cli_twist_driver_equivalence_mpi.py::test_cli_twist_job_equals_direct_orchestrator
+    required_execution_profiles: [{name: mpi, world_size: 2}]
+  - pytest_node: tests/test_jqmc_kernel/test_cli_twist_driver_equivalence_mpi.py::test_twist_jqmc_output_jsonl_matches_the_log_at_high_verbosity
+    required_execution_profiles: [{name: mpi, world_size: 2}]
+  - pytest_node: tests/test_jqmc_kernel/test_twist_partial_resume_mpi.py::test_cli_twist_stopped_before_enough_samples_reports_the_stop
+    required_execution_profiles: [{name: mpi, world_size: 2}]
+  - pytest_node: tests/test_jqmc_kernel/test_integration_cli_twist_dispatch.py::TestCLITwistDispatchSubprocess::test_cli_auto_dispatch_routes_combined_input_to_twist_average
+  - pytest_node: tests/test_jqmc_kernel/test_integration_cli_twist_dispatch.py::TestCLITwistDispatchSubprocess::test_cli_resume_skips_completed_twists_end_to_end
+- verdict_method: VM-ERROR-DISPOSITION-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_output_json.py::test_an_mpc_run_writes_its_records

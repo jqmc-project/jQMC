@@ -9,7 +9,7 @@ required_evidence:
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_twist_average.py::TestBZMeanInvariants::test_T4_force_sum_rule_holds_under_BZ_combine
     executable_checks:
-      d8-n-032:
+      pair-n-032:
         site: tests/test_jqmc_kernel/test_twist_average.py::TestBZMeanInvariants.test_T4_force_sum_rule_holds_under_BZ_combine#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -31,7 +31,7 @@ required_evidence:
           - '0'
           - '1'
           - '2'
-      d8-n-031:
+      pair-n-031:
         site: tests/test_jqmc_kernel/test_twist_average.py::TestBZMeanInvariants.test_T4_force_sum_rule_holds_under_BZ_combine#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -49,7 +49,7 @@ required_evidence:
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
   - pytest_node: tests/test_jqmc_kernel/test_twist_average.py::TestBZMeanInvariants::test_bz_mean_force_preserves_sum_rule
     executable_checks:
-      d8-n-033:
+      pair-n-033:
         site: tests/test_jqmc_kernel/test_twist_average.py::TestBZMeanInvariants.test_bz_mean_force_preserves_sum_rule#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:

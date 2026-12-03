@@ -1,0 +1,30 @@
+id: IMPL-BLKHIST-RUN-REFUSALS-001
+kind: implementation
+name: Refusals that follow from the block length
+plain_language: >-
+  A run is refused before sampling, with a message that names the block length and the values that would be valid,
+  when the fixed part of the restart checkpoint or one history row exceeds the limit; when the block length would
+  exceed the declared fraction of the total number of steps (the message names the smallest sufficient limit, or the
+  additional steps when the stored block length itself is too long); when a wavefunction optimization would need
+  blocks longer than one step or continues a blocked history; when the warmup is not a multiple of the block length
+  (both neighbouring values are named); and when the number of bins exceeds the blocks after the warmup (the largest
+  count is named). The same two conditions on warmup and bins are refused at analysis time, and stored block
+  attributes that are off the ladder or inconsistent with the step counter are reported. Nothing is rounded.
+verdict_methods: [VM-ERROR-DISPOSITION-001]
+required_evidence:
+- verdict_method: VM-ERROR-DISPOSITION-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_block_history.py::test_run_plan_refuses_before_sampling_and_names_valid_values
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {case: fixed-part-above-limit}
+    - {case: one-row-above-limit}
+    - {case: block-above-fraction}
+    - {case: stored-block-above-fraction}
+    - {case: optimization-needs-blocks}
+    - {case: optimization-on-blocked-checkpoint}
+    - {case: warmup-off-block-boundary}
+    - {case: bins-above-blocks}
+  - pytest_node: tests/test_jqmc_kernel/test_block_history.py::test_warmup_rows_and_stored_layout_checks
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]

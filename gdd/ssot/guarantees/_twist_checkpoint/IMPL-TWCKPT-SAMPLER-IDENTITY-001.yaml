@@ -19,5 +19,6 @@ required_evidence:
     required_precision_modes: [full, mixed]
     required_parameter_cases: [{route: mcmc}, {route: gfmc_tau}, {route: gfmc_n}]
   - pytest_node: tests/test_jqmc_kernel/test_twist_partial_resume_mpi.py::test_partial_twist_resume_matches_uninterrupted_values
+    required_execution_profiles: [{name: mpi, world_size: 2}]
     required_precision_modes: [full, mixed]
     required_parameter_cases: [{cached_index: 0}, {cached_index: 1}]

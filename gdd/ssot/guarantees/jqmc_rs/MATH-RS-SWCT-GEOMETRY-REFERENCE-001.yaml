@@ -23,7 +23,7 @@ required_evidence:
 - verdict_method: VM-MATH-REFERENCE-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_swct_native_routing.py::test_native_swct_geometry_reference
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {boundary: molecular, empty: false, complex_field: false, structure_storage: numpy}
     - {boundary: molecular, empty: false, complex_field: false, structure_storage: jax}
@@ -49,10 +49,9 @@ required_evidence:
         reference: {role: independent-numpy-geometric-component, expression: expected}
         precision:
           full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [swct]}
-          mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [swct]}
         iterations: {variable: quantity, required_values: [contracted, domega]}
   - pytest_node: tests/test_rs_kernel/test_swct_native_routing.py::test_native_swct_lattice_translation
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases: [{complex_field: false}, {complex_field: true}]
     executable_checks:
       native-translated-reference:
@@ -62,5 +61,4 @@ required_evidence:
         reference: {role: untranslated-numpy-geometric-component, expression: expected}
         precision:
           full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [swct]}
-          mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [swct]}
         iterations: {variable: quantity, required_values: [contracted, domega]}

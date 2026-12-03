@@ -9,8 +9,8 @@ Set environment variables **before launching** Python or `jqmc`:
 
 | Device | CPU Rust flag | MCMC / LRDMC hot loop | Precision |
 |---|---|---|---|
-| CPU | unset, or `JQMC_FLAG_RUST_ON_CPU=1` | Native `jqmc_rs` by default | full and mixed |
-| CPU | `JQMC_FLAG_RUST_ON_CPU=0` | JAX/XLA | full and mixed |
+| CPU | unset, or `JQMC_FLAG_RUST_ON_CPU=1` | Native `jqmc_rs` by default | full only |
+| CPU | `JQMC_FLAG_RUST_ON_CPU=0` (development setting) | JAX/XLA | full and mixed |
 | GPU | either | JAX/XLA; the CPU flag is irrelevant | full and mixed |
 
 An enabled CPU Rust backend with a missing extension raises an error; it
@@ -31,6 +31,10 @@ This selects the sampling backend, not an all-native Python-free program.
 Setup, conversion, analysis, and some other operations still use Python/JAX.
 `[precision].mode = "full"` or `"mixed"` controls numerical zones;
 mixed does not mean every operation is fp32. See {doc}`notes/mixed_precision`.
+Production CPU runs use the Rust kernels, which compute in fp64 only and
+refuse mixed precision before the run starts. The JAX/XLA APIs support mixed
+precision, including the explicitly selected CPU development backend above;
+production GPU runs use JAX/XLA and support mixed precision.
 Verify full/mixed agreement for the observable and trial you need; a smaller
 dtype is not by itself a speed or accuracy guarantee.
 
@@ -90,8 +94,9 @@ What the run prints at the end and which files it writes is described in
 {ref}`api_reference_cli_outputs`.
 
 On GPU, run one MPI rank per GPU, configure visible devices in the job
-template, and verify the device assigned to each rank (the header reports
-whether the JAX distributed initialization succeeded). For twist averaging, the MPI size must be divisible
+template, and verify the device assigned to each rank (the header lists the
+devices JAX sees; a run with several MPI processes stops with an error when the
+JAX distributed initialization fails). For twist averaging, the MPI size must be divisible
 by the number of twists, with an equal-size sampler group per twist. The
 workflow queue label is only a configuration key; inspect the actual submit
 template and scheduler resource request.

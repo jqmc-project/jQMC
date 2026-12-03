@@ -14,7 +14,7 @@ required_evidence:
 - verdict_method: VM-IMPL-BACKEND-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_vmc_stress.py::test_vmc_stress_pbc_complex_j123_home_cell
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {seed: 0, far: false, scatter: false}
     - {seed: 3, far: true, scatter: false}

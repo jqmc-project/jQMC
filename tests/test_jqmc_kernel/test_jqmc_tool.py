@@ -35,6 +35,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 import os
 import re
 import sys
@@ -47,7 +48,8 @@ import pytest
 from click import unstyle
 from typer import BadParameter
 
-from jqmc import output_parser
+from jqmc import _output_json as output_json
+from jqmc import output_json as output_json_reader
 
 pytestmark = [pytest.mark.with_chdir]
 import tomlkit
@@ -721,7 +723,7 @@ class TestTrexioConvertTo:
         # the converter builds from the same TREXIO input, and the loaded
         # structure and up-spin MO/AO data equal the TREXIO source, leaf by leaf.
         source_structure, source_aos, source_mos_up, _, _, _ = read_trexio_file(trexio_file)
-        source_j3 = build_jastrow_three_body_for_basis(source_aos, source_mos_up, j3_basis_type)
+        source_j3 = build_jastrow_three_body_for_basis(source_aos, j3_basis_type)
         for loaded, source in (
             (j3, source_j3),
             (hamiltonian.wavefunction_data.geminal_data.orb_data_up_spin, source_mos_up),
@@ -948,6 +950,8 @@ def _write_chk(path, objs, driver_type=None):
 
             # observables
             obs = rgrp.create_group("observables")
+            if driver_type == "MCMC":
+                obs.attrs.update({"history_block_length": 1, "history_partial_block_steps": 0})
             for attr_name, h5_name in _OBS_KEY_MAP.items():
                 arr = getattr(obj, attr_name, None)
                 if arr is not None and isinstance(arr, np.ndarray) and arr.size > 0:
@@ -1027,7 +1031,8 @@ def _independent_s_metric_projection(source_mos, sphe_aos):
     or periodic Bloch overlap of the source Cartesian AOs. Returns the
     spherical row coefficients ``d`` with ``d^T = (T* S T^T)^-1 T* S c^T``
     (rows in the order of ``sphe_aos``), the same function as Cartesian rows
-    ``d T``, and the per-MO relative S-norm of the discarded part ``c - d T``.
+    ``d T``, the per-MO relative S-norm of the discarded part ``c - d T``, the
+    embedding ``T`` and the Cartesian overlap ``S``.
     Host-side fp64/complex128 in both modes.
     """
     from jqmc.atomic_orbital import AOs_pGTO_base_data, _detile_ragged_to_molecular, compute_overlap_matrix
@@ -1051,7 +1056,16 @@ def _independent_s_metric_projection(source_mos, sphe_aos):
     def s_norm_sq(rows):
         return np.einsum("ij,jk,ik->i", rows.conj(), overlap, rows).real
 
-    return spherical, projected, np.sqrt(s_norm_sq(discarded) / s_norm_sq(coefficients))
+    return spherical, projected, np.sqrt(s_norm_sq(discarded) / s_norm_sq(coefficients)), embedding, overlap
+
+
+def _row_space_distance(rows_a, rows_b):
+    """``||P_a - P_b||_2`` of the orthogonal projectors onto the row spaces of two same-rank row sets (NumPy QR)."""
+    q_a = np.linalg.qr(np.asarray(rows_a).conj().T)[0]
+    q_b = np.linalg.qr(np.asarray(rows_b).conj().T)[0]
+    assert q_a.shape == q_b.shape
+    # For subspaces of equal dimension ||P_a - P_b||_2 = ||(I - P_b) Q_a||_2.
+    return float(np.linalg.norm(q_a - q_b @ (q_b.conj().T @ q_a), ord=2))
 
 
 def _random_configurations(structure, geminal, rng, count=3):
@@ -1126,6 +1140,42 @@ def _assert_written_ln_psi(written_wavefunction, structure, geminal, coefficient
         np.testing.assert_allclose(actual, expected, atol=atol, rtol=rtol)
 
 
+class TestJ3BasisChoiceRefused:
+    @pytest.mark.light
+    def test_trexio_convert_to_refuses_mo_j3(self, tmp_path):
+        """``jqmc-tool trexio convert-to -j3 mo`` is refused as an invalid parameter and writes no file (J3 is a GTO/pGTO basis)."""
+        from click.testing import CliRunner
+
+        from jqmc.jqmc_tool import _cli
+
+        trexio_file = os.path.join(os.path.dirname(os.path.dirname(__file__)), "trexio_example_files", "H2_ae_ccpvdz_cart.h5")
+        output = tmp_path / "hamiltonian_data.h5"
+        result = CliRunner().invoke(_cli, ["trexio", "convert-to", trexio_file, "-o", str(output), "-j3", "mo"])
+        assert result.exit_code != 0, result.output
+        assert isinstance(result.exception, BadParameter), result.exception
+        assert "'mo' is not one of" in _flatten_cli_output(result.output + str(result.exception))
+        assert not output.exists()
+
+    @pytest.mark.light
+    def test_qe_convert_to_refuses_mo_j3_before_reading_the_save(self, tmp_path, monkeypatch):
+        """``jqmc-tool qe <save> -j3 mo`` is refused as an invalid parameter before any QE source is read."""
+        from click.testing import CliRunner
+
+        import jqmc.jqmc_qe
+        from jqmc.jqmc_tool import _cli
+
+        def converter_must_not_run(*args, **kwargs):
+            raise AssertionError("the QE converter ran for an invalid -j3 value")
+
+        monkeypatch.setattr(jqmc.jqmc_qe, "run_qe2jqmc", converter_must_not_run)
+        output = tmp_path / "hamiltonian_data.h5"
+        result = CliRunner().invoke(_cli, ["qe", str(tmp_path / "absent.save"), "-o", str(output), "-j3", "mo"])
+        assert result.exit_code != 0, result.output
+        assert isinstance(result.exception, BadParameter), result.exception
+        assert "Invalid J3 basis type 'mo'" in _flatten_cli_output(result.output + str(result.exception))
+        assert not output.exists()
+
+
 class TestTrexioConvertToSphericalProjection:
     """``trexio convert-to --ao-conv-to sphe`` writes the S-metric projection and reports any discarded part (#591)."""
 
@@ -1142,10 +1192,15 @@ class TestTrexioConvertToSphericalProjection:
         and writes the file, and logs one WARNING per spin whose maximum
         relative S-norm residual and MO index equal an independent S-metric
         projection (shell-matched analytic embedding, analytic overlap). The
-        written spherical MO coefficients equal that projection, and the
-        written ln|Psi| equals the same projected function expanded in the
-        source Cartesian AOs (evaluated through the Cartesian AO path, not the
-        spherical one under test). ln|Psi| is compared at the first three
+        written spherical MO rows are orthonormal (an independent NumPy Gram in
+        the source Cartesian overlap through the embedding, within
+        ``mo_orthonormality_atol()``) and span the space of that projection,
+        for every MO set and for the rows each determinant uses (projector
+        difference within the strict det_eval atol). The written ln|Psi| equals
+        the same projected function expanded in the source Cartesian AOs
+        (evaluated through the Cartesian AO path, not the spherical one under
+        test) plus ``sum_spin ln|det T_spin|``, the constant of the written rows
+        ``T_spin`` times the projected rows. ln|Psi| is compared at the first three
         seed-591 draws; in mixed precision only draws whose production
         geminal matrix has cond_2(G) < 1e4 count, because a
         near-node draw amplifies the float32 ``ao_eval`` rounding beyond the
@@ -1157,6 +1212,7 @@ class TestTrexioConvertToSphericalProjection:
 
         from jqmc._precision import get_tolerance, get_tolerance_min, is_mixed_precision_enabled
         from jqmc._setting import AO_SPHERICAL_PROJECTION_RESIDUAL_THRESHOLD
+        from jqmc.determinant import mo_orthonormality_atol
         from jqmc.hamiltonians import Hamiltonian_data
         from jqmc.jastrow_factor import Jastrow_data
         from jqmc.jqmc_tool import trexio_app
@@ -1179,12 +1235,26 @@ class TestTrexioConvertToSphericalProjection:
         structure, _, _, _, geminal, _ = read_trexio_file(trexio_file, store_tuple=True)
         projected = {}
         expected = {}
-        atol, rtol = get_tolerance("det_eval", "strict")
+        ln_det_transform = 0.0
+        span_bound, _ = get_tolerance("det_eval", "strict")
         for spin in ("up", "dn"):
             source = getattr(geminal, f"orb_data_{spin}_spin")
             written_mos = getattr(written.geminal_data, f"orb_data_{spin}_spin")
-            spherical, cartesian_rows, residual = _independent_s_metric_projection(source, written_mos.aos_data)
-            np.testing.assert_allclose(np.asarray(written_mos.mo_coefficients), spherical, atol=atol, rtol=rtol)
+            spherical, cartesian_rows, residual, embedding, overlap = _independent_s_metric_projection(
+                source, written_mos.aos_data
+            )
+            # The projection is lossy, so the written rows are the projected rows made
+            # orthonormal: the same row space, and orthonormal in the AO overlap.
+            rows = np.asarray(written_mos.mo_coefficients)
+            written_cartesian = rows @ embedding
+            gram = written_cartesian.conj() @ overlap @ written_cartesian.T
+            assert np.max(np.abs(gram - np.eye(gram.shape[0]))) <= mo_orthonormality_atol()
+            num_electron = int(getattr(geminal, f"num_electron_{spin}"))
+            for count in (rows.shape[0], num_electron):
+                assert _row_space_distance(rows[:count], spherical[:count]) <= span_bound
+            # Each determinant uses the first num_electron rows: written = T projected there.
+            transform = np.linalg.lstsq(spherical[:num_electron].T, rows[:num_electron].T, rcond=None)[0].T
+            ln_det_transform += float(np.linalg.slogdet(transform)[1])
             projected[spin] = MOs_data(num_mo=source.num_mo, aos_data=source.aos_data, mo_coefficients=cartesian_rows)
             worst = int(np.argmax(residual))
             if residual[worst] > AO_SPHERICAL_PROJECTION_RESIDUAL_THRESHOLD:
@@ -1203,7 +1273,7 @@ class TestTrexioConvertToSphericalProjection:
             assert cond_G < cond_G_max
             np.testing.assert_allclose(
                 float(evaluate_ln_wavefunction(written, r_up, r_dn)),
-                float(evaluate_ln_wavefunction(reference, r_up, r_dn)),
+                float(evaluate_ln_wavefunction(reference, r_up, r_dn)) + ln_det_transform,
                 atol=atol,
                 rtol=rtol,
             )
@@ -2518,8 +2588,9 @@ class TestLRDMCMPCExtrapolation:
             energy_match = re.search(r": E_MPC = ([\d.eE+-]+) \+- ([\d.eE+-]+) Ha", energy_result.output)
             assert energy_match is not None
             np.testing.assert_array_equal(np.asarray(energy_match.groups(), dtype=float), point[1:])
-            # jqmc.output_parser extracts every energy this output prints, MPC included (#308).
-            parsed = output_parser.parse_tool_energy(energy_result.output)
+            # jqmc_tool_output.jsonl records every energy this output prints, MPC included (#308).
+            parsed = output_json_reader.read_tool_records(output_json_reader.TOOL_OUTPUT_FILENAME)[-1]
+            assert (parsed["record"], parsed["command"]) == ("result", "lrdmc compute-energy")
             for name in ("energy", "energy_error", "dE_mpc", "dE_mpc_error", "energy_mpc", "energy_mpc_error"):
                 assert parsed[name] is not None and np.isfinite(parsed[name]), name
             assert parsed["num_twists"] == (num_twists if layout == "directories" else None)
@@ -2935,7 +3006,6 @@ class TestComputeForce:
         from typer.testing import CliRunner
 
         from jqmc.jqmc_tool import mcmc_app
-        from jqmc_workflow.forces_parser import parse_force_table
 
         runner = CliRunner()
         energy_result = runner.invoke(mcmc_app, ["compute-energy", str(checkpoint_dir), "-b", "2", "-w", "0"])
@@ -2945,7 +3015,9 @@ class TestComputeForce:
 
         force_result = runner.invoke(mcmc_app, ["compute-force", str(checkpoint_dir), "-b", "2", "-w", "0"])
         assert force_result.exit_code == 0, force_result.output
-        parsed_force = parse_force_table(force_result.output)
+        force_record = output_json_reader.read_tool_records(output_json_reader.TOOL_OUTPUT_FILENAME)[-1]
+        assert (force_record["record"], force_record["command"]) == ("result", "mcmc compute-force")
+        parsed_force = force_record["atomic_forces"]
         assert parsed_force is not None
         pressure_match = re.search(r"P_hydro = ([+-]?[\d.eE+-]+) \+- ([\d.eE+-]+) Ha/bohr\^3", force_result.output)
         assert pressure_match is not None
@@ -3962,26 +4034,39 @@ class TestTrexioShowCommands:
 class TestVmcAnalyzeOutput:
     """Tests for vmc analyze-output command."""
 
-    _SAMPLE_LOG = (
-        "Optimization step =   1/10\n"
-        "E = -1.17 +- 0.05 Ha\n"
-        "Max generalized force = 0.123 +- 0.045 Ha/a.u.\n"
-        "Max generalized force signal-to-noise = 2.733.\n"
-        "Optimization step =   2/10\n"
-        "E = -1.18 +- 0.04 Ha\n"
-        "Max generalized force = 0.100 +- 0.030 Ha/a.u.\n"
-        "Max generalized force signal-to-noise = 3.333.\n"
-    )
+    # Records as jqmc writes them to jqmc_output.jsonl: one run record, its step records and its last record (end by
+    # default; an error record, or None for a run that wrote no last record) per run. A step is (step, energy, energy_error, max_force, max_force_error, signal_to_noise_ratio); None is a
+    # value the run did not print (a diverged step stops before its force lines).
+    @staticmethod
+    def _write_runs(path, *runs, job_type="vmc", last="end"):
+        lines = []
+        for run in runs:
+            lines.append({"record": "run", "job_type": job_type})
+            for step, energy, energy_error, max_force, max_force_error, snr in run:
+                values = output_json._STEP_LAYOUT["vmc"]()
+                values.update(
+                    step=step,
+                    energy=energy,
+                    energy_error=energy_error,
+                    max_force=max_force,
+                    max_force_error=max_force_error,
+                    signal_to_noise_ratio=snr,
+                )
+                lines.append({"record": "step", **values})
+            if last == "end":
+                lines.append({"record": "end"})
+            elif last is not None:
+                lines.append(last)
+        Path(path).write_text("".join(json.dumps(line) + "\n" for line in lines))
+        return str(path)
 
-    def _write_log(self, path, text=None):
-        Path(path).write_text(text or self._SAMPLE_LOG)
+    _SAMPLE_RUN = [(1, -1.17, 0.05, 0.123, 0.045, 2.733), (2, -1.18, 0.04, 0.100, 0.030, 3.333)]
 
     @pytest.mark.light
     def test_analyze_output_table(self, tmp_path, capsys):
         """analyze-output should print a table with Iter / E / generalized force."""
-        log_path = str(tmp_path / "vmc.log")
-        self._write_log(log_path)
-        vmc_analyze_output(filenames=[log_path], plot_graph=False, save_graph=None)
+        path = self._write_runs(tmp_path / "jqmc_output.jsonl", self._SAMPLE_RUN)
+        vmc_analyze_output(filenames=[path], plot_graph=False, save_graph=None)
         captured = capsys.readouterr()
         assert "Iter" in captured.out
         assert "E (Ha)" in captured.out
@@ -3992,66 +4077,38 @@ class TestVmcAnalyzeOutput:
     @pytest.mark.light
     def test_analyze_output_save_graph(self, tmp_path, capsys):
         """save-graph should create an image file."""
-        log_path = str(tmp_path / "vmc.log")
-        self._write_log(log_path)
+        path = self._write_runs(tmp_path / "jqmc_output.jsonl", self._SAMPLE_RUN)
         graph_path = str(tmp_path / "result.png")
-        vmc_analyze_output(filenames=[log_path], plot_graph=False, save_graph=graph_path)
+        vmc_analyze_output(filenames=[path], plot_graph=False, save_graph=graph_path)
         assert os.path.exists(graph_path)
 
     @pytest.mark.light
     def test_analyze_output_multiple_files(self, tmp_path, capsys):
         """analyze-output should combine data from multiple files."""
-        log1 = str(tmp_path / "vmc1.log")
-        log2 = str(tmp_path / "vmc2.log")
-
-        log_text_1 = (
-            "Optimization step =   1/5\n"
-            "E = -1.17 +- 0.05 Ha\n"
-            "Max generalized force = 0.123 +- 0.045 Ha/a.u.\n"
-            "Max generalized force signal-to-noise = 2.733.\n"
-        )
-        log_text_2 = (
-            "Optimization step =   2/5\n"
-            "E = -1.18 +- 0.04 Ha\n"
-            "Max generalized force = 0.100 +- 0.030 Ha/a.u.\n"
-            "Max generalized force signal-to-noise = 3.333.\n"
-        )
-
-        self._write_log(log1, log_text_1)
-        self._write_log(log2, log_text_2)
-        vmc_analyze_output(filenames=[log1, log2], plot_graph=False, save_graph=None)
+        (tmp_path / "run1").mkdir()
+        (tmp_path / "run2").mkdir()
+        path1 = self._write_runs(tmp_path / "run1" / "jqmc_output.jsonl", [(1, -1.17, 0.05, 0.123, 0.045, 2.733)])
+        path2 = self._write_runs(tmp_path / "run2" / "jqmc_output.jsonl", [(2, -1.18, 0.04, 0.100, 0.030, 3.333)])
+        vmc_analyze_output(filenames=[path1, path2], plot_graph=False, save_graph=None)
         captured = capsys.readouterr()
         # Both iterations should appear in the combined output
         assert "1" in captured.out
         assert "2" in captured.out
 
-    # Optimizer log blocks as ``jqmc_optimizer`` prints them. A diverged step prints ``E = nan +- nan Ha`` and
-    # "Non-finite energy detected" and stops before its force lines; a non-finite force is printed as ``nan``.
-    @staticmethod
-    def _step_block(step, num_steps, energy=None, force=None, snr=None):
-        lines = ["=" * 66, f"Optimization step = {step}/{num_steps}.", "=" * 66]
-        if energy is not None:
-            lines.append(f"E = {energy} Ha")
-        if energy is not None and energy.startswith("nan"):
-            lines.append(f"Non-finite energy detected (E={energy.split()[0]}). Rejecting the optimization step.")
-        if force is not None:
-            lines.append(f"Max generalized force = {force} Ha/a.u.")
-        if snr is not None:
-            lines.append(f"Max generalized force signal-to-noise = {snr}.")
-        return "\n".join(lines) + "\n"
+    _HEALTHY_RUN = [
+        (1, -1.31530, 0.17781, 0.011, 0.020, 0.536),
+        (2, -1.18696, 0.07474, 0.0049, 0.0099, 0.488),
+        (3, -1.25052, 0.11307, -0.008, 0.012, 0.654),
+        (4, -1.02254, 0.08718, -0.0089, 0.0023, 3.909),
+    ]
 
-    def _healthy_log(self, first_bad=None, bad_block=None):
-        blocks = [
-            self._step_block(1, 4, "-1.31530 +- 0.17781", "0.011 +- 0.020", "0.536"),
-            self._step_block(2, 4, "-1.18696 +- 0.07474", "0.0049 +- 0.0099", "0.488"),
-            self._step_block(3, 4, "-1.25052 +- 0.11307", "-0.008 +- 0.012", "0.654"),
-            self._step_block(4, 4, "-1.02254 +- 0.08718", "-0.0089 +- 0.0023", "3.909"),
-        ]
+    def _healthy_run(self, first_bad=None, bad_step=None):
+        steps = list(self._HEALTHY_RUN)
         if first_bad is not None:
-            blocks[first_bad - 1] = bad_block
-        return "".join(blocks)
+            steps[first_bad - 1] = bad_step
+        return steps
 
-    # Rows of the healthy log above, written from its literal values (value(error) with two error digits).
+    # Rows of the healthy run above, written from its literal values (value(error) with two error digits).
     _HEALTHY_ROWS = {
         1: "1 -1.32(18) +0.011(20) 0.536",
         2: "2 -1.187(75) +0.0049(99) 0.488",
@@ -4075,27 +4132,25 @@ class TestVmcAnalyzeOutput:
 
         from jqmc.jqmc_tool import vmc_app
 
+        nan = float("nan")
         if case == "nan-force-step-2":
-            bad = self._step_block(2, 4, "-1.18696 +- 0.07474", "nan +- nan", "0.488")
-            files = {"vmc.out": self._healthy_log(2, bad)}
+            runs = [self._healthy_run(2, (2, -1.18696, 0.07474, nan, nan, 0.488))]
             expected = [self._HEALTHY_ROWS[1], "2 -1.187(75) +nan(nan) 0.488", self._HEALTHY_ROWS[3], self._HEALTHY_ROWS[4]]
-            bad_steps = ["2 (vmc.out)"]
+            bad_steps = ["2 (jqmc_output.jsonl)"]
         elif case == "nan-energy-last-step":
-            files = {"vmc.out": self._healthy_log(4, self._step_block(4, 4, "nan +- nan"))}
+            runs = [self._healthy_run(4, (4, nan, nan, None, None, None))]
             expected = [self._HEALTHY_ROWS[1], self._HEALTHY_ROWS[2], self._HEALTHY_ROWS[3], "4 nan(nan) - -"]
-            bad_steps = ["4 (vmc.out)"]
+            bad_steps = ["4 (jqmc_output.jsonl)"]
         else:
-            files = {"vmc.out": self._healthy_log(), "vmc_cont.out": self._step_block(5, 8, "nan +- nan")}
+            # The restart (restart = true) appends its run to the file of the first run.
+            runs = [self._healthy_run(), [(5, nan, nan, None, None, None)]]
             expected = [*self._HEALTHY_ROWS.values(), "5 nan(nan) - -"]
-            bad_steps = ["5 (vmc_cont.out)"]
-        paths = []
-        for name, text in files.items():
-            (tmp_path / name).write_text(text)
-            paths.append(name)
+            bad_steps = ["5 (jqmc_output.jsonl)"]
+        self._write_runs(tmp_path / "jqmc_output.jsonl", *runs)
         graph = tmp_path / "vmc.png"
 
         monkeypatch.chdir(tmp_path)
-        result = CliRunner().invoke(vmc_app, ["analyze-output", *paths, "-s", str(graph)])
+        result = CliRunner().invoke(vmc_app, ["analyze-output", "jqmc_output.jsonl", "-s", str(graph)])
 
         assert result.exit_code != 0
         assert self._table_rows(result.stdout) == expected
@@ -4103,19 +4158,62 @@ class TestVmcAnalyzeOutput:
         assert not graph.exists()
 
     @pytest.mark.light
-    @pytest.mark.parametrize("case", ["empty-file", "mcmc-log"])
+    @pytest.mark.parametrize("case", ["empty-file", "mcmc-run"])
     def test_analyze_output_refuses_input_without_steps(self, tmp_path, case):
         """A file without any optimization step is an error, not an empty table."""
         from typer.testing import CliRunner
 
         from jqmc.jqmc_tool import vmc_app
 
-        log = tmp_path / "vmc.out"
-        log.write_text("" if case == "empty-file" else "E = -1.17 +- 0.05 Ha.\nVar(E) = 0.1 +- 0.01 Ha^2.\n")
-        result = CliRunner().invoke(vmc_app, ["analyze-output", str(log)])
+        path = tmp_path / "jqmc_output.jsonl"
+        if case == "empty-file":
+            path.write_text("")
+        else:
+            self._write_runs(path, [], job_type="mcmc")
+        result = CliRunner().invoke(vmc_app, ["analyze-output", str(path)])
         assert result.exit_code != 0
         assert "Iter" not in result.stdout
-        assert f"no VMC optimization step was found in {log}" in result.stderr
+        assert f"no VMC optimization step was found in {path}" in result.stderr
+
+    @pytest.mark.light
+    def test_analyze_output_refuses_log_file(self, tmp_path):
+        """A standard-output log is not read: the command asks for jqmc_output.jsonl and exits non-zero."""
+        from typer.testing import CliRunner
+
+        from jqmc.jqmc_tool import vmc_app
+
+        log = tmp_path / "out_vmc"
+        log.write_text(
+            "Optimization step =   1/10\n"
+            "E = -1.17 +- 0.05 Ha\n"
+            "Max generalized force = 0.123 +- 0.045 Ha/a.u.\n"
+            "Max generalized force signal-to-noise = 2.733.\n"
+        )
+        result = CliRunner().invoke(vmc_app, ["analyze-output", str(log)])
+        assert result.exit_code == 1
+        assert "Iter" not in result.stdout
+        assert f"{log} is not a JSON Lines file" in result.stderr
+        assert "expects the jqmc_output.jsonl written by jqmc" in result.stderr
+
+    @pytest.mark.light
+    @pytest.mark.parametrize("case", ["no-end-record", "error-record"])
+    def test_analyze_output_shows_and_reports_unfinished_run(self, tmp_path, case):
+        """A run without an end record, or stopped by an error, keeps its rows and is named on stderr."""
+        from typer.testing import CliRunner
+
+        from jqmc.jqmc_tool import vmc_app
+
+        if case == "no-end-record":
+            last, warning = None, "did not finish (no end record)"
+        else:
+            exception = "RuntimeError: SR solve failed"
+            last = {"record": "error", "exception": exception, "type": "RuntimeError", "message": "SR solve failed"}
+            warning = f"stopped with an error: {exception}."
+        path = self._write_runs(tmp_path / "jqmc_output.jsonl", self._HEALTHY_RUN, last=last)
+        result = CliRunner().invoke(vmc_app, ["analyze-output", path])
+        assert result.exit_code == 0
+        assert self._table_rows(result.stdout) == list(self._HEALTHY_ROWS.values())
+        assert f"run 1 in {path} {warning}" in result.stderr
 
     @pytest.mark.light
     def test_analyze_output_keeps_exponent_and_unfinished_steps_aligned(self, tmp_path):
@@ -4124,13 +4222,12 @@ class TestVmcAnalyzeOutput:
 
         from jqmc.jqmc_tool import vmc_app
 
-        exponent = self._step_block(3, 4, "-1.25052e+00 +- 1.1307e-01", "-0.008 +- 0.012", "0.654")
-        text = self._healthy_log(3, exponent).replace(
-            self._step_block(4, 4, "-1.02254 +- 0.08718", "-0.0089 +- 0.0023", "3.909"), self._step_block(4, 4)
-        )
-        log = tmp_path / "vmc.out"
-        log.write_text(text)
-        result = CliRunner().invoke(vmc_app, ["analyze-output", str(log)])
+        path = tmp_path / "jqmc_output.jsonl"
+        self._write_runs(path, self._healthy_run(4, (4, None, None, None, None, None)))
+        text = path.read_text()
+        assert text.count("-1.25052,") == 1 and text.count("0.11307,") == 1
+        path.write_text(text.replace("-1.25052,", "-1.25052e+00,").replace("0.11307,", "1.1307e-01,"))
+        result = CliRunner().invoke(vmc_app, ["analyze-output", str(path)])
         assert result.exit_code == 0
         assert self._table_rows(result.stdout) == [
             self._HEALTHY_ROWS[1],
@@ -4138,7 +4235,7 @@ class TestVmcAnalyzeOutput:
             self._HEALTHY_ROWS[3],
             "4 - - -",
         ]
-        assert f"(the step did not finish): 4 ({log})" in result.stderr
+        assert f"(the step did not finish): 4 ({path})" in result.stderr
 
 
 # ---------------------------------------------------------------------------

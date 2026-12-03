@@ -10,8 +10,9 @@ plain_language: >-
   The published lambda columns equal directional AD of phase-preserving ln Psi,
   anchored independently by a central finite difference of an imaginary direction.
   Holding the already-covered J1/J2 columns fixed, the dense SR solve predicts
-  the applied lambda change, including a nonzero imaginary component, and the
-  resulting lambda remains Hermitian. Full and mixed are evaluated in their
+  the applied lambda change, including a nonzero imaginary component; the stored
+  lambda equals the stepped lambda normalized to <G|G> = N_dn (its canonical
+  form) and remains Hermitian. Full and mixed are evaluated in their
   own precision with the existing determinant, finite-difference and fp64 budgets.
 verdict_methods: [VM-MATH-REFERENCE-001]
 required_evidence:
@@ -26,8 +27,8 @@ required_evidence:
       applied-hermitian-update:
         site: tests/test_jqmc_kernel/test_optimizer_complex_twist_update.py::test_complex_twist_agp_lambda_step_preserves_the_whole_hermitian_manifold#comparison-2
         comparator: numpy.testing.assert_allclose
-        actual: {role: actual-sampler-applied-lambda-change, expression: lam1 - lam0}
-        reference: {role: independent-Hermitian-basis-dense-SR-update, expression: expected_storage}
+        actual: {role: actual-sampler-stored-lambda, expression: lam1}
+        reference: {role: independent-Hermitian-basis-dense-SR-update-normalized, expression: expected_lam1}
         precision:
           full: {policy: CMP-SOURCE-CENTRAL-PAIR-001, pair: TOL-FIXED-SAMPLE-FP64-001}
           mixed: {policy: CMP-SOURCE-CENTRAL-PAIR-001, pair: TOL-FIXED-SAMPLE-FP64-001}

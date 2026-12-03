@@ -1,0 +1,19 @@
+id: IMPL-MCMC-BLOCK-HISTORY-CONTINUATION-001
+kind: implementation
+name: A continued blocked MCMC history equals the uninterrupted one
+plain_language: >-
+  A run split into three segments through save, merge and load under one limit equals the single run of the same
+  seed: the first segment stores one row per step, the second needs block length 2 and merges the stored rows
+  (forming the e_L conj(O) rows from the per-step rows) and ends inside a block, whose step count is written to the
+  checkpoint, and the third continues that block. Stored arrays, derivative rows, counter, block length and the
+  energy, atomic-force and generalized-force estimates agree at the same-mode strict policy, for one real and one
+  complex fixture with the tied complex lambda block.
+verdict_methods: [VM-IMPL-ROUTE-PARITY-001]
+required_evidence:
+- verdict_method: VM-IMPL-ROUTE-PARITY-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_mcmc_block_history.py::test_continuation_with_merge_and_partial_block_equals_single_run
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {case: p02-native-all-el}
+    - {case: p16-native-all-el}

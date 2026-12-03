@@ -59,6 +59,8 @@ from logging import getLogger
 
 import toml
 
+from .output_parser import job_run_problem
+
 logger = getLogger("jqmc-workflow").getChild(__name__)
 
 
@@ -122,16 +124,17 @@ def create_state(
 ) -> dict:
     """Create (or reset) workflow_state.toml in *directory*.
 
-    If the file already exists, ``[estimation]``, ``[[jobs]]``, and
-    ``[input_fingerprints]`` are preserved so that pilot-run results,
-    job history, and the staleness baseline survive a restart.
+    If the file already exists, ``[[jobs]]`` and ``[input_fingerprints]``
+    are preserved so that job history and the staleness baseline survive a
+    restart.  Nothing else is carried over: an ``[estimation]`` table of an
+    older state file is dropped, and the workflows recompute their pilot
+    estimates on every launch.
     """
     if status not in VALID_STATUSES:
         raise ValueError(f"Invalid status '{status}'. Must be one of {VALID_STATUSES}")
 
     # Preserve data from a previous run
     existing = read_state(directory)
-    preserved_estimation = existing.get("estimation", {})
     preserved_jobs = existing.get("jobs", [])
     preserved_fingerprints = existing.get("input_fingerprints", {})
 
@@ -147,8 +150,6 @@ def create_state(
         "result": {},
     }
 
-    if preserved_estimation:
-        state["estimation"] = preserved_estimation
     if preserved_fingerprints:
         state["input_fingerprints"] = preserved_fingerprints
 
@@ -174,69 +175,33 @@ def read_state(directory: str) -> dict:
     return state
 
 
-_PROGRAM_ENDS_MARKER = b"Program ends"
-_PROGRAM_ENDS_TAIL_BYTES = 1 << 20  # 1 MiB; see _has_program_ends
-
-
-def _has_program_ends(filepath: str) -> bool | None:
-    """Return ``True`` if *filepath* contains ``Program ends``.
-
-    ``None`` if the file is absent or unreadable (caller decides how to
-    treat that -- :func:`_check_normal_termination` ignores absent files
-    as "nothing to assert", while :func:`reconcile_fetched_jobs` treats
-    them as "not yet finished").  The marker is jQMC's final log line, so
-    the last 1 MiB is scanned first.  When stderr is merged into the
-    output file, process shutdown can append any amount of noise after
-    it: tens of KiB of gRPC / coordination-service messages from the JAX
-    distributed shutdown on multi-node GPU runs, or tens of MB of UCX
-    ``munmap(...) failed`` warnings at MPI finalize.  So when the tail
-    has no marker, the whole file is streamed line by line before the
-    run is declared abnormal.
-    """
-    if not os.path.isfile(filepath):
-        return None
-    try:
-        with open(filepath, "rb") as f:
-            f.seek(0, 2)
-            size = f.tell()
-            f.seek(max(0, size - _PROGRAM_ENDS_TAIL_BYTES))
-            if _PROGRAM_ENDS_MARKER in f.read():
-                return True
-            if size <= _PROGRAM_ENDS_TAIL_BYTES:
-                return False
-            f.seek(0)
-            return any(_PROGRAM_ENDS_MARKER in line for line in f)
-    except OSError:
-        return None
-
-
 def _check_normal_termination(directory: str, jobs: list) -> list[str]:
-    """Return output-file names whose contents lack ``Program ends``.
+    """Return one message per job whose jqmc run did not end normally.
 
     Only jobs that were *meant* to complete normally are inspected --
     namely status ``"fetched"`` or ``"completed"``.  Jobs in
     ``"submitted"``, ``"failed"``, or ``"cancelled"`` status are skipped
-    because their output is expected to be incomplete (still running,
-    already known-failed, or intentionally aborted), and a partial file
-    left over from such a job would otherwise produce a false-positive
-    "abnormal termination" verdict that flips the whole workflow to
-    FAILED.
+    because their run is expected to be incomplete (still running,
+    already known-failed, or intentionally aborted).
 
-    Files that are absent on disk are silently skipped -- they say
-    nothing about whether the remote computation ended normally.  Files
-    present without the marker are reported as abnormal terminations
-    (e.g. wall-time kill, process crash).
+    A job is judged by its run in ``jqmc_output.jsonl``
+    (:func:`~jqmc_workflow.output_parser.job_run_problem`): an ``end``
+    record is a normal termination; an ``error`` record, a run without an
+    ``end`` record (e.g. wall-time kill, process crash), or no run at all
+    is abnormal. A ``"completed"`` job without a local run is not fetched
+    yet, so it is skipped: the resume path fetches it and the fetched run
+    is judged then.
     """
     abnormal: list[str] = []
     for job in jobs:
         if job.get("status") not in ("fetched", "completed"):
             continue
-        output_file = job.get("output_file", "")
-        if not output_file:
+        input_file = job.get("input_file", "")
+        if not input_file:
             continue
-        result = _has_program_ends(os.path.join(directory, output_file))
-        if result is False:
-            abnormal.append(output_file)
+        problem = job_run_problem(directory, input_file, require_run=job["status"] == "fetched")
+        if problem is not None:
+            abnormal.append(problem)
     return abnormal
 
 
@@ -278,13 +243,13 @@ def reconcile_fetched_jobs(directory: str) -> int:
     A job whose status is ``"submitted"`` or ``"completed"`` is promoted
     to ``"fetched"`` when **both**:
 
-    * its ``output_file`` is present locally with a ``Program ends``
-      marker (the run finished normally on remote), AND
+    * its run in ``jqmc_output.jsonl`` is present locally with an
+      ``end`` record (the run finished normally on remote), AND
     * at least one ``.h5`` checkpoint is present in the directory
       (the workflow has a restart point to continue from).
 
     The ``.h5`` precondition prevents the next phase from crashing with
-    ``"no restart checkpoint found"`` when only the ``.out`` got
+    ``"no restart checkpoint found"`` when only the outputs got
     rsync'd locally but ``restart.h5`` is still on the remote.  In
     that case we leave the job ``"submitted"`` so the normal
     ``_submit_and_wait`` resume path re-fetches via SSH.
@@ -310,14 +275,14 @@ def reconcile_fetched_jobs(directory: str) -> int:
         status = job.get("status")
         if status not in ("submitted", "completed"):
             continue
-        output_file = job.get("output_file", "")
-        if not output_file:
+        input_file = job.get("input_file", "")
+        if not input_file:
             continue
-        if _has_program_ends(os.path.join(directory, output_file)) is not True:
+        if job_run_problem(directory, input_file) is not None:
             continue
         if not has_h5:
             logger.warning(
-                f"reconcile_fetched_jobs: not promoting {output_file} -- "
+                f"reconcile_fetched_jobs: not promoting {input_file} -- "
                 f"no .h5 checkpoint in {directory}; will let normal resume "
                 f"path try to fetch the missing checkpoint via SSH."
             )
@@ -356,8 +321,9 @@ def validate_completion(
 
     Checks (in order; short-circuits on first failure):
 
-    1. ``Program ends`` marker missing in any fetched output file
-       -> ``FAILED`` (e.g. wall-time kill, process crash).
+    1. A fetched or completed job whose run in ``jqmc_output.jsonl``
+       has no ``end`` record (an ``error`` record, a wall-time kill, a
+       process crash, or, for a fetched job, no run at all) -> ``FAILED``.
     2. Non-finite energy in ``output_values`` -> ``FAILED``; with
        ``require_energy`` (post-hoc mode) a missing energy is ``FAILED`` too.
     3. (target_error mode) ``energy`` not yet recorded -> ``INCOMPLETE``.
@@ -366,8 +332,8 @@ def validate_completion(
 
     Args:
         directory (str):
-            Working directory containing ``workflow_state.toml`` and fetched
-            output files.
+            Working directory containing ``workflow_state.toml`` and the
+            fetched ``jqmc_output.jsonl``.
         output_values (dict, optional):
             Scalar results from the workflow (``energy``, ``energy_error``,
             ...).
@@ -392,14 +358,10 @@ def validate_completion(
     output_values = output_values or {}
     state = read_state(directory)
 
-    # -- Check 1: "Program ends" marker in output files ------------
+    # -- Check 1: the jqmc run of every job ended normally ---------
     abnormal = _check_normal_termination(directory, state.get("jobs", []))
     if abnormal:
-        files_str = ", ".join(abnormal)
-        return (
-            CompletionStatus.FAILED,
-            f"Abnormal termination: 'Program ends' marker missing in output file(s): {files_str}",
-        )
+        return CompletionStatus.FAILED, "Abnormal termination: " + "; ".join(abnormal)
 
     # -- Check 2: Non-finite energy --------------------------------
     import math
@@ -501,12 +463,15 @@ def add_job(
     job_stdout: str = "",
     job_stderr: str = "",
     queue_label: str = "",
+    num_mpi: int | None = None,
 ) -> dict:
     """Append a new job record to the ``[[jobs]]`` list.
 
     *queue_label* is the ``queue_data.toml`` section the job was
     submitted with; a restarted driver uses it to count the job against
-    that queue's ``max_job_submit``.
+    that queue's ``max_job_submit``.  *num_mpi* is the MPI process count
+    of that queue at submission; a relaunched pilot estimate reads it as
+    the MPI count the pilot ran with.
 
     Returns the newly created job dict.
     """
@@ -534,6 +499,8 @@ def add_job(
         job["job_stderr"] = job_stderr
     if queue_label:
         job["queue_label"] = queue_label
+    if num_mpi is not None:
+        job["num_mpi"] = int(num_mpi)
     state["jobs"].append(job)
     state.setdefault("workflow", {})["updated_at"] = _now_iso()
     _write(directory, state)
@@ -597,7 +564,7 @@ def get_jobs(directory: str) -> list:
     return state.get("jobs", [])
 
 
-# -- Result / estimation helpers (unchanged) -----------------------
+# -- Result helpers ------------------------------------------------
 
 
 def set_result(directory: str, **result_fields):
@@ -608,29 +575,6 @@ def set_result(directory: str, **result_fields):
     state.setdefault("result", {}).update(result_fields)
     state["workflow"]["updated_at"] = _now_iso()
     _write(directory, state)
-
-
-def set_estimation(directory: str, **kwargs):
-    """Store step-estimation results in workflow_state.toml.
-
-    Example::
-
-        set_estimation(dir, pilot_steps=100, pilot_error=0.005,
-                       target_error=0.001, estimated_steps=3000)
-    """
-    state = read_state(directory)
-    state.setdefault("estimation", {}).update(kwargs)
-    state.setdefault("workflow", {})["updated_at"] = _now_iso()
-    _write(directory, state)
-
-
-def get_estimation(directory: str) -> dict:
-    """Read the ``[estimation]`` section from workflow_state.toml.
-
-    Returns an empty dict if the section or the file is absent.
-    """
-    state = read_state(directory)
-    return state.get("estimation", {})
 
 
 def get_all_workflow_statuses(base_dir: str) -> list:
@@ -674,9 +618,8 @@ def get_workflow_summary(directory: str) -> dict:
 
     - ``workflow`` - label, type, status, timestamps
     - ``phase``    - current scientific phase (str or ``"init"``)
-    - ``allowed_actions`` - list of permitted MCP actions
+    - ``allowed_actions`` - list of permitted actions
     - ``result``   - any stored results (energy, etc.)
-    - ``estimation`` - step-estimation data (if present)
     - ``jobs``     - list of job records (each includes accounting
       and scheduler file info when available)
     - ``num_jobs`` - total number of job records
@@ -706,7 +649,6 @@ def get_workflow_summary(directory: str) -> dict:
         "phase": phase_str,
         "allowed_actions": aa,
         "result": state.get("result", {}),
-        "estimation": state.get("estimation", {}),
         "jobs": jobs,
         "num_jobs": len(jobs),
         "error": state.get("error", None),
@@ -770,7 +712,30 @@ def register_artifact(
     artifact_type: str = "file",
     upstream: list[dict] | None = None,
 ) -> None:
-    """Register (or update) a file artifact in ``[[artifacts]]``."""
+    """Persist a file's provenance in ``workflow_state.toml``.
+
+    The ``[[artifacts]]`` record contains ``filename``, ``produced_by_job``,
+    ``artifact_type``, and a generated ``produced_at`` timestamp in local ISO
+    8601 format with a timezone offset. Nonempty ``upstream`` records are
+    stored as supplied. Registering the same filename replaces its entire
+    previous record, including any upstream data, and appends the new record
+    to the registry. The write also updates ``workflow.updated_at``.
+
+    Args:
+        directory (str):
+            Workflow directory containing the state file; created if needed.
+        filename (str):
+            Artifact name, conventionally a basename relative to *directory*.
+            Stored and compared verbatim, without path normalization or
+            checking, opening, or creating the artifact file.
+        produced_by_job (str):
+            Caller-supplied producer identifier; defaults to an empty string.
+        artifact_type (str):
+            Caller-supplied type label; defaults to ``"file"``.
+        upstream (list[dict] | None):
+            Optional provenance metadata with TOML-compatible values.
+            Omitted from the record when ``None`` or empty.
+    """
     state = read_state(directory)
     artifacts = state.setdefault("artifacts", [])
     # Replace existing entry for the same filename
@@ -790,7 +755,14 @@ def register_artifact(
 
 
 def get_artifact_lineage(directory: str, filename: str) -> dict | None:
-    """Return the artifact record for *filename*, or ``None``."""
+    """Load the first artifact record whose ``filename`` matches exactly.
+
+    Read ``workflow_state.toml`` in *directory*; *filename* is a stored
+    registry key, so the artifact file itself is not accessed. Return
+    ``None`` if the state file, artifact registry, or matching record is
+    absent. The returned dictionary, including nested upstream metadata,
+    belongs to this read; changing it does not update the state file.
+    """
     for a in read_state(directory).get("artifacts", []):
         if a.get("filename") == filename:
             return a
@@ -798,18 +770,33 @@ def get_artifact_lineage(directory: str, filename: str) -> dict | None:
 
 
 def get_artifact_registry(directory: str) -> list[dict]:
-    """Return all artifact records from ``[[artifacts]]``."""
+    """Load all ``[[artifacts]]`` records in their stored order.
+
+    Read ``workflow_state.toml`` in *directory*, returning an empty list
+    if the state file or registry is absent. The list and its nested records
+    belong to this read; changing them does not update the state file.
+    Artifact files are not accessed or checked for existence.
+    """
     return read_state(directory).get("artifacts", [])
 
 
 def set_input_fingerprints(directory: str, fingerprints: dict[str, dict]) -> None:
-    """Record input-file fingerprints in ``[input_fingerprints]``.
+    """Replace the complete ``[input_fingerprints]`` table in the state file.
+
+    Persist the supplied mapping in ``workflow_state.toml`` and update
+    ``workflow.updated_at``. Previous keys absent from *fingerprints* are
+    removed. This helper records metadata without reading or hashing input
+    files or validating the metadata schema.
 
     Args:
         directory (str):
-            Working directory containing workflow_state.toml.
+            Workflow directory containing the state file; created if needed.
         fingerprints (dict[str, dict]):
-            Mapping ``{basename: {"size": int, "mtime": float}}``.
+            Input names mapped to TOML-compatible metadata dictionaries.
+            ``Container`` uses staged basenames as keys and records
+            ``{"sha256": digest}``, or ``{"sha256": "missing"}`` for a
+            missing source path. Other caller-supplied metadata, such as
+            ``size`` and ``mtime``, is also stored as supplied.
     """
     state = read_state(directory)
     state["input_fingerprints"] = fingerprints
@@ -818,7 +805,13 @@ def set_input_fingerprints(directory: str, fingerprints: dict[str, dict]) -> Non
 
 
 def get_input_fingerprints(directory: str) -> dict[str, dict]:
-    """Return the recorded input-file fingerprints, or empty dict."""
+    """Load the ``[input_fingerprints]`` mapping from the state file.
+
+    Read ``workflow_state.toml`` in *directory*, returning an empty dictionary
+    if the state file or table is absent. Input files are not accessed or
+    compared with the recorded metadata. The returned mapping and its nested
+    dictionaries belong to this read; changing them does not persist changes.
+    """
     return read_state(directory).get("input_fingerprints", {})
 
 

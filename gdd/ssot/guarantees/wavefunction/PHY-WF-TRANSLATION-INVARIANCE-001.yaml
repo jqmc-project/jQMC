@@ -10,7 +10,7 @@ required_evidence:
   - pytest_node: tests/test_jqmc_kernel/test_periodic_invariants.py::test_single_electron_lattice_translation_invariance
   - pytest_node: tests/test_jqmc_kernel/test_periodic_invariants.py::test_per_config_translation_sum_rule
     executable_checks:
-      d8-n-466:
+      pair-n-466:
         site: tests/test_jqmc_kernel/test_periodic_invariants.py::test_per_config_translation_sum_rule#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -22,17 +22,17 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-FLOOR-MEDIUM-R-FLOOR-MEDIUM-001
+            pair: TOL-PAIR-FLOOR-MEDIUM-R-FLOOR-MEDIUM-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-FLOOR-MEDIUM-R-FLOOR-MEDIUM-001
+            pair: TOL-PAIR-FLOOR-MEDIUM-R-FLOOR-MEDIUM-001
         iterations:
           variable: comparison_iteration
           required_values:
           - '0'
           - '1'
           - '2'
-      d8-n-467:
+      pair-n-467:
         site: tests/test_jqmc_kernel/test_periodic_invariants.py::test_per_config_translation_sum_rule#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -44,10 +44,10 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-FLOOR-MEDIUM-R-FLOOR-MEDIUM-001
+            pair: TOL-PAIR-FLOOR-MEDIUM-R-FLOOR-MEDIUM-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-FLOOR-MEDIUM-R-FLOOR-MEDIUM-001
+            pair: TOL-PAIR-FLOOR-MEDIUM-R-FLOOR-MEDIUM-001
         iterations:
           variable: comparison_iteration
           required_values:

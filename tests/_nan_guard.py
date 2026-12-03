@@ -23,17 +23,14 @@ is imported) replaces the four comparators on the ``numpy.testing`` namespace:
   NaN is present in either operand, :class:`NaNAgreementError` is raised unless the
   call site is allow-listed.
 
-The original numpy function object is always the one that executes, so the GDD
-tolerance tracer (``gdd/engine/tolerance_runtime.py``), which identifies comparator
-calls by the code object of numpy's private implementation, still records every
-authored call site: the wrapper frame sits between the test frame and numpy's frame
-and is skipped by the tracer's caller walk.
+The original numpy function object is always the one that executes, so a tracer
+that identifies comparator calls by the code object of numpy's private
+implementation still sees every authored call site.
 
 The allow-list is keyed by ``(repo-relative file, function qualname)`` of the frame
 that calls the comparator, with a written reason. It is a literal dict so the static
 gate (``scripts/check_no_inline_tolerances.py``) can read it without importing this
-module. Adding an entry is a reviewed policy change; ``# tol-ok`` comments do not
-apply to it.
+module. Adding an entry is a reviewed policy change.
 """
 
 # Copyright (C) 2024- Kosuke Nakano

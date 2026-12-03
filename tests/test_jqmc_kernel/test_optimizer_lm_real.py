@@ -44,12 +44,12 @@ from mpi4py import MPI
 import jqmc.jqmc_optimizer as optimizer_module
 from jqmc._setting import (
     ATOL_BIT_EXACT,
-    ATOL_C9_GAMMA_SR_UPDATE,
+    ATOL_GAMMA_SR_UPDATE,
     ATOL_LM_EIGENVECTOR_S_METRIC_UNITS,
     ATOL_PYTHON_FP64_LOOSE,
     OPTIMIZER_DEFAULT_LM_CONDITION_CUTOFF,
     OPTIMIZER_LM_REAL_ROOT_IMAG_RTOL,
-    RTOL_C9_GAMMA_SR_UPDATE,
+    RTOL_GAMMA_SR_UPDATE,
     RTOL_PYTHON_FP64_LOOSE,
     RTOL_PYTHON_FP64_ZERO,
     get_lm_correlation_eigenvalue_slack,
@@ -1031,7 +1031,7 @@ def test_bounded_centered_asr_rejects_negative_metric():
         gamma_max=1.0,
         fallback_gamma=0.1,
     )
-    np.testing.assert_allclose(result.gamma, 0.1, rtol=RTOL_C9_GAMMA_SR_UPDATE, atol=ATOL_C9_GAMMA_SR_UPDATE)
+    np.testing.assert_allclose(result.gamma, 0.1, rtol=RTOL_GAMMA_SR_UPDATE, atol=ATOL_GAMMA_SR_UPDATE)
     assert result.used_fallback
 
 
@@ -1598,12 +1598,12 @@ def test_planb_sampler_streaming_sr_matches_unchanged_dense_device_oracle(monkey
     # Same bound as the tall Stiefel oracle below: two independent CG runs
     # (cg_tol=1e-11) agree only to the CG stopping tolerance, so the pure-atol
     # 1e-12 bound is machine-marginal.
-    np.testing.assert_allclose(streamed.q, dense.q, atol=ATOL_C9_GAMMA_SR_UPDATE, rtol=RTOL_C9_GAMMA_SR_UPDATE)
+    np.testing.assert_allclose(streamed.q, dense.q, atol=ATOL_GAMMA_SR_UPDATE, rtol=RTOL_GAMMA_SR_UPDATE)
     np.testing.assert_allclose(
         streamed.metric_diagonal,
         dense.metric_diagonal,
-        atol=ATOL_C9_GAMMA_SR_UPDATE,
-        rtol=RTOL_C9_GAMMA_SR_UPDATE,
+        atol=ATOL_GAMMA_SR_UPDATE,
+        rtol=RTOL_GAMMA_SR_UPDATE,
     )
     assert streamed.frozen_coordinate_groups == dense.frozen_coordinate_groups
 
@@ -1675,12 +1675,12 @@ def test_planb_sampler_streaming_tall_sr_matches_dense_complex_stiefel_oracle(mo
     # their agreement is bounded by the CG stopping tolerance, not by fp64
     # accumulation: the pure-atol 1e-12 bound sits below that floor and flips
     # with the host's XLA codegen (observed 1.2e-12 on one platform).
-    np.testing.assert_allclose(streamed.q, dense.q, atol=ATOL_C9_GAMMA_SR_UPDATE, rtol=RTOL_C9_GAMMA_SR_UPDATE)
+    np.testing.assert_allclose(streamed.q, dense.q, atol=ATOL_GAMMA_SR_UPDATE, rtol=RTOL_GAMMA_SR_UPDATE)
     np.testing.assert_allclose(
         streamed.metric_diagonal,
         dense.metric_diagonal,
-        atol=ATOL_C9_GAMMA_SR_UPDATE,
-        rtol=RTOL_C9_GAMMA_SR_UPDATE,
+        atol=ATOL_GAMMA_SR_UPDATE,
+        rtol=RTOL_GAMMA_SR_UPDATE,
     )
 
 

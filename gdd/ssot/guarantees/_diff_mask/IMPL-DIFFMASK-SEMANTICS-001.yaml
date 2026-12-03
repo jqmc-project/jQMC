@@ -46,14 +46,14 @@ required_evidence:
         precision:
           full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, mo_eval, jastrow_eval, det_eval]}
           mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, mo_eval, jastrow_eval, det_eval]}
-  - pytest_node: tests/test_jqmc_kernel/test_gfmc_t_force_same_input.py::test_gfmc_t_autograd_fallback_preserves_masked_position_forces
+  - pytest_node: tests/test_jqmc_kernel/test_gfmc_t_force_same_input.py::test_gfmc_t_autograd_reference_preserves_masked_position_forces
     required_precision_modes: [full, mixed]
     required_parameter_cases: [{}]
     executable_checks:
-      fallback-force-storage:
+      autograd-reference-force:
         site: tests/test_jqmc_kernel/test_gfmc_t_force_same_input.py::_assert_close#comparison-1
         comparator: numpy.testing.assert_allclose
-        actual: {role: actual-masked-fallback-force, expression: actual}
+        actual: {role: masked-autograd-reference-force, expression: actual}
         reference: {role: independent-same-measurement-analytic-force, expression: reference}
         precision:
           full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, jastrow_grad_lap, det_eval, coulomb, wf_kinetic]}

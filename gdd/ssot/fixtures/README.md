@@ -6,7 +6,7 @@ features subscribe to a canonical fixture suite and add only feature-specific
 interaction coverage and evidence requirements.
 
 `wavefunctions.yaml` defines the physical cases a shared wavefunction fixture suite
-must cover. Its 16 canonical cases cover the independent determinant, Jastrow,
+must cover. Its canonical cases cover the independent determinant, Jastrow,
 electron-count, periodicity, Bloch-k, cell-metric, and orbital-signature values without
 claiming their full Cartesian product. Values derivable from those facts, such as the
 overall scalar field and Jastrow composition, are deliberately not separate axes.

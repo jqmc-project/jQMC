@@ -139,36 +139,6 @@ def _has_any_jastrow(jd: Jastrow_data) -> bool:
     return _has_poly_jastrow(jd) or _has_dtn(jd)
 
 
-def _drift_lnPsi_holo(
-    hamiltonian_data: Hamiltonian_data,
-    r_up: jax.Array,
-    r_dn: jax.Array,
-    geminal_inv: jax.Array | None = None,
-) -> ArrayPair:
-    """Return the unprojected complex ``d ln Psi / dr`` for a twisted cell.
-
-    The retained rank-one weighted-delta kernel in :mod:`fast_mesh` contracts
-    complex candidate weights with this field before taking the observable's
-    real part.  Using the real sampling drift here would lose the
-    ``-Im(weight) * Im(drift)`` contribution.  Polynomial and DTN Jastrows are
-    real and are therefore added directly to the holomorphic determinant
-    drift.
-
-    This low-level helper has no measurement-side S-prime correction; the
-    novar=0 GFMC force/stress route does not call it.
-    """
-    wf = hamiltonian_data.wavefunction_data
-    gd = wf.geminal_data
-    jd = wf.jastrow_data
-    gdu, gdd = _det_grad_field(gd, r_up, r_dn, geminal_inv=geminal_inv)
-    du, dd = jnp.asarray(gdu), jnp.asarray(gdd)
-    if _has_any_jastrow(jd):
-        gju, gjd, _, _ = compute_grads_and_laplacian_Jastrow_part(jd, r_up, r_dn)
-        du = du + jnp.asarray(gju)
-        dd = dd + jnp.asarray(gjd)
-    return du, dd
-
-
 def _dltmove_delta_active(
     hamiltonian_data: Hamiltonian_data,
     non_local_move: NonLocalMove | None,
@@ -274,14 +244,16 @@ def _dltmove_delta_strain_pbc(
     j123ao): max abs 1.1e-13 / 1.6e-13.  Returns (3, 3).
 
     ``geminal_inv`` (fast path): base-position running SM ``G^{-1}`` reused by the base periodic Pulay
-    stress (det-only + full) and the ``_ecp_nl_common`` base setup (the mesh-config re-evals form their
-    own inverse).
+    stress (det-only + full) and the ``_ecp_nl_common`` base setup; the mesh-config re-evals take the
+    ratio-weighted inverse ``R G'^{-1}`` off the mesh state's base inverse.
     """
     from . import pbc_stress
     from .ecp_force import _dltmove_delta_terms, _lndet_drift
     from .mesh_stream import _mesh_map
 
-    c, det_ratio, jr, ang, m, W1, W2, rat_ang = _dltmove_delta_terms(hamiltonian_data, r_up, r_dn, RT, None)
+    c, det_ratio, jr, ang, m, W1, W2, rat_ang = _dltmove_delta_terms(
+        hamiltonian_data, r_up, r_dn, RT, None, geminal_inv=geminal_inv
+    )
     gd = c["gd"]
     Ne = c["Ne"]
     Nv = c["ratio"].shape[1]
@@ -294,12 +266,20 @@ def _dltmove_delta_strain_pbc(
     eidx = jnp.arange(Ne)
     # Streamed route: ``c["Oee"]`` and ``det_ratio`` share the value-only per-config inverses
     # (``one_move_mesh.ratio_table_geminal_inv``); every streamed mesh field and its base take
-    # the same inverses.  The rank-one route keeps its fields unchanged.
+    # the same inverses.  On the rank-one route a per-config field takes the ratio-weighted
+    # inverse ``N' = R G'^{-1}`` off the mesh state's base inverse, so it is ``R`` times the field
+    # (its numerator, issue #1332 D3), never a fresh inverse of the possibly near-singular ``G'``.
     if c["fast"]:
+        from . import one_move_mesh
+
         base_inv = geminal_inv
+        rwi_ginv, rwi_cfg = one_move_mesh.ratio_weighted_inverse_aux(c["mesh_state"]["base"], c["mesh_state"]["dm"])
 
         def _per_config(field):
-            return _mesh_map(lambda ru, rd: field(ru, rd, None), (RU, RD))
+            return _mesh_map(
+                lambda ru, rd, *f: field(ru, rd, one_move_mesh.ratio_weighted_inverse_one(rwi_ginv, *f)),
+                (RU, RD, *rwi_cfg),
+            )
 
     else:
         from . import one_move_mesh
@@ -357,17 +337,31 @@ def _dltmove_delta_strain_pbc(
     S_full_mesh = _per_config(
         lambda ru, rd, gi: pbc_stress.stress_lnPsi_pbc(hamiltonian_data, ru, rd, take_real=False, geminal_inv=gi)
     ).reshape(Ne, Nv, 3, 3)
+    if c["fast"]:
+        # Numerators: ``O_det_mesh`` and ``S_det_mesh`` are ``R`` times the det-only fields, and
+        # ``S_full_mesh`` is ``R`` times its determinant part plus its (inverse-free) Jastrow part,
+        # so ``R`` times the full stress is ``S_det_mesh + R (S_full_mesh - S_det_mesh)``.  The
+        # per-config ``rho = R`` multiplies the bases and the rank-one full moved-drift terms; the
+        # weights drop ``R``.
+        rho = rwi_cfg[2].reshape(Ne, Nv)
+        S_full_mesh = S_det_mesh + rho[:, :, None, None] * (S_full_mesh - S_det_mesh)
+        w_det = m * ang
+        w_full = w_det * jr
+    else:
+        rho = jnp.ones((Ne, Nv), dtype=S_det_mesh.dtype)
+        w_det, w_full = W1, W2
+    rho4 = rho[:, :, None, None]
     # Fixed directions: the moved electron sits at F R + |F rel| v_g = F r'_g - r_eI eps v_g, so the
     # affine config stress is corrected by -r_eI O(r'_g)[e] (x) v_g.
     dln_det = (
-        (S_det_mesh - S_det_base[None, None])
+        (S_det_mesh - rho4 * S_det_base[None, None])
         + drel[:, None, :, :] * vg_det[:, :, None, None]
         - jnp.einsum("e,egc,gd->egcd", r_eI, Oee_det, grid)
     )
     dln_full = (
-        (S_full_mesh - S_full_base[None, None])
-        + drel[:, None, :, :] * vg_full[:, :, None, None]
-        - jnp.einsum("e,egc,gd->egcd", r_eI, c["Oee"], grid)
+        (S_full_mesh - rho4 * S_full_base[None, None])
+        + rho4 * (drel[:, None, :, :] * vg_full[:, :, None, None])
+        - rho4 * jnp.einsum("e,egc,gd->egcd", r_eI, c["Oee"], grid)
     )
 
     coef_tg = twol1[:, :, None] * weights[None, None, :]
@@ -376,7 +370,7 @@ def _dltmove_delta_strain_pbc(
         + (Vl_t[:, :, None] * dPl)[..., None, None] * dcth_s[:, None, :, :, :]
     )  # (Ne,T,Nv,3,3)
     term1 = jnp.einsum("etgab,eg->ab", dVgrid, rat_ang)  # ANG geometry, delta-ratio-weighted
-    term2 = jnp.einsum("eg,egab->ab", W1, dln_det) - jnp.einsum("eg,egab->ab", W2, dln_full)  # wf-ratio Pulay
+    term2 = jnp.einsum("eg,egab->ab", w_det, dln_det) - jnp.einsum("eg,egab->ab", w_full, dln_full)  # wf-ratio Pulay
     return jnp.real(term1 + term2)
 
 
@@ -514,7 +508,9 @@ def _grad_e_L_wrt_strain_num(
         else:
             from . import ecp_force
 
-            stress = stress + jnp.asarray(ecp_force.grad_V_ecp_nl_dltmove(hamiltonian_data, r_up, r_dn, RT, wrt="eps"))
+            stress = stress + jnp.asarray(
+                ecp_force.grad_V_ecp_nl_dltmove(hamiltonian_data, r_up, r_dn, RT, wrt="eps", geminal_inv=geminal_inv)
+            )
 
     return stress
 
@@ -547,12 +543,18 @@ def _grad_e_L_wrt_both_num(
     if _dltmove_delta_active(hamiltonian_data, non_local_move):
         from . import ecp_force
 
-        dR = dR + jnp.asarray(ecp_force.grad_V_ecp_nl_dltmove(hamiltonian_data, r_up, r_dn, RT, wrt="R"))
-        dr = dr + jnp.asarray(ecp_force.grad_V_ecp_nl_dltmove(hamiltonian_data, r_up, r_dn, RT, wrt="r"))
+        dR = dR + jnp.asarray(
+            ecp_force.grad_V_ecp_nl_dltmove(hamiltonian_data, r_up, r_dn, RT, wrt="R", geminal_inv=geminal_inv)
+        )
+        dr = dr + jnp.asarray(
+            ecp_force.grad_V_ecp_nl_dltmove(hamiltonian_data, r_up, r_dn, RT, wrt="r", geminal_inv=geminal_inv)
+        )
         if pbc:
             stress = stress + _dltmove_delta_strain_pbc(hamiltonian_data, r_up, r_dn, RT, geminal_inv=geminal_inv)
         else:
-            stress = stress + jnp.asarray(ecp_force.grad_V_ecp_nl_dltmove(hamiltonian_data, r_up, r_dn, RT, wrt="eps"))
+            stress = stress + jnp.asarray(
+                ecp_force.grad_V_ecp_nl_dltmove(hamiltonian_data, r_up, r_dn, RT, wrt="eps", geminal_inv=geminal_inv)
+            )
 
     return dR, dr[:nu], dr[nu:], stress
 
@@ -655,8 +657,12 @@ def _grad_e_L_wrt_positions_num(
     if _dltmove_delta_active(hamiltonian_data, non_local_move):
         from . import ecp_force
 
-        dR = dR + jnp.asarray(ecp_force.grad_V_ecp_nl_dltmove(hamiltonian_data, r_up, r_dn, RT, wrt="R"))
-        dr = dr + jnp.asarray(ecp_force.grad_V_ecp_nl_dltmove(hamiltonian_data, r_up, r_dn, RT, wrt="r"))
+        dR = dR + jnp.asarray(
+            ecp_force.grad_V_ecp_nl_dltmove(hamiltonian_data, r_up, r_dn, RT, wrt="R", geminal_inv=geminal_inv)
+        )
+        dr = dr + jnp.asarray(
+            ecp_force.grad_V_ecp_nl_dltmove(hamiltonian_data, r_up, r_dn, RT, wrt="r", geminal_inv=geminal_inv)
+        )
 
     return dR, dr[:nu], dr[nu:]
 

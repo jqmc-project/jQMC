@@ -213,6 +213,18 @@ def test_analytic_true_raises_when_unsupported(monkeypatch):
 
 
 @pytest.mark.light
+def test_jit_capability_probe_error_raises():
+    """An error while the jit-capability probe reads the AO leaves raises; it never selects the eager route."""
+    from types import SimpleNamespace
+
+    from jqmc.derivatives._capability import jit_ao_serveable
+
+    without_orbitals = SimpleNamespace(wavefunction_data=SimpleNamespace(geminal_data=None))
+    with pytest.raises(AttributeError, match="orb_data_up_spin"):
+        jit_ao_serveable(without_orbitals)
+
+
+@pytest.mark.light
 def test_analytic_true_routes_to_assemble(monkeypatch):
     # The analytic numeric kernel runs under ``jax.jit`` (``_jitted_assemble``,
     # an lru_cached closure over ``_assemble.compute_grad_*``). Two consequences for this

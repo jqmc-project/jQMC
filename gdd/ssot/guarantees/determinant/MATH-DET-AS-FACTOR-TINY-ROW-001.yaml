@@ -19,5 +19,5 @@ required_evidence:
     required_precision_modes: [full, mixed]
     required_parameter_cases: [{spin: up, scale: 1.0e-160}, {spin: up, scale: 1.0e-170}, {spin: down, scale: 1.0e-160}, {spin: down, scale: 1.0e-170}]
   - pytest_node: tests/test_rs_kernel/test_mcmc_as_factor_robust_native.py::test_native_as_factor_is_invariant_under_a_tiny_row_or_column
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases: [{spin: up, scale: 1.0e-160}, {spin: up, scale: 1.0e-170}, {spin: down, scale: 1.0e-160}, {spin: down, scale: 1.0e-170}]

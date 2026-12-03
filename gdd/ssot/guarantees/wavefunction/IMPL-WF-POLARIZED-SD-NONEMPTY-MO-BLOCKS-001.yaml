@@ -14,35 +14,33 @@ verdict_methods:
 required_evidence:
 - verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
   nodes:
-  - pytest_node: tests/test_rs_kernel/test_polarized_sd_variational_blocks.py::test_polarized_sd_publishes_only_nonempty_mo_channel
-    required_precision_modes:
-    - full
-    - mixed
+  - pytest_node: tests/test_jqmc_kernel/test_polarized_sd_variational_blocks_xla.py::test_polarized_sd_publishes_only_nonempty_mo_channel
+    required_precision_modes: [full, mixed]
     required_parameter_cases:
-    - active_spin: up
-    - active_spin: down
-  - pytest_node: tests/test_rs_kernel/test_polarized_sd_variational_blocks.py::test_nonempty_independent_mo_channels_remain_published
-    required_precision_modes:
-    - full
-    - mixed
+    - {active_spin: up}
+    - {active_spin: down}
+  - pytest_node: tests/test_jqmc_kernel/test_polarized_sd_variational_blocks_xla.py::test_nonempty_independent_mo_channels_remain_published
+    required_precision_modes: [full, mixed]
     required_parameter_cases:
-    - pattern_id: WF-PATTERN-002
-    - pattern_id: WF-PATTERN-006
-  - pytest_node: tests/test_rs_kernel/test_polarized_sd_variational_blocks.py::test_empty_storage_variational_block_is_still_rejected
-    required_precision_modes:
-    - full
-    - mixed
+    - {pattern_id: WF-PATTERN-002}
+    - {pattern_id: WF-PATTERN-006}
+  - pytest_node: tests/test_jqmc_kernel/test_polarized_sd_variational_blocks_xla.py::test_empty_storage_variational_block_is_still_rejected
+    required_precision_modes: [full, mixed]
     required_parameter_cases:
     - {}
   - pytest_node: tests/test_rs_kernel/test_polarized_sd_variational_blocks.py::test_polarized_sd_mcmc_parameters_match_raw_full_fd_or_mixed_fidelity
-    required_precision_modes:
-    - full
-    - mixed
-    required_parameter_cases: &id001
-    - rust_on: false
-    - rust_on: true
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {rust_on: true}
+  - pytest_node: tests/test_jqmc_kernel/test_polarized_sd_variational_blocks_xla.py::test_polarized_sd_mcmc_parameters_match_raw_full_fd_or_mixed_fidelity
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {rust_on: false}
   - pytest_node: tests/test_rs_kernel/test_polarized_sd_variational_blocks.py::test_polarized_sd_geminal_optimization_completes_one_step
-    required_precision_modes:
-    - full
-    - mixed
-    required_parameter_cases: *id001
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {rust_on: true}
+  - pytest_node: tests/test_jqmc_kernel/test_polarized_sd_variational_blocks_xla.py::test_polarized_sd_geminal_optimization_completes_one_step
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {rust_on: false}

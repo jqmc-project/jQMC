@@ -17,17 +17,17 @@ required_evidence:
 - verdict_method: VM-IMPL-BACKEND-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_mixed_ecp_ae_routes.py::test_mixed_ecp_ae_parameter_derivative_selects_ecp_centres
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases: [{ecp_atom: 0}, {ecp_atom: 1}]
   - pytest_node: tests/test_rs_kernel/test_mixed_ecp_ae_routes.py::test_mixed_ecp_ae_gfmc_force_selects_ecp_centres
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {ecp_atom: 0, dltmove: false}
     - {ecp_atom: 1, dltmove: false}
     - {ecp_atom: 0, dltmove: true}
     - {ecp_atom: 1, dltmove: true}
   - pytest_node: tests/test_rs_kernel/test_mixed_ecp_ae_routes.py::test_mixed_ecp_ae_gfmc_projection_selects_ecp_centres
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {ecp_atom: 0, non_local_move: tmove, fast: false}
     - {ecp_atom: 1, non_local_move: tmove, fast: false}

@@ -147,10 +147,11 @@ jqmc vmc.toml > out_vmc 2> out_vmc.e # w/o MPI on CPU
 mpirun -np N jqmc vmc.toml > out_vmc 2> out_vmc.e # w/ MPI (N = 128 for the outputs below)
 ```
 
-You can see the outcome using `jqmc-tool`.
+You can see the outcome using `jqmc-tool`, which reads the optimization steps
+that `jqmc` recorded in `jqmc_output.jsonl`.
 
 ```bash
-jqmc-tool vmc analyze-output out_vmc
+jqmc-tool vmc analyze-output jqmc_output.jsonl
 ```
 
 ```text
@@ -190,7 +191,7 @@ each step uses few samples).
 You can also plot them and make a figure.
 
 ```bash
-jqmc-tool vmc analyze-output out_vmc -p -s vmc.jpg
+jqmc-tool vmc analyze-output jqmc_output.jsonl -p -s vmc.jpg
 ```
 
 ![VMC optimization](02vmc/vmc.jpg)
@@ -208,7 +209,7 @@ restart_chk = "restart.h5" # Restart checkpoint file. If restart is True, this f
 
 ```bash
 jqmc vmc.toml > out_vmc_cont 2> out_vmc_cont.e
-jqmc-tool vmc analyze-output out_vmc out_vmc_cont
+jqmc-tool vmc analyze-output jqmc_output.jsonl   # both runs: the restart appends its run
 ```
 
 For example, restarting the 200-step run above with `num_opt_steps = 10`

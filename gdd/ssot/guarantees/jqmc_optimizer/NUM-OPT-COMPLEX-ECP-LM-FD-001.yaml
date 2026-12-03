@@ -9,6 +9,7 @@ plain_language: >-
   algebra using the unchanged central tight FD tolerance. FD is full-only;
   the blocking AD-input LM guarantee independently covers mixed. The fixed
   subset is deliberate conditioning, not a precision-dependent case selection.
+  The perturbed untied up and down MO rows of the fixture are prepared orthonormal in their own AO overlaps.
 verdict_methods: [VM-NUM-COMPLEX-ECP-FD-001]
 required_evidence:
 - verdict_method: VM-NUM-COMPLEX-ECP-FD-001

@@ -71,7 +71,10 @@ from gdd.engine.electron_configurations import ConditionTargetResult, generate_s
 import gdd.engine.electron_configurations as electron_generators
 from jqmc import derivatives
 from jqmc._precision import get_tolerance_min, is_mixed_precision_enabled
-from jqmc._setting import ATOL_PYTHON_FP64_BZ_MEAN, RTOL_PYTHON_FP64_ZERO
+from jqmc._setting import (
+    ATOL_PYTHON_FP64_BZ_MEAN,
+    RTOL_PYTHON_FP64_ZERO,
+)
 from jqmc.derivatives import bridge, ecp_force
 from jqmc.derivatives.bridge import _reduce_c_param_grads
 from jqmc.determinant import AGPn_data, compute_geminal_all_elements
@@ -112,11 +115,9 @@ _LEAF_SCENARIOS = (
     "lambda-basis",
     "legacy-jastrow",
     "dtn",
-    "composite-j3",
 )
 _VALIDITY_DISPOSITIONS = (
     "geminal-parameterless-basis",
-    "j3-parameterless-basis",
     "unknown-j1-form",
     "unknown-j2-form",
 )
@@ -142,14 +143,13 @@ _LEAF_SOURCE_IDS_BY_SCENARIO = {
     "lambda-basis": ("P04", "P05"),
     "legacy-jastrow": ("P06", "P07", "P08", "P09", "P10"),
     "dtn": ("P11", "P12", "P13"),
-    "composite-j3": ("P14", "P15"),
 }
 
 IDENTITY_OBLIGATION_ID = "ln_Psi|identity|B20|potential-independent"
 
 
 def leaf_obligation_id(family: str, source_id: str) -> str:
-    """The P01-P15 leaf obligation id; shared with the derivative registry and the Rust parity suite."""
+    """The P01-P13 leaf obligation id; shared with the derivative registry and the Rust parity suite."""
     return f"{family}|leaf|{source_id}"
 
 
@@ -183,7 +183,6 @@ _LEAF_SEEDS = {
     "lambda-basis": 29,
     "legacy-jastrow": 31,
     "dtn": 37,
-    "composite-j3": 41,
 }
 
 _STRICT_ZONES = ("ao_eval", "jastrow_eval", "jastrow_grad_lap", "det_eval", "coulomb", "wf_kinetic")
@@ -214,7 +213,6 @@ _SCENARIO_FLAGS = {
         "opt_JDTN_chi_param": True,
         "opt_JDTN_f_param": True,
     },
-    "composite-j3": {"opt_J3_basis_exp": True, "opt_J3_basis_coeff": True},
 }
 
 
@@ -275,12 +273,6 @@ def _leaf_hamiltonian(scenario: str, *, return_attempts: bool = False):
     elif scenario == "dtn":
         ham = _build_ham("H2_ae_ccpvdz_cart.h5", False, {"dtn": True})
         r_up, r_dn = _draw(ham, seed=37)
-    elif scenario == "composite-j3":
-        ham = _build_pbc_ham("pgto+pw", include_dtn=False)
-        aos = ham.wavefunction_data.geminal_data.orb_data_up_spin.aos_data
-        mo = MOs_data(num_mo=aos.num_ao, aos_data=aos, mo_coefficients=np.eye(aos.num_ao))
-        ham = _with_j3(ham, mo)
-        r_up, r_dn, attempts = _pick_electron_positions(ham, "pbc_pgto_pw", seed=41, return_attempts=True)
     else:  # pragma: no cover - parametrization and manifest pin the vocabulary
         raise AssertionError(f"unknown leaf scenario: {scenario}")
     result = (ham, r_up, r_dn)
@@ -612,37 +604,8 @@ def _jastrow_channel_hamiltonians() -> tuple[
     return base, channels, r_up, r_dn
 
 
-def _assert_composite_j3_children(ham: Hamiltonian_data, analytical, automatic, flags: dict) -> None:
-    expected = _declared_blocks(ham.wavefunction_data, flags)
-    assert expected
-    assert all(name.startswith("j3_child") for name in expected), expected
-
-    ga = analytical.jastrow_data.jastrow_three_body_data.orb_data.aos_data
-    gb = automatic.jastrow_data.jastrow_three_body_data.orb_data.aos_data
-    observed: set[str] = set()
-    for index, (child_a, child_b) in enumerate(zip(ga.children, gb.children, strict=True)):
-        radial_a = getattr(child_a, "radial", None)
-        radial_b = getattr(child_b, "radial", None)
-        if radial_a is None:
-            assert radial_b is None
-            continue
-        for suffix, field in (("basis_exp", "exponents"), ("basis_coeff", "coefficients")):
-            name = f"j3_child{index}_{suffix}"
-            observed.add(name)
-            _assert_live_equal(name, getattr(radial_a, field), getattr(radial_b, field))
-    assert observed == expected
-
-
 def _leaf_input_binding(obligation_id: str, scenario: str):
     builder = "tests.test_jqmc_kernel.test_analytic_coverage_evidence._leaf_hamiltonian"
-    if scenario == "composite-j3":
-        return parameter_input(
-            obligation_id,
-            parameter_set_id="DERIV-LEAF-COMPOSITE-J3-001",
-            builder_operation=builder,
-            declaration={"orbital-kind": "pgto+pw", "builder-seed": 2025, "jastrow": "composite-j3"},
-            transformations=("derivatives.targeted.attach-composite-j3.v1",),
-        )
     source_id = "WF-SRC-N-AE-CART-MOL" if scenario in {"direct-mo", "agpn"} else "WF-SRC-H2-AE-CART-MOL"
     transformations = {
         "direct-mo": (),
@@ -723,17 +686,9 @@ def _record_leaf_receipts(
             obligation_id,
             r_up,
             r_dn,
-            generator_operation=(
-                "tests.test_jqmc_kernel.test_param_grad_mask_production_path._pick_electron_positions"
-                if scenario == "composite-j3"
-                else "tests.test_jqmc_kernel._grad_fidelity_harness._draw"
-            ),
+            generator_operation="tests.test_jqmc_kernel._grad_fidelity_harness._draw",
             seed=_LEAF_SEEDS[scenario],
-            generator_arguments=(
-                (("selection", "node-far"), ("scale", 0.6))
-                if scenario == "composite-j3"
-                else (("distribution", "normal"), ("scale", 0.7))
-            ),
+            generator_arguments=(("distribution", "normal"), ("scale", 0.7)),
             generation_pattern="direct",
             generation_attempts=attempts,
             rejected_configuration_count=attempts - 1,
@@ -757,55 +712,10 @@ def _record_leaf_receipts(
 
 
 def _run_parameter_leaf_evidence(family, scenario, *, emit_completion: bool = True):
-    """Every P01-P15 leaf is present, finite, live, and equal to autograd."""
+    """Every P01-P13 leaf is present, finite, live, and equal to autograd."""
     ham, r_up, r_dn, attempts = _leaf_hamiltonian(scenario, return_attempts=True)
     flags = _resolved_flags(_SCENARIO_FLAGS[scenario])
     analytical, automatic = _compute_c_pair(ham, family, r_up, r_dn, flags)
-
-    if scenario == "composite-j3":
-        expected = _declared_blocks(ham.wavefunction_data, flags)
-        analytical_blocks = _stored_blocks(ham.wavefunction_data, analytical, flags)
-        automatic_blocks = _stored_blocks(ham.wavefunction_data, automatic, flags)
-        assert set(analytical_blocks) == expected
-        assert set(automatic_blocks) == expected
-        for name in sorted(expected):
-            _assert_live_equal(name, analytical_blocks[name], automatic_blocks[name])
-        _assert_composite_j3_children(ham, analytical, automatic, flags)
-
-        # Publication and consumption are one contract: every emitted child
-        # block must also route an optimizer update back to that same child.
-        blocks = ham.wavefunction_data.get_variational_blocks(state_token=("test", 0), **flags)
-        delta = np.ones(sum(block.size for block in blocks), dtype=np.float64)
-        updated = ham.wavefunction_data.apply_block_updates(blocks, delta, learning_rate=1.0e-4)
-        updated_blocks = {
-            block.name: np.asarray(block.values) for block in updated.get_variational_blocks(state_token=("test", 1), **flags)
-        }
-        assert set(updated_blocks) == expected
-        for block in blocks:
-            np.testing.assert_array_equal(updated_blocks[block.name], np.asarray(block.values) + 1.0e-4)
-        named_pairs_by_source = {
-            "P14": [
-                (name, analytical_blocks[name], automatic_blocks[name])
-                for name in sorted(expected)
-                if name.endswith("basis_exp")
-            ],
-            "P15": [
-                (name, analytical_blocks[name], automatic_blocks[name])
-                for name in sorted(expected)
-                if name.endswith("basis_coeff")
-            ],
-        }
-        receipts = _record_leaf_receipts(
-            family,
-            scenario,
-            r_up,
-            r_dn,
-            attempts,
-            named_pairs_by_source,
-            emit_completion=emit_completion,
-        )
-        assert len(receipts) == 2
-        return receipts
 
     expected = _SCENARIO_BLOCKS[scenario]
     assert _declared_blocks(ham.wavefunction_data, flags) == expected
@@ -865,19 +775,14 @@ def _run_parameter_leaf_evidence(family, scenario, *, emit_completion: bool = Tr
 @pytest.mark.parametrize("family", _FAMILIES)
 @pytest.mark.parametrize("scenario", _LEAF_SCENARIOS)
 def test_parameter_leaf_evidence(family, scenario):
-    """Every P01-P15 leaf is present, finite, live, and equal to autograd."""
+    """Every P01-P13 leaf is present, finite, live, and equal to autograd."""
     _run_parameter_leaf_evidence(family, scenario)
 
 
 def _parameterless_hamiltonian(disposition: str, *, return_attempts: bool = False):
     ham = _build_pbc_ham("pw", include_dtn=False)
-    if disposition == "geminal-parameterless-basis":
-        flags = _resolved_flags({"opt_lambda_basis_exp": True, "opt_lambda_basis_coeff": True})
-    else:
-        aos = ham.wavefunction_data.geminal_data.orb_data_up_spin.aos_data
-        mo = MOs_data(num_mo=aos.num_ao, aos_data=aos, mo_coefficients=np.eye(aos.num_ao))
-        ham = _with_j3(ham, mo)
-        flags = _resolved_flags({"opt_J3_basis_exp": True, "opt_J3_basis_coeff": True})
+    assert disposition == "geminal-parameterless-basis", disposition
+    flags = _resolved_flags({"opt_lambda_basis_exp": True, "opt_lambda_basis_coeff": True})
     r_up, r_dn, attempts = _pick_electron_positions(ham, "pbc_pw", seed=43, return_attempts=True)
     result = (ham, r_up, r_dn, flags)
     return (*result, attempts) if return_attempts else result
@@ -1225,7 +1130,7 @@ def test_numerical_regime_evidence(requirement_id):
         return
 
     if regime == "R03":
-        # R03 is the conjunction of P01-P15, not a static declaration.  Re-run
+        # R03 is the conjunction of P01-P13, not a static declaration.  Re-run
         # every leaf assertion here so this requirement has executable evidence
         # even when selected independently of the leaf tests.
         component_receipts = []
@@ -1237,11 +1142,11 @@ def test_numerical_regime_evidence(requirement_id):
                 binding_id=f"COMPOSITE::{requirement_id}",
                 policy_id="OBS-COMPOSITE-CLOSURE-001",
                 precision_mode=current_precision_mode(),
-                subject_role="P01-through-P15-leaf-receipts",
+                subject_role="P01-through-P13-leaf-receipts",
                 required_observations=("required-components-complete", "component-receipts-valid"),
             ),
             {
-                "required-components-complete": len(component_receipts) == 15,
+                "required-components-complete": len(component_receipts) == 13,
                 "component-receipts-valid": all(receipt.status == "passed" for receipt in component_receipts),
             },
         )

@@ -24,9 +24,11 @@ No ECP and no J3 at the twist.
 (``OPEN_SHELL_ELECTRONS``) so the unpaired geminal columns are live:
 
 * ``agp_open``   the ``agp`` paired lambda plus two complex unpaired AO columns (the second
-  occupied MO row and one fixed complex row), ``time_reversal=True`` (restricted open shell).
-* ``agpn_open``  the ``agpn`` natural orbitals and occupations plus a fixed complex
-  ``lambda_unpaired`` block of shape ``(4, 2)``.
+  occupied MO row and one fixed complex row), ``time_reversal=True`` (restricted open shell),
+  constructed in the open-shell canonical form.
+* ``agpn_open``  the ``agpn`` natural orbitals with the occupations ``LAMBDA_DIAG`` of the last
+  two set to zero, plus a fixed complex ``lambda_unpaired`` block of shape ``(4, 2)`` that mixes
+  those two natural orbitals (the open-shell canonical form).
 
 ``ln_psi_reference`` evaluates ``ln Psi`` (complex logarithm) from the production AO values
 only: MO contraction, geminal assembly, determinant and the Jastrow exponent are written
@@ -80,6 +82,9 @@ from jqmc.hamiltonians import Hamiltonian_data
 from jqmc.jastrow_factor import compute_Jastrow_part
 from jqmc.molecular_orbital import MOs_data
 from jqmc.wavefunction import Wavefunction_data
+from tests._orthonormal_fixture_mos import loewdin_rows
+from tests._pairing_matrix_norm import normalized_pairing, orbital_gram
+from tests.canonical_wavefunction_fixtures import _canonical_open_shell_lambda
 
 STEM = "H4_pbc_ae_k025_cart.h5"
 CASES = ("sd_tr", "sd_untied", "agp", "agpn")
@@ -98,6 +103,12 @@ def _complex_rows(rng: np.random.Generator, shape: tuple[int, ...], scale: float
     return scale * (rng.standard_normal(shape) + 1j * rng.standard_normal(shape))
 
 
+def _open_shell_lambda_diag(n_mo: int, n_unpaired: int) -> tuple[float, ...]:
+    """``LAMBDA_DIAG`` with the occupations of the last ``n_unpaired`` natural orbitals set to zero."""
+    assert n_mo == len(LAMBDA_DIAG)
+    return tuple(LAMBDA_DIAG[: n_mo - n_unpaired]) + (0.0,) * n_unpaired
+
+
 def build_case(kind: str) -> Hamiltonian_data:
     """Return the Hamiltonian of one twist geminal case (deterministic, no RNG state leaks)."""
     from tests.test_jqmc_kernel._generated_matrix_base import _build_ham_for_cell
@@ -114,7 +125,23 @@ def build_case(kind: str) -> Hamiltonian_data:
         occupied = np.asarray(sd.orb_data_up_spin.mo_coefficients)
         extra = _complex_rows(np.random.Generator(np.random.PCG64(13)), (1, occupied.shape[1]), 0.5 * np.max(np.abs(occupied)))
         unpaired = np.vstack([occupied[1:2], extra]).T
-        lambda_matrix = np.hstack([np.asarray(agp.lambda_matrix), unpaired]).astype(np.complex128)
+        # Constructed in the open-shell canonical form (restricted open shell, Q = P) in the
+        # AO overlap of the up orbitals the pairing matrix is written in (NumPy).
+        paired, unpaired = _canonical_open_shell_lambda(
+            np.asarray(agp.lambda_matrix).astype(np.complex128),
+            unpaired.astype(np.complex128),
+            orbital_gram(agp.orb_data_up_spin),
+            True,
+        )
+        lambda_matrix = np.hstack([paired, unpaired])
+        # Constructed normalized for the open shell: <G|G> = N_dn in the fixture's own MO Gram.
+        lambda_matrix = normalized_pairing(
+            lambda_matrix,
+            int(agp.orb_num_dn),
+            n_dn_open,
+            orbital_gram(agp.orb_data_up_spin),
+            orbital_gram(agp.orb_data_dn_spin),
+        )
         open_agp = AGP_data(
             num_electron_up=n_up_open,
             num_electron_dn=n_dn_open,
@@ -131,11 +158,13 @@ def build_case(kind: str) -> Hamiltonian_data:
     elif kind == "sd_untied":
         dn = np.asarray(sd.orb_data_dn_spin.mo_coefficients)
         perturbation = _complex_rows(np.random.Generator(np.random.PCG64(7)), dn.shape, 0.05 * np.max(np.abs(dn)))
+        # The perturbed down rows are constructed orthonormal again in their AO overlap (NumPy Loewdin).
+        untied_dn = loewdin_rows(dn + perturbation, orbital_gram(sd.orb_data_dn_spin.aos_data))
         hamiltonian = _with_geminal(
             hamiltonian,
             sd.replace(
                 time_reversal=False,
-                orb_data_dn_spin=sd.orb_data_dn_spin.replace(mo_coefficients=dn + perturbation),
+                orb_data_dn_spin=sd.orb_data_dn_spin.replace(mo_coefficients=untied_dn),
             ),
         )
     elif kind in ("agpn", "agpn_open"):
@@ -159,7 +188,19 @@ def build_case(kind: str) -> Hamiltonian_data:
                 time_reversal=True,
             )
         else:
-            unpaired = _complex_rows(np.random.Generator(np.random.PCG64(17)), (n_mo, n_up_open - n_dn_open), 0.5)
+            # Constructed in the open-shell canonical form in the orthonormal natural orbitals
+            # (MO Gram = 1): the unpaired columns are a fixed complex mixing of the last
+            # n_up - n_dn natural orbitals, whose occupations are zero (below), made
+            # orthonormal by the NumPy Loewdin step; the diagonal paired block is then
+            # already orthogonal to them and stays unchanged.
+            n_unpaired = n_up_open - n_dn_open
+            unpaired = np.zeros((n_mo, n_unpaired), dtype=np.complex128)
+            unpaired[n_mo - n_unpaired :] = _complex_rows(
+                np.random.Generator(np.random.PCG64(17)), (n_unpaired, n_unpaired), 0.5
+            )
+            open_diag = np.diag(np.asarray(_open_shell_lambda_diag(n_mo, n_unpaired), dtype=np.complex128))
+            projected, unpaired = _canonical_open_shell_lambda(open_diag, unpaired, np.eye(n_mo), True)
+            assert np.array_equal(projected, open_diag)
             agpn = AGPn_data.build(
                 num_electron_up=n_up_open,
                 num_electron_dn=n_dn_open,
@@ -168,7 +209,18 @@ def build_case(kind: str) -> Hamiltonian_data:
                 lambda_unpaired=unpaired,
                 time_reversal=True,
             )
-        hamiltonian = _with_geminal(hamiltonian, agpn.replace(lambda_diag=np.asarray(LAMBDA_DIAG, dtype=np.float64)))
+        # Occupations constructed normalized: <G|G> = N_dn in the fixture's own MO Gram.
+        diag = LAMBDA_DIAG if kind == "agpn" else _open_shell_lambda_diag(n_mo, n_up_open - n_dn_open)
+        occupations = np.diag(
+            normalized_pairing(
+                np.diag(np.asarray(diag, dtype=np.float64)),
+                n_mo,
+                int(agpn.num_electron_dn),
+                orbital_gram(mos_up),
+                orbital_gram(mos_dn),
+            )
+        ).real
+        hamiltonian = _with_geminal(hamiltonian, agpn.replace(lambda_diag=np.ascontiguousarray(occupations)))
     else:
         raise ValueError(f"unknown twist geminal case {kind!r}")
     hamiltonian.sanity_check()

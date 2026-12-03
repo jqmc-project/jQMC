@@ -1,0 +1,42 @@
+id: MATH-BLKHIST-DIRECT-CONTRACTION-001
+kind: mathematical
+name: Block rows equal a direct contraction of seeded per-step data
+plain_language: >-
+  For seeded random weights and values, the rows written by the history writer and the rows produced by merging equal
+  a contraction formed in the test with plain NumPy sums per block (weight sum, and sum of weight times value divided
+  by it), at the reduction-order tolerance. Covered: real and complex values in the stored double-precision dtypes,
+  with the stored dtype unchanged; trailing shapes scalar, (atoms, 3), (3, 3) and a parameter
+  vector; array-backed and list-backed stores; block lengths 1, 2, 10 and 20; slabs that cut the blocks at every
+  position, including one step at a time; a trailing partial block; a block of zero weight; and the chain of merges
+  1 to 2 to 10 to 20 with ragged tails, each followed by further writing into the merged partial block.
+verdict_methods: [VM-MATH-REVIEWED-IDENTITY-001]
+required_evidence:
+- verdict_method: VM-MATH-REVIEWED-IDENTITY-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_block_history.py::test_array_rows_equal_direct_contraction_for_every_slab_cut
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {block_length: 1, values_kind: float64}
+    - {block_length: 2, values_kind: float64}
+    - {block_length: 10, values_kind: float64}
+    - {block_length: 20, values_kind: float64}
+    - {block_length: 1, values_kind: complex128}
+    - {block_length: 2, values_kind: complex128}
+    - {block_length: 10, values_kind: complex128}
+    - {block_length: 20, values_kind: complex128}
+  - pytest_node: tests/test_jqmc_kernel/test_block_history.py::test_list_rows_equal_direct_contraction
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {block_length: 1, values_kind: float64}
+    - {block_length: 2, values_kind: float64}
+    - {block_length: 10, values_kind: float64}
+    - {block_length: 20, values_kind: float64}
+    - {block_length: 1, values_kind: complex128}
+    - {block_length: 2, values_kind: complex128}
+    - {block_length: 10, values_kind: complex128}
+    - {block_length: 20, values_kind: complex128}
+  - pytest_node: tests/test_jqmc_kernel/test_block_history.py::test_chained_merges_and_continued_writing_equal_direct_contraction
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {values_kind: float64}
+    - {values_kind: complex128}

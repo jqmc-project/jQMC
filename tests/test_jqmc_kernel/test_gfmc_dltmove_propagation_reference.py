@@ -242,6 +242,9 @@ class ObserveGFMCTHops:
             return selected
 
         monkeypatch.setattr(jnp, "searchsorted", searchsorted)
+        # The projection drivers are module-level jitted functions: drop their
+        # cached traces so the hook above is traced into this run.
+        jax.clear_caches()
 
 
 def test_gfmc_t_dltmove_propagation_matches_same_input_reference():
@@ -274,6 +277,8 @@ def test_gfmc_t_dltmove_propagation_matches_same_input_reference():
         observer.install(patch)
         gfmc.run(num_mcmc_steps=n_steps)
     jax.effects_barrier()
+    # Later runs must not reuse the hooked executables.
+    jax.clear_caches()
     hops = observer.hops
     assert len(hops) >= n_steps, f"GFMC_t observer captured {len(hops)} hops for {n_steps} intervals"
 

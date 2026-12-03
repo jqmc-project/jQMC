@@ -108,7 +108,6 @@ SETTING_KINDS: dict[str, str] = {
     "S_STIEFEL_BACKWARD_ERROR_OPERATION_FACTOR": "tolerance",
     "EVALUATION_KAPPA_ROUNDING_OFFSET": "floor",
     "EVALUATION_KAPPA_ROUNDING_SLOPE": "floor",
-    "RS_NORMAL_SANITY_N": "floor",
 }
 
 

@@ -61,7 +61,7 @@ import numpy as np
 import pytest
 from jax import random as jax_random
 
-from jqmc._precision import get_tolerance_min, precision_policy_snapshot
+from jqmc._precision import get_tolerance_min
 from jqmc.atomic_orbital import build_AOs_cart_pgto_complex_data
 from jqmc.coulomb_potential import Coulomb_potential_data, Ewald_data
 from jqmc.determinant import SD_data, compute_geminal_all_elements
@@ -116,7 +116,6 @@ def _ctx(ham):
         False,
         want_force=False,
         want_gfmc=False,
-        precision_policy=precision_policy_snapshot(),
     )
 
 
@@ -311,7 +310,6 @@ def test_native_complex_as_factor_tiny_twist_geminal_keeps_decisions(epsilon):
         False,
         want_force=False,
         want_gfmc=False,
-        precision_policy=precision_policy_snapshot(),
     )
     normals = np.asarray([_COMPLEX_NORMAL])
     single = [
@@ -492,7 +490,6 @@ def _bloch_native_decisions(ham, geminal, nuclei, charges, cell, n_max, start, m
         False,
         want_force=False,
         want_gfmc=False,
-        precision_policy=precision_policy_snapshot(),
     )
     up, dn = (np.ascontiguousarray(np.asarray(part, dtype=np.float64)) for part in start)
     normals = np.asarray([normal])

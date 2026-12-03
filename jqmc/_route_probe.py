@@ -60,7 +60,6 @@ lattice and the ECP quadrature lattice).
 
 from __future__ import annotations
 
-import os
 from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -95,10 +94,8 @@ MESHES = ("kinetic", "ecp")
 #   mcmc       -- MCMC single-move (no mesh; reported for completeness)
 SITES = ("projection", "substep0", "observable", "force", "mcmc", "unlabelled")
 
-_ENV_STRICT = "JQMC_REQUIRE_MESH_CACHE"
-
 _counters: Counter[tuple[str, str, bool, str]] = Counter()
-# Nesting depth of ``require_mesh_cache()``; the env var acts as depth 1.
+# Nesting depth of ``require_mesh_cache()``.
 _strict_depth = 0
 # Label applied by the innermost enclosing ``route_site()`` block.
 _site = "unlabelled"
@@ -114,9 +111,7 @@ class MeshCacheMissing(RuntimeError):
 
 def strict_mesh_cache_enabled() -> bool:
     """True when an uncached mesh route must raise instead of being counted."""
-    if _strict_depth > 0:
-        return True
-    return os.environ.get(_ENV_STRICT, "") not in ("", "0", "false", "False")
+    return _strict_depth > 0
 
 
 def note_route(channel: str, mesh: str, cached: bool, site: str | None = None) -> None:
@@ -150,8 +145,7 @@ def note_route(channel: str, mesh: str, cached: bool, site: str | None = None) -
     _counters[(channel, mesh, cached, site)] += 1
     if not cached and strict_mesh_cache_enabled():
         raise MeshCacheMissing(
-            f"{channel} on the {mesh} mesh compiled the UNCACHED route at site {site!r} "
-            f"while {_ENV_STRICT} / require_mesh_cache() was active"
+            f"{channel} on the {mesh} mesh compiled the UNCACHED route at site {site!r} while require_mesh_cache() was active"
         )
 
 
@@ -197,8 +191,7 @@ def route_site(name: str) -> Iterator[None]:
 def require_mesh_cache() -> Iterator[None]:
     """Make any uncached mesh route raise :class:`MeshCacheMissing`.
 
-    Nests, and composes with the ``JQMC_REQUIRE_MESH_CACHE`` env var (which
-    behaves as a permanently-entered outermost context).
+    Nests.
     """
     global _strict_depth
     _strict_depth += 1

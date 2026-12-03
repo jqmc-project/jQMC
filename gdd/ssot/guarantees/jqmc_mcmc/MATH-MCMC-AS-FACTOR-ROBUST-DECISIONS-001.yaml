@@ -39,7 +39,7 @@ required_evidence:
     - {name: water-up-30, epsilon: 0.0}
     - {name: water-up-30, epsilon: 0.1}
   - pytest_node: tests/test_rs_kernel/test_mcmc_as_factor_robust_native.py::test_native_as_factor_single_move_decisions_are_exact
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {name: power-underflow, epsilon: 0.0}
     - {name: power-underflow, epsilon: 0.1}

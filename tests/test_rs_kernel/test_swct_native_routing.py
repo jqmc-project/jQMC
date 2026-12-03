@@ -43,6 +43,7 @@ import jqmc_rs
 from jqmc import jqmc_gfmc, jqmc_mcmc
 from jqmc._precision import get_tolerance_min, is_mixed_precision_enabled
 from jqmc.structure import Structure_data
+from jqmc.swct import evaluate_swct_domega, evaluate_swct_omega, evaluate_swct_omega_dot, evaluate_swct_omega_dot_batched
 from tests.test_jqmc_kernel.test_gfmc_force_analytic import _build_ham
 from tests.test_rs_kernel.conftest import assert_native_ran, native_ctx_spy
 
@@ -155,6 +156,74 @@ def test_native_swct_lattice_translation(complex_field):
         assert np.asarray(observed).shape == np.asarray(expected).shape
         assert np.all(np.isfinite(observed)) and np.all(np.isfinite(expected))
         np.testing.assert_allclose(observed, expected, atol=atol, rtol=rtol, equal_nan=False)
+
+
+@pytest.mark.light
+def test_swct_non_reduced_basis_matches_rectangular_wrap():
+    """XLA and native SWCT weights on a non-reduced cell basis use the exact nearest image.
+
+    The rectangular lattice diag(6, 7, 8) Bohr is written in the basis
+    ``U @ diag(6, 7, 8)`` with ``U = [[6, 1, -1], [-2, 1, 0], [-3, -2, 1]]``
+    (``det U = 1``, ``Structure_data._n_max > 2``). The nearest image depends only on
+    the lattice, so the reference is the per-axis wrap ``d - L round(d / L)``
+    followed by the defining formula ``kappa = 1 / d^4`` in NumPy fp64; no image
+    enumeration and no production helper are involved. Electrons are unwrapped up to
+    two cells outside the home cell. XLA omega, domega, omega-dot (single and
+    batched) and the native fused contraction and weight derivative are compared.
+    """
+    lengths = np.array([6.0, 7.0, 8.0])
+    cell = np.array([[6.0, 1.0, -1.0], [-2.0, 1.0, 0.0], [-3.0, -2.0, 1.0]]) @ np.diag(lengths)
+    rng = np.random.default_rng(3)
+    positions = rng.random((4, 3)) * lengths
+    r_carts = (rng.random((14, 3)) * 3 - 1) * lengths
+    field = rng.standard_normal((14, 3))
+    structure = Structure_data.build(
+        positions=positions,
+        pbc_flag=True,
+        vec_a=tuple(cell[0]),
+        vec_b=tuple(cell[1]),
+        vec_c=tuple(cell[2]),
+        atomic_numbers=(6,) * 4,
+        element_symbols=("C",) * 4,
+        atomic_labels=("C",) * 4,
+    )
+
+    raw = r_carts[:, None, :] - positions[None, :, :]
+    diff = raw - np.rint(raw / lengths) * lengths
+    # Non-vacuity: some nearest image lies beyond +-1 cell of the parallelepiped-wrapped displacement.
+    assert structure._n_max > 2, structure._n_max
+    inverse = np.linalg.inv(cell)
+    fractional = raw @ inverse
+    wrapped = (fractional - np.rint(fractional)) @ cell
+    assert np.max(np.abs(np.rint((diff - wrapped) @ inverse))) > 1
+
+    d2 = np.einsum("iak,iak->ia", diff, diff)
+    kappa = d2**-2
+    s = kappa.sum(axis=1)
+    omega_ref = (kappa / s[:, None]).T
+    grad_kappa = -4.0 * diff * (kappa / d2)[..., None]
+    grad_s = grad_kappa.sum(axis=1)
+    domega_ref = ((grad_kappa * s[:, None, None] - kappa[..., None] * grad_s[:, None, :]) / (s**2)[:, None, None]).sum(axis=0)
+    dot_ref = omega_ref @ field
+
+    r_jnp, field_jnp = jnp.asarray(r_carts), jnp.asarray(field)
+    native_dot, native_domega = (
+        np.asarray(x)[0] for x in jqmc_rs._swct_corrections_batched(structure, r_carts[None], field[None])
+    )
+    actual = {
+        "xla-omega": (evaluate_swct_omega(structure, r_jnp), omega_ref),
+        "xla-domega": (evaluate_swct_domega(structure, r_jnp), domega_ref),
+        "xla-omega-dot": (evaluate_swct_omega_dot(structure, r_jnp, field_jnp), dot_ref),
+        "xla-omega-dot-batched": (evaluate_swct_omega_dot_batched(structure, r_jnp[None], field_jnp[None])[0], dot_ref),
+        "native-contracted": (native_dot, dot_ref),
+        "native-domega": (native_domega, domega_ref),
+    }
+    atol, rtol = get_tolerance_min(("swct",), "strict")
+    for quantity, (observed, expected) in actual.items():
+        observed = np.asarray(observed)
+        assert observed.shape == expected.shape, quantity
+        assert np.all(np.isfinite(observed)), quantity
+        np.testing.assert_allclose(observed, expected, atol=atol, rtol=rtol, err_msg=quantity)
 
 
 _DRIVER_CASES = [

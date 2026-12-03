@@ -59,7 +59,7 @@ from jqmc.jastrow_factor import (
 from jqmc.structure import Structure_data
 
 from .ao_deriv import ao_grad, ao_gradlap, ao_hessian, j3_basis_derivs, orb_to_cart_pieces
-from .kinetic import _geminal_reverse
+from .kinetic import _geminal_reverse, _j1_fr
 
 _GeminalData: TypeAlias = AGP_data | AGPn_data | SD_data
 _ReverseCotangents: TypeAlias = dict[str, jax.Array | None]
@@ -107,7 +107,7 @@ def _orbital_side_pbc(
     n_atom: int,
 ) -> jax.Array:
     """Periodic counterpart of _orbital_side: same translation-identity contraction, but with
-    the folded pgto AO grad/gradlap/Hessian (pgto_deriv) and the ragged home-atom scatter.
+    the folded pgto AO grad/gradlap/Hessian (ao_deriv) and the ragged home-atom scatter.
     EAGER (host-side numpy); the cotangents may be complex (twist) -> the force takes Re."""
     from . import pgto_deriv as P
     from .assemble import _pgto_home_atom
@@ -133,9 +133,9 @@ def _orbital_side_pbc(
             CM_orb = C.T @ jnp.asarray(bar_orb)  # (num_cart, N)
             CM_lap = C.T @ jnp.asarray(bar_lap)
             CM_gou = jnp.einsum("ac,dak->dck", C, jnp.asarray(bar_gou))  # (3, num_cart, N)
-            gA = P.pgto_grad(aos, r)  # (3, num_cart, N)
-            gL = P.pgto_gradlap(aos, r)
-            H = P.pgto_hessian(aos, r)  # (3, 3, num_cart, N)
+            gA = ao_grad(aos, r)  # (3, num_cart, N), folded
+            gL = ao_gradlap(aos, r)
+            H = ao_hessian(aos, r)  # (3, 3, num_cart, N)
             s = -(
                 jnp.einsum("ck,dck->dc", CM_orb, gA)
                 + jnp.einsum("ck,dck->dc", CM_lap, gL)
@@ -146,29 +146,6 @@ def _orbital_side_pbc(
             atoms = jnp.asarray(_pgto_home_atom(aos), jnp.int32)  # (num_cart,)
             out = out + jnp.real(_scatter(s, atoms, n_atom))
     return out
-
-
-def _j1_radial(j1: Jastrow_one_body_data, dist: jax.Array) -> _ArrayTriple:
-    Z = jnp.asarray(j1.structure_data.atomic_numbers) - jnp.asarray(j1.core_electrons)
-    p = j1.jastrow_1b_param
-    c = ((2.0 * Z) ** 0.25)[None, :]
-    pref = (-((2.0 * Z) ** 0.75) if j1.jastrow_1b_type == "exp" else -2.0 * Z)[None, :]
-    if j1.jastrow_1b_type == "exp":
-        a = p * c
-        e = jnp.exp(-a * dist)
-        fp = pref * c / 2.0 * e
-        fpp = -pref * (p * c**2) / 2.0 * e
-        fppp = pref * (p**2 * c**3) / 2.0 * e
-    elif j1.jastrow_1b_type == "pade":
-        bb = p * c
-        u = 1.0 + bb * dist
-        fp = pref / (2.0 * u**2)
-        fpp = -pref * bb / u**3
-        fppp = 3.0 * pref * bb**2 / u**4
-    else:
-        raise ValueError(j1.jastrow_1b_type)
-    hp = fppp + 2.0 * fpp / dist - 2.0 * fp / dist**2
-    return fp, fpp, hp
 
 
 def _j1_side(
@@ -182,29 +159,13 @@ def _j1_side(
     diff = r_all[:, None, :] - R[None, :, :]
     dist = jnp.linalg.norm(diff, axis=-1)
     u = diff / dist[..., None]
-    fp, fpp, hp = _j1_radial(j1, dist)
+    fp, fpp, fppp = _j1_fr(j1, dist)
+    hp = fppp + 2.0 * fpp / dist - 2.0 * fp / dist**2
     bg = jnp.asarray(bar_gJ)
     bu = jnp.einsum("ed,eid->ei", bg, u)
     term_g = -(fpp[..., None] * bu[..., None] * u + (fp / dist)[..., None] * (bg[:, None, :] - bu[..., None] * u))
     term_l = -(jnp.asarray(bar_lapJ)[:, None, None]) * (hp[..., None] * u)
     return jnp.asarray((term_g + term_l).sum(axis=0))
-
-
-def _j1_radial_np(j1: Jastrow_one_body_data, dist: jax.Array) -> _ArrayTriple:
-    """(f', f'', f''') of the J1 radial term vs distance (jnp, periodic J1 force)."""
-    Z = jnp.asarray(j1.structure_data.atomic_numbers, jnp.float64) - jnp.asarray(j1.core_electrons, jnp.float64)
-    p = j1.jastrow_1b_param  # (possibly traced) scalar -- no host float()
-    c = ((2.0 * Z) ** 0.25)[None, :]
-    pref = (-((2.0 * Z) ** 0.75) if j1.jastrow_1b_type == "exp" else -2.0 * Z)[None, :]
-    if j1.jastrow_1b_type == "exp":
-        a = p * c
-        e = jnp.exp(-a * dist)
-        return pref * c / 2.0 * e, -pref * (p * c**2) / 2.0 * e, pref * (p**2 * c**3) / 2.0 * e
-    if j1.jastrow_1b_type == "pade":
-        bb = p * c
-        u = 1.0 + bb * dist
-        return pref / (2.0 * u**2), -pref * bb / u**3, 3.0 * pref * bb**2 / u**4
-    raise ValueError(j1.jastrow_1b_type)
 
 
 def _smooth_dist_kinematics(sd: Structure_data, disp: jax.Array) -> _SmoothKinematics:
@@ -284,7 +245,7 @@ def _j1_side_pbc(
     r = jnp.asarray(r_all, jnp.float64)
     disp = r[:, None, :] - R[None, :, :]  # (Ne, nA, 3) = r - R
     d, gd, q, H, lap, glap = _smooth_dist_kinematics(j1.structure_data, disp)
-    fp, fpp, fppp = _j1_radial_np(j1, d)  # (Ne, nA)
+    fp, fpp, fppp = _j1_fr(j1, d, charge_dtype=jnp.float64)  # (Ne, nA)
     bg = jnp.asarray(bar_gJ)  # (Ne, 3), maybe complex
     bl = jnp.asarray(bar_lapJ)  # (Ne,)
     bg_gd = jnp.einsum("ed,eId->eI", bg, gd)
@@ -310,9 +271,6 @@ def _j3_side(
     bld: jax.Array,
     n_atom: int,
 ) -> jax.Array:
-    from .assemble import _j3_mo_to_bare_ao
-
-    j3 = _j3_mo_to_bare_ao(j3)  # real MO lowers to AO; a complex MO stays at orbital rank
     aos = j3.orb_data
     A_up, gOu, lOu, Hu, GLu = j3_basis_derivs(aos, r_up)
     A_dn, gOd, lOd, Hd, GLd = j3_basis_derivs(aos, r_dn)
@@ -325,13 +283,11 @@ def _j3_side(
     s_up, s_dn = A_up.sum(1), A_dn.sum(1)
     coefA_up = j1[:, None] + M @ A_up @ Ku + M.T @ A_up @ Ku.T + (M @ s_dn)[:, None]
     coefA_dn = j1[:, None] + M @ A_dn @ Kd + M.T @ A_dn @ Kd.T + (M.T @ s_up)[:, None]
-    # The J3 orbital fields are real (Re(C @ AO)), so e_L = Re(...) depends on them only through
+    # The J3 AO fields are real (Re(AO)), so e_L = Re(...) depends on them only through
     # Re of their cotangents: Re(bar . field) = Re(bar) . field.  The drift cotangent
     # bar_gJ = -(gJ + gD) is complex on a twist (complex determinant drift gD), so project it here,
     # as the J3 kinetic stress (grad_T_wrt_strain_jastrow) and the J3 basis-parameter path
-    # (basis.grad_T_wrt_J3_basis) already do.  Keeping it complex is harmless on the AO-rank path
-    # (real fields, Re at the end) but WRONG on the complex-MO rank path below, where the cotangent
-    # meets the complex C @ dAO and the final Re leaks a spurious -Im(bar) . Im(C dAO) term (#90).
+    # (basis.grad_T_wrt_J3_basis) already do.
     bgu, bgd = jnp.real(jnp.asarray(bgu)), jnp.real(jnp.asarray(bgd))
     blu, bld = jnp.real(jnp.asarray(blu)), jnp.real(jnp.asarray(bld))
 
@@ -364,59 +320,25 @@ def _j3_side(
             jnp.einsum("ak,dak->da", bar_A, gO) + jnp.einsum("eak,deak->da", bar_gO, H) + jnp.einsum("ak,dak->da", bar_lO, GL)
         )
 
-    mo_rank = type(aos).__name__ == "MOs_data"
-    if not mo_rank:
-        su = force_side(bar_A_up, bgO_u, blO_u, gOu, Hu, GLu)
-        sd = force_side(bar_A_dn, bgO_d, blO_d, gOd, Hd, GLd)
+    su = force_side(bar_A_up, bgO_u, blO_u, gOu, Hu, GLu)
+    sd = force_side(bar_A_dn, bgO_d, blO_d, gOd, Hd, GLd)
     # Leaf-aware home-atom scatter: molecular GTO -> _nucleus_index_jnp (per-AO, unchanged);
     # periodic pgto -> the folded (molecular-rank) ragged home atom (the per-image
     # _nucleus_index_jnp is kernel rank and would mismatch the folded j3_basis_derivs rank).
-    # A composite descends to its children by AO-row offset: only atom-centred GTO/pGTO children
-    # scatter (the translation identity dAO/dR = -dAO/dr holds only for atom-centred AOs);
-    # plane-wave / B-spline rows carry NO nuclear dependence -> excluded, exactly as the det force.
-    # The coupling (coefA / bar_*) above stays at the full composite rank -- J3 couples across
-    # children -- only the per-AO force rows are split. Single leaf == one child (bit-identical).
     from .assemble import _pgto_home_atom
     from .pgto_deriv import orbital_leaves
 
     out = jnp.zeros((n_atom, 3), dtype=bar_A_up.dtype)
     off = 0
-    for leaf, C, kind in orbital_leaves(aos):
+    for leaf, _C, _kind in orbital_leaves(aos):
         n = int(leaf.num_ao)
-        if kind in ("pw", "bspline"):
-            off += n
-            continue
         idx = _pgto_home_atom(leaf)
-        if mo_rank:
-            from .ao_deriv import j3_gto_basis_derivs_raw
-
-            def mo_side(
-                bar_A: jax.Array,
-                bar_gO: jax.Array,
-                bar_lO: jax.Array,
-                r: jax.Array,
-            ) -> jax.Array:
-                _, grad, _, hess, gradlap = j3_gto_basis_derivs_raw(leaf, r)
-                cT = jnp.asarray(C).T
-                ba = cT @ bar_A
-                blo = cT @ bar_lO
-                bgo = jnp.einsum("am,dmk->dak", cT, bar_gO)
-                return -jnp.real(
-                    jnp.einsum("ak,dak->da", ba, grad)
-                    + jnp.einsum("eak,deak->da", bgo, hess)
-                    + jnp.einsum("ak,dak->da", blo, gradlap)
-                )
-
-            su_leaf = mo_side(bar_A_up, bgO_u, blO_u, r_up)
-            sd_leaf = mo_side(bar_A_dn, bgO_d, blO_d, r_dn)
-        else:
-            su_leaf = su[:, off : off + n]
-            sd_leaf = sd[:, off : off + n]
+        su_leaf = su[:, off : off + n]
+        sd_leaf = sd[:, off : off + n]
         out = out + jax.ops.segment_sum(su_leaf.T, idx, num_segments=n_atom)
         out = out + jax.ops.segment_sum(sd_leaf.T, idx, num_segments=n_atom)
         off += n
-    # The cotangents are real (projected above); the complex-MO rank path contracts them with the
-    # complex C @ dAO, whose real part is the derivative of the real J3 field Re(C @ AO).
+    # The cotangents are real (projected above) and the J3 AO fields are real.
     return jnp.real(out)
 
 

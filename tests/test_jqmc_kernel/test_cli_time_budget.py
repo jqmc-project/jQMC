@@ -41,7 +41,7 @@ import numpy as np
 import pytest
 import toml
 
-from jqmc import jqmc_cli, jqmc_gfmc, jqmc_mcmc, jqmc_optimizer, output_parser
+from jqmc import _output_json, jqmc_cli, jqmc_gfmc, jqmc_mcmc, jqmc_optimizer
 from jqmc._checkpoint import load_hamiltonian_from_checkpoint, load_rank_checkpoint
 from jqmc._precision import get_tolerance_min, is_mixed_precision_enabled
 from jqmc._setting import GFMC_MIN_BIN_BLOCKS, GFMC_MIN_COLLECT_STEPS, GFMC_MIN_STEPS, GFMC_MIN_WARMUP_STEPS
@@ -50,15 +50,15 @@ from tests.test_jqmc_kernel.test_cli_restart_values import _write_hamiltonian
 pytestmark = [pytest.mark.heavy, pytest.mark.without_chdir]
 
 
-def _run_with_controlled_clock(root, steps, monkeypatch, *, restart=False, stop_after=None):
+def _run_with_controlled_clock(root, steps, monkeypatch, *, restart=False, stop_after=None, warmup=0, bins=2):
     """Change only the sampler's clock; execute actual updates, CLI I/O and checkpoints."""
     root.mkdir(exist_ok=True)
     params = copy.deepcopy(jqmc_cli.cli_parameters["mcmc"])
     params.update(
         num_mcmc_steps=steps,
         num_mcmc_per_measurement=1,
-        num_mcmc_warmup_steps=0,
-        num_mcmc_bin_blocks=2,
+        num_mcmc_warmup_steps=warmup,
+        num_mcmc_bin_blocks=bins,
     )
     payload = {
         "control": {
@@ -288,7 +288,7 @@ def _run_vmc_with_step_clock(root, num_opt_steps, monkeypatch, capsys, *, max_ti
     With ``batch_limit``, a step that would end after it is killed before it
     samples, as a batch scheduler kills a job at its elapsed limit; the CLI
     then writes nothing more. Returns the checkpoint (or ``None`` when no
-    restart.h5 exists), the parsed CLI log and the number of steps started.
+    restart.h5 exists), the fields of the run in jqmc_output.jsonl and the number of steps started.
     """
     root.mkdir(exist_ok=True)
     params = copy.deepcopy(jqmc_cli.cli_parameters["vmc"])
@@ -349,7 +349,8 @@ def _run_vmc_with_step_clock(root, num_opt_steps, monkeypatch, capsys, *, max_ti
             if handler not in handlers and isinstance(handler, logging.FileHandler):
                 handler.close()
         logger.handlers, logger.level = handlers, level
-    parsed = output_parser.parse_jqmc_log(capsys.readouterr().out, "vmc")
+    capsys.readouterr()
+    parsed = _output_json.merge_run(_output_json.read_runs(str(root / _output_json.OUTPUT_FILENAME))[-1])
     checkpoint = load_rank_checkpoint(str(root / "restart.h5"), rank=0) if (root / "restart.h5").is_file() else None
     return checkpoint, parsed, started
 
@@ -620,6 +621,10 @@ def test_cli_budget_stop_before_enough_samples_keeps_continuation(tmp_path, monk
     done = int(partial["driver_config"]["mcmc_counter"])
     assert done < needed, "the budget must stop the run before the final output has enough samples"
     actual = _run_job_with_budget_clock(tmp_path / "resumed", job_type, total - done, monkeypatch, restart=True)
+    # jqmc_output.jsonl of the resumed directory: the run stopped by max_time, then its completed continuation.
+    runs = _output_json.read_runs(str(tmp_path / "resumed" / _output_json.OUTPUT_FILENAME))
+    assert [[record["record"] for record in run] for run in runs] == [["run", "end"]] * 2
+    assert [_output_json.merge_run(run)["stopped_by_max_time"] for run in runs] == [True, False]
 
     assert actual["driver_config"]["mcmc_counter"] == expected["driver_config"]["mcmc_counter"] == total
     for name in ("latest_r_up_carts", "latest_r_dn_carts"):
@@ -641,3 +646,59 @@ def test_cli_budget_stop_before_enough_samples_keeps_continuation(tmp_path, monk
         assert observed.shape == reference.shape and observed.size > 0
         assert np.isfinite(observed).all() and np.isfinite(reference).all()
         np.testing.assert_allclose(observed, reference, atol=atol, rtol=rtol)
+
+
+def _final_energy_from_checkpoint(root, warmup, bins):
+    """The energy estimate of the history the CLI wrote, recomputed from its checkpoint."""
+    driver = jqmc_mcmc.MCMC.load_from_hdf5(str(root / "restart.h5"), rank=0)
+    return driver.get_E(num_mcmc_warmup_steps=warmup, num_mcmc_bin_blocks=bins)
+
+
+@pytest.mark.gdd_electron_configuration(mode="required", position_source="production-driver-generated")
+def test_cli_final_output_exists_exactly_when_the_bins_fit_after_the_warmup(tmp_path, monkeypatch, capsys):
+    """The MCMC CLI prints its final output when the rows after the warmup equal the bins, and not one row before.
+
+    Same committed H2 input, two walkers and seed 12345 as the restart tests,
+    eight measurements with a warmup of two and six bins, so the rows after
+    the warmup equal the bins exactly (the CLI's own validation allows it).
+    (1) The uninterrupted run prints the final energy, equal to the estimate
+    recomputed from its checkpoint. (2) A run stopped by the controlled clock
+    after six measurements holds as many rows as bins, but only four after the
+    warmup: it must end normally with the continuation message, print no
+    final energy and keep the six measurements in its checkpoint. (3) The
+    restart of the remaining two measurements prints the final energy, equal
+    to the estimate recomputed from its checkpoint and to the uninterrupted
+    one at the same-mode strict policy.
+    """
+    _write_hamiltonian(tmp_path)
+    warmup, bins, total, stop_after = 2, 6, 8, 6
+    assert total - warmup == bins and stop_after >= bins and stop_after - warmup < bins
+
+    def printed(out, root):
+        parsed = _output_json.merge_run(_output_json.read_runs(str(root / _output_json.OUTPUT_FILENAME))[-1])
+        assert parsed["program_ended"], out
+        E_mean, E_std, _var_mean, _var_std = _final_energy_from_checkpoint(root, warmup, bins)
+        assert np.isfinite(E_mean) and np.isfinite(E_std)
+        assert f"Total Energy: E = {E_mean:.5f} +- {E_std:.5f} Ha." in out, out
+        assert "Not enough samples for the final output yet" not in out, out
+        return E_mean, E_std
+
+    capsys.readouterr()
+    window = dict(warmup=warmup, bins=bins)
+    continuous = _run_with_controlled_clock(tmp_path / "continuous", total, monkeypatch, **window)
+    assert continuous["driver_config"]["mcmc_counter"] == total
+    expected = printed(capsys.readouterr().out, tmp_path / "continuous")
+
+    stopped = _run_with_controlled_clock(tmp_path / "resumed", total, monkeypatch, stop_after=stop_after, **window)
+    out = capsys.readouterr().out
+    assert stopped["driver_config"]["mcmc_counter"] == stop_after
+    assert "Not enough samples for the final output yet" in out and "restart = true" in out, out
+    assert "Total Energy:" not in out, out
+    stopped_run = _output_json.read_runs(str(tmp_path / "resumed" / _output_json.OUTPUT_FILENAME))[-1]
+    assert _output_json.merge_run(stopped_run)["energy"] is None, out
+
+    resumed = _run_with_controlled_clock(tmp_path / "resumed", total - stop_after, monkeypatch, restart=True, **window)
+    assert resumed["driver_config"]["mcmc_counter"] == total
+    actual = printed(capsys.readouterr().out, tmp_path / "resumed")
+    atol, rtol = get_tolerance_min(("ao_eval", "det_eval", "det_grad_lap", "coulomb", "local_energy"), "strict")
+    np.testing.assert_allclose(actual, expected, atol=atol, rtol=rtol)

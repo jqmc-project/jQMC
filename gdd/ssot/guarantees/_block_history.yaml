@@ -1,0 +1,16 @@
+schema_version: 1
+document:
+  id: jqmc._block_history
+  version: 1
+  lifecycle: cutover
+  title: Block-mean history guarantees
+  purpose: Which test guarantees what, by which verdict method, for the block-mean history rows of the MCMC driver and
+    the selection of their length under the restart-checkpoint size limit.
+symbol_contract:
+  status: governed
+  default_guarantee_refs:
+  - IMPL-BLKHIST-SELECTION-001
+  overrides: {}
+  critical_private_symbols: []
+guarantees:
+  layout: one-file-per-guarantee

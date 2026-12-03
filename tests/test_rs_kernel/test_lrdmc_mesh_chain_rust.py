@@ -76,8 +76,7 @@ Verdicts, each precision mode judged within itself:
   least once and the categorical chain keeps the carry on most hops; the Rust
   constant equals the drivers' ``SM_INVERSE_REFRESH_RESIDUAL_THRESHOLD``.
 
-The context is built with the active precision policy (as production and
-``conftest.py`` configure ``jqmc_rs``), so the mixed run exercises mixed Rust.
+The Rust route computes in fp64 only, so this suite runs in full precision.
 """
 
 # Copyright (C) 2024- Kosuke Nakano
@@ -120,7 +119,7 @@ import numpy as np
 import pytest
 
 import jqmc_rs
-from jqmc._precision import get_dtype_np, get_tolerance, get_tolerance_min, precision_policy_snapshot
+from jqmc._precision import get_dtype_np, get_tolerance, get_tolerance_min
 from jqmc._setting import (
     RTOL_LRDMC_STREAMING_MESH_CHAIN,
     SM_INVERSE_REFRESH_RESIDUAL_THRESHOLD,
@@ -161,20 +160,7 @@ _START_LATTICE_SHIFT = (1.0, -1.0, 1.0)
 # _RHO_FLOOR, from a different electron than the previous hop), which drives
 # cond(G) to 1e7-1e10 and exercises the per-hop inverse refresh.
 _POLICIES = {"categorical": 0.0, "adversarial": _RHO_FLOOR}
-# The adversarial chains are judged in full precision only.
-_POLICY_PARAMS = [
-    pytest.param(
-        "adversarial",
-        marks=pytest.mark.skip_mixed_precision(
-            reason=(
-                "Adversarial cond(G) 1e7-1e10 chains: the mixed oracle carries fp32 error above the mixed tolerance; "
-                "the parameter-free refresh logic is precision-independent and is judged in full; mixed coverage via "
-                "the categorical chains"
-            )
-        ),
-    ),
-    "categorical",
-]
+_POLICY_PARAMS = ["adversarial", "categorical"]
 
 _MESH_W = np.asarray(icosahedron_sym_mesh_Nv12.weights, dtype=np.float64)
 _MESH_GP = np.asarray(icosahedron_sym_mesh_Nv12.grid_points, dtype=np.float64)
@@ -264,10 +250,6 @@ def _run_chain(case, policy, tmp_dir):
         False,
         want_force=False,
         want_gfmc=True,
-        # The active precision policy (as production and conftest configure
-        # jqmc_rs): without it the ctx defaults to full and a mixed run would
-        # silently exercise fp64 Rust.
-        precision_policy=precision_policy_snapshot(),
     )
     r_up, r_dn = draw_well_conditioned_cfg(ham, seed=_SEED % 997, cond_max=_START_COND_MAX)
     shift = np.asarray(_START_LATTICE_SHIFT) @ np.asarray(ham.structure_data.cell, dtype=np.float64)

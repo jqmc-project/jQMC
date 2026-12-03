@@ -1,0 +1,17 @@
+id: IMPL-TA-JOB-RESTART-SIZE-001
+kind: implementation
+name: A twist-averaged run applies the checkpoint size limit to the whole directory
+plain_language: >-
+  A twist-averaged MCMC run sums the size terms of every twist and the shared-state file before sampling, so all
+  twists select the same history block length. With a limit that each twist file alone would meet with one row per
+  step but the directory would not, both twist files store block length 2; their rows equal the contraction of the
+  per-step run's arrays, the final walker positions are identical, and the per-twist and Brillouin-zone energies,
+  forces and stresses equal those of the per-step run at the same-mode strict policy. Two twists, one rank each.
+verdict_methods: [VM-IMPL-ROUTE-PARITY-001]
+required_evidence:
+- verdict_method: VM-IMPL-ROUTE-PARITY-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_mcmc_block_history_mpi.py::test_twist_averaged_run_takes_one_block_length_from_the_directory_total
+    required_precision_modes: [full, mixed]
+    required_execution_profiles: [{name: mpi, world_size: 2}]
+    required_parameter_cases: [{}]

@@ -1,0 +1,34 @@
+id: IMPL-DET-LAMBDA-NORMALIZED-PRODUCERS-001
+kind: implementation
+name: Every route that produces an AGP / AGPn pairing matrix stores it normalized and keeps the state
+plain_language: >-
+  A geminal converted from an SD (to an AO-basis AGP, its MO factorization, an AGPn from the AGP or from a closed-shell
+  SD; molecular closed and open shell, periodic complex closed and open shell) satisfies <G|G> = N_pairs within
+  lambda_normalization_atol() and its pairing matrix equals that of the same route without the normalization. A route
+  that changes <G|G> stores <G|G> = N_pairs, and compared with the same route without the normalization its
+  determinant changes by one constant factor (modulus and phase) at seeded configurations: normalized() of a complex
+  AO-basis AGP, the rank truncation to AGPn from an AO-basis AGP, an MO-basis AGP and an AGPn, the Cartesian-to-
+  spherical projection of an AO-basis AGP with d shells, and Wavefunction_data.canonicalized() after a Gaussian
+  exponent step of an AO-basis AGP. <G|G> is checked with an independent dense Gram matrix. The refusal is
+  IMPL-HAM-LAMBDA-NORMALIZATION-REFUSAL-001; the optimizer steps are IMPL-WF-LAMBDA-STEP-NORMALIZED-PHASE-001. Full and
+  mixed are judged separately.
+verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001]
+required_evidence:
+- verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_lambda_normalization.py::test_hf_converted_geminals_are_normalized_and_unchanged
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {trexio_file: H2_ae_ccpvdz_cart.h5}
+    - {trexio_file: N_ae_ccpvdz_cart.h5}
+    - {trexio_file: H4_pbc_ae_k025_cart.h5}
+    - {trexio_file: lithium_k025_cart.h5}
+  - pytest_node: tests/test_jqmc_kernel/test_lambda_normalization.py::test_producers_store_normalized_lambda_and_keep_the_state
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {case: normalized-ao-agp-complex}
+    - {case: truncated-ao-agp-to-agpn}
+    - {case: truncated-mo-agp-to-agpn}
+    - {case: truncated-agpn}
+    - {case: to-spherical}
+    - {case: canonicalized-after-basis-step}

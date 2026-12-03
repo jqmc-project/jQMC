@@ -42,13 +42,12 @@ Every document and schema is at version 1. A breaking structural change adds
 
 Authored evidence-node fields are closed by `gdd.engine.ledger.AUTHORED_NODE_FIELDS`.
 The optional `condition_check_iterations` maps a source assertion identity to
-exactly `{comparison: <executable-check-name>}`. That comparison supplies the
-required iteration labels and existing precision-specific tolerance policy;
-the condition may not introduce a second tolerance allowance. The loader and
-verdict-semantics gate require a mandatory conditioning assertion and comparator
-in the same invocation. Runtime capture and completion require every label's
-actual, normally completed condition check and replay its numeric inputs using
-the linked tolerance policy. Unknown fields, links, labels or input types fail.
+exactly `{comparison: <executable-check-name>, expression: <assertion source>}`.
+The identity must name exactly one observation of the node whose source
+expression is exactly the declared one. The comparison is an
+`numpy.testing.assert_allclose` executable check with finite, distinct
+iteration labels. The test itself asserts that the conditioning assertion ran
+at every label. Unknown fields or links fail.
 
 - A lowercase word-style mapping key uses snake_case or kebab-case, never both
   inside one key, is at most 48 characters, and has at most 6 segments. Keys

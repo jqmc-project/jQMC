@@ -19,5 +19,5 @@ required_evidence:
 - verdict_method: VM-MATH-REFERENCE-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_param_grad_ecp_nn1_min_image.py::test_param_grad_ecp_triclinic_lattice_translation
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases: [{route: j1_j12, cell: mild, shift: shift0}, {route: j1_j12, cell: mild, shift: shift1}, {route: j1_j12, cell: mild, shift: shift2}, {route: j1_j12, cell: mild, shift: shift3}, {route: j1_j12, cell: skew, shift: shift0}, {route: j1_j12, cell: skew, shift: shift1}, {route: j1_j12, cell: skew, shift: shift2}, {route: j1_j12, cell: skew, shift: shift3}, {route: j2_j12, cell: mild, shift: shift0}, {route: j2_j12, cell: mild, shift: shift1}, {route: j2_j12, cell: mild, shift: shift2}, {route: j2_j12, cell: mild, shift: shift3}, {route: j2_j12, cell: skew, shift: shift0}, {route: j2_j12, cell: skew, shift: shift1}, {route: j2_j12, cell: skew, shift: shift2}, {route: j2_j12, cell: skew, shift: shift3}, {route: mo_j12, cell: mild, shift: shift0}, {route: mo_j12, cell: mild, shift: shift1}, {route: mo_j12, cell: mild, shift: shift2}, {route: mo_j12, cell: mild, shift: shift3}, {route: mo_j12, cell: skew, shift: shift0}, {route: mo_j12, cell: skew, shift: shift1}, {route: mo_j12, cell: skew, shift: shift2}, {route: mo_j12, cell: skew, shift: shift3}]

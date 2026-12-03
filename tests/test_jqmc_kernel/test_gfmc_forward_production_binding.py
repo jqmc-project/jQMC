@@ -41,8 +41,6 @@ an independent physical oracle, a finite difference, or a sampler trajectory.
 
 from __future__ import annotations
 
-import ast
-import inspect
 from functools import cache
 
 import jax
@@ -81,23 +79,13 @@ _BASE_ZONES = ("ao_eval", "ao_grad_lap", "det_eval", "det_ratio", "wf_kinetic", 
 
 @cache
 def _production_n():
-    """Compile the unique production GFMC_n.run closure without rewriting its body.
+    """The production module-level ``jqmc.jqmc_gfmc._compute_V_elements_n`` (jitted, static move / fast-update).
 
-    There is no exported module-level n callable. This is the production
-    definition, executed in its production module globals, not a formula copied
-    into this test. Undefined new closure dependencies fail rather than falling
-    back to the t implementation. The force/stress route uses a fresh inverse
-    (A_old_inv=None), with use_fast_update=False; both sides use that same route.
+    This is the production definition, not a formula copied into this test. The
+    force/stress route uses a fresh inverse (A_old_inv=None), with
+    use_fast_update=False; both sides use that same route.
     """
-    tree = ast.parse(inspect.getsource(jqmc_gfmc))
-    (cls,) = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "GFMC_n"]
-    (run,) = [node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "run"]
-    (definition,) = [
-        node for node in ast.walk(run) if isinstance(node, ast.FunctionDef) and node.name == "_compute_V_elements_n"
-    ]
-    namespace = dict(vars(jqmc_gfmc))
-    exec(compile(ast.Module(body=[definition], type_ignores=[]), inspect.getsourcefile(jqmc_gfmc), "exec"), namespace)
-    return jax.jit(namespace["_compute_V_elements_n"], static_argnums=(5, 7))
+    return jqmc_gfmc._compute_V_elements_n
 
 
 def _translated(ham):

@@ -80,6 +80,7 @@ import pytest
 from jqmc._precision import get_tolerance_cancelling_mean, get_tolerance_min
 from jqmc.hamiltonians import compute_local_energy
 from jqmc.wavefunction import compute_kinetic_energy, evaluate_wavefunction
+from tests._orthonormal_fixture_mos import loewdin_rows
 from tests.canonical_wavefunction_fixtures import build_canonical_hamiltonian
 
 jax.config.update("jax_enable_x64", True)
@@ -564,6 +565,8 @@ def _hermiticity_states():
         # Independent spin channels at opposite twists: the down basis is the -k leaf.
         for n, spin_leaf in ((_HERM_UP, leaf), (_HERM_DN, leaf.with_negated_k())):
             c = rng.normal(size=(n, spin_leaf.num_ao)) + 1j * rng.normal(size=(n, spin_leaf.num_ao))
+            # Orthonormal fixture rows: NumPy Loewdin in the analytic plane-wave overlap V I.
+            c = loewdin_rows(c, abs(np.linalg.det(cell)) * np.eye(spin_leaf.num_ao))
             mos.append(MOs_data.build(aos_data=spin_leaf, mo_coefficients=c))
         geminal = SD_data.build(
             num_electron_up=_HERM_UP, num_electron_dn=_HERM_DN, mos_up=mos[0], mos_dn=mos[1], time_reversal=False
@@ -602,6 +605,11 @@ def _quadrature_matrices(hams, r_up, r_dn):
     psi_f, kin_f, e_f = _batched()
     ju, jd = jnp.asarray(r_up), jnp.asarray(r_dn)
     psi = np.stack([np.asarray(psi_f(h.wavefunction_data, ju, jd)) for h in hams])
+    # The stored MOs are orthonormal, so Psi carries V^(-N_e/2); the quadrature works
+    # with the amplitude sqrt(V)^N_e Psi (a positive constant per state, which keeps
+    # Hermiticity exactly) so that the summands stay well above the absolute floor.
+    volume = abs(float(np.linalg.det(np.asarray(hams[0].structure_data.cell))))
+    psi = psi * np.sqrt(volume) ** (r_up.shape[-2] + r_dn.shape[-2])
     kin = np.stack([np.asarray(kin_f(h.wavefunction_data, ju, jd)) for h in hams])
     e_l = np.stack([np.asarray(e_f(h, ju, jd, jnp.asarray(_RT))) for h in hams])
     assert np.all(np.isfinite(psi)) and np.all(np.isfinite(kin)) and np.all(np.isfinite(e_l))

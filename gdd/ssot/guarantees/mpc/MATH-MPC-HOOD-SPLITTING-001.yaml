@@ -13,7 +13,7 @@ required_evidence:
   - pytest_node: tests/test_jqmc_kernel/test_mpc.py::TestHoodSplitting::test_y_matches_coulomb_in_value_and_slope_at_L
   - pytest_node: tests/test_jqmc_kernel/test_mpc.py::TestHoodSplitting::test_g_is_bare_coulomb_outside_the_sphere
     executable_checks:
-      d8-n-442:
+      pair-n-442:
         site: tests/test_jqmc_kernel/test_mpc.py::TestHoodSplitting.test_g_is_bare_coulomb_outside_the_sphere#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:

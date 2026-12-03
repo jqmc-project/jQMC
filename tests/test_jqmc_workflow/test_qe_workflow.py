@@ -107,12 +107,10 @@ class TestQEWorkflowConstruction:
 
     @pytest.mark.light
     def test_tiling_supports_all_pure_backends_and_twist_average(self):
-        for kind in ("pw", "bspline", "pgto", "pgto+pw"):
+        for kind in ("pw", "bspline", "pgto", "pgto+pw", "pgto+bspline"):
             wf = QE_Workflow(qe_save_dir="/x", kind=kind, tiling=[2, 1, 1], twist_average=True)
             assert wf.tiling == [2, 1, 1]
             assert "--twist-average" in wf._build_command()
-        with pytest.raises(ValueError, match="tiling supports"):
-            QE_Workflow(qe_save_dir="/x", kind="pgto+bspline", tiling=[2, 1, 1])
         with pytest.raises(ValueError, match="cannot be combined"):
             QE_Workflow(qe_save_dir="/x", kind="pw", tiling=[2, 1, 1], twist_average=True, supertwist=[0, 0, 0])
 

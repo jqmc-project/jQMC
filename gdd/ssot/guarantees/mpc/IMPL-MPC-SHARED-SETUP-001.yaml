@@ -26,6 +26,28 @@ required_evidence:
   - pytest_node: tests/test_jqmc_kernel/test_mpc.py::TestSharedSetup::test_build_mpc_data_matches_the_former_eager_build
     required_precision_modes: [full, mixed]
     required_parameter_cases: [{}]
+  - pytest_node: tests/test_jqmc_kernel/test_mpc.py::TestSharedSetup::test_extrapolated_g_G_matches_the_whole_grid_fft_reference
+    required_parameter_cases:
+    - {cell_name: cubic, min_image_chunk: production}
+    - {cell_name: cubic, min_image_chunk: 2000}
+    - {cell_name: cubic, min_image_chunk: 500}
+    - {cell_name: orthorhombic, min_image_chunk: production}
+    - {cell_name: orthorhombic, min_image_chunk: 2000}
+    - {cell_name: orthorhombic, min_image_chunk: 500}
+    - {cell_name: triclinic, min_image_chunk: production}
+    - {cell_name: triclinic, min_image_chunk: 2000}
+    - {cell_name: triclinic, min_image_chunk: 500}
+    - {cell_name: fcc-si, min_image_chunk: production}
+    - {cell_name: fcc-si, min_image_chunk: 2000}
+    - {cell_name: fcc-si, min_image_chunk: 500}
+    required_precision_modes: [full, mixed]
+  - pytest_node: tests/test_jqmc_kernel/test_mpc.py::TestSharedSetup::test_build_mpc_data_matches_the_whole_grid_g_G_build
+    required_parameter_cases:
+    - {cell_name: cubic}
+    - {cell_name: orthorhombic}
+    - {cell_name: triclinic}
+    - {cell_name: fcc-si}
+    required_precision_modes: [full, mixed]
   - pytest_node: tests/test_jqmc_kernel/test_mpc.py::TestSharedSetup::test_comm_build_runs_once_on_rank_zero_and_broadcasts_bitwise
     required_precision_modes: [full, mixed]
     required_parameter_cases: [{}]

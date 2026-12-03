@@ -49,6 +49,7 @@ import numpy.typing as npt
 from jax import numpy as jnp
 from mpi4py import MPI
 
+from . import _output_json as jsonl
 from . import jqmc_optimizer_kernel as _kernel
 from ._driver_helpers import (
     _check_mpi4py_jax_distribution_consistency,
@@ -70,7 +71,7 @@ from ._setting import (
     min_S_diag_abs,
 )
 from .hamiltonians import Hamiltonian_data
-from .wavefunction import VariationalParameterBlock
+from .wavefunction import VariationalParameterBlock, with_orbital_tangent_metrics
 
 logger = getLogger("jqmc").getChild(__name__)
 num_sep_line = 66
@@ -139,9 +140,7 @@ def _format_value_and_error(value: float, error: float, min_decimals: int = 3) -
     A fixed ``%.3f`` printed every error below 5e-4 as ``0.000`` and gave one
     significant digit below 0.01. Errors of 0.01 and above keep the three decimals.
     """
-    decimals = min_decimals
-    if np.isfinite(error) and error > 0.0:
-        decimals = max(min_decimals, 1 - int(np.floor(np.log10(error))))
+    decimals = jsonl.value_error_decimals(error, min_decimals)
     return f"{value:.{decimals}f} +- {error:.{decimals}f}"
 
 
@@ -186,7 +185,7 @@ def _is_frozen_dense_buffer(array: np.ndarray) -> bool:
     publishing the array as is keeps both immutability and the memory layout.
     Only the owner of the base buffer could make it writable again
     (``setflags(write=True)``); the host publication creates these bases
-    privately (the MCMC post-warmup stack, an earlier ``build`` copy) and
+    privately (the MCMC post-warmup stack or sample-row buffer, an earlier ``build`` copy) and
     never does.
     """
     if not (array.flags.c_contiguous or array.flags.f_contiguous):
@@ -653,7 +652,41 @@ class OptimizationCoordinateMap:
         return ambient - multiplier @ whitened
 
     @staticmethod
-    def _stiefel_forward(block: VariationalParameterBlock, ambient: npt.ArrayLike) -> np.ndarray:
+    def _project_whitened_horizontal_rows(whitened: np.ndarray, ambient: np.ndarray, row_stages: tuple[int, ...]) -> np.ndarray:
+        """Orthogonally project the rows of each stage off the row span up to its end.
+
+        For the stage of rows ``r_{k-1}:r_k`` with ``W_k = whitened[:r_k]``,
+        ``Z_k <- Z_k - (Z_k W_k^H) G_k^{-1} W_k`` with ``G_k = W_k W_k^H``. This
+        is the orthogonal projector onto the complement of the changes ``A W``
+        that keep every stage's span: an SD multiplies by a constant under
+        them. It is exact for any full-rank rows (no ``G_k = 1`` assumed),
+        idempotent and self-adjoint, and contained in the S-Stiefel tangent
+        for a single stage.
+        """
+        result = np.array(ambient, dtype=np.result_type(ambient.dtype, whitened.dtype), copy=True)
+        start = 0
+        for stop in row_stages:
+            span = whitened[:stop]
+            row_gram = span @ span.conj().T
+            eigenvalues, eigenvectors = np.linalg.eigh(0.5 * (row_gram + row_gram.conj().T))
+            if np.any(eigenvalues <= 0.0):
+                raise FloatingPointError("Orbital tangent row Gram must be positive definite.")
+            dual = (eigenvectors / eigenvalues) @ (eigenvectors.conj().T @ span)
+            rows = ambient[..., start:stop, :]
+            result[..., start:stop, :] = rows - (rows @ span.conj().T) @ dual
+            start = stop
+        return result
+
+    @staticmethod
+    def _project_whitened_rows(block: VariationalParameterBlock, whitened: np.ndarray, ambient: np.ndarray) -> np.ndarray:
+        spec = block.tangent_spec
+        if spec.kind == "s_stiefel_rows":
+            return OptimizationCoordinateMap._project_whitened_stiefel_tangent(whitened, ambient)
+        assert spec.row_stages is not None
+        return OptimizationCoordinateMap._project_whitened_horizontal_rows(whitened, ambient, spec.row_stages)
+
+    @staticmethod
+    def _row_tangent_forward(block: VariationalParameterBlock, ambient: npt.ArrayLike) -> np.ndarray:
         spec = block.tangent_spec
         assert spec.metric_sqrt is not None
         assert spec.metric_inv_sqrt is not None
@@ -663,11 +696,11 @@ class OptimizationCoordinateMap:
         delta = np.asarray(ambient).reshape(*np.asarray(ambient).shape[:-1], *block.shape)
         whitened = coefficients @ sqrt.T
         z = delta @ sqrt.T
-        tangent = OptimizationCoordinateMap._project_whitened_stiefel_tangent(whitened, z) @ inv_sqrt.T
+        tangent = OptimizationCoordinateMap._project_whitened_rows(block, whitened, z) @ inv_sqrt.T
         return tangent.reshape(*tangent.shape[: -len(block.shape)], block.size)
 
     @staticmethod
-    def _stiefel_real_adjoint(block: VariationalParameterBlock, covectors: npt.ArrayLike) -> np.ndarray:
+    def _row_tangent_real_adjoint(block: VariationalParameterBlock, covectors: npt.ArrayLike) -> np.ndarray:
         spec = block.tangent_spec
         assert spec.metric_sqrt is not None
         assert spec.metric_inv_sqrt is not None
@@ -677,7 +710,7 @@ class OptimizationCoordinateMap:
         values = np.asarray(covectors).reshape(*np.asarray(covectors).shape[:-1], *block.shape)
         whitened = coefficients @ sqrt.T
         z = values @ inv_sqrt.T
-        ambient = OptimizationCoordinateMap._project_whitened_stiefel_tangent(whitened, z) @ sqrt.T
+        ambient = OptimizationCoordinateMap._project_whitened_rows(block, whitened, z) @ sqrt.T
         return ambient.reshape(*ambient.shape[: -len(block.shape)], block.size)
 
     @staticmethod
@@ -730,8 +763,8 @@ class OptimizationCoordinateMap:
         if spec.kind == "linear_tie":
             return self._linear_tie_forward(block, coordinates)
         ambient = self._field_encode(block, coordinates)
-        if spec.kind == "s_stiefel_rows":
-            return self._stiefel_forward(block, ambient)
+        if spec.kind in ("s_stiefel_rows", "s_horizontal_rows"):
+            return self._row_tangent_forward(block, ambient)
         return ambient
 
     def _real_adjoint_block(self, index: int, covectors: npt.ArrayLike) -> np.ndarray:
@@ -740,8 +773,8 @@ class OptimizationCoordinateMap:
         if spec.kind == "linear_tie":
             return self._linear_tie_real_adjoint(block, covectors)
         ambient = np.asarray(covectors)
-        if spec.kind == "s_stiefel_rows":
-            ambient = self._stiefel_real_adjoint(block, ambient)
+        if spec.kind in ("s_stiefel_rows", "s_horizontal_rows"):
+            ambient = self._row_tangent_real_adjoint(block, ambient)
         return self._field_real_adjoint(block, ambient)
 
     def encode(self, q: npt.ArrayLike) -> np.ndarray:
@@ -865,6 +898,23 @@ class OptimizationCoordinateMap:
         multiplier = 0.5 * (multiplier + jnp.swapaxes(multiplier.conj(), -1, -2))
         return ambient - multiplier @ whitened
 
+    @staticmethod
+    def _project_whitened_horizontal_rows_device(
+        whitened: jax.Array, ambient: jax.Array, row_stages: tuple[int, ...]
+    ) -> jax.Array:
+        """Device twin of :meth:`_project_whitened_horizontal_rows`."""
+        parts = []
+        start = 0
+        for stop in row_stages:
+            span = whitened[:stop]
+            row_gram = span @ span.conj().T
+            eigenvalues, eigenvectors = jnp.linalg.eigh(0.5 * (row_gram + row_gram.conj().T))
+            dual = (eigenvectors / eigenvalues) @ (eigenvectors.conj().T @ span)
+            rows = ambient[..., start:stop, :]
+            parts.append(rows - (rows @ span.conj().T) @ dual)
+            start = stop
+        return parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=-2)
+
     def _real_adjoint_block_device(self, index: int, covectors: jax.Array) -> jax.Array:
         block = self.blocks[index]
         spec = block.tangent_spec
@@ -880,7 +930,7 @@ class OptimizationCoordinateMap:
             return result.at[..., jnp.asarray(tie.coordinate_indices)].add(
                 jnp.real(jnp.conj(jnp.asarray(tie.coefficients)) * values[..., jnp.asarray(tie.output_indices)])
             )
-        if spec.kind == "s_stiefel_rows":
+        if spec.kind in ("s_stiefel_rows", "s_horizontal_rows"):
             assert spec.metric_sqrt is not None
             assert spec.metric_inv_sqrt is not None
             sqrt = jnp.asarray(spec.metric_sqrt)
@@ -889,9 +939,12 @@ class OptimizationCoordinateMap:
             reshaped = values.reshape(*values.shape[:-1], *block.shape)
             whitened = coefficients @ sqrt.T
             z = reshaped @ inv_sqrt.T
-            values = (self._project_whitened_stiefel_tangent_device(whitened, z) @ sqrt.T).reshape(
-                *values.shape[:-1], block.size
-            )
+            if spec.kind == "s_stiefel_rows":
+                projected = self._project_whitened_stiefel_tangent_device(whitened, z)
+            else:
+                assert spec.row_stages is not None
+                projected = self._project_whitened_horizontal_rows_device(whitened, z, spec.row_stages)
+            values = (projected @ sqrt.T).reshape(*values.shape[:-1], block.size)
         if block.field == "real":
             return jnp.real(values)
         result = jnp.empty((*values.shape[:-1], 2 * block.size), dtype=jnp.real(values).dtype)
@@ -1063,9 +1116,13 @@ class OptimizationCoordinateMap:
                     tuple(int(value) for value in tie.coordinate_indices),
                     tuple(complex(value) for value in tie.coefficients),
                 )
-            elif spec.kind == "s_stiefel_rows":
+            elif spec.kind in ("s_stiefel_rows", "s_horizontal_rows"):
                 assert spec.metric_sqrt is not None
-                tangent_payload = (tuple(spec.metric_sqrt.shape), np.dtype(spec.metric_sqrt.dtype).str)
+                tangent_payload = (
+                    tuple(spec.metric_sqrt.shape),
+                    np.dtype(spec.metric_sqrt.dtype).str,
+                    spec.row_stages,
+                )
             else:
                 tangent_payload = ()
             block_fingerprints.append(
@@ -1103,12 +1160,12 @@ def _transform_derivatives_dtype(
     The single route decision of the host transform (NumPy and ``jqmc_rs``
     alike) and of the multi-rank route decision (:func:`_collective_transform_batch`).
     The real route applies when every block is real structure (real
-    field, real-typed tie coefficients and S-Stiefel coefficients/metric
+    field, real-typed tie coefficients and MO-row coefficients/metric
     factors) and every source is real-typed with no ``d_pbar``; its dtype is
     real. Every other input takes the complex route. The precision follows the
     sources and the tangent data: ``result_type`` of the real (complex) route's
     seed ``float32`` (``complex64``) and every source, tie-coefficient and
-    S-Stiefel dtype, with non-floating dtypes counted as float64. Only dtypes
+    MO-row tangent dtype, with non-floating dtypes counted as float64. Only dtypes
     are read, so device sources are never synchronized.
     """
     dtypes: list[np.dtype] = []
@@ -1122,7 +1179,7 @@ def _transform_derivatives_dtype(
         if spec.kind == "linear_tie":
             assert spec.linear_tie is not None
             dtypes.append(_array_dtype(spec.linear_tie.coefficients))
-        elif spec.kind == "s_stiefel_rows":
+        elif spec.kind in ("s_stiefel_rows", "s_horizontal_rows"):
             assert spec.metric_sqrt is not None
             assert spec.metric_inv_sqrt is not None
             dtypes.extend(_array_dtype(matrix) for matrix in (block.values, spec.metric_sqrt, spec.metric_inv_sqrt))
@@ -1146,7 +1203,7 @@ def _rust_block_specs(
     """Describe validated host sources for the ``jqmc_rs`` optimizer transform.
 
     Each block becomes ``(kind, field_complex, coordinate_start, coordinate_size,
-    size, primary, secondary, tie, stiefel)`` with the sources as zero-copy
+    size, primary, secondary, tie, rows)`` with the sources as zero-copy
     ``(samples, size)`` float64/complex128 views (other dtypes are widened). Also
     returns the leading sample shape.
     """
@@ -1171,7 +1228,7 @@ def _rust_block_specs(
         )
         spec = block.tangent_spec
         tie = None
-        stiefel = None
+        rows = None
         if spec.kind == "linear_tie":
             linear_tie = spec.linear_tie
             assert linear_tie is not None
@@ -1180,14 +1237,17 @@ def _rust_block_specs(
                 np.ascontiguousarray(linear_tie.coordinate_indices, dtype=np.int64),
                 np.ascontiguousarray(linear_tie.coefficients, dtype=np.complex128),
             )
-        elif spec.kind == "s_stiefel_rows":
+        elif spec.kind in ("s_stiefel_rows", "s_horizontal_rows"):
             assert spec.metric_sqrt is not None
             assert spec.metric_inv_sqrt is not None
             matrices = (np.asarray(block.values), spec.metric_sqrt, spec.metric_inv_sqrt)
             real_structure = not field_complex and not any(np.iscomplexobj(matrix) for matrix in matrices)
-            stiefel = tuple(
+            rows = tuple(
                 np.ascontiguousarray(matrix, dtype=np.float64 if real_structure else np.complex128) for matrix in matrices
             )
+            if spec.kind == "s_horizontal_rows":
+                assert spec.row_stages is not None
+                rows = (*rows, np.ascontiguousarray(spec.row_stages, dtype=np.int64))
         specs.append(
             (
                 spec.kind,
@@ -1198,7 +1258,7 @@ def _rust_block_specs(
                 primary_rows,
                 secondary_rows,
                 tie,
-                stiefel,
+                rows,
             )
         )
     assert leading_shape is not None
@@ -1249,6 +1309,8 @@ def variational_parameter_counts(
     elif not isinstance(parameters, ParameterSelection):
         names = {f.name for f in dataclass_fields(ParameterSelection)}
         parameters = ParameterSelection(**{k: v for k, v in dict(parameters).items() if k in names})
+    # The counts do not depend on the MO-row tangent (an MO-row block has the
+    # coordinates of its storage), so the blocks are counted without it.
     blocks = wavefunction_data.get_variational_blocks(
         state_token=("variational-parameter-count", 0),
         **parameters.variational_block_kwargs(),
@@ -2205,12 +2267,13 @@ def _log_optimization_batch_layout(
     """
     local_sample_count = int(np.prod(batch.weights.shape))
     logger.debug(
-        "Optimization batch: route=%s, local samples=%d, sampler ranks=%d, real coordinates=%d, storage parameters=%d.",
-        "device" if isinstance(batch, DeviceOptimizationBatch) else "host",
-        local_sample_count,
-        sampler_size,
-        coordinate_map.coordinate_size,
-        coordinate_map.storage_size,
+        jsonl.OPTIMIZATION_BATCH(
+            route="device" if isinstance(batch, DeviceOptimizationBatch) else "host",
+            local_samples=local_sample_count,
+            sampler_ranks=sampler_size,
+            real_coordinates=coordinate_map.coordinate_size,
+            storage_parameters=coordinate_map.storage_size,
+        )
     )
     energy_sources = (
         batch.local_energy_derivative_sources
@@ -2228,12 +2291,13 @@ def _log_optimization_batch_layout(
             None if energy_source is None else energy_source.direct if energy_source.direct is not None else energy_source.d_p
         )
         logger.debug(
-            "  Derivative source %s: O shape=%s, D shape=%s, policy=%s, tangent=%s.",
-            block.name,
-            tuple(log_component.shape),
-            None if energy_component is None else tuple(energy_component.shape),
-            block.derivative_policy,
-            block.tangent_spec.kind,
+            jsonl.DERIVATIVE_SOURCE(
+                block=block.name,
+                O_shape=tuple(log_component.shape),
+                D_shape=None if energy_component is None else tuple(energy_component.shape),
+                policy=block.derivative_policy,
+                tangent=block.tangent_spec.kind,
+            )
         )
 
 
@@ -2304,7 +2368,7 @@ def _top_coordinate_rows(
 
 @dataclass(frozen=True)
 class _BlockDiagnosticRow:
-    """One ``[optimizer block]`` entry with its ``update`` line (and its S-Stiefel tangent line, if any)."""
+    """One ``[optimizer block]`` entry with its ``update`` line (and its orbital tangent step line, if any)."""
 
     label: str
     force_norm: float
@@ -2316,7 +2380,7 @@ class _BlockDiagnosticRow:
     max_abs_delta_q: float
     delta_p_norm: float
     max_abs_delta_p: float
-    stiefel_tangent: tuple[float, float] | None
+    orbital_tangent_step: tuple[float, float] | None
 
 
 def _block_diagnostic_rows(
@@ -2347,11 +2411,14 @@ def _block_diagnostic_rows(
         block_force = np.asarray(target.coordinate_force[coordinate_slice])
         block_signal_to_noise = np.asarray(target.signal_to_noise[coordinate_slice])
         block_metric_diagonal = metric_diagonal[coordinate_slice]
-        stiefel_tangent = None
-        if block.tangent_spec.kind == "s_stiefel_rows":
+        orbital_tangent_step = None
+        if block.tangent_spec.kind in ("s_stiefel_rows", "s_horizontal_rows"):
             assert block.tangent_spec.metric_sqrt is not None
             whitened_tangent = storage_delta.reshape(block.shape) @ block.tangent_spec.metric_sqrt.T
-            stiefel_tangent = (float(np.linalg.norm(whitened_tangent)), float(np.linalg.norm(whitened_tangent, ord=2)))
+            orbital_tangent_step = (
+                float(np.linalg.norm(whitened_tangent)),
+                float(np.linalg.norm(whitened_tangent, ord=2)),
+            )
         rows.append(
             _BlockDiagnosticRow(
                 label=block.name if twist_index is None else f"{block.name}[t{int(twist_index)}]",
@@ -2364,7 +2431,7 @@ def _block_diagnostic_rows(
                 max_abs_delta_q=float(np.max(np.abs(block_q), initial=0.0)),
                 delta_p_norm=float(np.linalg.norm(storage_delta)),
                 max_abs_delta_p=float(np.max(np.abs(storage_delta), initial=0.0)),
-                stiefel_tangent=stiefel_tangent,
+                orbital_tangent_step=orbital_tangent_step,
             )
         )
     return tuple(rows)
@@ -2551,7 +2618,7 @@ def _log_optimization_diagnostics(
     cg: bool,
     twist_diagnostics: _TwistStepDiagnostics | None = None,
 ) -> None:
-    """Emit the detailed optimizer diagnostics selected by ``verbosity=high``.
+    """Emit the detailed optimizer diagnostics selected by ``verbosity=high``, and the SR-solve summary at every verbosity.
 
     The linear-method predicted energy is intentionally not logged.  It remains
     an internal acceptance input, while the user-visible diagnostics report the
@@ -2570,40 +2637,47 @@ def _log_optimization_diagnostics(
     active_diagonal = metric_diagonal[active_mask]
     logger.debug("Optimizer diagnostics:")
     logger.debug(
-        "  Coordinates: real=%d, storage=%d, active=%d, frozen=%d in %d atomic group(s).",
-        coordinate_map.coordinate_size,
-        coordinate_map.storage_size,
-        active_coordinate_count,
-        frozen_coordinate_count,
-        len(target.frozen_coordinate_groups),
+        jsonl.DIAGNOSTICS_COORDINATES(
+            real=coordinate_map.coordinate_size,
+            storage=coordinate_map.storage_size,
+            active=active_coordinate_count,
+            frozen=frozen_coordinate_count,
+            atomic_groups=len(target.frozen_coordinate_groups),
+        )
     )
     if twist_diagnostics is not None:
+        real, storage, active, frozen, atomic_groups = twist_diagnostics.coordinates_all_twists
         logger.debug(
-            "  Coordinates (all twists): real=%d, storage=%d, active=%d, frozen=%d in %d atomic group(s).",
-            *twist_diagnostics.coordinates_all_twists,
+            jsonl.DIAGNOSTICS_COORDINATES_ALL_TWISTS(
+                real=real, storage=storage, active=active, frozen=frozen, atomic_groups=atomic_groups
+            )
         )
     logger.debug(
-        "  SR metric diagonal: all[min=%.6e, max=%.6e], active[min=%.6e, max=%.6e].",
-        float(np.min(metric_diagonal, initial=np.inf)),
-        float(np.max(metric_diagonal, initial=-np.inf)),
-        float(np.min(active_diagonal, initial=np.inf)),
-        float(np.max(active_diagonal, initial=-np.inf)),
+        jsonl.DIAGNOSTICS_METRIC(
+            all_min=float(np.min(metric_diagonal, initial=np.inf)),
+            all_max=float(np.max(metric_diagonal, initial=-np.inf)),
+            active_min=float(np.min(active_diagonal, initial=np.inf)),
+            active_max=float(np.max(active_diagonal, initial=-np.inf)),
+        )
+    )
+    # Printed at every verbosity: the iterations per step are the signal of an
+    # ill-conditioned S used to choose the SR regularization.
+    logger.info(
+        jsonl.DIAGNOSTICS_SR_SOLVE(
+            regime=target.sr_regime,
+            method="CG" if cg else "direct",
+            iterations=target.num_iterations,
+            residual=target.residual_norm,
+            # Absolute threshold cg_tol * ||b|| that the residual is compared
+            # with (cg_tol is relative since issue #859).
+            tolerance=target.residual_tolerance,
+            converged=target.converged,
+        )
     )
     logger.debug(
-        "  SR solve: regime=%s, method=%s, iterations=%d, residual=%.6e, tolerance=%.6e, converged=%s.",
-        target.sr_regime,
-        "CG" if cg else "direct",
-        target.num_iterations,
-        target.residual_norm,
-        # Absolute threshold cg_tol * ||b|| that the residual is compared
-        # with (cg_tol is relative since issue #859).
-        target.residual_tolerance,
-        target.converged,
-    )
-    logger.debug(
-        "  SR direction: ||q_SR||=%.6e, max|q_SR|=%.6e.",
-        float(np.linalg.norm(target.sr_q)),
-        float(np.max(np.abs(target.sr_q), initial=0.0)),
+        jsonl.DIAGNOSTICS_SR_DIRECTION(
+            norm=float(np.linalg.norm(target.sr_q)), max_abs=float(np.max(np.abs(target.sr_q), initial=0.0))
+        )
     )
 
     # A twist-decomposed step prints, on the world root, the rows merged over
@@ -2616,50 +2690,39 @@ def _log_optimization_diagnostics(
     logger.debug("  Top %d coordinates by generalized-force signal-to-noise:", len(top_rows))
     for row in top_rows:
         logger.debug(
-            "    %s: force=%+.6e +- %.6e, signal-to-noise=%.6e, metric_diag=%.6e.",
-            row.label,
-            row.force,
-            row.force_std,
-            row.signal_to_noise,
-            row.metric_diag,
+            jsonl.TOP_COORDINATE(
+                coordinate=row.label,
+                force=row.force,
+                force_error=row.force_std,
+                signal_to_noise=row.signal_to_noise,
+                metric_diag=row.metric_diag,
+            )
         )
 
     if use_lm and lm_subspace_dim == 0:
-        logger.debug(
-            "  aSR decision: scale=%.6e, model_fallback=%s.",
-            target.accepted_scale,
-            target.rejection_reason is not None,
-        )
+        logger.debug(jsonl.ASR_DECISION(scale=target.accepted_scale, model_fallback=target.rejection_reason is not None))
     elif use_lm:
         selected_coordinate_count = sum(len(group) for group in target.selected_coordinate_groups)
         logger.debug(
-            "  LM subspace: SR collective + %d coordinate(s) in %d atomic group(s).",
-            selected_coordinate_count,
-            len(target.selected_coordinate_groups),
+            jsonl.LM_SUBSPACE(coordinates=selected_coordinate_count, atomic_groups=len(target.selected_coordinate_groups))
         )
         if target.rejection_reason is None:
             logger.debug(
-                "  LM decision: accepted (reference weight=%.8f).",
-                float(target.lm_reference_weight) if target.lm_reference_weight is not None else float("nan"),
+                jsonl.LM_ACCEPTED(
+                    reference_weight=float(target.lm_reference_weight)
+                    if target.lm_reference_weight is not None
+                    else float("nan")
+                )
             )
         else:
-            logger.debug(
-                "  LM decision: rejected; fallback scale=%.6e (%s).",
-                target.accepted_scale,
-                target.rejection_reason,
-            )
+            logger.debug(jsonl.LM_REJECTED(fallback_scale=target.accepted_scale, reason=target.rejection_reason))
             if target.lm_reference_weight is not None:
-                logger.debug("  Rejected LM candidate reference weight=%.8f.", target.lm_reference_weight)
+                logger.debug(jsonl.LM_REJECTED_WEIGHT(reference_weight=target.lm_reference_weight))
 
     if step_result.diagnostics.linearized_wavefunction_norm is not None:
-        logger.debug(
-            "  Change in linearized ln|Psi| norm = %.6e.",
-            step_result.diagnostics.linearized_wavefunction_norm,
-        )
+        logger.debug(jsonl.LN_PSI_CHANGE(ln_psi_change_norm=step_result.diagnostics.linearized_wavefunction_norm))
     logger.debug(
-        "  Final real-coordinate update: ||delta_q||=%.6e, max|delta_q|=%.6e.",
-        float(np.linalg.norm(step_result.q)),
-        float(np.max(np.abs(step_result.q), initial=0.0)),
+        jsonl.FINAL_UPDATE(norm=float(np.linalg.norm(step_result.q)), max_abs=float(np.max(np.abs(step_result.q), initial=0.0)))
     )
 
     block_rows = (
@@ -2669,26 +2732,26 @@ def _log_optimization_diagnostics(
     )
     for row in block_rows:
         logger.debug(
-            "  [optimizer block] %s: ||force||=%.6e, max|force|=%.6e, max(S/N)=%.6e, metric_diag[min=%.6e, max=%.6e].",
-            row.label,
-            row.force_norm,
-            row.max_abs_force,
-            row.max_signal_to_noise,
-            row.metric_diag_min,
-            row.metric_diag_max,
+            jsonl.OPTIMIZER_BLOCK(
+                block=row.label,
+                force_norm=row.force_norm,
+                max_abs_force=row.max_abs_force,
+                max_signal_to_noise=row.max_signal_to_noise,
+                metric_diag_min=row.metric_diag_min,
+                metric_diag_max=row.metric_diag_max,
+            )
         )
         logger.debug(
-            "    update: ||delta_q||=%.6e, max|delta_q|=%.6e, ||delta_p||=%.6e, max|delta_p|=%.6e.",
-            row.delta_q_norm,
-            row.max_abs_delta_q,
-            row.delta_p_norm,
-            row.max_abs_delta_p,
-        )
-        if row.stiefel_tangent is not None:
-            logger.debug(
-                "    S-Stiefel tangent: ||delta_C S^(1/2)||_F=%.6e, ||delta_C S^(1/2)||_2=%.6e.",
-                *row.stiefel_tangent,
+            jsonl.OPTIMIZER_BLOCK_UPDATE(
+                delta_q_norm=row.delta_q_norm,
+                max_abs_delta_q=row.max_abs_delta_q,
+                delta_p_norm=row.delta_p_norm,
+                max_abs_delta_p=row.max_abs_delta_p,
             )
+        )
+        if row.orbital_tangent_step is not None:
+            frobenius_norm, spectral_norm = row.orbital_tangent_step
+            logger.debug(jsonl.OPTIMIZER_BLOCK_ORBITAL_TANGENT_STEP(frobenius_norm=frobenius_norm, spectral_norm=spectral_norm))
 
     logger.log(5, "  Frozen coordinate groups = %s", target.frozen_coordinate_groups)
     logger.log(5, "  Selected LM coordinate groups = %s", target.selected_coordinate_groups)
@@ -2936,7 +2999,7 @@ def compute_wide_sr_real_target(
     warm_start: SolverWarmStart | None,
     _system: SRTargetSystem | None = None,
 ) -> WideSRTargetResult:
-    """Execute all wide routes on the internal, non-production target path."""
+    """Solve the wide real-coordinate SR system of a host batch (the CPU optimizer route)."""
 
     def reduce_sum(value: npt.ArrayLike) -> npt.ArrayLike:
         return value if comm is None else comm.allreduce(value, op=MPI.SUM)
@@ -3059,7 +3122,7 @@ def compute_tall_sr_real_target(
     cg_tol: float,
     _system: SRTargetSystem | None = None,
 ) -> TallSRTargetResult:
-    """Execute tall routes on the internal target path.
+    """Solve the tall real-coordinate SR system of a host batch (the CPU optimizer route).
 
     The dual is initialized to zero inside this call and is deliberately not
     accepted or returned as persistent optimizer state.
@@ -5878,9 +5941,9 @@ def compute_twist_decomposed_real_coordinate_optimization_target(
 class OptimizationSampler(Protocol):
     """Normalized sampling/estimator contract required by ``run_optimize``.
 
-    MCMC and future GFMC drivers implement this protocol structurally.  The
-    optimizer intentionally does not know their native method names or raw
-    storage layouts.
+    :class:`~jqmc.jqmc_mcmc.MCMC` implements this protocol.  The
+    optimizer intentionally does not know the sampler's native method names or
+    raw storage layouts.
     """
 
     comm: Any
@@ -5956,6 +6019,19 @@ def _require_world_device_mesh(comm: Any, layouts: Sequence[tuple[int, ...]]) ->
         raise ValueError(f"The device SR collectives require one positive per-rank layout on every rank; got {tuple(layouts)}.")
 
 
+def _discard_rejected_step_samples(sampler: OptimizationSampler) -> None:
+    """End a rejected optimization step the way an accepted one ends: its samples are consumed.
+
+    An accepted step replaces the Hamiltonian, which resets the sample history
+    of the sampler (energies, weights, observables and parameter derivatives).
+    A rejected step sets the unchanged Hamiltonian again, so the same reset
+    runs and the walkers and random-number state continue. A sample history
+    therefore never outlives its optimization step, and a checkpoint written
+    after any step holds none.
+    """
+    sampler.hamiltonian_data = sampler.hamiltonian_data
+
+
 def _collective_step_acceptance(local_ok: bool, twist_decomposed: bool, world_comm: Any) -> bool:
     """Return true only when every twist rank can continue the step."""
     if not twist_decomposed:
@@ -5969,16 +6045,58 @@ def _collective_candidate_acceptance(local_ok: bool, sampler_comm: Any, twist_de
     return _collective_step_acceptance(sampler_ok, twist_decomposed, world_comm)
 
 
+def _refuse_basis_flags_without_basis_parameters(wavefunction_data: Any, parameters: "ParameterSelection") -> None:
+    """Raise when a requested AO-basis flag has no basis parameter to optimize (see ``run_optimize``)."""
+    from .molecular_orbital import MOs_data
+    from .orbital_tiling import TiledOrbitalSet_data
+
+    owners = []
+    geminal = wavefunction_data.geminal_data
+    if geminal is not None and not isinstance(geminal.orb_data_up_spin, TiledOrbitalSet_data):
+        owners.append(
+            (
+                "geminal",
+                (geminal.orb_data_up_spin, geminal.orb_data_dn_spin),
+                ("opt_lambda_basis_exp", "opt_lambda_basis_coeff"),
+            )
+        )
+    jastrow = wavefunction_data.jastrow_data
+    if jastrow is not None and jastrow.jastrow_three_body_data is not None:
+        owners.append(("J3", (jastrow.jastrow_three_body_data.orb_data,), ("opt_J3_basis_exp", "opt_J3_basis_coeff")))
+    for owner, orbitals, flags in owners:
+        requested = [flag for flag in flags if getattr(parameters, flag)]
+        if not requested:
+            continue
+        leaves = [orbital.aos_data if isinstance(orbital, MOs_data) else orbital for orbital in orbitals]
+        for flag in requested:
+            exponents = flag.endswith("_exp")
+            published = any(
+                leaf.get_basis_variational_blocks(
+                    state_token=("basis-flag-check", 0),
+                    sync_scope="sampler",
+                    opt_basis_exp=exponents,
+                    opt_basis_coeff=not exponents,
+                )
+                for leaf in leaves
+            )
+            if not published:
+                kinds = ", ".join(sorted({type(leaf).__name__ for leaf in leaves}))
+                raise ValueError(
+                    f"{flag} optimizes the Gaussian basis parameters of the {owner} AO basis, but its AO basis "
+                    f"({kinds}) has none: plane-wave and B-spline bases are fixed by their cutoff or grid. "
+                    f"Set {flag} to false."
+                )
+
+
 def run_optimize(
     sampler: OptimizationSampler,
     config: OptimizationConfig,
 ) -> OptimizationStopReason | None:
     """Optimize a wavefunction using samples supplied through a common contract.
 
-    This function is deliberately agnostic to whether samples came from MCMC,
-    GFMC-t, GFMC-n, or another driver.  Sampler-specific method names and raw
-    storage layouts are normalized by each class's ``OptimizationSampler``
-    implementation.
+    The samples are supplied through the :class:`OptimizationSampler`
+    protocol; sampler-specific method names and raw storage layouts are
+    normalized by the sampler's implementation of it.
 
     Args:
         sampler: Normalized provider of samples and estimators.
@@ -6001,19 +6119,23 @@ def run_optimize(
         Flag pair ``opt_geminal`` / ``fix_geminal_rank`` controls the
         geminal optimisation:
 
-        * ``parameters.opt_geminal=True``: enable geminal opt.
-        * ``config.fix_geminal_rank=int``: rank-truncated MO opt. When the
-          current geminal is ``AGP_data`` (loaded from TREXIO / QE /
-          full AO basis), it is auto-converted to ``AGPn_data`` of
-          rank ``int`` at the top of ``run_optimize`` via
-          :func:`jqmc.determinant.to_AGPn`. The rest of the opt loop
-          then runs uniformly through ``get_variational_blocks`` /
-          ``apply_block_update`` -- the S-Grassmannian polar retraction
-          built into :meth:`AGPn_data.apply_block_update` keeps
-          ``C^H S C = I`` invariant. When the current geminal is
-          already ``AGPn_data`` / ``SD_data`` (already MO-basis), the
-          rank is structural; mismatches are warned (AGPn) or raised
-          (SD).
+        * ``parameters.opt_geminal=True``: enable geminal opt. It raises
+          ``ValueError`` for an ``AGPn_data`` geminal and for an
+          ``AGP_data`` with ``fix_geminal_rank`` set (converted to AGPn):
+          AGPn MO optimization is refused because the redundant rotations
+          among MOs with equal ``lambda_diag`` would stay in the step (see
+          issue #1425 for the analysis), and AGPn has no lambda-only
+          optimization.
+        * ``config.fix_geminal_rank=int``: rank-truncated MO opt. When
+          ``parameters.opt_geminal`` is true and the current geminal is
+          ``AGP_data`` (loaded from TREXIO / QE / full AO basis), it is
+          converted to ``AGPn_data`` of rank ``int`` before the first
+          step (:func:`jqmc.determinant.to_AGPn`); combining this with
+          ``opt_lambda_basis_exp`` / ``opt_lambda_basis_coeff`` raises
+          ``ValueError``. When the current geminal is already
+          ``AGPn_data`` / ``SD_data`` (already MO-basis), the rank is
+          structural; mismatches are warned (AGPn) or raised (SD). With
+          ``parameters.opt_geminal`` false the value has no effect.
         * ``config.fix_geminal_rank=None`` (default): full-rank AO-ambient
           optimisation on ``AGP_data``.
     """
@@ -6041,6 +6163,67 @@ def run_optimize(
     if fix_geminal_rank is not None and fix_geminal_rank < 1:
         raise ValueError(f"fix_geminal_rank must be a positive integer; got {fix_geminal_rank}.")
 
+    # The Gaussian basis of an AGPn geminal is not optimized: its exact
+    # re-expression in the updated overlap cannot keep a continuous orbital
+    # gauge at degenerate occupations (issue #1198). An AGP that
+    # ``fix_geminal_rank`` converts to AGPn below is refused with it, before
+    # the conversion, so a refused run leaves the Hamiltonian unchanged.
+    if parameters.opt_lambda_basis_exp or parameters.opt_lambda_basis_coeff:
+        from .determinant import AGP_data, AGPn_data
+
+        geminal = sampler.hamiltonian_data.wavefunction_data.geminal_data
+        converts_to_agpn = isinstance(geminal, AGP_data) and fix_geminal_rank is not None and parameters.opt_geminal
+        if isinstance(geminal, AGPn_data) or converts_to_agpn:
+            subject = "AGP_data that fix_geminal_rank converts to AGPn_data" if converts_to_agpn else "AGPn_data"
+            raise ValueError(
+                "opt_lambda_basis_exp / opt_lambda_basis_coeff optimize the Gaussian basis of an SD or AGP geminal; "
+                f"the geminal here is {subject}, whose basis cannot be optimized. "
+                "Set both to false, or optimize an SD or AGP geminal without fix_geminal_rank."
+            )
+
+    # The MO coefficients of an AGPn geminal are not optimized: rotations
+    # among MOs with equal ``lambda_diag`` leave the wave function unchanged
+    # but would stay in the S-Stiefel step (see issue #1425 for the
+    # analysis). With
+    # ``opt_geminal`` an AGPn geminal always publishes its MO blocks together
+    # with ``lambda_diag`` / ``lambda_unpaired`` (``get_variational_blocks``),
+    # so ``opt_geminal`` itself is refused, before the conversion and before
+    # any sampling.
+    if parameters.opt_geminal:
+        from .determinant import AGP_data, AGPn_data
+
+        geminal = sampler.hamiltonian_data.wavefunction_data.geminal_data
+        converts_to_agpn = isinstance(geminal, AGP_data) and fix_geminal_rank is not None
+        if isinstance(geminal, AGPn_data) or converts_to_agpn:
+            subject = (
+                "an AGP_data geminal that fix_geminal_rank converts to AGPn_data"
+                if converts_to_agpn
+                else "an AGPn_data geminal"
+            )
+            raise ValueError(
+                f"opt_geminal is refused for {subject}: the optimization of AGPn MO coefficients is "
+                "temporarily unavailable, because rotations among MOs with equal lambda_diag leave the wave "
+                "function unchanged but are not removed from the optimization step. opt_geminal on an AGPn "
+                "geminal always optimizes its MO coefficients together with lambda_diag (and lambda_unpaired), "
+                "so lambda alone cannot be optimized either. Set opt_geminal to false (the Jastrow parameters "
+                "can still be optimized), or optimize an SD or AGP geminal without fix_geminal_rank."
+            )
+
+    # A basis flag needs basis-level parameters (issue #1216). Plane-wave and
+    # B-spline AO leaves have none (their basis is fixed by the cutoff or the
+    # spline grid), so a flag whose geminal / J3 AO basis owns no such
+    # parameter in any leaf is refused here, alone or with other flags,
+    # instead of being dropped from the published blocks. Like the AGPn check
+    # above, the wave function is inspected only when a basis flag is
+    # requested (issue #1267).
+    if (
+        parameters.opt_lambda_basis_exp
+        or parameters.opt_lambda_basis_coeff
+        or parameters.opt_J3_basis_exp
+        or parameters.opt_J3_basis_coeff
+    ):
+        _refuse_basis_flags_without_basis_parameters(sampler.hamiltonian_data.wavefunction_data, parameters)
+
     # ``fix_geminal_rank`` + AGP_data -> auto-promote to AGPn_data at
     # the requested rank. The whole optimisation loop then runs
     # class-uniformly via ``get_variational_blocks`` /
@@ -6053,18 +6236,9 @@ def run_optimize(
 
         current_geminal = sampler.hamiltonian_data.wavefunction_data.geminal_data
         if isinstance(current_geminal, AGP_data):
-            if any([parameters.opt_lambda_basis_exp, parameters.opt_lambda_basis_coeff]):
-                raise ValueError(
-                    "fix_geminal_rank cannot be combined with "
-                    "opt_lambda_basis_exp / opt_lambda_basis_coeff. "
-                    "Changing the AO basis invalidates the overlap "
-                    "matrix that the AGP -> AGPn SVD relies on."
-                )
             new_geminal = to_AGPn(current_geminal, n=int(fix_geminal_rank))
             logger.info(
-                "fix_geminal_rank=%d: converted AGP_data -> AGPn_data "
-                "(num_mo=%d, time_reversal=%s) for class-uniform MO "
-                "opt path.",
+                "fix_geminal_rank=%d: converted AGP_data -> AGPn_data (num_mo=%d, time_reversal=%s)",
                 int(fix_geminal_rank),
                 int(new_geminal.num_mo),
                 new_geminal.time_reversal,
@@ -6159,12 +6333,13 @@ def run_optimize(
     )
 
     # optimizer info
-    logger.info(f"The chosen optimizer is '{optimizer_mode}'.")
+    logger.info(jsonl.OPTIMIZER_NAME(name=optimizer_mode))
     logger.info("  The homemade 'SR (aka natural gradient)' optimizer is used for wavefunction optimization.")
     if use_lm and lm_subspace_dim != 0:
         logger.info(
-            "  use_lm=True, lm_subspace_dim=%d: Linear Method with SR collective variable.",
-            lm_subspace_dim,
+            jsonl.OPTIMIZER_MODE(
+                mode=f"use_lm=True, lm_subspace_dim={lm_subspace_dim:d}: Linear Method with SR collective variable."
+            )
         )
         if twist_decomposed and lm_subspace_dim > 0:
             logger.debug(
@@ -6173,10 +6348,10 @@ def run_optimize(
                 lm_subspace_dim,
             )
     elif use_lm:
-        logger.info("  use_lm=True, lm_subspace_dim=0: accelerated SR (aSR) gamma scaling.")
+        logger.info(jsonl.OPTIMIZER_MODE(mode="use_lm=True, lm_subspace_dim=0: accelerated SR (aSR) gamma scaling."))
     # Name of the method that runs every step, for the update and timer logs.
     _log_label = "LM" if (use_lm and lm_subspace_dim != 0) else "aSR" if use_lm else "SR"
-    logger.info("  Hyperparameters: %s", ", ".join(f"{k}={v}" for k, v in sorted(optimizer_hparams.items())))
+    logger.info(jsonl.OPTIMIZER_HYPERPARAMETERS(hyperparameters=optimizer_hparams))
     logger.info("")
 
     sampler.select_parameters(parameters.gradient_flag_kwargs())
@@ -6328,12 +6503,12 @@ def run_optimize(
     # Main optimization loop.
     for i_opt in range(num_opt_steps):
         logger.info("=" * num_sep_line)
-        logger.info(f"Optimization step = {i_opt + 1 + i_opt_offset}/{num_opt_steps + i_opt_offset}.")
+        logger.info(jsonl.OPT_STEP(step=i_opt + 1 + i_opt_offset, total_opt_steps=num_opt_steps + i_opt_offset))
         logger.info("=" * num_sep_line)
 
-        logger.info(f"Sampling steps this iteration = {num_sampling_steps}.")
-        logger.info(f"Warmup steps = {num_warmup_steps}.")
-        logger.info(f"Bin blocks = {num_bin_blocks}.")
+        logger.info(jsonl.SAMPLING_STEPS(num_mcmc_steps=num_sampling_steps))
+        logger.info(jsonl.WARMUP_STEPS(num_mcmc_warmup_steps=num_warmup_steps))
+        logger.info(jsonl.BIN_BLOCKS(num_mcmc_bin_blocks=num_bin_blocks))
         logger.info("")
 
         # Generate the next sampler batch. The batch is never cut short by
@@ -6364,7 +6539,7 @@ def run_optimize(
         timer_get_E += end - start
         logger.info("Total Energy before update of wavefunction.")
         logger.info("-" * num_sep_line)
-        logger.info(f"E = {E:.5f} +- {E_std:.5f} Ha")
+        logger.info(jsonl.ENERGY(energy=E, energy_error=E_std))
         logger.info("-" * num_sep_line)
         logger.info("")
 
@@ -6379,10 +6554,14 @@ def run_optimize(
                 )
             else:
                 logger.error("Non-finite energy detected (E=%s). Rejecting the optimization step.", E)
+            _discard_rejected_step_samples(sampler)
             break
 
-        # collect variational parameter blocks from the wavefunction data
-        blocks = sampler.variational_blocks(parameters)
+        # collect variational parameter blocks from the wavefunction data; the
+        # MO-coefficient blocks get the row tangent and metric of this accepted state
+        blocks = with_orbital_tangent_metrics(
+            sampler.hamiltonian_data.wavefunction_data, sampler.variational_blocks(parameters)
+        )
         coordinate_map = OptimizationCoordinateMap.from_blocks(blocks)
 
         # flatten index mapping for the blocks
@@ -6399,12 +6578,14 @@ def run_optimize(
                 coordinate_map, sampler_comm=sampler.comm, world_comm=sampler.world_comm
             )
 
-        logger.info(f"Number of variational parameters = {parameter_counts['values']}.")
+        logger.info(jsonl.NUM_VARIATIONAL_PARAMETERS(num_variational_parameters=parameter_counts["values"]))
         if all_twist_counts is not None:
-            logger.info(f"Number of variational parameters (all twists) = {all_twist_counts[0]}.")
-        logger.info(f"Number of real optimization coordinates = {parameter_counts['coordinates']}.")
+            logger.info(jsonl.NUM_VARIATIONAL_PARAMETERS_ALL_TWISTS(num_variational_parameters_all_twists=all_twist_counts[0]))
+        logger.info(jsonl.NUM_OPTIMIZATION_COORDINATES(num_optimization_coordinates=parameter_counts["coordinates"]))
         if all_twist_counts is not None:
-            logger.info(f"Number of real optimization coordinates (all twists) = {all_twist_counts[1]}.")
+            logger.info(
+                jsonl.NUM_OPTIMIZATION_COORDINATES_ALL_TWISTS(num_optimization_coordinates_all_twists=all_twist_counts[1])
+            )
 
         #############################
         # real-coordinate optimization step
@@ -6431,28 +6612,22 @@ def run_optimize(
         logger.info("-" * num_sep_line)
         if twist_diagnostics is None:
             f_argmax = int(np.argmax(np.abs(f)))
-            logger.info("Max generalized force = %s Ha/a.u.", _format_value_and_error(f[f_argmax], f_std[f_argmax]))
-            logger.info("Max generalized force signal-to-noise = %.3f.", np.max(signal_to_noise_f))
+            logger.info(jsonl.MAX_FORCE(max_force=f[f_argmax], max_force_error=f_std[f_argmax]))
+            logger.info(jsonl.MAX_SIGNAL_TO_NOISE(signal_to_noise_ratio=np.max(signal_to_noise_f)))
         else:
             # Maxima over the shared coordinates and every twist's local ones.
-            logger.info(
-                "Max generalized force = %s Ha/a.u.",
-                _format_value_and_error(twist_diagnostics.max_force, twist_diagnostics.max_force_std),
-            )
-            logger.info("Max generalized force signal-to-noise = %.3f.", twist_diagnostics.max_signal_to_noise)
+            logger.info(jsonl.MAX_FORCE(max_force=twist_diagnostics.max_force, max_force_error=twist_diagnostics.max_force_std))
+            logger.info(jsonl.MAX_SIGNAL_TO_NOISE(signal_to_noise_ratio=twist_diagnostics.max_signal_to_noise))
             for twist, twist_max_signal_to_noise in twist_diagnostics.twist_local_max_signal_to_noise:
-                logger.info("  Twist %d local max generalized force signal-to-noise = %.3f.", twist, twist_max_signal_to_noise)
+                logger.info(jsonl.TWIST_LOCAL_MAX_SIGNAL_TO_NOISE(twist=twist, signal_to_noise=twist_max_signal_to_noise))
         logger.info(
-            "SR solver path: regime=%s, method=%s, backend=%s",
-            target.sr_regime,
-            "CG" if sr_cg_flag else "direct",
-            optimizer_backend,
+            jsonl.SR_SOLVER_PATH(regime=target.sr_regime, method="CG" if sr_cg_flag else "direct", backend=optimizer_backend)
         )
         logger.info("-" * num_sep_line)
 
-        logger.info(f"theta.size = {theta.size}.")
-        logger.info(f"np.count_nonzero(theta) = {np.count_nonzero(theta)}.")
-        logger.info(f"max. and min. of |theta| are {np.max(np.abs(theta))} and {np.min(np.abs(theta))}.")
+        logger.info(jsonl.THETA_SIZE(size=theta.size))
+        logger.info(jsonl.THETA_NONZERO(nonzero=np.count_nonzero(theta)))
+        logger.info(jsonl.THETA_RANGE(max_abs=np.max(np.abs(theta)), min_abs=np.min(np.abs(theta))))
 
         # Common log helpers
         _log_delta = 1.0
@@ -6474,6 +6649,7 @@ def run_optimize(
                 _log_label,
                 ", ".join(bad_blocks) if bad_blocks else "unknown",
             )
+            _discard_rejected_step_samples(sampler)
             break
 
         # Emit per-block statistics so we can confirm that parameters are
@@ -6481,28 +6657,24 @@ def run_optimize(
         for block, start, end in offsets:
             block_theta = theta[start:end]
             if not np.any(block_theta):
-                logger.info(
-                    "  [%s update] - block=%s size=%d  theta=ALL ZERO (no update)",
-                    _log_label,
-                    block.name,
-                    block.size,
-                )
+                logger.info(jsonl.PARAMETER_NO_UPDATE(method=_log_label, block=block.name, size=block.size))
                 continue
             block_norm = float(np.linalg.norm(block_theta))
             block_max = float(np.max(np.abs(block_theta)))
             block_delta_max = float(_log_delta * block_max)
             logger.info(
-                "  [%s update] - block=%s size=%d  ||delta_p||=%.3e  max|delta_p|=%.3e  max|applied update|=%.3e",
-                _log_label,
-                block.name,
-                block.size,
-                block_norm,
-                block_max,
-                block_delta_max,
+                jsonl.PARAMETER_UPDATE(
+                    method=_log_label,
+                    block=block.name,
+                    size=block.size,
+                    delta_p_norm=block_norm,
+                    max_abs_delta_p=block_max,
+                    max_abs_applied_update=block_delta_max,
+                )
             )
 
         start = time.perf_counter()
-        logger.info(f"Updating parameters with optimizer '{optimizer_mode}'.")
+        logger.info(jsonl.UPDATING_PARAMETERS(optimizer=optimizer_mode))
         logger.devel(f"dX.shape for MPI-rank={sampler.rank} is {theta.shape}")
 
         structure_data = sampler.hamiltonian_data.structure_data
@@ -6525,15 +6697,16 @@ def run_optimize(
             update_error is None, sampler.comm, twist_decomposed, sampler.world_comm
         )
         if not update_accepted:
+            # Every rank rejects, including peers whose own walkers passed.
+            _discard_rejected_step_samples(sampler)
             if not twist_decomposed:
-                # Every rank rejects, including peers whose own walkers passed.
                 # Raising on only the failing rank would strand others at the
                 # publication barrier after mutating their accepted state.
                 if update_error is not None:
                     raise update_error
                 raise ValueError("Candidate wavefunction was rejected on another sampler rank before publication.")
             logger.error(
-                "Wave-function update/retraction failed on at least one twist; "
+                "Wave-function update/canonicalization failed on at least one twist; "
                 "rejecting the world-coupled step before mutation. Local error=%r",
                 update_error,
             )
@@ -6587,14 +6760,14 @@ def run_optimize(
                     f"The next optimization step is predicted to end after max_time: elapsed = {elapsed:.1f} sec., "
                     f"mean step = {elapsed / num_opt_done:.1f} sec."
                 )
-            logger.info(f"Stopping... max_time = {max_time} sec. exceeds.")
+            logger.info(jsonl.OPT_STOP_MAX_TIME(_max_time=max_time))
             stop_reason = "max_time"
             # dump WF (global rank 0 only; sampler.rank is the per-twist
             # intra-comm rank, so under twist averaging every twist-group
             # leader would write the same file and collide on HDF5 locking)
             if dump_wavefunction and sampler.world_comm.Get_rank() == 0:
                 hamiltonian_data_filename = f"hamiltonian_data_opt_step_{i_opt + 1 + i_opt_offset}.h5"
-                logger.info(f"Hamiltonian data is dumped as an HDF5 file: {hamiltonian_data_filename}.")
+                logger.info(jsonl.DUMPED_HAMILTONIAN(dumped_hamiltonian=hamiltonian_data_filename))
                 hamiltonian_data_to_dump = sampler.hamiltonian_data
                 hamiltonian_data_to_dump.save_to_hdf5(hamiltonian_data_filename)
             logger.info("Break the optimization loop.")
@@ -6606,12 +6779,12 @@ def run_optimize(
         # check the control file (stop flag); shared across all ranks / twists
         stop_flag = _read_external_stop_flag(_OPTIMIZER_CONTROL_FILE, world_comm)
         if stop_flag:
-            logger.info(f"Stopping... stop_flag in {_OPTIMIZER_CONTROL_FILE} is true.")
+            logger.info(jsonl.OPT_STOP_FLAG(_file=_OPTIMIZER_CONTROL_FILE))
             stop_reason = "stop_flag"
             # dump WF (global rank 0 only; see note above)
             if dump_wavefunction and sampler.world_comm.Get_rank() == 0:
                 hamiltonian_data_filename = f"hamiltonian_data_opt_step_{i_opt + 1 + i_opt_offset}.h5"
-                logger.info(f"Hamiltonian data is dumped as an HDF5 file: {hamiltonian_data_filename}.")
+                logger.info(jsonl.DUMPED_HAMILTONIAN(dumped_hamiltonian=hamiltonian_data_filename))
                 hamiltonian_data_to_dump = sampler.hamiltonian_data
                 hamiltonian_data_to_dump.save_to_hdf5(hamiltonian_data_filename)
             logger.info("Break the optimization loop.")
@@ -6622,7 +6795,7 @@ def run_optimize(
         if dump_wavefunction and sampler.world_comm.Get_rank() == 0:
             if (i_opt + 1) % wavefunction_dump_frequency == 0 or (i_opt + 1) == num_opt_steps:
                 hamiltonian_data_filename = f"hamiltonian_data_opt_step_{i_opt + 1 + i_opt_offset}.h5"
-                logger.info(f"Hamiltonian data is dumped as an HDF5 file: {hamiltonian_data_filename}.")
+                logger.info(jsonl.DUMPED_HAMILTONIAN(dumped_hamiltonian=hamiltonian_data_filename))
                 logger.info("")
                 hamiltonian_data_to_dump = sampler.hamiltonian_data
                 hamiltonian_data_to_dump.save_to_hdf5(hamiltonian_data_filename)
@@ -6658,15 +6831,15 @@ def run_optimize(
         ave_timer_MPI_barrier = 0.0
         ave_timer_misc = 0.0
 
-    logger.info(f"Total elapsed time for optimization {num_opt_done} steps. = {ave_timer_opt_total:.6f} sec.")
+    logger.info(jsonl.TOTAL_OPT_TIME(_steps=num_opt_done, total_opt_time_sec=ave_timer_opt_total))
     logger.info(f"Elapsed times per optimization step, averaged over {num_opt_done} steps.")
-    logger.info(f"  Time for sampling = {ave_timer_sampling:.6f} sec.")
-    logger.info(f"  Time for computing E = {ave_timer_get_E:.6f} sec.")
-    logger.info(f"  Time for computing generalized forces (gF) = {ave_timer_get_gF:.6f} sec.")
-    logger.info(f"  Time for optimizer ({_log_label}) = {ave_timer_optimizer:.6f} sec.")
-    logger.info(f"  Time for parameter update = {ave_timer_param_update:.6f} sec.")
-    logger.info(f"  Time for MPI barrier = {ave_timer_MPI_barrier:.6f} sec.")
-    logger.info(f"  Time for misc. (others) = {ave_timer_misc:.6f} sec.")
+    logger.info(jsonl.OPT_TIME_SAMPLING(sampling=ave_timer_sampling))
+    logger.info(jsonl.OPT_TIME_GET_E(get_E=ave_timer_get_E))
+    logger.info(jsonl.OPT_TIME_GET_GF(get_gF=ave_timer_get_gF))
+    logger.info(jsonl.OPT_TIME_OPTIMIZER(_method=_log_label, optimizer=ave_timer_optimizer))
+    logger.info(jsonl.OPT_TIME_PARAM_UPDATE(param_update=ave_timer_param_update))
+    logger.info(jsonl.OPT_TIME_MPI_BARRIER(mpi_barrier=ave_timer_MPI_barrier))
+    logger.info(jsonl.OPT_TIME_MISC(misc=ave_timer_misc))
     logger.info("")
 
     # remove the control file (world root owns it; EAFP-guarded)

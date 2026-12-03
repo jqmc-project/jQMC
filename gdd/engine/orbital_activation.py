@@ -77,9 +77,9 @@ def _parameters(wavefunction):
         matrices["determinant.lambda"] = np.asarray(geminal.lambda_matrix)
     j3 = wavefunction.jastrow_data.jastrow_three_body_data
     if j3 is not None:
+        # The J3 basis is always a GTO/pGTO AO leaf; its coupling is the J3 matrix.
         orbital(j3.orb_data, "J3")
-        if layouts["J3"]["representation"] == "AO":
-            matrices["J3.matrix"] = np.asarray(j3.j_matrix)
+        matrices["J3.matrix"] = np.asarray(j3.j_matrix)
     fixed = _replace_parameters(wavefunction, {key: np.zeros_like(value) for key, value in matrices.items()})
     return {"fixed": input_object_snapshot(fixed), "layouts": layouts, "matrices": matrices}
 
@@ -96,8 +96,6 @@ def _replace_parameters(wavefunction, matrices):
         replacements["lambda_matrix"] = matrices["determinant.lambda"]
     jastrow = wavefunction.jastrow_data
     j3 = jastrow.jastrow_three_body_data
-    if "J3" in matrices:
-        j3 = j3.replace(orb_data=j3.orb_data.replace(mo_coefficients=matrices["J3"]))
     if "J3.matrix" in matrices:
         j3 = j3.replace(j_matrix=matrices["J3.matrix"])
     return wavefunction.replace(

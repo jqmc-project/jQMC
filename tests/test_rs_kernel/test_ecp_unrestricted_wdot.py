@@ -45,13 +45,14 @@ from jqmc.coulomb_potential import (
 )
 from jqmc.hamiltonians import compute_local_energy
 from jqmc.jqmc_mcmc import _geminal_inv_batched
+from tests._orthonormal_fixture_mos import ao_overlap, loewdin_rows
 from tests.test_rs_kernel.test_chain_modes import _assert_value_parity
-from tests.test_rs_kernel.test_ecp_j3_wdot_mo_parity import (
+from tests.test_rs_kernel._ecp_wdot_chunk import (
     _NW,
     _STEPS,
     _rotation,
     _run_native_chunk,
-    _water_mo_j3_ham,
+    _water_ao_j3_ham,
 )
 
 
@@ -60,13 +61,16 @@ from tests.test_rs_kernel.test_ecp_j3_wdot_mo_parity import (
 @pytest.mark.parametrize("n_down", [4, 3], ids=["4up-4dn", "4up-3dn"])
 def test_unrestricted_ecp_wdot_uses_down_spin_orbitals(n_down, monkeypatch):
     """The fast chunk agrees with XLA at each returned walker on the same rotated mesh."""
-    ham = _water_mo_j3_ham(n_mo=40)
+    ham = _water_ao_j3_ham()
     wavefunction = ham.wavefunction_data
     gd = wavefunction.geminal_data
     down = gd.orb_data_dn_spin
     c_down = np.asarray(down.mo_coefficients[:n_down])
     rng = np.random.default_rng(5)
-    independent_coeffs = c_down + 0.15 * np.max(np.abs(c_down)) * rng.standard_normal(c_down.shape)
+    # Perturbed rows, constructed orthonormal in the AO overlap (NumPy Loewdin; the row span is kept).
+    independent_coeffs = loewdin_rows(
+        c_down + 0.15 * np.max(np.abs(c_down)) * rng.standard_normal(c_down.shape), ao_overlap(down.aos_data)
+    )
     gd = gd.replace(
         num_electron_dn=n_down,
         orb_data_dn_spin=down.replace(num_mo=n_down, mo_coefficients=independent_coeffs),

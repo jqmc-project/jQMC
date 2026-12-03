@@ -21,9 +21,10 @@ test-only binding ``jqmc_rs.compute_AOs_grad_lap_fast_cut`` and checks them:
    ``CuBr_ecp_ccpvtz_cart.h5`` (Cartesian), at points around every nucleus with
    ``pz_min * r^2`` from 5 to 80 for every distinct shell exponent;
 2. against the independent closed-form derivatives of one accepted Cartesian
-   ``l = 82`` AO ``c N x^82 exp(-r^2)``, whose derivatives are below the bound at
-   the LEPSBAS start ``r^2 = LEPSBAS`` and far above it farther out (the high-l
-   monotone-start case of PR #97, rescaled to the 1e-12 bound).
+   ``l = 82`` AO ``x^82`` with the unit-norm contraction of the exponents
+   ``(1, 10)`` with coefficients ``(2e-12, 1)``, whose derivatives are below the
+   bound at the LEPSBAS start ``r^2 = LEPSBAS`` and far above it farther out (the
+   high-l monotone-start case of PR #97, rescaled to the 1e-12 bound).
 
 Every derivative a kernel drops (an exact 0.0 where the reference is non-zero)
 must have ``|reference| <= 1e-12``; every kept one must match the reference
@@ -104,13 +105,24 @@ _SCREEN_BOUND = FAST_AO_SCREEN_ABS_BOUND
 _FORMER_BOUND = math.exp(-_LEPSBAS)
 _ZETA_R2 = np.concatenate([np.geomspace(5.0, 80.0, 9), (20.8, 22.0, 24.0, 26.0, 30.0, 35.0, 45.0, 50.0)])
 _DIRECTIONS = 4
-# Accepted high-l Cartesian AO (closed form), PR #97 shape: x^82 exp(-r^2).
+# Accepted high-l Cartesian AO (closed form), PR #97 shape: x^82 times the
+# unit-norm contraction of exp(-r^2) (coefficient 2e-12) and exp(-10 r^2)
+# (coefficient 1). Every AO has unit norm, so an absolute coefficient no longer
+# scales it; the relative coefficient of the diffuse primitive does (PR #97's
+# coefficient 4.01499518920269e-9, scaled by 5e-4). The two primitives overlap
+# by S_12 = (2 sqrt(10) / 11)^(83.5) = 8.5e-21, so the contraction norm is 1 to
+# fp64 and the far field is 2e-12 times the unit-norm exp(-r^2) primitive: on
+# the x axis at the LEPSBAS start r^2 = LEPSBAS = 20.72 the largest derivative
+# is the Laplacian, 3.8e-14 (gradient 4.8e-15; below 1e-12), and at r^2 = 41 the
+# Laplacian is 9.6e-12 (above it). The tight primitive and its derivatives are
+# below 1e-39 at every r^2 >= LEPSBAS (10 r^2 >= 207, five times its own maximum
+# at 10 r^2 = 41), so the shell screen, which starts at pz_min * r^2 = LEPSBAS
+# with pz_min = 1, acts on the diffuse primitive alone. Both exponents stay in
+# the range where the Rust primitive normalization is exact.
 _HIGH_L_POWER = 82
 _HIGH_L_ZETA = 1.0
-# PR #97's coefficient 4.01499518920269e-9 gives a derivative bound of
-# 8.0e-10 at r^2 = LEPSBAS; scaled by 5e-4 it is ~4e-13 there (below 1e-12) while
-# the exact Laplacian on the x axis at r^2 = 41 is ~1e-11 (above it).
-_HIGH_L_COEF = 2.0e-12
+_HIGH_L_EXPONENTS = (1.0, 10.0)
+_HIGH_L_COEFS = (2.0e-12, 1.0)
 _HIGH_L_R2 = (10.0, 15.0, 20.0, 20.72, 25.0, 30.0, 35.0, 41.0, 43.0, 47.0, 55.0, 60.0, 70.0, 80.0, 90.0, 110.0)
 _HIGH_L_TILTS = ((0.0, 0.0), (0.08, 0.0), (0.0, -0.05))
 
@@ -188,10 +200,10 @@ def _build_high_l_aos():
         structure_data=structure,
         nucleus_index=[0],
         num_ao=1,
-        num_ao_prim=1,
-        orbital_indices=[0],
-        exponents=np.asarray([_HIGH_L_ZETA], dtype=np.float64),
-        coefficients=np.asarray([_HIGH_L_COEF], dtype=np.float64),
+        num_ao_prim=2,
+        orbital_indices=[0, 0],
+        exponents=np.asarray(_HIGH_L_EXPONENTS, dtype=np.float64),
+        coefficients=np.asarray(_HIGH_L_COEFS, dtype=np.float64),
         angular_momentums=[_HIGH_L_POWER],
         polynominal_order_x=[_HIGH_L_POWER],
         polynominal_order_y=[0],
@@ -211,20 +223,32 @@ def _high_l_points():
     return np.ascontiguousarray(np.asarray(pts), dtype=np.float64), np.asarray(nominal)
 
 
-def _high_l_closed_form(r, coef):
-    """Independent derivatives of c N x^n exp(-zeta r^2), N^2 = (2 zeta / pi)^(3/2) (4 zeta)^n / (2n-1)!!."""
-    n, z = _HIGH_L_POWER, _HIGH_L_ZETA
+def _high_l_closed_form(r):
+    """Independent derivatives of N_c sum_p c_p N_p x^n exp(-zeta_p r^2).
+
+    N_p^2 = (2 zeta_p / pi)^(3/2) (4 zeta_p)^n / (2n-1)!!, and the contraction norm
+    N_c^-2 = sum_pq c_p c_q S_pq with S_pq = (2 sqrt(zeta_p zeta_q) / (zeta_p + zeta_q))^(n + 3/2).
+    """
+    n = _HIGH_L_POWER
     log_double_factorial = math.lgamma(2 * n + 1) - n * math.log(2.0) - math.lgamma(n + 1)  # log (2n-1)!!
-    log_norm = 0.5 * (1.5 * math.log(2.0 * z / math.pi) + n * math.log(4.0 * z) - log_double_factorial)
+    overlap = sum(
+        cp * cq * (2.0 * math.sqrt(zp * zq) / (zp + zq)) ** (n + 1.5)
+        for zp, cp in zip(_HIGH_L_EXPONENTS, _HIGH_L_COEFS, strict=True)
+        for zq, cq in zip(_HIGH_L_EXPONENTS, _HIGH_L_COEFS, strict=True)
+    )
     x, y, zc = r[:, 0], r[:, 1], r[:, 2]
     r2 = np.einsum("ij,ij->i", r, r)
-    # Assembled in logs so N (~1e-49) and x^82 (~1e54) never meet as separate factors.
-    phi = coef * np.exp(log_norm + n * np.log(np.abs(x)) - z * r2) * np.sign(x) ** n
-    gx = phi * (n / x - 2.0 * z * x)
-    gy = -2.0 * z * y * phi
-    gz = -2.0 * z * zc * phi
-    lap = phi * (n * (n - 1) / x**2 - 2.0 * z * (2 * n + 3) + 4.0 * z * z * r2)
-    return gx[None, :], gy[None, :], gz[None, :], lap[None, :]
+    gx, gy, gz, lap = (np.zeros_like(x) for _ in range(4))
+    for z, c in zip(_HIGH_L_EXPONENTS, _HIGH_L_COEFS, strict=True):
+        log_norm = 0.5 * (1.5 * math.log(2.0 * z / math.pi) + n * math.log(4.0 * z) - log_double_factorial)
+        # Assembled in logs so N (~1e-49) and x^82 (~1e54) never meet as separate factors.
+        phi = c * np.exp(log_norm + n * np.log(np.abs(x)) - z * r2) * np.sign(x) ** n
+        gx += phi * (n / x - 2.0 * z * x)
+        gy += -2.0 * z * y * phi
+        gz += -2.0 * z * zc * phi
+        lap += phi * (n * (n - 1) / x**2 - 2.0 * z * (2 * n + 3) + 4.0 * z * z * r2)
+    scale = 1.0 / math.sqrt(overlap)
+    return tuple((scale * t)[None, :] for t in (gx, gy, gz, lap))
 
 
 @pytest.mark.light
@@ -232,8 +256,7 @@ def test_fast_derivative_screens_absolute_bound_for_high_angular_momentum():
     """Screened FAST AO grad/lap of an accepted l=82 Cartesian AO equal its closed form; dropped ones are below 1e-12."""
     aos = _build_high_l_aos()
     r, nominal_r2 = _high_l_points()
-    coef = float(np.asarray(aos.coefficients, dtype=np.float64)[0])
-    exact = _high_l_closed_form(r, coef)
+    exact = _high_l_closed_form(r)
     atol, rtol = get_tolerance_xla_rust_consistency(_ZONES_GRAD_LAP, level="strict")
     for name, ref in zip(_NAMES, exact, strict=True):
         assert np.all(np.isfinite(ref)), f"closed-form {name} not finite"

@@ -740,7 +740,7 @@ def close_all_machines() -> None:
             logger.warning(f"close_all_machines: {name} ssh_close failed: {e}")
 
 
-# -- Machine catalog (MCP adapter helpers) -------------------------
+# -- Machine catalog (for an external driver) ----------------------
 
 
 def list_machines() -> list[dict]:
@@ -773,7 +773,8 @@ def probe_environment(machine_name: str) -> dict:
 
     For remote machines an SSH connection is attempted; for local machines
     reachability is always ``True``.  No software detection (jqmc, JAX, etc.)
-    is performed -- that responsibility belongs to the MCP agent.
+    is performed -- that responsibility belongs to the external driver or
+    monitoring tool.
     """
     machine = Machine(machine_name)
     result: dict = {"machine_name": machine_name, "machine_type": machine.machine_type}

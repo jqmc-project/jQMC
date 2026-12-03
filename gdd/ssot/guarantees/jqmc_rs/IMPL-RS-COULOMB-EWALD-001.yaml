@@ -35,10 +35,6 @@ required_evidence:
             policy: CMP-XLA-RUST-STRICT-001
             zones:
             - coulomb
-          mixed:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - coulomb
   - pytest_node: tests/test_rs_kernel/test_coulomb_potential.py::test_ion_ion_matches_jax
     executable_checks:
       comparison-1:
@@ -52,10 +48,6 @@ required_evidence:
           expression: ref
         precision:
           full:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - coulomb
-          mixed:
             policy: CMP-XLA-RUST-STRICT-001
             zones:
             - coulomb
@@ -75,10 +67,6 @@ required_evidence:
             policy: CMP-XLA-RUST-STRICT-001
             zones:
             - coulomb
-          mixed:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - coulomb
       comparison-2:
         site: tests/test_rs_kernel/test_coulomb_potential.py::test_el_ion_element_wise_matches_jax#comparison-2
         comparator: numpy.allclose
@@ -90,10 +78,6 @@ required_evidence:
           expression: np.asarray(ref_dn)
         precision:
           full:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - coulomb
-          mixed:
             policy: CMP-XLA-RUST-STRICT-001
             zones:
             - coulomb
@@ -113,13 +97,9 @@ required_evidence:
             policy: CMP-XLA-RUST-STRICT-001
             zones:
             - coulomb
-          mixed:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - coulomb
   - pytest_node: tests/test_rs_kernel/test_ewald.py::test_ewald_ee
     executable_checks:
-      d8-i-108:
+      pair-i-108:
         site: tests/test_rs_kernel/test_ewald.py::test_ewald_ee#inequality-1
         comparator: python.inequality
         actual:
@@ -133,13 +113,9 @@ required_evidence:
             policy: CMP-XLA-RUST-STRICT-001
             zones:
             - ewald
-          mixed:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - ewald
   - pytest_node: tests/test_rs_kernel/test_ewald.py::test_ewald_ei
     executable_checks:
-      d8-i-109:
+      pair-i-109:
         site: tests/test_rs_kernel/test_ewald.py::test_ewald_ei#inequality-1
         comparator: python.inequality
         actual:
@@ -153,13 +129,9 @@ required_evidence:
             policy: CMP-XLA-RUST-STRICT-001
             zones:
             - ewald
-          mixed:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - ewald
   - pytest_node: tests/test_rs_kernel/test_ewald.py::test_local_energy_periodic
     executable_checks:
-      d8-i-110:
+      pair-i-110:
         site: tests/test_rs_kernel/test_ewald.py::test_local_energy_periodic#inequality-1
         comparator: python.inequality
         actual:
@@ -170,14 +142,6 @@ required_evidence:
           expression: eL_exact
         precision:
           full:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - ao_eval
-            - det_eval
-            - coulomb
-            - ewald
-            - wf_kinetic
-          mixed:
             policy: CMP-XLA-RUST-STRICT-001
             zones:
             - ao_eval

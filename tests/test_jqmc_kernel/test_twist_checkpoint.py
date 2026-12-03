@@ -569,6 +569,8 @@ def _build_combined_source_and_checkpoints(tmp_path, *, converged: bool, n_twist
     from jqmc.jastrow_factor import Jastrow_data, Jastrow_two_body_data
     from jqmc.trexio_wrapper import read_trexio_file
     from jqmc.wavefunction import Wavefunction_data
+    from tests._orthonormal_fixture_mos import loewdin_rows
+    from tests._pairing_matrix_norm import orbital_gram
 
     structure, _, _, _, geminal, coulomb = read_trexio_file(str(_H_FIXTURE), store_tuple=True)
     template = Hamiltonian_data(
@@ -601,7 +603,14 @@ def _build_combined_source_and_checkpoints(tmp_path, *, converged: bool, n_twist
     for twist_index in range(n_twist):
         optimized = load_twist(str(source), twist_index)
         opt_geminal = optimized.wavefunction_data.geminal_data
-        up = np.asarray(opt_geminal.orb_data_up_spin.mo_coefficients) * (1.0 + 0.1 * (twist_index + 1))
+        # Each twist's "optimized" MOs: the source rows mixed with a fixed shifted copy of
+        # themselves (a distinct amount per twist), constructed orthonormal in the AO overlap
+        # (NumPy Loewdin).
+        source_up = np.asarray(opt_geminal.orb_data_up_spin.mo_coefficients)
+        up = loewdin_rows(
+            source_up + 0.1 * (twist_index + 1) * np.roll(source_up, 1, axis=1),
+            orbital_gram(opt_geminal.orb_data_up_spin.aos_data),
+        )
         if opt_geminal.time_reversal:
             dn = np.conj(up[: opt_geminal.num_electron_dn])
         else:

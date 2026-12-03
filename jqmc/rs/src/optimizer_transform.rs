@@ -38,7 +38,7 @@
 //!   exact derivative sources (`direct`, or Wirtinger `d_p`/`d_pbar`) are mapped to the
 //!   directional columns of every real optimization coordinate, through the
 //!   Euclidean field adjoint, the linear-tie (J3 / tied lambda) COO adjoint, and the
-//!   S-Stiefel row projection adjoint. The JAX twin is `transform_derivatives_device`.
+//!   MO-row (S-Stiefel or horizontal) projection adjoint. The JAX twin is `transform_derivatives_device`.
 //! * `estimate_coordinate_force_jackknife` -> [`py_optimizer_coordinate_force_jackknife`]:
 //!   the real-coordinate force and its delete-one-bin jackknife standard error. The JAX
 //!   twin is `estimate_coordinate_force_jackknife_device`.
@@ -50,7 +50,7 @@
 //!
 //! Real wave functions: a block whose field and metric data are real ("real structure")
 //! never forms the imaginary covector branch. For such a block the exact columns are
-//! `Adj(Re p) + i Adj(Im p)` with the real-linear adjoint `Adj` (the S-Stiefel adjoint
+//! `Adj(Re p) + i Adj(Im p)` with the real-linear adjoint `Adj` (the MO-row adjoint
 //! runs in f64). When every block is real structure with a real source and no `d_pbar`,
 //! the Python caller selects the real route: the output is float64 and `Adj(Im p)` is
 //! never computed. Otherwise the output is complex128 and a real source of a
@@ -79,7 +79,7 @@ const COLUMN_CHUNK: usize = 256;
 
 const ZERO: C64 = C64 { re: 0.0, im: 0.0 };
 
-/// Scalar field of the S-Stiefel kernels: real (`f64`) or complex (`C64`).
+/// Scalar field of the MO-row kernels: real (`f64`) or complex (`C64`).
 trait Field:
     faer::traits::ComplexField
     + Copy
@@ -137,9 +137,84 @@ where
     matmul(dst, accum, lhs, rhs, alpha, Par::Seq);
 }
 
-/// Per-block constants of the S-Stiefel row adjoint
+/// Hermitian eigendecomposition `(V, lambda)` of `0.5 (G + G^H)` for the row Gram `G = W W^H`
+/// of the first `rows` whitened rows; `context` names the refusal of a Gram that is not
+/// positive definite.
+fn row_gram_evd<T: Field>(
+    whitened: &[T],
+    rows: usize,
+    cols: usize,
+    context: &str,
+) -> Result<(Vec<T>, Vec<f64>), String> {
+    let one = T::from_real(1.0);
+    let mut gram = vec![T::from_real(0.0); rows * rows];
+    let w = MatRef::from_row_major_slice(&whitened[..rows * cols], rows, cols);
+    gemm(
+        MatMut::from_row_major_slice_mut(&mut gram, rows, rows),
+        Accum::Replace,
+        w,
+        w.adjoint(),
+        one,
+    );
+    // 0.5 * (G + G^H), as the NumPy implementation symmetrizes before eigh.
+    let mut sym = vec![T::from_real(0.0); rows * rows];
+    for i in 0..rows {
+        for j in 0..rows {
+            sym[i * rows + j] = (gram[i * rows + j] + gram[j * rows + i].cj()) * T::from_real(0.5);
+        }
+    }
+    let mut eigenvalues_t = vec![T::from_real(0.0); rows];
+    let mut eigenvectors = vec![T::from_real(0.0); rows * rows];
+    {
+        let par = Par::Seq;
+        let mut buffer =
+            faer::dyn_stack::MemBuffer::new(faer::linalg::evd::self_adjoint_evd_scratch::<T>(
+                rows,
+                faer::linalg::evd::ComputeEigenvectors::Yes,
+                par,
+                Default::default(),
+            ));
+        faer::linalg::evd::self_adjoint_evd(
+            MatRef::from_row_major_slice(&sym, rows, rows),
+            faer::diag::DiagMut::from_slice_mut(&mut eigenvalues_t),
+            Some(MatMut::from_row_major_slice_mut(
+                &mut eigenvectors,
+                rows,
+                rows,
+            )),
+            par,
+            faer::dyn_stack::MemStack::new(&mut buffer),
+            Default::default(),
+        )
+        .map_err(|_| format!("{context} row Gram eigendecomposition did not converge."))?;
+    }
+    let eigenvalues: Vec<f64> = eigenvalues_t.iter().map(|value| value.re_part()).collect();
+    if eigenvalues.iter().any(|&value| value <= 0.0) {
+        return Err(format!("{context} row Gram must be positive definite."));
+    }
+    Ok((eigenvectors, eigenvalues))
+}
+
+/// Projection of the whitened rows of one MO-row block.
+enum RowProjection<T: Field> {
+    /// `s_stiefel_rows`: `Z - M W` with the Hermitian `M` of `M G + G M = Z W^H + W Z^H`,
+    /// solved in the eigenbasis `V` of the row Gram.
+    Stiefel {
+        eigenvectors: Vec<T>,
+        eigenvalues: Vec<f64>,
+    },
+    /// `s_horizontal_rows`: the rows `stages[k-1]..stages[k]` of `Z` lose their component
+    /// in the span of the first `stages[k]` whitened rows, `Z_k - (Z_k W_k^H) D_k`, with
+    /// the dual rows `D_k = G_k^{-1} W_k` (`stages[k] x cols`, row-major).
+    Horizontal {
+        stages: Vec<usize>,
+        duals: Vec<Vec<T>>,
+    },
+}
+
+/// Per-block constants of the MO-row adjoint
 /// `u -> P_W(u @ inv_sqrt^T) @ sqrt^T` with the whitened rows `W = C @ sqrt^T`.
-struct Stiefel<T: Field> {
+struct RowTangent<T: Field> {
     rows: usize,
     cols: usize,
     /// whitened coefficients W (rows x cols), row-major
@@ -148,21 +223,21 @@ struct Stiefel<T: Field> {
     sqrt: Vec<T>,
     /// inv_sqrt (cols x cols), row-major; used transposed
     inv_sqrt: Vec<T>,
-    /// eigenvectors V of the Hermitian row Gram (rows x rows), row-major
-    eigenvectors: Vec<T>,
-    eigenvalues: Vec<f64>,
+    projection: RowProjection<T>,
 }
 
-impl<T: Field> Stiefel<T> {
+impl<T: Field> RowTangent<T> {
     /// Pure Rust: the `#[test]`s call it, and their executable has no libpython to
     /// link (issue #901). A failure is a message that [`parse_blocks`] raises as
-    /// `FloatingPointError`.
+    /// `FloatingPointError`. `stages` is `None` for the S-Stiefel projection and the
+    /// cumulative row ends for the horizontal one.
     fn build(
         values: &[T],
         sqrt: &[T],
         inv_sqrt: &[T],
         rows: usize,
         cols: usize,
+        stages: Option<&[usize]>,
     ) -> Result<Self, String> {
         let one = T::from_real(1.0);
         let mut whitened = vec![T::from_real(0.0); rows * cols];
@@ -173,60 +248,56 @@ impl<T: Field> Stiefel<T> {
             MatRef::from_row_major_slice(sqrt, cols, cols).transpose(),
             one,
         );
-        let mut gram = vec![T::from_real(0.0); rows * rows];
-        let w = MatRef::from_row_major_slice(&whitened, rows, cols);
-        gemm(
-            MatMut::from_row_major_slice_mut(&mut gram, rows, rows),
-            Accum::Replace,
-            w,
-            w.adjoint(),
-            one,
-        );
-        // 0.5 * (G + G^H), as the NumPy implementation symmetrizes before eigh.
-        let mut sym = vec![T::from_real(0.0); rows * rows];
-        for i in 0..rows {
-            for j in 0..rows {
-                sym[i * rows + j] =
-                    (gram[i * rows + j] + gram[j * rows + i].cj()) * T::from_real(0.5);
+        let projection = match stages {
+            None => {
+                let (eigenvectors, eigenvalues) = row_gram_evd(&whitened, rows, cols, "S-Stiefel")?;
+                RowProjection::Stiefel {
+                    eigenvectors,
+                    eigenvalues,
+                }
             }
-        }
-        let mut eigenvalues_t = vec![T::from_real(0.0); rows];
-        let mut eigenvectors = vec![T::from_real(0.0); rows * rows];
-        {
-            let par = Par::Seq;
-            let mut buffer =
-                faer::dyn_stack::MemBuffer::new(faer::linalg::evd::self_adjoint_evd_scratch::<T>(
-                    rows,
-                    faer::linalg::evd::ComputeEigenvectors::Yes,
-                    par,
-                    Default::default(),
-                ));
-            faer::linalg::evd::self_adjoint_evd(
-                MatRef::from_row_major_slice(&sym, rows, rows),
-                faer::diag::DiagMut::from_slice_mut(&mut eigenvalues_t),
-                Some(MatMut::from_row_major_slice_mut(
-                    &mut eigenvectors,
-                    rows,
-                    rows,
-                )),
-                par,
-                faer::dyn_stack::MemStack::new(&mut buffer),
-                Default::default(),
-            )
-            .map_err(|_| "S-Stiefel row Gram eigendecomposition did not converge.".to_string())?;
-        }
-        let eigenvalues: Vec<f64> = eigenvalues_t.iter().map(|value| value.re_part()).collect();
-        if eigenvalues.iter().any(|&value| value <= 0.0) {
-            return Err("S-Stiefel row Gram must be positive definite.".to_string());
-        }
+            Some(stages) => {
+                let mut duals = Vec::with_capacity(stages.len());
+                for &stop in stages {
+                    let (v, lambda) = row_gram_evd(&whitened, stop, cols, "Orbital tangent")?;
+                    // D = V diag(1/lambda) V^H W_stop
+                    let mut vh_w = vec![T::from_real(0.0); stop * cols];
+                    gemm(
+                        MatMut::from_row_major_slice_mut(&mut vh_w, stop, cols),
+                        Accum::Replace,
+                        MatRef::from_row_major_slice(&v, stop, stop).adjoint(),
+                        MatRef::from_row_major_slice(&whitened[..stop * cols], stop, cols),
+                        one,
+                    );
+                    for i in 0..stop {
+                        let scale = T::from_real(1.0 / lambda[i]);
+                        for c in 0..cols {
+                            vh_w[i * cols + c] = vh_w[i * cols + c] * scale;
+                        }
+                    }
+                    let mut dual = vec![T::from_real(0.0); stop * cols];
+                    gemm(
+                        MatMut::from_row_major_slice_mut(&mut dual, stop, cols),
+                        Accum::Replace,
+                        MatRef::from_row_major_slice(&v, stop, stop),
+                        MatRef::from_row_major_slice(&vh_w, stop, cols),
+                        one,
+                    );
+                    duals.push(dual);
+                }
+                RowProjection::Horizontal {
+                    stages: stages.to_vec(),
+                    duals,
+                }
+            }
+        };
         Ok(Self {
             rows,
             cols,
             whitened,
             sqrt: sqrt.to_vec(),
             inv_sqrt: inv_sqrt.to_vec(),
-            eigenvectors,
-            eigenvalues,
+            projection,
         })
     }
 
@@ -237,7 +308,6 @@ impl<T: Field> Stiefel<T> {
         let stacked = samples * p;
         let one = T::from_real(1.0);
         let zero = T::from_real(0.0);
-        let half = T::from_real(0.5);
         let mut z = vec![zero; stacked * n];
         gemm(
             MatMut::from_row_major_slice_mut(&mut z, stacked, n),
@@ -246,16 +316,72 @@ impl<T: Field> Stiefel<T> {
             MatRef::from_row_major_slice(&self.inv_sqrt, n, n).transpose(),
             one,
         );
+        match &self.projection {
+            RowProjection::Stiefel {
+                eigenvectors,
+                eigenvalues,
+            } => self.project_stiefel(&mut z, samples, eigenvectors, eigenvalues),
+            RowProjection::Horizontal { stages, duals } => {
+                let mut start = 0usize;
+                for (&stop, dual) in stages.iter().zip(duals) {
+                    let count = stop - start;
+                    let w = MatRef::from_row_major_slice(&self.whitened[..stop * n], stop, n);
+                    let d = MatRef::from_row_major_slice(dual, stop, n);
+                    let mut h = vec![zero; count * stop];
+                    for k in 0..samples {
+                        let rows = &mut z[(k * p + start) * n..(k * p + stop) * n];
+                        gemm(
+                            MatMut::from_row_major_slice_mut(&mut h, count, stop),
+                            Accum::Replace,
+                            MatRef::from_row_major_slice(rows, count, n),
+                            w.adjoint(),
+                            one,
+                        );
+                        // Z_k <- Z_k - (Z_k W^H) D
+                        gemm(
+                            MatMut::from_row_major_slice_mut(rows, count, n),
+                            Accum::Add,
+                            MatRef::from_row_major_slice(&h, count, stop),
+                            d,
+                            -one,
+                        );
+                    }
+                    start = stop;
+                }
+            }
+        }
+        gemm(
+            MatMut::from_row_major_slice_mut(out, stacked, n),
+            Accum::Replace,
+            MatRef::from_row_major_slice(&z, stacked, n),
+            MatRef::from_row_major_slice(&self.sqrt, n, n).transpose(),
+            one,
+        );
+    }
+
+    /// The S-Stiefel projection of the whitened samples `z` in place.
+    fn project_stiefel(
+        &self,
+        z: &mut [T],
+        samples: usize,
+        eigenvectors: &[T],
+        eigenvalues: &[f64],
+    ) {
+        let (p, n) = (self.rows, self.cols);
+        let stacked = samples * p;
+        let one = T::from_real(1.0);
+        let zero = T::from_real(0.0);
+        let half = T::from_real(0.5);
         let w = MatRef::from_row_major_slice(&self.whitened, p, n);
         let mut h = vec![zero; stacked * p];
         gemm(
             MatMut::from_row_major_slice_mut(&mut h, stacked, p),
             Accum::Replace,
-            MatRef::from_row_major_slice(&z, stacked, n),
+            MatRef::from_row_major_slice(z, stacked, n),
             w.adjoint(),
             one,
         );
-        let v = MatRef::from_row_major_slice(&self.eigenvectors, p, p);
+        let v = MatRef::from_row_major_slice(eigenvectors, p, p);
         let mut rhs = vec![zero; p * p];
         let mut tmp = vec![zero; p * p];
         let mut rotated = vec![zero; p * p];
@@ -285,8 +411,8 @@ impl<T: Field> Stiefel<T> {
             );
             for i in 0..p {
                 for j in 0..p {
-                    rotated[i * p + j] = rotated[i * p + j]
-                        / T::from_real(self.eigenvalues[i] + self.eigenvalues[j]);
+                    rotated[i * p + j] =
+                        rotated[i * p + j] / T::from_real(eigenvalues[i] + eigenvalues[j]);
                 }
             }
             gemm(
@@ -318,13 +444,6 @@ impl<T: Field> Stiefel<T> {
                 -one,
             );
         }
-        gemm(
-            MatMut::from_row_major_slice_mut(out, stacked, n),
-            Accum::Replace,
-            MatRef::from_row_major_slice(&z, stacked, n),
-            MatRef::from_row_major_slice(&self.sqrt, n, n).transpose(),
-            one,
-        );
     }
 }
 
@@ -338,8 +457,8 @@ enum Kind {
         outputs: Vec<usize>,
         coefficients: Vec<C64>,
     },
-    StiefelReal(Stiefel<f64>),
-    StiefelComplex(Stiefel<C64>),
+    RowsReal(RowTangent<f64>),
+    RowsComplex(RowTangent<C64>),
 }
 
 /// Borrowed row-major `(samples, size)` source component.
@@ -381,7 +500,7 @@ impl Block<'_> {
     /// real-linear with real coefficients, so the imaginary covector branch is
     /// `Adj(Im p)` and never needs the complex covectors.
     fn real_structure(&self) -> bool {
-        !self.field_complex && !matches!(self.kind, Kind::StiefelComplex(_))
+        !self.field_complex && !matches!(self.kind, Kind::RowsComplex(_))
     }
 }
 
@@ -438,9 +557,9 @@ fn real_block_rows<T: Field>(
                 }
             }
         }
-        Kind::StiefelReal(stiefel) => {
+        Kind::RowsReal(tangent) => {
             let mut adjoint = vec![0.0f64; count * size];
-            stiefel.adjoint(
+            tangent.adjoint(
                 &values[start * size..(start + count) * size],
                 count,
                 &mut adjoint,
@@ -452,8 +571,8 @@ fn real_block_rows<T: Field>(
                 }
             }
         }
-        Kind::StiefelComplex(_) => {
-            unreachable!("a complex-metric S-Stiefel block is never real structure")
+        Kind::RowsComplex(_) => {
+            unreachable!("a complex-metric MO-row block is never real structure")
         }
     }
 }
@@ -542,7 +661,7 @@ fn transform_block_rows(
                 }
             }
         }
-        Kind::StiefelReal(stiefel) => {
+        Kind::RowsReal(tangent) => {
             // Real structure with a complex source: columns = Adj(Re p) + i Adj(Im p).
             let n_values = count * size;
             let mut part_re = vec![0.0f64; n_values];
@@ -554,8 +673,8 @@ fn transform_block_rows(
             }
             let mut adj_re = vec![0.0f64; n_values];
             let mut adj_im = vec![0.0f64; n_values];
-            stiefel.adjoint(&part_re, count, &mut adj_re);
-            stiefel.adjoint(&part_im, count, &mut adj_im);
+            tangent.adjoint(&part_re, count, &mut adj_re);
+            tangent.adjoint(&part_im, count, &mut adj_im);
             for r in 0..count {
                 let row = &mut out[r * width..(r + 1) * width];
                 for k in 0..size {
@@ -563,7 +682,7 @@ fn transform_block_rows(
                 }
             }
         }
-        Kind::StiefelComplex(stiefel) => {
+        Kind::RowsComplex(tangent) => {
             let n_values = count * size;
             let mut ur = vec![ZERO; n_values];
             let mut ui = vec![ZERO; n_values];
@@ -575,8 +694,8 @@ fn transform_block_rows(
             }
             let mut ar = vec![ZERO; n_values];
             let mut ai = vec![ZERO; n_values];
-            stiefel.adjoint(&ur, count, &mut ar);
-            stiefel.adjoint(&ui, count, &mut ai);
+            tangent.adjoint(&ur, count, &mut ar);
+            tangent.adjoint(&ui, count, &mut ai);
             for r in 0..count {
                 let row = &mut out[r * width..(r + 1) * width];
                 for k in 0..size {
@@ -669,9 +788,9 @@ fn rows_from<'py>(
     held: &mut Vec<Held<'py>>,
     what: &str,
 ) -> PyResult<()> {
-    if let Ok(real) = array.downcast::<PyArray2<f64>>() {
+    if let Ok(real) = array.cast::<PyArray2<f64>>() {
         held.push(Held::Real(real.readonly()));
-    } else if let Ok(complex) = array.downcast::<PyArray2<C64>>() {
+    } else if let Ok(complex) = array.cast::<PyArray2<C64>>() {
         held.push(Held::Complex(complex.readonly()));
     } else {
         return Err(PyValueError::new_err(format!(
@@ -722,7 +841,7 @@ struct Parsed<'py> {
 }
 
 /// Parse `(kind, field_complex, coordinate_start, coordinate_size, size, primary,
-/// secondary, tie, stiefel)` descriptors produced by `jqmc_optimizer._rust_block_specs`.
+/// secondary, tie, rows)` descriptors produced by `jqmc_optimizer._rust_block_specs`.
 fn parse_blocks<'py>(specs: &[Bound<'py, PyAny>], width: usize) -> PyResult<Parsed<'py>> {
     let mut parsed = Parsed {
         held: Vec::new(),
@@ -731,7 +850,7 @@ fn parse_blocks<'py>(specs: &[Bound<'py, PyAny>], width: usize) -> PyResult<Pars
         meta: Vec::new(),
     };
     for spec in specs {
-        let tuple = spec.downcast::<PyTuple>()?;
+        let tuple = spec.cast::<PyTuple>()?;
         if tuple.len() != 9 {
             return Err(PyValueError::new_err(
                 "optimizer block descriptor must have nine fields.",
@@ -752,10 +871,10 @@ fn parse_blocks<'py>(specs: &[Bound<'py, PyAny>], width: usize) -> PyResult<Pars
         parsed.secondary.push(if secondary_item.is_none() {
             None
         } else {
-            Some(secondary_item.downcast::<PyArray2<C64>>()?.readonly())
+            Some(secondary_item.cast::<PyArray2<C64>>()?.readonly())
         });
         let tie_item = tuple.get_item(7)?;
-        let stiefel_item = tuple.get_item(8)?;
+        let rows_item = tuple.get_item(8)?;
         let block_kind = match kind.as_str() {
             "euclidean" => {
                 let expected = if field_complex { 2 * size } else { size };
@@ -814,14 +933,14 @@ fn parse_blocks<'py>(specs: &[Bound<'py, PyAny>], width: usize) -> PyResult<Pars
                     coefficients: csr_coefficients,
                 }
             }
-            "s_stiefel_rows" => {
-                let stiefel = stiefel_item.downcast::<PyTuple>()?;
-                let values = stiefel.get_item(0)?;
+            "s_stiefel_rows" | "s_horizontal_rows" => {
+                let descriptor = rows_item.cast::<PyTuple>()?;
+                let values = descriptor.get_item(0)?;
                 let (rows, cols) = {
-                    let shape = values.downcast::<numpy::PyUntypedArray>()?.shape().to_vec();
+                    let shape = values.cast::<numpy::PyUntypedArray>()?.shape().to_vec();
                     if shape.len() != 2 || shape[0] * shape[1] != size {
                         return Err(PyValueError::new_err(
-                            "S-Stiefel coefficients have the wrong shape.",
+                            "MO-row coefficients have the wrong shape.",
                         ));
                     }
                     (shape[0], shape[1])
@@ -829,34 +948,53 @@ fn parse_blocks<'py>(specs: &[Bound<'py, PyAny>], width: usize) -> PyResult<Pars
                 let expected = if field_complex { 2 * size } else { size };
                 if coordinate_size != expected {
                     return Err(PyValueError::new_err(
-                        "S-Stiefel block coordinate size mismatch.",
+                        "MO-row block coordinate size mismatch.",
                     ));
                 }
-                if let Ok(real) = values.downcast::<PyArray2<f64>>() {
-                    let sqrt: PyReadonlyArray2<'py, f64> = stiefel.get_item(1)?.extract()?;
-                    let inv_sqrt: PyReadonlyArray2<'py, f64> = stiefel.get_item(2)?.extract()?;
+                let stages: Option<Vec<usize>> = if kind == "s_horizontal_rows" {
+                    let stages: PyReadonlyArray1<'py, i64> = descriptor.get_item(3)?.extract()?;
+                    let stages: Vec<i64> = stages.as_array().to_vec();
+                    let increasing = stages.windows(2).all(|pair| pair[0] < pair[1]);
+                    if stages.is_empty()
+                        || stages[0] < 1
+                        || !increasing
+                        || *stages.last().unwrap() as usize != rows
+                    {
+                        return Err(PyValueError::new_err(
+                            "s_horizontal_rows row stages must increase strictly up to the row count.",
+                        ));
+                    }
+                    Some(stages.iter().map(|&stop| stop as usize).collect())
+                } else {
+                    None
+                };
+                if let Ok(real) = values.cast::<PyArray2<f64>>() {
+                    let sqrt: PyReadonlyArray2<'py, f64> = descriptor.get_item(1)?.extract()?;
+                    let inv_sqrt: PyReadonlyArray2<'py, f64> = descriptor.get_item(2)?.extract()?;
                     let values = real.readonly();
-                    Kind::StiefelReal(
-                        Stiefel::build(
-                            contiguous(&values, "S-Stiefel coefficients")?,
-                            contiguous(&sqrt, "S-Stiefel metric sqrt")?,
-                            contiguous(&inv_sqrt, "S-Stiefel metric inv_sqrt")?,
+                    Kind::RowsReal(
+                        RowTangent::build(
+                            contiguous(&values, "MO-row coefficients")?,
+                            contiguous(&sqrt, "MO-row metric sqrt")?,
+                            contiguous(&inv_sqrt, "MO-row metric inv_sqrt")?,
                             rows,
                             cols,
+                            stages.as_deref(),
                         )
                         .map_err(PyFloatingPointError::new_err)?,
                     )
                 } else {
                     let values: PyReadonlyArray2<'py, C64> = values.extract()?;
-                    let sqrt: PyReadonlyArray2<'py, C64> = stiefel.get_item(1)?.extract()?;
-                    let inv_sqrt: PyReadonlyArray2<'py, C64> = stiefel.get_item(2)?.extract()?;
-                    Kind::StiefelComplex(
-                        Stiefel::build(
-                            contiguous(&values, "S-Stiefel coefficients")?,
-                            contiguous(&sqrt, "S-Stiefel metric sqrt")?,
-                            contiguous(&inv_sqrt, "S-Stiefel metric inv_sqrt")?,
+                    let sqrt: PyReadonlyArray2<'py, C64> = descriptor.get_item(1)?.extract()?;
+                    let inv_sqrt: PyReadonlyArray2<'py, C64> = descriptor.get_item(2)?.extract()?;
+                    Kind::RowsComplex(
+                        RowTangent::build(
+                            contiguous(&values, "MO-row coefficients")?,
+                            contiguous(&sqrt, "MO-row metric sqrt")?,
+                            contiguous(&inv_sqrt, "MO-row metric inv_sqrt")?,
                             rows,
                             cols,
+                            stages.as_deref(),
                         )
                         .map_err(PyFloatingPointError::new_err)?,
                     )
@@ -875,10 +1013,10 @@ fn parse_blocks<'py>(specs: &[Bound<'py, PyAny>], width: usize) -> PyResult<Pars
                 ));
             }
         }
-        if let Kind::StiefelReal(_) = block_kind {
+        if let Kind::RowsReal(_) = block_kind {
             if field_complex {
                 return Err(PyValueError::new_err(
-                    "a complex-field S-Stiefel block requires complex metric data.",
+                    "a complex-field MO-row block requires complex metric data.",
                 ));
             }
         }
@@ -1253,8 +1391,8 @@ mod tests {
         for i in 0..n {
             identity[i * n + i] = 1.0;
         }
-        let stiefel =
-            Stiefel::<f64>::build(&values, &identity, &identity, p, n).expect("positive Gram");
+        let stiefel = RowTangent::<f64>::build(&values, &identity, &identity, p, n, None)
+            .expect("positive Gram");
         let mut seed = 11u64;
         let samples = 3usize;
         let x: Vec<f64> = (0..samples * p * n).map(|_| lcg(&mut seed)).collect();

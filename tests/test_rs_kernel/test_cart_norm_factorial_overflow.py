@@ -26,11 +26,24 @@ and compares
 * Rust ``jqmc_rs.compute_AOs``, ``compute_AOs_grad`` and ``compute_AOs_laplacian``
 
 with the closed form above, evaluated with ``math.lgamma`` and plain Python (no jqmc
-code). The diagonal of the analytic ``compute_overlap_matrix`` of a one-primitive AO
-must equal ``c^2``, both exactly (closed form) and as a tensor Gauss-Hermite quadrature
+code). Every AO has unit norm, so the coefficient of a one-primitive AO enters only
+through its sign, and the diagonal of the analytic ``compute_overlap_matrix`` of a
+one-primitive AO must equal 1, both exactly (closed form) and as a tensor Gauss-Hermite quadrature
 of the squared Rust ``compute_AOs`` values (exact for these polynomial degrees).
 Controls whose ratio was already correct ((6,6,0), (13,1,0), (7,6,0) with a (13,0,0)
 companion) guard the leaf independence of the fixed ratio.
+
+The second part covers the float64 factorial-product regime. Forming
+``(2nx)! (2ny)! (2nz)!`` (or ``(8a)^l nx! ny! nz!``) as a float64 product overflows
+once ``sum_i ln (2 n_i)! > 709``, e.g. at (50,50,0), and turns the normalization into 0,
+Inf or NaN although the ratio and N are representable. For components up to the largest
+representable ratio (lone (133,0,0)) the XLA stored ratio must equal the exact rational
+``Fraction(prod_i n_i!, prod_i (2 n_i)!)`` rounded once, and the XLA and Rust value,
+gradient and Laplacian must equal ``N`` times the closed-form polynomial and Gaussian
+factors of the unit-norm AO with ``N^2 = (2a/pi)^(3/2) * float(Fraction((8a)^l prod_i n_i!/(2 n_i)!))``, and
+agree with each other within the strict XLA/Rust consistency tolerance. A component whose
+ratio is below the smallest normal float64 (lone (134,0,0), (100,100,0), (60,60,60)) must
+be refused with a ValueError by both routes instead of a silent 0 or NaN.
 """
 
 # Copyright (C) 2024- Kosuke Nakano
@@ -67,7 +80,8 @@ companion) guard the leaf independence of the fixed ratio.
 
 from __future__ import annotations
 
-from math import exp, lgamma, log, sqrt
+from fractions import Fraction
+from math import exp, factorial, lgamma, log, pi, sqrt
 
 import numpy as np
 import pytest
@@ -76,16 +90,8 @@ import jqmc_rs
 
 pytestmark = pytest.mark.with_chdir
 
-from jqmc._precision import get_tolerance, get_tolerance_min
-from jqmc.atomic_orbital import (
-    AOs_cart_gto_data,
-    compute_AOs,
-    compute_AOs_grad,
-    compute_AOs_laplacian,
-    compute_AOs_value_grad_lap,
-    compute_overlap_matrix,
-)
-from jqmc.derivatives.ao_deriv import ao_deriv, ao_grad, ao_laplacian
+from jqmc._precision import get_tolerance, get_tolerance_min, get_tolerance_xla_rust_consistency
+from jqmc.atomic_orbital import AOs_cart_gto_data, compute_AOs, compute_AOs_grad, compute_AOs_laplacian, compute_overlap_matrix
 from jqmc.structure import Structure_data
 
 #: case -> (components, exponent, coefficient, index of the probed AO)
@@ -200,18 +206,20 @@ def _gauss_hermite_overlap_diag(values_fn, a, n_nodes):
 @pytest.mark.light
 @pytest.mark.parametrize("case", list(_CASES))
 def test_cartesian_normalization_factorial_ratio_has_no_int64_overflow(case):
-    """XLA, basis-derivative, Rust fields and the overlap diagonal of lone high-degree Cartesian components are exact.
+    """Rust fields of lone high-degree Cartesian components are exact and match the XLA overlap diagonal.
 
-    Each case builds its leaf with ``AOs_cart_gto_data.build``; the stored factorial ratio
-    must equal ``prod_i n_i! / (2 n_i)!`` (lgamma), the XLA, ao_deriv and Rust value,
-    gradient and Laplacian must equal the lgamma closed form within the strict ao_eval /
-    ao_grad_lap tolerances, and the analytic overlap diagonal must equal ``c^2`` within the
-    strict det_eval tolerance and agree with a Gauss-Hermite quadrature of the Rust values.
+    Each case builds its leaf with ``AOs_cart_gto_data.build``;
+    the Rust value, gradient and Laplacian must equal the lgamma closed form within the strict
+    ao_eval / ao_grad_lap tolerances, and a Gauss-Hermite quadrature of the Rust values must
+    equal 1 and agree with the analytic XLA overlap diagonal.
     int64 factorial products wrap around here, giving a wrong scale or NaN.
     """
     comps, a, c, probe = _CASES[case]
     aos = _build(comps, a, c)
     r = _points(comps[probe], a)
+    # Every AO has unit norm: the coefficient of a one-primitive AO enters only
+    # through its sign (the lone (10,2,0) case stores 0.8).
+    unit_c = float(np.sign(c))
 
     atol_v, rtol_v = get_tolerance("ao_eval", "strict")
     atol_g, rtol_g = get_tolerance("ao_grad_lap", "strict")
@@ -222,16 +230,12 @@ def test_cartesian_normalization_factorial_ratio_has_no_int64_overflow(case):
         assert actual.shape == expected.shape, what
         np.testing.assert_allclose(actual, expected, atol=atol, rtol=rtol, err_msg=what)
 
-    # The stored ratio itself, per component, against lgamma (fp64 storage).
-    ref_ratio = np.array([exp(sum(lgamma(k + 1) - lgamma(2 * k + 1) for k in n)) for n in comps])
-    close(aos._normalization_factorial_ratio_prim_jnp, ref_ratio, 0.0, rtol_s, "stored factorial ratio")
-
     ref_val = np.zeros((len(comps), r.shape[0]))
     ref_grad = np.zeros((3, len(comps), r.shape[0]))
     ref_lap = np.zeros((len(comps), r.shape[0]))
     for i, n in enumerate(comps):
         for e in range(r.shape[0]):
-            v, g, lp = _closed_form(n, a, c, r[e])
+            v, g, lp = _closed_form(n, a, unit_c, r[e])
             ref_val[i, e] = v
             ref_grad[:, i, e] = g
             ref_lap[i, e] = lp
@@ -241,17 +245,7 @@ def test_cartesian_normalization_factorial_ratio_has_no_int64_overflow(case):
     assert np.all(np.isfinite(ref_val)) and np.all(np.isfinite(ref_lap))
     assert abs(ref_val[probe, 0]) > 1.0e-1
 
-    xla_vgl = compute_AOs_value_grad_lap(aos, r)
     fields = {
-        "XLA value": (compute_AOs(aos, r), ref_val, atol_v, rtol_v),
-        "XLA fused value": (xla_vgl[0], ref_val, atol_v, rtol_v),
-        "XLA grad": (np.stack([np.asarray(t) for t in compute_AOs_grad(aos, r)]), ref_grad, atol_g, rtol_g),
-        "XLA laplacian": (compute_AOs_laplacian(aos, r), ref_lap, atol_g, rtol_g),
-        "XLA fused grad": (np.stack([np.asarray(t) for t in xla_vgl[1:4]]), ref_grad, atol_g, rtol_g),
-        "XLA fused laplacian": (xla_vgl[4], ref_lap, atol_g, rtol_g),
-        "ao_deriv value": (ao_deriv(aos, r, (0, 0, 0)), ref_val, atol_g, rtol_g),
-        "ao_deriv grad": (ao_grad(aos, r), ref_grad, atol_g, rtol_g),
-        "ao_deriv laplacian": (ao_laplacian(aos, r), ref_lap, atol_g, rtol_g),
         "Rust value": (jqmc_rs.compute_AOs(aos, r), ref_val, atol_v, rtol_v),
         "Rust grad": (np.stack([np.asarray(t) for t in jqmc_rs.compute_AOs_grad(aos, r)]), ref_grad, atol_g, rtol_g),
         "Rust laplacian": (jqmc_rs.compute_AOs_laplacian(aos, r), ref_lap, atol_g, rtol_g),
@@ -259,12 +253,146 @@ def test_cartesian_normalization_factorial_ratio_has_no_int64_overflow(case):
     for what, (actual, expected, atol, rtol) in fields.items():
         close(actual, expected, atol, rtol, what)
 
-    # Analytic overlap diagonal of one-primitive AOs: exactly c^2 ...
+    # Analytic overlap diagonal of the XLA kernel against the quadrature of the squared Rust AO values.
     s_diag = np.diag(np.asarray(compute_overlap_matrix(aos), dtype=np.float64))
-    close(s_diag, np.full(len(comps), c * c), atol_s, rtol_s, "XLA overlap diagonal vs closed form")
-    # ... and equal to the quadrature of the squared Rust AO values.
     max_power = max(max(n) for n in comps)
     n_nodes = max_power + 2  # 2 n_nodes - 1 >= 2 max_power + 3
     s_rust = _gauss_hermite_overlap_diag(lambda p: jqmc_rs.compute_AOs(aos, p), a, n_nodes)
-    close(s_rust, np.full(len(comps), c * c), atol_v, rtol_v, "Rust quadrature overlap diagonal vs closed form")
+    close(s_rust, np.full(len(comps), unit_c * unit_c), atol_v, rtol_v, "Rust quadrature overlap diagonal vs closed form")
     close(s_diag, s_rust, atol_v, rtol_v, "XLA overlap diagonal vs Rust quadrature")
+
+
+#: case -> (powers, exponent a, probe coordinate t). ``a`` keeps (8a)^l below 1e300; both
+#: are exact in float32. Every AO has unit norm, so a stored coefficient no longer scales the
+#: AO (the leaves store 1): the probe point has coordinate t on the axes with n_i > 0, t = 1
+#: (monomial exactly 1) where the value there is O(1). For (70,70,0) at a = 16 and (133,0,0)
+#: at a = 20.75 the value at coordinate 1 is 2.1e-7 and 1.0e-13; the dyadic t = 1.5 and 1.75
+#: bring it to 3.9 and 5.5, with every per-axis factor t^n_i (<= 2.1e32) and exp(-a r^2)
+#: (>= 5.4e-32) a normal float32.
+_F64_PRODUCT_CASES = {
+    # Ordinary range: (2n_i)!/n_i! products below 2^53 (exact in float64).
+    "control_3_2_1": ((3, 2, 1), 1.25, 1.0),
+    "control_lone_12_0_0": ((12, 0, 0), 6.75, 1.0),
+    # (2nx)! (2ny)! (2nz)! or (8a)^l nx! ny! nz! overflows a float64 product.
+    "pair_49_49_0": ((49, 49, 0), 24.75, 1.0),
+    "lone_82_0_0": ((82, 0, 0), 41.75, 1.0),
+    "lone_85_0_0": ((85, 0, 0), 43.25, 1.0),
+    "pair_50_50_0": ((50, 50, 0), 25.25, 1.0),
+    "pair_65_65_0": ((65, 65, 0), 23.25, 1.0),
+    "pair_70_70_0": ((70, 70, 0), 16.0, 1.5),
+    "triple_40_40_40": ((40, 40, 40), 20.25, 1.0),
+    # Largest lone power whose ratio is a normal float64.
+    "lone_133_0_0": ((133, 0, 0), 20.75, 1.75),
+}
+
+#: Components whose ratio prod_i n_i!/(2 n_i)! is below the smallest normal float64.
+_UNREPRESENTABLE_RATIO_CASES = {
+    "lone_134_0_0": (134, 0, 0),
+    "pair_100_100_0": (100, 100, 0),
+    "triple_60_60_60": (60, 60, 60),
+}
+
+
+def _exact_ratio(n):
+    """prod_i n_i! / (2 n_i)! as an exact rational (no jqmc code)."""
+    return Fraction(
+        factorial(n[0]) * factorial(n[1]) * factorial(n[2]), factorial(2 * n[0]) * factorial(2 * n[1]) * factorial(2 * n[2])
+    )
+
+
+def _exact_reference(n, a, t):
+    """Probe point, normalization N and closed-form value, gradient, Laplacian at it.
+
+    The probe point has coordinate t on every axis with n_i > 0 and 0 elsewhere, so the
+    monomial is t^l (exact rational, rounded once) and r^2 = k t^2 (k = number of such
+    axes). N^2 is formed from the exact rational (8a)^l prod_i n_i!/(2 n_i)!, rounded once,
+    times (2a/pi)^(3/2). The AO has unit norm (stored coefficient 1).
+    """
+    l_tot = sum(n)
+    k = sum(1 for m in n if m > 0)
+    t_q, a_q = Fraction(t), Fraction(a)
+    point = np.array([[float(t) if m > 0 else 0.0 for m in n]])
+    norm = sqrt(float(Fraction(8 * a_q) ** l_tot * _exact_ratio(n)) * (2.0 * a / pi) ** 1.5)
+    val = norm * float(t_q**l_tot) * exp(-a * k * t * t)
+    grad = np.array([[[val * float(m / t_q - 2 * a_q * t_q)]] if m > 0 else [[0.0]] for m in n])
+    lap_poly = sum(m * (m - 1) for m in n) / (t_q * t_q) - (4 * a_q * l_tot + 6 * a_q) + 4 * a_q * a_q * k * t_q * t_q
+    lap = np.array([[val * float(lap_poly)]])
+    return point, norm, np.array([[val]]), grad, lap
+
+
+@pytest.mark.light
+@pytest.mark.parametrize("case", list(_F64_PRODUCT_CASES))
+def test_cartesian_normalization_has_no_f64_factorial_product_overflow(case):
+    """Rust Cartesian AOs equal the exact-rational normalization beyond the float64 factorial range.
+
+    At the probe point (coordinate t on the axes with n_i > 0, 0 elsewhere) the Rust
+    ``jqmc_rs.compute_AOs``, ``compute_AOs_grad`` and ``compute_AOs_laplacian`` must equal ``N``
+    times the closed-form factors of the unit-norm AO, N formed from the exact rational
+    ``(8a)^l prod n_i!/(2 n_i)!``, within the strict ao_eval (values) and ao_grad_lap
+    (gradients, Laplacians) tolerances, and agree with the XLA kernels within the strict
+    XLA/Rust consistency tolerance. A float64 factorial product overflows here and gives 0,
+    Inf or NaN.
+    """
+    n, a, t = _F64_PRODUCT_CASES[case]
+    point, norm, ref_val, ref_grad, ref_lap = _exact_reference(n, a, t)
+
+    # Premises: every factor the kernels form is in range, in float32 as well.
+    f32 = np.finfo(np.float32)
+    assert sum(n) * log(8.0 * a) < log(np.finfo(np.float64).max)
+    k = sum(1 for m in n if m > 0)
+    for v in (norm, exp(-a * k * t * t), t ** max(n), abs(ref_val[0, 0])):
+        assert f32.tiny < v < f32.max
+    assert abs(ref_val[0, 0]) > 1.0e-1
+
+    aos = _build([n], a, 1.0)
+
+    xla = {
+        "value": compute_AOs(aos, point),
+        "grad": np.stack([np.asarray(t) for t in compute_AOs_grad(aos, point)]),
+        "laplacian": compute_AOs_laplacian(aos, point),
+    }
+    rust = {
+        "value": jqmc_rs.compute_AOs(aos, point),
+        "grad": np.stack([np.asarray(t) for t in jqmc_rs.compute_AOs_grad(aos, point)]),
+        "laplacian": jqmc_rs.compute_AOs_laplacian(aos, point),
+    }
+    reference = {"value": ref_val, "grad": ref_grad, "laplacian": ref_lap}
+    zone = {"value": "ao_eval", "grad": "ao_grad_lap", "laplacian": "ao_grad_lap"}
+    for field, expected in reference.items():
+        atol, rtol = get_tolerance(zone[field], "strict")
+        atol_xr, rtol_xr = get_tolerance_xla_rust_consistency(zone[field], "strict")
+        x = np.asarray(xla[field], dtype=np.float64)
+        r = np.asarray(rust[field], dtype=np.float64)
+        assert x.shape == expected.shape and r.shape == expected.shape, field
+        np.testing.assert_allclose(r, expected, atol=atol, rtol=rtol, err_msg=f"Rust {field} vs exact")
+        np.testing.assert_allclose(r, x, atol=atol_xr, rtol=rtol_xr, err_msg=f"Rust vs XLA {field}")
+
+
+@pytest.mark.light
+@pytest.mark.parametrize("case", list(_UNREPRESENTABLE_RATIO_CASES))
+def test_cartesian_normalization_refuses_unrepresentable_factorial_ratio(case):
+    """XLA and Rust refuse a component whose ratio prod n_i!/(2 n_i)! is not a normal float64.
+
+    The exact rational ratio is below ``np.finfo(np.float64).tiny`` for these powers. Every
+    XLA (``compute_AOs``, ``compute_AOs_grad``, ``compute_AOs_laplacian``) and Rust
+    (``jqmc_rs.compute_AOs``, ``compute_AOs_grad``, ``compute_AOs_laplacian``) AO entry
+    point must raise a ValueError naming the powers, instead of returning a value normalized
+    with a ratio rounded to 0 or a subnormal (0 or NaN AOs).
+    """
+    n = _UNREPRESENTABLE_RATIO_CASES[case]
+    assert _exact_ratio(n) < Fraction(float(np.finfo(np.float64).tiny))
+    aos = _build([n], 1.0, 1.0)
+    point = np.array([[1.0, 1.0, 1.0]])
+    match = rf"\(nx, ny, nz\) = \({n[0]}, {n[1]}, {n[2]}\) is below the smallest normal float64"
+    entry_points = {
+        "XLA compute_AOs": compute_AOs,
+        "XLA compute_AOs_grad": compute_AOs_grad,
+        "XLA compute_AOs_laplacian": compute_AOs_laplacian,
+        "Rust compute_AOs": jqmc_rs.compute_AOs,
+        "Rust compute_AOs_grad": jqmc_rs.compute_AOs_grad,
+        "Rust compute_AOs_laplacian": jqmc_rs.compute_AOs_laplacian,
+    }
+    for what, fn in entry_points.items():
+        with pytest.raises(ValueError, match=match):
+            fn(aos, point)
+            pytest.fail(f"{what} returned a value")

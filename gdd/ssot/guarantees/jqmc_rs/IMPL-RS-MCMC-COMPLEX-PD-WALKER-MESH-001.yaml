@@ -20,5 +20,10 @@ required_evidence:
 - verdict_method: VM-IMPL-BACKEND-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_batch_mesh_per_walker.py::test_native_batch_entries_use_each_walkers_rotated_mesh
-    required_precision_modes: [full, mixed]
-    required_parameter_cases: [{pattern: twist_sphepgto_j12}]
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {pattern: twist_sphepgto_j12}
+  - pytest_node: tests/test_jqmc_kernel/test_batch_mesh_per_walker_xla.py::test_xla_batch_param_grads_with_rotated_meshes_keep_mixed_fidelity
+    required_precision_modes: [mixed]
+    required_parameter_cases:
+    - {pattern: twist_sphepgto_j12}

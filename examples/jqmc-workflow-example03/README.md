@@ -138,7 +138,7 @@ as `optimized_hamiltonian`.
 > 20 steps and handed the single last dump (`hamiltonian_data_opt_step_200.h5`) to the downstream stages; `handoff_mode="last"` selects this single-step hand-off.
 
 ```bash
-jqmc-tool vmc analyze-output 02_vmc/*.out
+jqmc-tool vmc analyze-output 02_vmc/jqmc_output.jsonl
 ```
 
 ```text

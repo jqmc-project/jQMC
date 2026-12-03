@@ -15,4 +15,4 @@ required_evidence:
   nodes:
   - pytest_node: tests/test_rs_kernel/test_stress_pbc_dtn_f.py::test_grad_eL_pbc_dtn_strain_uchif
     required_parameter_cases: [{}]
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]

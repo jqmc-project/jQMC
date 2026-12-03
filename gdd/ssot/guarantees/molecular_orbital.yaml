@@ -10,7 +10,9 @@ symbol_contract:
   status: governed
   default_guarantee_refs:
   - MATH-MO-DERIVATIVE-CONSISTENCY-001
-  overrides: {}
+  overrides:
+    jqmc.molecular_orbital._contract_plane_wave_rows:
+    - IMPL-MO-PLANE-WAVE-ROW-STREAMING-001
   critical_private_symbols: []
 guarantees:
   layout: one-file-per-guarantee

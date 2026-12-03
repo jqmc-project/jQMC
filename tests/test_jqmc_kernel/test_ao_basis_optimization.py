@@ -54,6 +54,7 @@ from jqmc.determinant import Geminal_data, compute_det_geminal_all_elements
 from jqmc.jastrow_factor import (
     Jastrow_data,
     Jastrow_three_body_data,
+    Jastrow_two_body_data,
     compute_Jastrow_three_body,
 )
 from jqmc.trexio_wrapper import read_trexio_file
@@ -141,18 +142,6 @@ class TestAOBasisOptimizationMisc:
         j3 = Jastrow_three_body_data.init_jastrow_three_body_data(orb_data=aos_data)
         npt.assert_array_equal(np.array(j3.ao_exponents), np.array(aos_data.radial.exponents))
         npt.assert_array_equal(np.array(j3.ao_coefficients), np.array(aos_data.radial.coefficients))
-
-    # ============================================================
-    # Test 3: J3 ao_exponents/ao_coefficients property (MO path)
-    # ============================================================
-
-    @pytest.mark.light
-    def test_j3_ao_properties_with_mo_data(self):
-        """J3 ao_exponents/ao_coefficients should work with MO data."""
-        _, _, mos_data_up, _, _, _ = _load_trexio("H2_ae_ccpvdz_cart.h5")
-        j3 = Jastrow_three_body_data.init_jastrow_three_body_data(orb_data=mos_data_up)
-        npt.assert_array_equal(np.array(j3.ao_exponents), np.array(mos_data_up.aos_data.radial.exponents))
-        npt.assert_array_equal(np.array(j3.ao_coefficients), np.array(mos_data_up.aos_data.radial.coefficients))
 
     # ============================================================
     # Test 4: J3 with_updated_ao_exponents / with_updated_ao_coefficients
@@ -649,9 +638,87 @@ class TestAOBasisOptimizationMisc:
         up = _get_aos_data(geminal_ao.orb_data_up_spin)
         dn = _get_aos_data(geminal_ao.orb_data_dn_spin)
         assert exp_block.size == up.radial.num_shell_prim + dn.radial.num_shell_prim
-        assert exp_block.tangent_spec.kind == "euclidean"
+        assert exp_block.tangent_spec.kind == "linear_tie"
 
-    # The lambda / basis conflict is enforced inside
-    # :meth:`MCMC.run_optimize` directly (``fix_geminal_rank`` +
-    # ``opt_lambda_basis_exp/coeff``) and covered by the integration tests
-    # (``test_jqmc_mcmc.py::test_auto_convert_AGP_to_AGPn``).
+
+def _time_reversal_agp_hamiltonian():
+    """H2 TREXIO orbitals as a time-reversal AO-basis AGP (one shared up/dn AO leaf) with a J2 Jastrow."""
+    from jqmc.hamiltonians import Hamiltonian_data
+
+    structure, _, _, _, geminal_mo, coulomb = _load_trexio("H2_ae_ccpvdz_cart.h5")
+    geminal = Geminal_data.convert_from_MOs_to_AOs(geminal_mo)
+    assert geminal.time_reversal
+    jastrow = Jastrow_data(jastrow_two_body_data=Jastrow_two_body_data.init_jastrow_two_body_data(jastrow_2b_param=0.5))
+    return Hamiltonian_data(
+        structure_data=structure,
+        coulomb_potential_data=coulomb,
+        wavefunction_data=Wavefunction_data(jastrow_data=jastrow, geminal_data=geminal),
+    )
+
+
+@pytest.mark.light
+def test_time_reversal_geminal_basis_stays_shared_after_sr_steps():
+    """A time-reversal geminal keeps ONE AO basis: after SR steps on lambda_basis_*, up and dn parameters are identical."""
+    from jqmc.jqmc_mcmc import MCMC
+
+    hamiltonian = _time_reversal_agp_hamiltonian()
+    geminal0 = hamiltonian.wavefunction_data.geminal_data
+    mcmc = MCMC(
+        hamiltonian_data=hamiltonian,
+        Dt=2.0,
+        mcmc_seed=7,
+        num_walkers=4,
+        comput_position_deriv=False,
+        comput_log_WF_param_deriv=True,
+        comput_e_L_param_deriv=False,
+        epsilon_AS=1e-6,
+    )
+    mcmc.run_optimize(
+        num_mcmc_steps=40,
+        num_opt_steps=2,
+        num_mcmc_warmup_steps=0,
+        num_mcmc_bin_blocks=1,
+        opt_J1_param=False,
+        opt_J2_param=False,
+        opt_J3_param=False,
+        opt_geminal=False,
+        opt_lambda_basis_exp=True,
+        opt_lambda_basis_coeff=True,
+        optimizer_kwargs={"method": "sr", "delta": 5e-4, "epsilon": 1e-3, "cg_flag": True},
+    )
+    geminal = mcmc.hamiltonian_data.wavefunction_data.geminal_data
+    for spin_pair in (("ao_exponents_up", "ao_exponents_dn"), ("ao_coefficients_up", "ao_coefficients_dn")):
+        up, dn = (np.asarray(getattr(geminal, name)) for name in spin_pair)
+        assert not np.array_equal(up, np.asarray(getattr(geminal0, spin_pair[0]))), f"{spin_pair[0]} was not optimized"
+        np.testing.assert_array_equal(
+            up, dn, err_msg=f"{spin_pair}: the up and dn bases of a time-reversal geminal moved apart"
+        )
+
+
+_GAUSSIAN_FAMILY = {"exponents": "exponents", "coefficients": "contraction coefficients"}
+
+
+@pytest.mark.light
+@pytest.mark.parametrize("mismatch", ["exponents", "coefficients"])
+@pytest.mark.parametrize("flag", ["opt_lambda_basis_exp", "opt_lambda_basis_coeff"])
+def test_time_reversal_geminal_with_unequal_spin_bases_is_rejected(flag, mismatch):
+    """A time-reversal geminal whose up and dn Gaussian exponents or coefficients differ is rejected, whichever flag is set.
+
+    One dn primitive is changed, so the two bases differ in shape, not by a uniform scale; nothing is repaired.
+    """
+    geminal = _time_reversal_agp_hamiltonian().wavefunction_data.geminal_data
+    if mismatch == "exponents":
+        up = np.asarray(geminal.ao_exponents_up)
+        dn = up.copy()
+        dn[0] *= 1.01
+        geminal = geminal.with_updated_ao_exponents(up, dn)
+    else:
+        up = np.asarray(geminal.ao_coefficients_up)
+        dn = up.copy()
+        dn[0] *= 1.01
+        geminal = geminal.with_updated_ao_coefficients(up, dn)
+    wf = Wavefunction_data(jastrow_data=Jastrow_data(), geminal_data=geminal)
+    with pytest.raises(
+        ValueError, match=rf"time_reversal=True.*up- and dn-spin AO bases.*Gaussian {_GAUSSIAN_FAMILY[mismatch]} differ"
+    ):
+        wf.get_variational_blocks(state_token=("test", 0), **{flag: True})

@@ -281,7 +281,7 @@ def test_composite_cross_block_matches_fine_cell_quadrature(twist, kind):
 
 def _old_quadrature_overlap(composite):
     """Debug-route algorithm: one midpoint quadrature of the whole matrix."""
-    return np.asarray(ao._compute_overlap_matrix_composite_debug(composite))
+    return np.asarray(ao._compute_overlap_matrix_debug(composite))
 
 
 @pytest.mark.light

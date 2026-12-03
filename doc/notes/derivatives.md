@@ -362,6 +362,54 @@ eq. {eq}`generalized_force_mc` a good descent direction for an
 optimizer that consumes $\{f_k\}_k$. jQMC uses it in the SR/LM hierarchy
 (sec. {ref}`sec:opt_wf`).
 
+(subsec:contraction_parameter_derivatives)=
+### Contracted Gaussian parameters
+
+Every contracted Gaussian AO has unit norm for any stored contraction
+(sec. {ref}`subsec:ao_unit_norm`). For one shell of angular momentum $l$ with
+stored exponents $\alpha_p$ and contraction coefficients $c_p$, the AO is
+evaluated with the unit-norm contraction
+
+$$
+u = \mathcal{N}_c\,c, \qquad
+\mathcal{N}_c = \bigl(c^{T} S^{(l)} c\bigr)^{-1/2},
+$$
+
+where $S^{(l)}$ is the overlap of the normalized primitives of the shell. Let
+$F$ be any quantity built from the AOs (for example $\ln\Psi$ or $e_L$), and
+let $g_u = \partial F/\partial u$ and $g_\alpha = \partial F/\partial\alpha$
+be its derivatives with $u$ held fixed. The derivatives with respect to the
+stored parameters follow from the chain through $\mathcal{N}_c$, which depends
+on both $c$ and $\alpha$. With
+
+$$
+h_q = u_q \sum_r u_r\,\frac{\partial S^{(l)}_{qr}}{\partial\alpha_q},
+\qquad
+\frac{\partial S^{(l)}_{pq}}{\partial\alpha_p}
+= S^{(l)}_{pq}\,\frac{(l+3/2)(\alpha_q-\alpha_p)}{2\alpha_p(\alpha_p+\alpha_q)},
+$$
+
+they are, per shell,
+
+$$
+\frac{\partial F}{\partial c} = \mathcal{N}_c\bigl[g_u - (S^{(l)}u)\,(u^{T}g_u)\bigr],
+\qquad
+\frac{\partial F}{\partial\alpha_q} = g_{\alpha_q} - (u^{T}g_u)\,h_q .
+$$
+
+The forward form, used for directional derivatives, is
+$du_p = \mathcal{N}_c\,dc_p - u_p\bigl[\mathcal{N}_c (S^{(l)}u)^{T}dc + h^{T}d\alpha\bigr]$.
+Three consequences follow:
+
+* A change of the scale of the contraction, $dc \propto c$, does not change
+  $u$, and its force is zero: $c^{T}\,\partial F/\partial c = 0$. Only the
+  direction of the contraction vector is a variational parameter.
+* A shell with one primitive has $S^{(l)} = 1$ and $u = \mathrm{sign}(c)$, so
+  $\partial F/\partial c = 0$; its exponent derivative is $g_\alpha$
+  ($h = 0$).
+* $\mathcal{N}_c$ depends on the exponents and coefficients only, not on the
+  nuclear positions, so it adds no Pulay term to the atomic forces below.
+
 ### Limitations of variational-parameter forces
 
 jQMC implements variational-parameter forces for MCMC only. LRDMC and GFMC
@@ -686,7 +734,7 @@ relativistic Hamiltonians are not supported.
 
 ### Periodic bases, twists, and tiled orbitals
 
-The Jastrow is real and positive at every twist; only the determinant carries the Bloch phase. Use one phase-free reference shared across twists, taken from a real Gamma basis or from the real cell-periodic functions of a complex MO, plane-wave, or B-spline reference. When Jastrow parameters are shared, the same reference must be shared; setup validates this. A retained nonzero twist or nonunit image phase is rejected. Detailed formulation of periodic twist/reference handling is work in progress.
+The Jastrow is real and positive at every twist; only the determinant carries the Bloch phase. Use one phase-free periodic pGTO Jastrow basis shared across twists. When Jastrow parameters are shared, the same reference must be shared; setup validates this. A retained nonzero twist or nonunit image phase is rejected. Detailed formulation of periodic twist/reference handling is work in progress.
 
 Only atom-centered functions contribute a Pulay force. Plane-wave and B-spline blocks have no nuclear-center derivative term, so a determinant built only from them gives the Hellmann--Feynman part (including SWCT terms) plus the Pulay part of the atom-centered Jastrow. In a composite basis only periodic GTO children contribute. Basis data fixed at one geometry do not carry orbital response to a later displacement: regenerate plane-wave coefficients or B-spline tables for each geometry used in forces, optimization, or dynamics.
 
@@ -728,12 +776,8 @@ estimator or the SWCT algebra:
    directions, with no residual statistical bias
    [Nakano et al. (2022)](https://doi.org/10.1063/5.0076302).
 
-For periodic systems, including a complex (non-$\Gamma$) twist, the
-validation is limited to internal consistency checks in the test suite:
-agreement of the analytic kernels with the AD reference and the
-translational sum rule of eq. {eq}`force_sum_rule` with SWCT, in MCMC and
-LRDMC. No comparison of periodic or complex-twist forces against an
-independent code is reported here.
+Periodic and complex-twist forces have not been compared with an
+independent code.
 
 (subsec:forces_lrdmc)=
 

@@ -74,6 +74,10 @@ required_evidence:
     - {replacement: 'py.allow_threads(|| (0..nw).into_par_iter().map(f).sum())'}
     - {replacement: 'py.allow_threads(|| { rayon::join(a, b); (0..nw).into_par_iter().map(f).collect() })'}
     - {replacement: 'py.allow_threads(|| (0..nw).into_par_iter().map(|w| f(w)).collect())'}
+    - {replacement: 'py.detach(|| (0..nw).into_par_iter().map(f).sum())'}
+    - {replacement: 'py.detach(|| { rayon::join(a, b); (0..nw).into_par_iter().map(f).collect() })'}
+    - {replacement: 'py.detach(|| (0..nw).into_par_iter().map(|w| f(w)).collect())'}
+    - {replacement: 'py.allow_threads(|| (0..nw).into_par_iter().map(f).collect())'}
   - pytest_node: tests/test_jqmc_kernel/test_rust_parallel_sites.py::test_rust_parallel_inventory_rejects_second_site_in_allowed_file
   - pytest_node: tests/test_jqmc_kernel/test_rust_parallel_sites.py::test_rust_parallel_inventory_pins_serial_gil_release_body
   - pytest_node: tests/test_jqmc_kernel/test_rust_parallel_sites.py::test_rust_parallel_inventory_requires_expected_sites

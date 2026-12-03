@@ -1,12 +1,14 @@
 id: IMPL-TOOL-ANALYZE-OUTPUT-NONFINITE-001
 kind: implementation
-name: VMC analyze-output keeps every step aligned and refuses diverged or step-less logs
+name: VMC analyze-output keeps every step aligned and refuses diverged, step-less or non-JSON input
 plain_language: >-
-  vmc analyze-output prints one row per Optimization step header, with the energy, max generalized force and
-  signal-to-noise printed under that header, including exponent-notation values, across a run and its restarts. A
-  non-finite energy or force keeps its row, is named on stderr, writes no graph and makes the command exit non-zero;
-  a step without its lines is shown with a dash and reported on stderr; input without any optimization step exits
-  non-zero without a table.
+  vmc analyze-output reads the jqmc_output.jsonl files written by jqmc and prints one row per step record, with the
+  energy, max generalized force and signal-to-noise of that record, including values written in exponent notation,
+  across a run and the restarts appended to its file. A non-finite energy or force keeps its row, is named on stderr,
+  writes no graph and makes the command exit non-zero; a step without its values is shown with a dash and reported on
+  stderr; a run without an end record, or stopped by an error, keeps its rows and is named on stderr (with the
+  recorded exception for an error); input without any optimization step exits non-zero without a table, and so does
+  a file that is not JSON Lines, such as a standard-output log.
 verdict_methods: [VM-ERROR-DISPOSITION-001]
 required_evidence:
 - verdict_method: VM-ERROR-DISPOSITION-001
@@ -21,7 +23,15 @@ required_evidence:
     required_precision_modes: [full, mixed]
     required_parameter_cases:
     - {case: empty-file}
-    - {case: mcmc-log}
+    - {case: mcmc-run}
+  - pytest_node: tests/test_jqmc_kernel/test_jqmc_tool.py::TestVmcAnalyzeOutput::test_analyze_output_refuses_log_file
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]
+  - pytest_node: tests/test_jqmc_kernel/test_jqmc_tool.py::TestVmcAnalyzeOutput::test_analyze_output_shows_and_reports_unfinished_run
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {case: no-end-record}
+    - {case: error-record}
   - pytest_node: tests/test_jqmc_kernel/test_jqmc_tool.py::TestVmcAnalyzeOutput::test_analyze_output_keeps_exponent_and_unfinished_steps_aligned
     required_precision_modes: [full, mixed]
     required_parameter_cases: [{}]

@@ -248,9 +248,31 @@ def displace_wavefunction(wavefunction, coordinate_map, block_deltas):
                 orb_data_up_spin=up.replace(mo_coefficients=up.mo_coefficients + delta),
                 orb_data_dn_spin=dn.replace(mo_coefficients=dn.mo_coefficients + jnp.conj(delta)[:num_dn_rows]),
             )
+        elif block.name in ("lambda_basis_exp", "lambda_basis_coeff"):
+            # Storage order: the up-spin radial payload, then the dn-spin payload.
+            field = "exponents" if block.name == "lambda_basis_exp" else "coefficients"
+            up = geminal.orb_data_up_spin
+            num_up = getattr(_orbital_aos(up).radial, field).size
+            geminal = geminal.replace(
+                orb_data_up_spin=_displace_radial(up, field, delta[:num_up]),
+                orb_data_dn_spin=_displace_radial(geminal.orb_data_dn_spin, field, delta[num_up:]),
+            )
         else:
             raise AssertionError(f"no independent displacement written for block {block.name!r}")
     return wavefunction.replace(jastrow_data=jastrow, geminal_data=geminal)
+
+
+def _orbital_aos(orbital):
+    """The AO leaf of an MO-based or AO-based geminal orbital."""
+    return orbital.aos_data if hasattr(orbital, "mo_coefficients") else orbital
+
+
+def _displace_radial(orbital, field, delta):
+    """Add ``delta`` to the Gaussian radial ``field`` (exponents or coefficients) of the orbital's AOs."""
+    aos = _orbital_aos(orbital)
+    radial = aos.radial
+    aos = aos.replace(radial=radial.replace(**{field: getattr(radial, field) + delta.reshape(getattr(radial, field).shape)}))
+    return orbital.replace(aos_data=aos) if hasattr(orbital, "mo_coefficients") else aos
 
 
 def _complex_ln_psi(wavefunction, r_up, r_dn):

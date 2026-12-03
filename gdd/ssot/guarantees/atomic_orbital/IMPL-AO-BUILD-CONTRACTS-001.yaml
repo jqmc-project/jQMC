@@ -13,7 +13,7 @@ required_evidence:
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_atomic_orbital.py::TestOverlapMatrix::test_overlap_matrix_multi_bucket_periodic
     executable_checks:
-      d8-n-096:
+      pair-n-096:
         site: tests/test_jqmc_kernel/test_atomic_orbital.py::TestOverlapMatrix.test_overlap_matrix_multi_bucket_periodic#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -36,7 +36,7 @@ required_evidence:
           - 'True'
   - pytest_node: tests/test_jqmc_kernel/test_atomic_orbital.py::TestOverlapMatrix::test_periodic_lattice_overlap_has_its_own_converged_primitive_pair_cutoff
     executable_checks:
-      d8-n-097:
+      pair-n-097:
         site: tests/test_jqmc_kernel/test_atomic_orbital.py::TestOverlapMatrix.test_periodic_lattice_overlap_has_its_own_converged_primitive_pair_cutoff#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -62,7 +62,7 @@ required_evidence:
   - pytest_node: tests/test_jqmc_kernel/test_atomic_orbital.py::TestPWLeaf::test_pw_num_ao_inferred
   - pytest_node: tests/test_jqmc_kernel/test_atomic_orbital.py::TestBsplineLeaf::test_bspline_compute_MOs_identity_returns_bands
     executable_checks:
-      d8-n-098:
+      pair-n-098:
         site: tests/test_jqmc_kernel/test_atomic_orbital.py::TestBsplineLeaf.test_bspline_compute_MOs_identity_returns_bands#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -80,7 +80,7 @@ required_evidence:
             pair: TOL-PYTHON-AGGREGATOR-PAIR-001
   - pytest_node: tests/test_jqmc_kernel/test_atomic_orbital.py::TestBsplineLeaf::test_bspline_cubic_order_also_works
     executable_checks:
-      d8-n-099:
+      pair-n-099:
         site: tests/test_jqmc_kernel/test_atomic_orbital.py::TestBsplineLeaf.test_bspline_cubic_order_also_works#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -92,10 +92,10 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-INTERPOLATION-RELAXED-R-BIT-EXACT-001
+            pair: TOL-PAIR-INTERPOLATION-RELAXED-R-BIT-EXACT-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-INTERPOLATION-RELAXED-R-BIT-EXACT-001
+            pair: TOL-PAIR-INTERPOLATION-RELAXED-R-BIT-EXACT-001
   - pytest_node: tests/test_jqmc_kernel/test_atomic_orbital.py::TestPerAtomRaggedLayout::test_per_atom_counts_and_kernel_saving
   - pytest_node: tests/test_jqmc_kernel/test_atomic_orbital.py::TestPerAtomRaggedLayout::test_kernel_images_are_each_atoms_own_set
   - pytest_node: tests/test_jqmc_kernel/test_atomic_orbital.py::TestPGTODistinctCentreTable::test_distinct_centre_table_preserves_every_centre

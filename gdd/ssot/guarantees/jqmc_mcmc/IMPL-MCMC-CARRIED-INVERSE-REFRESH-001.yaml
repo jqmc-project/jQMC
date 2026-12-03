@@ -25,5 +25,5 @@ required_evidence:
     required_precision_modes: [full, mixed]
     required_parameter_cases: [{}]
   - pytest_node: tests/test_rs_kernel/test_sm_inverse_refresh_native.py::test_native_mcmc_carried_inverse_matches_same_g_inverse_after_many_updates
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases: [{case: h4_pbc_ae, route: chunk}, {case: h4_pbc_ae, route: per_step}, {case: water_ecp, route: chunk}, {case: water_ecp, route: per_step}]

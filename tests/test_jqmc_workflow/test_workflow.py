@@ -234,6 +234,7 @@ class _QueueLimitedJob:
 
     def __init__(self, full_attempts=0, error=None):
         self.server_machine = SimpleNamespace(queuing=True)
+        self.queue_data = {"num_cores": 1}
         self.job_stdout = "job.o"
         self.job_stderr = "job.e"
         self.full_attempts = full_attempts
@@ -515,3 +516,29 @@ class TestContainerEnsureInputFiles:
         # a.txt left untouched, b.txt filled in.
         assert (proj / "a.txt").read_text() == "EDITED"
         assert (proj / "b.txt").read_text() == "original b"
+
+
+_JQMC_WORKFLOWS = {
+    "VMC_Workflow": {},
+    "MCMC_Workflow": {},
+    "LRDMC_Workflow": {"num_gfmc_warmup_steps": 25, "num_gfmc_bin_blocks": 10, "num_gfmc_collect_steps": 5},
+    "LRDMC_Ext_Workflow": {
+        "alat_list": [0.5, 0.4, 0.3],
+        "num_gfmc_warmup_steps": 25,
+        "num_gfmc_bin_blocks": 10,
+        "num_gfmc_collect_steps": 5,
+    },
+}
+
+
+@pytest.mark.light
+@pytest.mark.parametrize("name", list(_JQMC_WORKFLOWS))
+@pytest.mark.parametrize("verbosity", ["mpi-low", "mpi-high", "mpi-devel"])
+def test_per_rank_verbosity_is_refused(name, verbosity):
+    """A per-rank verbosity prints only per-rank files, which the workflows do not fetch: refused at construction."""
+    import jqmc_workflow
+
+    cls = getattr(jqmc_workflow, name)
+    cls(verbosity="low", **_JQMC_WORKFLOWS[name])
+    with pytest.raises(ValueError, match="per-rank verbosities .* print only per-rank log files"):
+        cls(verbosity=verbosity, **_JQMC_WORKFLOWS[name])

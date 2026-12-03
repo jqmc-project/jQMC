@@ -14,8 +14,8 @@ an optional ``geminal_inv`` and passes it through (e.g.
 ``geminal.dln_det_dlambda_bare(..., geminal_inv=...)``).
 
 ``resolve_geminal_inv`` is the common boundary: it returns the supplied
-running inverse or computes the same thresholded SVD pseudoinverse used by a
-fresh evaluation.
+running inverse or computes ``geminal_pinv``, the equilibrated SVD
+pseudoinverse that ``determinant._ln_det_fwd`` hands to ``_ln_det_bwd``.
 """
 
 # Copyright (C) 2024- Kosuke Nakano
@@ -53,18 +53,23 @@ fresh evaluation.
 from __future__ import annotations
 
 import jax
-import jax.numpy as jnp
 
+from jqmc._precision import get_dtype_jnp
 from jqmc._setting import get_eps
+from jqmc.determinant import _equilibrated_geminal_pinv
 
 
 def geminal_pinv(G: jax.Array) -> jax.Array:
-    """Thresholded SVD pseudoinverse of G, matching determinant.py (_ln_det_bwd)."""
-    real_dtype = jnp.zeros((), dtype=G.dtype).real.dtype
-    eps_rcond = get_eps("rcond_svd", real_dtype)
-    U, s, Vt = jnp.linalg.svd(G, full_matrices=False)
-    s_inv = jnp.where(s > eps_rcond * s[0], jnp.asarray(1.0, dtype=G.dtype) / s, jnp.asarray(0.0, dtype=G.dtype))
-    return (jnp.conj(Vt).T * s_inv[jnp.newaxis, :]) @ jnp.conj(U).T
+    """Fresh ``G^{-1}`` of the analytic derivative kernels: the inverse of ``determinant._ln_det_bwd``.
+
+    This is :func:`jqmc.determinant._equilibrated_geminal_pinv` with the
+    ``det_eval`` ``rcond_svd`` cutoff, the call ``_ln_det_fwd`` makes (issue
+    #1223). ``G`` is equilibrated by exact powers of two, its SVD is thresholded
+    at ``rcond_svd * s_max`` and the scales are undone, so a badly scaled row or
+    column of ``G`` is not truncated and the analytic cotangent ``M = G^{-T}``
+    equals the one the ``ln|det G|`` backward pass uses.
+    """
+    return _equilibrated_geminal_pinv(G, get_eps("rcond_svd", get_dtype_jnp("det_eval")))
 
 
 def geminal_value_tables(
@@ -106,7 +111,7 @@ def resolve_geminal_inv(G: jax.Array | None = None, geminal_inv: jax.Array | Non
 
     Fast path (``geminal_inv`` provided): reuse it verbatim -- the running
     Sherman-Morrison inverse, already AS-regularised by the MCMC/GFMC loop.
-    Non-fast path: compute the thresholded SVD pseudoinverse of ``G``.
+    Non-fast path: compute :func:`geminal_pinv` of ``G``.
 
     Raises:
         ValueError: if both ``G`` and ``geminal_inv`` are None.

@@ -32,7 +32,12 @@
 # ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
-from jqmc._setting import ATOL_NONVACUITY_DISTINCTION, RTOL_NONVACUITY_DISTINCTION
+from jqmc._setting import (
+    ATOL_NONVACUITY_DISTINCTION,
+    ATOL_PYTHON_FP64_LOOSE,
+    RTOL_NONVACUITY_DISTINCTION,
+    RTOL_PYTHON_FP64_LOOSE,
+)
 import os
 import sys
 from pathlib import Path
@@ -47,6 +52,7 @@ if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
 from jqmc.trexio_wrapper import read_trexio_file
+from tests.test_jqmc_kernel.test_trexio_source_values import _raw_fields, _source_ao_norms
 
 # JAX float64
 jax.config.update("jax_enable_x64", True)
@@ -75,8 +81,11 @@ class TestTREXIO:
             file_r.close()
 
         assert set(np.unique(mo_spin)) == {0, 1}
-        expected_up = mo_coefficients[(mo_spin == 0) & (mo_occupation > 0.0)]
-        expected_dn = mo_coefficients[(mo_spin == 1) & (mo_occupation > 0.0)]
+        # jQMC MO coefficients refer to unit-norm AOs: every column carries the
+        # norm of its source AO (closed form from the raw records).
+        norms = _source_ao_norms(_raw_fields(fixture))[None, :]
+        expected_up = mo_coefficients[(mo_spin == 0) & (mo_occupation > 0.0)] * norms
+        expected_dn = mo_coefficients[(mo_spin == 1) & (mo_occupation > 0.0)] * norms
 
         _, _, mos_up, mos_dn, sd, _ = read_trexio_file(
             trexio_file=fixture,
@@ -86,8 +95,13 @@ class TestTREXIO:
         assert sd.time_reversal is False
         assert sd.num_occ_up == expected_up.shape[0]
         assert sd.num_occ_dn == expected_dn.shape[0]
-        np.testing.assert_array_equal(np.asarray(mos_up.mo_coefficients), expected_up)
-        np.testing.assert_array_equal(np.asarray(mos_dn.mo_coefficients), expected_dn)
+        scale = float(np.max(np.abs(expected_up)))
+        np.testing.assert_allclose(
+            np.asarray(mos_up.mo_coefficients), expected_up, atol=ATOL_PYTHON_FP64_LOOSE * scale, rtol=RTOL_PYTHON_FP64_LOOSE
+        )
+        np.testing.assert_allclose(
+            np.asarray(mos_dn.mo_coefficients), expected_dn, atol=ATOL_PYTHON_FP64_LOOSE * scale, rtol=RTOL_PYTHON_FP64_LOOSE
+        )
         assert not np.allclose(
             expected_dn, expected_up[: expected_dn.shape[0]], rtol=RTOL_NONVACUITY_DISTINCTION, atol=ATOL_NONVACUITY_DISTINCTION
         )
@@ -132,6 +146,8 @@ class TestTREXIO:
             f["mo/mo_occupation"][...] = occ
             assert set(np.unique(f["mo/mo_spin"][...])) == {0}
             raw = np.asarray(f["mo/mo_coefficient"][...])
+        # jQMC MO coefficients refer to unit-norm AOs (closed-form source AO norms).
+        raw = raw * _source_ao_norms(_raw_fields(fixture))[None, :]
 
         expected_up_rows = [i for i, o in enumerate(occupation) if o >= 1.0]
         expected_dn_rows = [i for i, o in enumerate(occupation) if o >= 2.0]
@@ -144,9 +160,17 @@ class TestTREXIO:
         # only flips the sign of det_up); the dn block is exactly the doubly
         # occupied rows.
         loaded_up = np.asarray(mos_up.mo_coefficients)
-        up_rows = sorted(int(np.flatnonzero((raw == row).all(axis=1))[0]) for row in loaded_up)
+        scale = float(np.max(np.abs(raw)))
+        tol = ATOL_PYTHON_FP64_LOOSE * scale
+
+        def row_of(row):
+            return int(np.flatnonzero(np.all(np.abs(raw - row) <= tol + RTOL_PYTHON_FP64_LOOSE * np.abs(raw), axis=1))[0])
+
+        up_rows = sorted(row_of(row) for row in loaded_up)
         assert up_rows == expected_up_rows
-        np.testing.assert_array_equal(np.asarray(mos_dn.mo_coefficients), raw[expected_dn_rows])
+        np.testing.assert_allclose(
+            np.asarray(mos_dn.mo_coefficients), raw[expected_dn_rows], atol=tol, rtol=RTOL_PYTHON_FP64_LOOSE
+        )
 
         rng = np.random.default_rng(20261009)
         r_up = rng.normal(scale=1.0, size=(num_up, 3))
@@ -166,6 +190,74 @@ class TestTREXIO:
         if leading_rows != expected_dn_rows:
             ln_leading = ln_abs_det(expected_up_rows, r_up) + ln_abs_det(leading_rows, r_dn)
             assert not np.isclose(ln_leading, ln_ref, atol=atol, rtol=rtol)
+
+    @pytest.mark.light
+    @pytest.mark.parametrize(
+        "trexio_file",
+        [
+            "water_ccecp_ccpvqz.h5",  # spherical, s..g
+            "Ar_ae_ccpvdz_sphe.h5",  # spherical, general contraction
+            "lithium_k025.h5",  # periodic spherical, non-Gamma (complex MOs)
+            "lithium_k025_cart.h5",  # periodic Cartesian, non-Gamma
+        ],
+    )
+    def test_interleaved_ao_rows_describe_the_same_mos(self, tmp_path, trexio_file: str):
+        """A TREXIO file whose AO rows interleave shells describes the same MOs.
+
+        ``ao_shell`` names the shell of each AO row, so reordering the AO rows
+        together with ``ao_shell``, ``ao_normalization`` and the MO coefficient
+        columns gives the same wave function. The rows of the shells of one
+        (nucleus, l) are interleaved component by component; the first AO row
+        stays first, so the gauge pivot of complex MOs is unchanged. The
+        permuted file's MOs equal the original file's MOs up to the order of
+        the AO summation.
+        """
+        import shutil
+
+        import h5py
+
+        from jqmc._precision import get_tolerance_reduction_order
+        from jqmc.molecular_orbital import compute_MOs
+
+        source = _trexio_path(trexio_file)
+        permuted = tmp_path / trexio_file
+        shutil.copy(source, permuted)
+        with h5py.File(permuted, "r+") as f:
+            ao_shell = f["ao/ao_shell"][...]
+            groups = {}
+            for shell, key in enumerate(zip(f["basis/basis_nucleus_index"][...], f["basis/basis_shell_ang_mom"][...])):
+                groups.setdefault(key, []).append(np.flatnonzero(ao_shell == shell))
+            order = np.concatenate([np.stack(rows, axis=1).ravel() for rows in groups.values()])
+            assert np.any(order != np.arange(order.size)) and order[0] == 0
+            f["ao/ao_shell"][...] = ao_shell[order]
+            f["ao/ao_normalization"][...] = f["ao/ao_normalization"][...][order]
+            for name in ("mo_coefficient", "mo_coefficient_im"):
+                if name in f["mo"]:
+                    f[f"mo/{name}"][...] = f[f"mo/{name}"][...][:, order]
+
+        _, _, up, dn, _, _ = read_trexio_file(trexio_file=source, store_tuple=True)
+        _, _, up_permuted, dn_permuted, _, _ = read_trexio_file(trexio_file=str(permuted), store_tuple=True)
+        points = np.random.default_rng(1435).normal(scale=1.5, size=(6, 3))
+        atol, rtol = get_tolerance_reduction_order(("ao_eval", "mo_eval"))
+        for expected, actual in ((up, up_permuted), (dn, dn_permuted)):
+            np.testing.assert_allclose(
+                np.asarray(compute_MOs(actual, points)), np.asarray(compute_MOs(expected, points)), atol=atol, rtol=rtol
+            )
+        jax.clear_caches()
+
+    @pytest.mark.light
+    def test_file_without_ao_shell_is_refused(self, tmp_path):
+        """Without ``ao/ao_shell`` the AO row order is undefined, so the reader refuses the file."""
+        import shutil
+
+        import h5py
+
+        path = tmp_path / "no_ao_shell.h5"
+        shutil.copy(_trexio_path("water_ccecp_ccpvqz.h5"), path)
+        with h5py.File(path, "r+") as f:
+            del f["ao/ao_shell"]
+        with pytest.raises(ValueError, match="has no ao/ao_shell"):
+            read_trexio_file(trexio_file=str(path), store_tuple=True)
 
     @pytest.mark.light
     @pytest.mark.parametrize("trexio_file", ["water_ccecp_ccpvqz.h5"])
@@ -243,7 +335,9 @@ class TestTREXIO:
 
         # Coulomb_potential_data carries a populated Ewald_data
         assert coulomb_potential_data.ewald_data is not None
-        assert np.isfinite(float(coulomb_potential_data.ewald_data.ii_energy))
+        from jqmc.coulomb_potential import _ewald_ii_energy_np
+
+        assert np.isfinite(_ewald_ii_energy_np(coulomb_potential_data._effective_charges, coulomb_potential_data.ewald_data))
         coulomb_potential_data.sanity_check()
 
         jax.clear_caches()

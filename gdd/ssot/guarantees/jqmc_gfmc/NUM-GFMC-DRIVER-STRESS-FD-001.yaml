@@ -9,10 +9,8 @@ plain_language: 'One actual native GFMC_t or GFMC_n interval runs two walkers on
   and electrons strained together and the identity quadrature rotation held fixed; the stored HF, Pulay
   and E_L*Pulay tensors of the step equal their weighted reductions (w_L, or w_L/(V_diag-E_scf) for GFMC_n). In
   full precision the derivative is a fourth-order central finite difference at strain steps 5e-4 and 1e-3, which
-  must agree, at the unchanged central tight FD tolerance. Full only: mixed has no FD verdict because its fp32 zones
-  dominate the stencil; its mixed alternative NUM-GFMC-DRIVER-STRESS-MIXED-FIDELITY-001 compares these identical
-  recorded per-walker and stored blocks with independent full native measurement kernels at the same recorded positions,
-  holding actual step weights, normalization and measured energy fixed. Every reference entry must be finite and
+  must agree, at the unchanged central tight FD tolerance. Full only: the Rust route computes in fp64 only and
+  mixed precision on it is refused (IMPL-DRVH-RUST-ROUTE-MIXED-REFUSAL-001). Every reference entry must be finite and
   distinguishable from zero. This is a registered diagnostic; no estimator identity, statistical agreement,
   high-cond(G) range or Monte Carlo convergence is certified.'
 verdict_methods:

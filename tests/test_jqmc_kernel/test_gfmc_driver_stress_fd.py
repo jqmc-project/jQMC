@@ -12,23 +12,15 @@ every strained ECP quadrature point lies on the sphere of the strained electron-
 At each returned walker position:
 
 1. native ``stress_HF`` is the strain derivative of the **production t/n measurement energy**
-   (``jqmc_gfmc._compute_V_elements_t`` and the verbatim ``GFMC_n.run`` closure, the same entry
+   (``jqmc_gfmc._compute_V_elements_t`` and ``jqmc_gfmc._compute_V_elements_n``, the same entry
    points as the established forward-production binding test), not of a substituted Hamiltonian;
 2. native ``stress_PP`` is the strain derivative of the primal ``ln|Psi|``;
 3. the stored ``stress_HF``, ``stress_PP`` and ``E_L_stress_PP`` of that measured step equal the
    weighted reductions of those per-walker derivatives (weights ``w_L`` for GFMC_t and
    ``w_L / (V_diag - E_scf)`` for GFMC_n, normalized within the step).
 
-Precision (#163): full correctness retains the original AD formulas at strict.
-The full-only finite-difference node and its two stencil steps remain unchanged.
-Mixed compares the actual recorded native per-walker and stored moment blocks
-with independent full native measurement kernels at the same recorded coordinates.
-The full shadow keeps the actual step's t/n weights, normalization and measured
-energy fixed for the three stored reductions. This certifies deterministic
-measurement-kernel-to-buffer fidelity, not agreement of two stochastic trajectories.
-The interval's actual mixed-native buffers also retain their same-policy direct
-kernel/reduction checks. Original all-entry medium liveness is retained in both
-callbacks using the tuple captured before changing precision policies.
+Precision: the Rust route computes in fp64 only, so both nodes run in full precision; the
+strain AD node is judged at strict and the finite-difference node keeps its two stencil steps.
 
 Every compared reference entry must be finite and distinguishable from zero at its tolerance. This is
 deterministic one-interval evidence for the physical-kernel-to-buffer connection; it certifies no
@@ -69,8 +61,6 @@ force/stress estimator identity, statistical agreement, high-cond(G) range or Mo
 
 from __future__ import annotations
 
-from pathlib import Path
-import tempfile
 
 import jax
 import jax.numpy as jnp
@@ -79,15 +69,18 @@ import pytest
 
 import jqmc_rs
 from jqmc import jqmc_gfmc
-from jqmc._precision import configure, get_tolerance_min, is_mixed_precision_enabled, precision_policy_snapshot
-from jqmc._setting import ATOL_FD_VS_ANALYTIC_TIGHT, RTOL_FD_VS_ANALYTIC_TIGHT, get_tolerance_mixed_fidelity
-from jqmc.hamiltonians import Hamiltonian_data
-from jqmc.jqmc_mcmc import _NV_BASE_MESH, Nv_default
-from tests._precision_fidelity import mixed_fidelity_blocks, mixed_vs_full, out_of_budget_mixed_block
+from jqmc._precision import get_tolerance_min
+from jqmc._setting import ATOL_FD_VS_ANALYTIC_TIGHT, RTOL_FD_VS_ANALYTIC_TIGHT
 from jqmc.wavefunction import evaluate_ln_wavefunction
 from tests.test_jqmc_kernel.test_gfmc_forward_production_binding import _production_n
 from tests.test_rs_kernel._rs_fixtures import rs_ham
 from tests.test_rs_kernel.test_gfmc_chain_modes import _run_gfmc
+
+
+_RUST_FP64_ONLY = pytest.mark.skip_mixed_precision(
+    reason="the Rust route computes in fp64 only; mixed precision on it is refused",
+    alternative_guarantee_ref="IMPL-DRVH-RUST-ROUTE-MIXED-REFUSAL-001",
+)
 
 jax.config.update("jax_enable_x64", True)
 
@@ -143,12 +136,12 @@ class _ForwardingContext:
         return invoke
 
 
-def _run_native_interval(driver, monkeypatch, physical_source=None):
+def _run_native_interval(driver, monkeypatch):
     """One actual native interval; returns the driver and the recorded native outputs."""
     captured = []
     original = jqmc_rs.build_obs_ctx
     monkeypatch.setattr(jqmc_rs, "build_obs_ctx", lambda *a, **k: _ForwardingContext(original(*a, **k), captured))
-    ham = rs_ham("pbc_gamma_sphepgto_j12") if physical_source is None else physical_source()
+    ham = rs_ham("pbc_gamma_sphepgto_j12")
     run = _run_gfmc(
         driver,
         ham,
@@ -266,77 +259,6 @@ def _assert_ad_verdict(evaluate, run, native, driver):
         )
 
 
-def _full_driver_physical_source():
-    """Prepare one full physical recipe, preserving Python and native entry policies."""
-    directory = tempfile.TemporaryDirectory(prefix="jqmc_gfmc_driver_stress_fidelity_")
-    source = Path(directory.name) / "full_physical_source.h5"
-    original_mode = "mixed" if is_mixed_precision_enabled() else "full"
-    original_native = dict(jqmc_rs.native_precision_support())
-    try:
-        configure("full")
-        jqmc_rs.configure_native_precision(precision_policy_snapshot())
-        rs_ham("pbc_gamma_sphepgto_j12").save_to_hdf5(source)
-    finally:
-        configure(original_mode)
-        jqmc_rs.configure_native_precision(original_native)
-
-    def factory():
-        # Keep the private directory alive for every independent policy reload.
-        assert Path(directory.name).is_dir()
-        return Hamiltonian_data.load_from_hdf5(source)
-
-    return factory
-
-
-def _fresh_native_stresses(ham, native):
-    """The interval's native HF/Pulay measurement kernels at its recorded positions.
-
-    lib.rs::gfmc_force_compute_real calls PbcStressHfArgs.compute_gfmc (fresh
-    native LU) and PbcStressPpArgs.compute with the projection-carried inverse.
-    The independent shadow uses the same HF kernel and a fresh native-owned
-    sweep-seed matrix at the identical coordinates for its Pulay inverse.
-    This certifies a same-configuration measurement, not trajectory equality.
-    """
-    wf = ham.wavefunction_data
-    gem, jas, cp = wf.geminal_data, wf.jastrow_data, ham.coulomb_potential_data
-    up, down = (np.ascontiguousarray(native[k], dtype=np.float64) for k in ("r_up", "r_dn"))
-    assert up.shape[0] == down.shape[0] == 2
-    ctx = jqmc_rs.build_obs_ctx(gem, jas, cp, False, True, True, want_force=False, precision_policy=precision_policy_snapshot())
-    seed = np.asarray(
-        ctx.sweep_seed_geminal_batch(up, down, np.asarray(ham.structure_data.cell), int(ham.structure_data._n_max))
-    )
-    inverse = np.linalg.pinv(seed)
-    pulay = np.asarray(ctx.grad_ln_psi_eps_pbc_batch(up, down, inverse))
-    mesh = _NV_BASE_MESH[Nv_default]
-    hf = np.asarray(
-        [
-            jqmc_rs._gfmc_stress_ecp_pbc_withj(
-                gem, jas, cp, up[w], down[w], _ALAT, np.eye(3), np.asarray(mesh.weights), np.asarray(mesh.grid_points), 1, False
-            )
-            for w in range(2)
-        ]
-    )
-    assert hf.shape == pulay.shape == (2, 3, 3)
-    return np.stack((hf, pulay), axis=1)
-
-
-def _stress_quantity_blocks(run, native, driver, per_walker, *, measured):
-    assert per_walker.shape == (2, 2, 3, 3)
-    values = {
-        f"walker{w}-{field}": np.asarray(per_walker[w, i])
-        for w in range(2)
-        for i, field in enumerate(("stress_HF", "stress_PP"))
-    }
-    for field, (stored, expected) in _reductions(run, native, driver, per_walker).items():
-        values["stored-" + field] = stored if measured else expected
-    return values
-
-
-def assert_parameter_derivative_mixed_fidelity(mixed, full, atol, rtol):
-    """The source-qualified central homogeneous-block comparison."""
-    assert np.abs(mixed - full).max() <= atol + rtol * np.abs(full).max()
-
-
 @pytest.fixture(autouse=True)
 def _release_stress_compilations():
     yield
@@ -347,67 +269,22 @@ def _release_stress_compilations():
 @pytest.mark.gdd_electron_configuration(mode="required", position_source="production-driver-generated")
 @pytest.mark.skip_mixed_precision(
     reason="FD / numerical quadrature comparison dominated by float32 round-off",
-    alternative_guarantee_ref="NUM-GFMC-DRIVER-STRESS-MIXED-FIDELITY-001",
+    alternative_guarantee_ref="IMPL-DRVH-RUST-ROUTE-MIXED-REFUSAL-001",
 )
 def test_gfmc_driver_stress_buffers_match_strain_fd(driver, monkeypatch):
     """Native per-walker and stored GFMC stress buffers equal the strain finite difference (full only).
 
-    See the module docstring for the fixture, the spy and the three compared quantities. Mixed
-    precision is judged by ``test_gfmc_driver_stress_buffers_match_same_precision_ad`` on the
-    identical fixture and buffers (NUM-GFMC-DRIVER-STRESS-MIXED-FIDELITY-001).
+    See the module docstring for the fixture, the spy and the three compared quantities. The
+    Rust route computes in fp64 only; mixed precision on it is refused.
     """
     ham, run, native = _run_native_interval(driver, monkeypatch)
     _assert_fd_verdict(jax.jit(_forward(ham, driver)), run, native, driver)
 
 
+@_RUST_FP64_ONLY
 @pytest.mark.parametrize("driver", ["t", "n"])
 @pytest.mark.gdd_electron_configuration(mode="required", position_source="production-driver-generated")
 def test_gfmc_driver_stress_buffers_match_same_precision_ad(driver, monkeypatch):
-    """Full buffers equal strict strain AD; mixed retains independent full measurement fidelity."""
-    if is_mixed_precision_enabled():
-        live_atol, live_rtol = get_tolerance_min(_ZONES, "medium")
-        factory = _full_driver_physical_source()
-        _ham, run, native = _run_native_interval(driver, monkeypatch, physical_source=factory)
-        measured = np.stack((np.asarray(native["stress_HF"]), np.asarray(native["stress_PP"])), axis=1)
-        assert measured.shape == (2, 2, 3, 3)
-        # Retain the native-buffer -> stored-moment connection with the actual
-        # t/n weights, their normalization, and the measured step energy.
-        for field, (stored, expected) in _reductions(run, native, driver, measured).items():
-            _assert_nonvacuous(expected, live_atol, live_rtol, f"{driver}/{field}/reduction")
-            assert stored.shape == expected.shape == (3, 3)
-            assert np.all(np.isfinite(stored)), (field, stored)
-            np.testing.assert_allclose(stored, expected, atol=live_atol, rtol=live_rtol, equal_nan=False)
-
-        def analytical(fresh):
-            per_walker = _fresh_native_stresses(fresh, native)
-            if is_mixed_precision_enabled():
-                # Same-policy measured route remains a separate support check.
-                np.testing.assert_allclose(measured, per_walker, atol=live_atol, rtol=live_rtol, equal_nan=False)
-                per_walker = measured
-            values = _stress_quantity_blocks(run, native, driver, per_walker, measured=is_mixed_precision_enabled())
-            expected_fields = {f"walker{w}-{field}" for w in range(2) for field in ("stress_HF", "stress_PP")}
-            expected_fields.update("stored-" + field for field in ("stress_HF", "stress_PP", "E_L_stress_PP"))
-            assert set(values) == expected_fields, values.keys()
-            for field, value in values.items():
-                assert value.shape == (3, 3), (field, value.shape)
-                assert np.all(np.isfinite(value)), (field, value)
-                _assert_nonvacuous(value, live_atol, live_rtol, field)
-            return values
-
-        mixed, full = mixed_vs_full(
-            factory,
-            analytical,
-            configure_native=jqmc_rs.configure_native_precision,
-            native_policy_snapshot=jqmc_rs.native_precision_support,
-        )
-        blocks = mixed_fidelity_blocks(mixed, full)
-        atol, rtol = get_tolerance_mixed_fidelity("parameter_derivative")
-        for quantity, (mixed_block, full_block) in zip(sorted(mixed), blocks, strict=True):
-            assert_parameter_derivative_mixed_fidelity(mixed_block, full_block, atol, rtol)
-        mutated = out_of_budget_mixed_block(*blocks[0], atol=atol, rtol=rtol)
-        with pytest.raises(AssertionError):
-            assert_parameter_derivative_mixed_fidelity(mutated, blocks[0][1], atol, rtol)
-        return
-
+    """Native per-walker and stored GFMC stress buffers equal strict strain AD (full only)."""
     ham, run, native = _run_native_interval(driver, monkeypatch)
     _assert_ad_verdict(_forward(ham, driver), run, native, driver)

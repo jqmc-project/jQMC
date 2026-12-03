@@ -1,0 +1,32 @@
+id: IMPL-BLKHIST-SELECTION-001
+kind: implementation
+name: Block length selected from the restart-checkpoint size limit
+plain_language: >-
+  The block length of a run is the smallest value of 1, 2, 10, 20, 100, ... that is not below the block length of the
+  stored history and for which the fixed part of the restart checkpoint plus the history rows at the end of the run
+  fit the limit. The rows are the stored plus requested steps divided by the block length, rounded up, so a trailing
+  partial block counts as a row. A higher limit never lowers the block length; a lower one raises it. A row can be
+  wider once blocks are longer than one step. The limit is given in GB with 1 GB = 10^9 bytes, and a limit printed by
+  a refusal is sufficient when it is given back. Hand-evaluated integer byte counts, exact comparison, both precision
+  modes (the arithmetic is integer).
+verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001]
+required_evidence:
+- verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_block_history.py::test_block_length_is_smallest_ladder_value_that_fits
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {case: lower-limit-on-restart-merges}
+    - {case: no-steps-keeps-stored-length}
+    - {case: one-byte-short-doubles}
+    - {case: partial-block-counts-as-a-row}
+    - {case: per-step-fits-exactly}
+    - {case: stored-length-is-a-floor}
+    - {case: ten-does-not-fit-takes-twenty}
+    - {case: twenty-does-not-fit-takes-hundred}
+    - {case: two-does-not-fit-takes-ten}
+    - {case: wider-blocked-row-forces-ten}
+    - {case: wider-blocked-row-still-two}
+  - pytest_node: tests/test_jqmc_kernel/test_block_history.py::test_block_length_ladder_and_limit_conversion
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]

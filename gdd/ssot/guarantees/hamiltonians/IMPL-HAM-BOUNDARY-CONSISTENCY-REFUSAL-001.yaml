@@ -1,0 +1,15 @@
+id: IMPL-HAM-BOUNDARY-CONSISTENCY-REFUSAL-001
+kind: implementation
+name: A Hamiltonian and its Coulomb potential must use the same boundary condition
+plain_language: >-
+  Hamiltonian_data.sanity_check refuses a periodic Hamiltonian structure paired
+  with an open-boundary Coulomb_potential_data. The check runs before any backend
+  can evaluate the contradictory input and raises ValueError naming pbc_flag.
+  Full and mixed are judged separately.
+verdict_methods: [VM-ERROR-DISPOSITION-001]
+required_evidence:
+- verdict_method: VM-ERROR-DISPOSITION-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_hamiltonian.py::test_hamiltonian_refuses_coulomb_periodicity_mismatch
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]

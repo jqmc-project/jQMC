@@ -41,6 +41,7 @@ import copy
 from functools import partial, wraps
 from pathlib import Path
 import sys
+import types
 
 import jax
 import jax.numpy as jnp
@@ -59,7 +60,7 @@ from jqmc.determinant import compute_geminal_all_elements
 from jqmc.wavefunction import compute_Jastrow_part, compute_discretized_kinetic_energy, compute_kinetic_energy_all_elements
 
 
-_CORE = "GFMC_n.run.<locals>._projection_n.<locals>._body_step_core"
+_CORE = "_projection_n.<locals>._body_step_core"
 _HOP_FIELDS = (
     "i",
     "r_up_carts",
@@ -165,41 +166,50 @@ class ObserveGFMCN:
                 )
             return selected
 
-        def traced_jit(fun=None, **kwargs):
-            if fun is None:
-                return partial(traced_jit, **kwargs)
-            compiled = original_jit(fun, **kwargs)
-            if getattr(fun, "__name__", None) != "_projection_n":
-                return compiled
+        # A private trace of the module-level projection driver, so the hop hook above is
+        # traced into it and the production executables in JAX's cache stay untouched.
+        # JAX caches traces per function object, so trace a fresh copy of the function.
+        source = implementation._projection_n.__wrapped__
+        fresh = types.FunctionType(
+            source.__code__, source.__globals__, source.__name__, source.__defaults__, source.__closure__
+        )
+        fresh.__kwdefaults__ = source.__kwdefaults__
+        projection_n = original_jit(fresh, static_argnums=(6, 7, 8))
+        compiled = original_jit(
+            jax.vmap(
+                projection_n,
+                in_axes=(0, 0, 0, 0, 0, None, None, None, None, None, None),
+                axis_name=implementation._GFMC_WALKER_AXIS,
+            ),
+            static_argnums=(6, 7, 8),
+        )
 
-            @wraps(compiled)
-            def projection(*args, **kwargs):
-                frame = sys._getframe(1)
-                if frame.f_code is not implementation.GFMC_n.run.__code__:
-                    return compiled(*args, **kwargs)
-                assert frame.f_locals["self"] is observer.driver
-                jax.effects_barrier()
-                assert not observer.pending, "unclaimed projection observations"
-                result = compiled(*args, **kwargs)
-                jax.block_until_ready(result)
-                jax.effects_barrier()
-                hops, observer.pending = observer.pending, []
-                if "i_mcmc_step" in frame.f_locals:
-                    observer.intervals.append(
-                        {
-                            "step": frame.f_locals["i_mcmc_step"],
-                            "inputs": jax.tree_util.tree_map(lambda x: np.array(x, copy=True), args[:6]),
-                            "settings": args[6:10],
-                            "ham": args[10],
-                            "hops": hops,
-                            "outputs": jax.tree_util.tree_map(lambda x: np.array(x, copy=True), result[:9]),
-                        }
-                    )
-                else:
-                    assert len(hops) == len(args[0]) * args[6], "warmup observer did not execute every hop"
-                return result
-
-            return projection
+        @wraps(compiled)
+        def projection(*args, **kwargs):
+            frame = sys._getframe(1)
+            if frame.f_code is not implementation.GFMC_n.run.__code__:
+                return compiled(*args, **kwargs)
+            assert frame.f_locals["self"] is observer.driver
+            jax.effects_barrier()
+            assert not observer.pending, "unclaimed projection observations"
+            result = compiled(*args, **kwargs)
+            jax.block_until_ready(result)
+            jax.effects_barrier()
+            hops, observer.pending = observer.pending, []
+            if "i_mcmc_step" in frame.f_locals:
+                observer.intervals.append(
+                    {
+                        "step": frame.f_locals["i_mcmc_step"],
+                        "inputs": jax.tree_util.tree_map(lambda x: np.array(x, copy=True), args[:6]),
+                        "settings": args[6:10],
+                        "ham": args[10],
+                        "hops": hops,
+                        "outputs": jax.tree_util.tree_map(lambda x: np.array(x, copy=True), result[:9]),
+                    }
+                )
+            else:
+                assert len(hops) == len(args[0]) * args[6], "warmup observer did not execute every hop"
+            return result
 
         class Communication:
             def bcast(self, value, *args, **kwargs):
@@ -238,7 +248,7 @@ class ObserveGFMCN:
         comm = self.driver._mpi_comm
         monkeypatch.setattr(jnp, "searchsorted", searchsorted)
         monkeypatch.setattr(np, "searchsorted", branching_searchsorted)
-        monkeypatch.setattr(implementation, "jit", traced_jit)
+        monkeypatch.setattr(implementation, "_jit_vmap_projection_n", projection)
         monkeypatch.setattr(self.driver, "_mpi_comm", Communication())
 
     def population_payload(self, assembled):
@@ -438,24 +448,38 @@ def _flat(values):
     return np.concatenate([np.asarray(value).ravel() for value in values])
 
 
-@partial(jax.jit, static_argnames=("non_local_move", "use_swct"))
 def _force_leaves(ham, up, down, rt, alat, *, non_local_move, use_swct):
     """Use the existing debug derivative backend, with fresh inverses per input.
 
     The derivative formulas are covered by their independent derivative
     guarantees. This driver test checks their inputs, batching, cached-inverse
     use and aggregation; it does not claim a second independent derivative.
+    The fresh inverse of each input (``determinant.fresh_geminal_inverse``, independent of
+    the driver's carried inverse) is computed by its own program and passed to
+    the derivatives, which then give the values of their own fresh inverse.
     """
+    fresh = _fresh_inverses(ham.wavefunction_data.geminal_data, up, down)
+    return _force_leaves_given_inverse(ham, up, down, rt, fresh, alat, non_local_move=non_local_move, use_swct=use_swct)
+
+
+@jax.jit
+def _fresh_inverses(geminal_data, up, down):
+    from jqmc.determinant import fresh_geminal_inverse
+
+    return jax.vmap(fresh_geminal_inverse, in_axes=(None, 0, 0))(geminal_data, up, down)
+
+
+@partial(jax.jit, static_argnames=("non_local_move", "use_swct"))
+def _force_leaves_given_inverse(ham, up, down, rt, fresh, alat, *, non_local_move, use_swct):
     from jqmc import derivatives
     from jqmc.derivatives import gfmc as gfmc_derivatives
     from jqmc.swct import evaluate_swct_domega, evaluate_swct_omega
 
-    if not implementation._ANALYTIC_GRAD_ENABLED:
-        raise AssertionError("same-input GFMC force reference requires the declared analytic driver backend")
-
-    def walker(ru, rd, rotation):
-        hf, hf_up, hf_dn = gfmc_derivatives.grad_e_L_n_wrt_positions(ham, ru, rd, rotation, alat, non_local_move=non_local_move)
-        score = derivatives.compute_grad_ln_Psi(ham, ru, rd, {"opt_r": True, "opt_R": True}, analytic=True)
+    def walker(ru, rd, rotation, inverse):
+        hf, hf_up, hf_dn = gfmc_derivatives.grad_e_L_n_wrt_positions(
+            ham, ru, rd, rotation, alat, non_local_move=non_local_move, geminal_inv=inverse
+        )
+        score = derivatives.compute_grad_ln_Psi(ham, ru, rd, {"opt_r": True, "opt_R": True}, analytic=True, geminal_inv=inverse)
         raw = (hf, hf_up, hf_dn, score["R"], score["r"][0], score["r"][1])
         pp = score["R"]
         if use_swct:
@@ -471,7 +495,7 @@ def _force_leaves(ham, up, down, rt, alat, *, non_local_move, use_swct):
         distance = 1 / jnp.sqrt(jnp.sum(score["r"][0] ** 2) + jnp.sum(score["r"][1] ** 2))
         return raw, hf, pp, distance
 
-    return jax.vmap(walker)(up, down, rt)
+    return jax.vmap(walker)(up, down, rt, fresh)
 
 
 def projection_comparisons(

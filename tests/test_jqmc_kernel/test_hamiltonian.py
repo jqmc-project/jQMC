@@ -43,6 +43,8 @@ import pytest
 from jqmc._precision import is_mixed_precision_enabled
 from jqmc._setting import get_tolerance_mixed_fidelity
 from tests._precision_fidelity import mixed_fidelity_blocks, mixed_vs_full, out_of_budget_mixed_block
+from tests._orthonormal_fixture_mos import loewdin_rows
+from tests._pairing_matrix_norm import normalized_pairing, orbital_gram
 
 pytestmark = [pytest.mark.with_chdir]
 from jax import numpy as jnp
@@ -159,6 +161,28 @@ def assert_dataclasses_equal(d1, d2):
         assert d1 == d2
 
 
+@pytest.mark.light
+def test_hamiltonian_refuses_coulomb_periodicity_mismatch():
+    """A Hamiltonian and its Coulomb potential must use the same boundary condition."""
+    fixture_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "trexio_example_files")
+    periodic_structure, _, _, _, periodic_geminal, _ = read_trexio_file(
+        trexio_file=os.path.join(fixture_dir, "H2_pbc_ae_cart.h5"),
+        store_tuple=True,
+    )
+    _, _, _, _, _, molecular_coulomb = read_trexio_file(
+        trexio_file=os.path.join(fixture_dir, "H2_ae_ccpvdz_cart.h5"),
+        store_tuple=True,
+    )
+    hamiltonian = Hamiltonian_data(
+        structure_data=periodic_structure,
+        coulomb_potential_data=molecular_coulomb,
+        wavefunction_data=Wavefunction_data(jastrow_data=Jastrow_data(), geminal_data=periodic_geminal),
+    )
+
+    with pytest.raises(ValueError, match="same pbc_flag"):
+        hamiltonian.sanity_check()
+
+
 class TestHamiltonianHDF5:
     @pytest.mark.light
     def test_hamiltonian_hdf5_rejects_missing_sd_provider(self, tmp_path):
@@ -188,6 +212,34 @@ class TestHamiltonianHDF5:
             del group["orb_data_up_spin"]
 
         with pytest.raises(ValueError, match="requires the orb_data_up_spin orbital provider"):
+            Hamiltonian_data.load_from_hdf5(str(h5_file))
+
+    @pytest.mark.light
+    def test_hamiltonian_hdf5_rejects_group_of_unknown_structure(self, tmp_path):
+        """A group with none of the writer's markers is refused; it is never read as a dict."""
+        import h5py
+
+        structure_data, _, _, _, geminal_data, coulomb_potential_data = read_trexio_file(
+            trexio_file=os.path.join(
+                os.path.dirname(os.path.dirname(__file__)),
+                "trexio_example_files",
+                "H2_ae_ccpvdz_cart.h5",
+            ),
+            store_tuple=True,
+        )
+        hamiltonian_data = Hamiltonian_data(
+            structure_data=structure_data,
+            coulomb_potential_data=coulomb_potential_data,
+            wavefunction_data=Wavefunction_data(jastrow_data=Jastrow_data(), geminal_data=geminal_data),
+        )
+        h5_file = tmp_path / "unknown_group.h5"
+        hamiltonian_data.save_to_hdf5(str(h5_file))
+        with h5py.File(h5_file, "r+") as h5:
+            group = h5["wavefunction_data/jastrow_data"]
+            del group.attrs["_class_name"]
+            del group.attrs["_module_name"]
+
+        with pytest.raises(ValueError, match="'/wavefunction_data/jastrow_data' has an unknown structure"):
             Hamiltonian_data.load_from_hdf5(str(h5_file))
 
     @pytest.mark.light
@@ -286,6 +338,69 @@ class TestHamiltonianHDF5:
 
         with pytest.raises(ValueError, match="time_reversal=True requires down-spin"):
             hamiltonian_data.save_to_hdf5(str(tmp_path / "forged_time_reversal_sd.h5"))
+
+    @pytest.mark.light
+    def test_hdf5_writer_rejects_field_value_it_cannot_store(self, tmp_path):
+        """A field value with no HDF5 form raises at save; it is never dropped from the file."""
+        import dataclasses
+
+        import h5py
+
+        from jqmc.hamiltonians import _save_dataclass_to_hdf5
+
+        @dataclasses.dataclass(frozen=True)
+        class _Holder:
+            value: object
+
+        with h5py.File(tmp_path / "unstorable.h5", "w") as f:
+            with pytest.raises(TypeError, match=r"'value'.*builtins\.object"):
+                _save_dataclass_to_hdf5(f.create_group("holder"), _Holder(value=object()))
+
+    @pytest.mark.light
+    def test_hdf5_writer_roundtrips_every_scalar_type_exactly(self, tmp_path):
+        """Each scalar type the writer stores as an attribute reloads with its value and type.
+
+        The writer's scalar types are int, float, bool, str and the NumPy
+        number and bool scalars. The NumPy integer is the type that saved
+        Hamiltonians pass today (an AO ``num_ao`` held as ``numpy.int64``);
+        float32 and complex128 cover the other NumPy number kinds.
+        """
+        import dataclasses
+
+        import h5py
+
+        from jqmc.hamiltonians import _load_dataclass_from_hdf5, _save_dataclass_to_hdf5
+
+        @dataclasses.dataclass(frozen=True)
+        class _Scalars:
+            py_int: int
+            py_float: float
+            py_bool: bool
+            py_str: str
+            np_int: np.int64
+            np_bool: np.bool_
+            np_float32: np.float32
+            np_complex: np.complex128
+
+        stored = _Scalars(
+            py_int=-7,
+            py_float=0.1,
+            py_bool=False,
+            py_str="ccECP",
+            np_int=np.int64(2**40 + 3),
+            np_bool=np.bool_(True),
+            np_float32=np.float32(0.1),
+            np_complex=np.complex128(0.25 - 1.5j),
+        )
+        with h5py.File(tmp_path / "scalars.h5", "w") as f:
+            _save_dataclass_to_hdf5(f.create_group("scalars"), stored)
+        with h5py.File(tmp_path / "scalars.h5", "r") as f:
+            loaded = _load_dataclass_from_hdf5(_Scalars, f["scalars"])
+        for field in dataclasses.fields(_Scalars):
+            expected = getattr(stored, field.name)
+            actual = getattr(loaded, field.name)
+            assert type(actual) is type(expected), field.name
+            assert actual == expected, field.name
 
     @pytest.mark.light
     def test_hamiltonian_hdf5_roundtrip_accepts_independent_complex_sd(self, tmp_path):
@@ -387,7 +502,7 @@ class TestHamiltonianHDF5:
             # We need orb_data. aos_data from read_trexio_file should work.
             # If aos_data is None or not compatible, we might need to create a dummy one.
             # But read_trexio_file should return valid aos_data.
-            # However, Jastrow_three_body_data expects AOs_sphe_gto_data, AOs_cart_gto_data or MOs_data.
+            # However, Jastrow_three_body_data expects AOs_sphe_gto_data or AOs_cart_gto_data.
             # Let's assume aos_data is compatible.
             # If aos_data is None (which shouldn't happen for these files), we create a dummy.
             if aos_data is None:
@@ -842,12 +957,17 @@ def _build_pbc_dummy_hamiltonian(kind: str, seed: int = 2025):
     n_up = n_dn = 2
     rng = np.random.default_rng(seed)
     mo_coefficients = rng.standard_normal((num_mo, aos_data.num_ao)).astype(np.float64)
+    # Constructed orthonormal in the AO overlap (NumPy Loewdin of the random rows).
+    mo_coefficients = loewdin_rows(mo_coefficients, orbital_gram(aos_data))
     mos_data = MOs_data(num_mo=num_mo, aos_data=aos_data, mo_coefficients=mo_coefficients)
     mos_data.sanity_check()
 
     lambda_paired = rng.uniform(-0.2, 0.2, size=(num_mo, num_mo))
     lambda_paired = 0.5 * (lambda_paired + lambda_paired.T) + np.eye(num_mo)
     lambda_matrix = np.asarray(lambda_paired, dtype=np.float64)
+    # Constructed normalized: <G|G> = N_dn in the MO Gram.
+    gram = orbital_gram(mos_data)
+    lambda_matrix = normalized_pairing(lambda_matrix, num_mo, n_dn, gram, gram)
 
     geminal_data = Geminal_data(
         num_electron_up=n_up,
@@ -906,7 +1026,6 @@ class TestHamiltonianHDF5PBC:
         Single roundtrip pins the PBC-only save/load helpers in one shot:
 
           * ``_detile_aos_data_for_save`` (pGTO image expansion collapsed on save)
-          * ``_strip_derived_arrays_for_save`` (Ewald heavy-array strip on save)
           * ``_apply_image_expansion_post_load`` (pGTO rebuild on load)
           * ``_apply_ewald_rebuild_post_load`` (``build_ewald_data`` re-runs
             with the saved ``(eta, r_real_cut, g_max)`` triple)
@@ -946,16 +1065,20 @@ class TestHamiltonianHDF5PBC:
 
         loaded_ewald = loaded.coulomb_potential_data.ewald_data
         assert loaded_ewald is not None
-        assert loaded_ewald.real_image_list is not None
-        assert loaded_ewald.g_vectors is not None
-        assert loaded_ewald.g_factors is not None
+        from jqmc.coulomb_potential import _ewald_cartesian_tables, _ewald_ii_energy_np
+
+        loaded_images, loaded_g_vectors, loaded_g_factors = _ewald_cartesian_tables(loaded_ewald)
+        assert loaded_images.shape[0] > 0
+        assert loaded_g_vectors.shape[0] == loaded_g_factors.shape[0]
 
         from jqmc._setting import get_tol_hdf5_roundtrip
 
         hdf5_atol, hdf5_rtol = get_tol_hdf5_roundtrip("strict")
         np.testing.assert_allclose(
-            float(loaded_ewald.ii_energy),
-            float(hamiltonian_data.coulomb_potential_data.ewald_data.ii_energy),
+            _ewald_ii_energy_np(loaded.coulomb_potential_data._effective_charges, loaded_ewald),
+            _ewald_ii_energy_np(
+                hamiltonian_data.coulomb_potential_data._effective_charges, hamiltonian_data.coulomb_potential_data.ewald_data
+            ),
             atol=hdf5_atol,
             rtol=hdf5_rtol,
         )
@@ -1129,7 +1252,6 @@ class TestHamiltonianHDF5PBC:
 
         Exercises the periodic save/load helpers
         (:py:func:`_detile_aos_data_for_save`,
-        :py:func:`_strip_derived_arrays_for_save`,
         :py:func:`_apply_image_expansion_post_load`,
         :py:func:`_apply_ewald_rebuild_post_load`) on a tiny dummy periodic
         Hamiltonian that uses the PW / B-spline / pGTO / pGTO+PW / pGTO+B-spline
@@ -1194,15 +1316,19 @@ class TestHamiltonianHDF5PBC:
             f"AO sub-tree type changed: {type(orig_up.aos_data)} -> {type(load_up.aos_data)}"
         )
 
-        # Ewald rebuild populated heavy tables again.
+        # The rebuilt Ewald data yields its tables again.
         loaded_ewald = loaded.coulomb_potential_data.ewald_data
         assert loaded_ewald is not None
-        assert loaded_ewald.real_image_list is not None
-        assert loaded_ewald.g_vectors is not None
-        assert loaded_ewald.g_factors is not None
+        from jqmc.coulomb_potential import _ewald_cartesian_tables, _ewald_ii_energy_np
+
+        loaded_images, loaded_g_vectors, loaded_g_factors = _ewald_cartesian_tables(loaded_ewald)
+        assert loaded_images.shape[0] > 0
+        assert loaded_g_vectors.shape[0] == loaded_g_factors.shape[0]
         np.testing.assert_allclose(
-            float(loaded_ewald.ii_energy),
-            float(hamiltonian_data.coulomb_potential_data.ewald_data.ii_energy),
+            _ewald_ii_energy_np(loaded.coulomb_potential_data._effective_charges, loaded_ewald),
+            _ewald_ii_energy_np(
+                hamiltonian_data.coulomb_potential_data._effective_charges, hamiltonian_data.coulomb_potential_data.ewald_data
+            ),
             atol=hdf5_atol,
             rtol=hdf5_rtol,
         )
@@ -1377,7 +1503,10 @@ def _stale_n_max_skewed_hamiltonian() -> Hamiltonian_data:
     aos_data = _pbc_ham_pw_leaf(structure)
     num_mo = 2
     rng = np.random.default_rng(2067)
-    mos_data = MOs_data(num_mo=num_mo, aos_data=aos_data, mo_coefficients=rng.standard_normal((num_mo, aos_data.num_ao)))
+    # Constructed orthonormal in the AO overlap (NumPy Loewdin of the random rows); with
+    # lambda = 1 the pairing matrix is then normalized, <G|G> = N_dn.
+    mo_coefficients = loewdin_rows(rng.standard_normal((num_mo, aos_data.num_ao)), orbital_gram(aos_data))
+    mos_data = MOs_data(num_mo=num_mo, aos_data=aos_data, mo_coefficients=mo_coefficients)
     geminal_data = Geminal_data(
         num_electron_up=2,
         num_electron_dn=2,
@@ -1526,3 +1655,39 @@ def test_hdf5_restore_recomputes_stale_minimum_image_box_on_non_reduced_basis(tm
             shift = (got - displacements[:count]) @ inv_cell
             np.testing.assert_allclose(shift, np.rint(shift), atol=atol, rtol=rtol, err_msg=f"{label}/{name}")
     jax.clear_caches()
+
+
+@pytest.mark.light
+def test_hdf5_load_refuses_mo_three_body_jastrow(tmp_path):
+    """A Hamiltonian file whose J3 basis is an MO set is refused on load; there is no conversion.
+
+    The file is written from a valid AO-J3 H2 cc-pVDZ Hamiltonian, then only the
+    serialized J3 ``orb_data`` group is replaced by an identity MO set over the
+    same AOs (so the coupling matrix keeps its shape). Loading must raise the
+    GTO/pGTO-basis refusal.
+    """
+    import h5py
+
+    from jqmc.hamiltonians import _save_dataclass_to_hdf5
+
+    structure_data, aos_data, _mos_up, _mos_dn, geminal_data, coulomb_potential_data = read_trexio_file(
+        trexio_file=os.path.join(os.path.dirname(os.path.dirname(__file__)), "trexio_example_files", "H2_ae_ccpvdz_cart.h5"),
+        store_tuple=True,
+    )
+    j3 = Jastrow_three_body_data.init_jastrow_three_body_data(orb_data=aos_data)
+    wavefunction_data = Wavefunction_data(jastrow_data=Jastrow_data(jastrow_three_body_data=j3), geminal_data=geminal_data)
+    hamiltonian_data = Hamiltonian_data(
+        structure_data=structure_data, coulomb_potential_data=coulomb_potential_data, wavefunction_data=wavefunction_data
+    )
+    path = tmp_path / "mo_j3.h5"
+    hamiltonian_data.save_to_hdf5(str(path))
+    mo_basis = MOs_data(num_mo=aos_data.num_ao, aos_data=aos_data, mo_coefficients=np.eye(aos_data.num_ao))
+    with h5py.File(path, "r+") as stream:
+        groups = []
+        stream.visit(lambda name: groups.append(name) if name.endswith("jastrow_three_body_data/orb_data") else None)
+        assert len(groups) == 1, groups
+        parent = stream[groups[0].rsplit("/", 1)[0]]
+        del parent["orb_data"]
+        _save_dataclass_to_hdf5(parent.create_group("orb_data"), mo_basis)
+    with pytest.raises(ValueError, match=r"J3 requires a GTO .* got MOs_data"):
+        Hamiltonian_data.load_from_hdf5(str(path))

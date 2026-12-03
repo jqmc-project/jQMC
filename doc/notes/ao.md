@@ -79,6 +79,137 @@ We define the total angular momentum as $l=n_x+n_y+n_z$.  A basis of order $l$ i
 \mathcal{N}^{\rm cart}_{1,1,0,\alpha} = \sqrt{\frac{(2\alpha/\pi)^{3/2}(4\alpha)^2}{1\cdot1}}.
 ```
 
+(subsec:ao_unit_norm)=
+
+### Normalization conventions
+
+This section is the one statement of the normalization conventions of a jQMC
+wave function; the other pages refer to it.
+
+**Primitives.** Every Gaussian primitive is normalized per angular component:
+every Cartesian monomial (the constants
+$\mathcal{N}^{\rm cart}_{n_x,n_y,n_z,\alpha}$ above) and every real spherical
+harmonic. For Cartesian $d$ and higher shells every component ($d_{xx}$ and
+$d_{xy}$ alike) is a unit-norm function, as in GAMESS. Other codes use other
+component conventions, for example one normalization constant for all
+components of a shell, under which $\|d_{xy}\|=1/\sqrt{3}$ when
+$\|d_{xx}\|=1$.
+
+**Contracted AOs.** A contracted AO of one shell with contraction coefficients
+$c_p$ is
+
+```{math}
+\chi_\mu = \mathcal{N}_c \sum_p c_p\,\psi_p, \qquad
+\mathcal{N}_c = \Big(\sum_{p,q} c_p c_q S^{(l)}_{pq}\Big)^{-1/2}, \qquad
+S^{(l)}_{pq} = \left(\frac{2\sqrt{\alpha_p\alpha_q}}{\alpha_p+\alpha_q}\right)^{l+3/2},
+```
+
+where $S^{(l)}$ is the overlap of the normalized primitives, the same for every
+component of the shell, Cartesian or spherical. Like the primitive
+normalization, $\mathcal{N}_c$ is evaluated from the stored exponents and
+coefficients whenever the AOs are evaluated, so every AO has unit norm,
+$\langle\chi_\mu|\chi_\mu\rangle=1$, for any stored contraction: the AO
+depends only on the direction of the contraction vector. For a periodic basis
+the rule applies to the home-cell Gaussian, before the lattice sum. Plane-wave
+and B-spline bases are not affected.
+
+**Stored contractions.** The Python constructors accept any finite
+contraction; one whose norm is zero or not finite is refused. jQMC stores
+contractions with $c^{T} S^{(l)} c = 1$: the TREXIO import writes them so, the
+optimizer restores it after every basis step, and `jqmc-tool vmc average-wf`
+after the mean. Since $\mathcal{N}_c$ removes the scale of the
+stored contraction, this changes no AO. A Hamiltonian file whose Gaussian AO
+data holds a field this version does not define is in an older storage layout
+and is refused at load; regenerate it with this version, for example with
+`jqmc-tool trexio convert-to`.
+
+**Coefficients that multiply AOs.** MO coefficients, AGP pairing and
+unpaired-orbital coefficients and the J3 matrix refer to these unit-norm AOs.
+
+**TREXIO input.** TREXIO lets a producer distribute the normalization of an AO
+over `basis.prim_factor`, `basis.shell_factor` and `ao.normalization` in any
+way, as long as the stored functions are the ones its integrals used. jQMC
+accepts any such distribution: every source AO is rescaled to the unit-norm
+jQMC AO, and the corresponding column of every MO coefficient matrix is
+multiplied by the norm of the source AO, so every molecular orbital is exactly
+the source orbital. All AOs of one TREXIO shell must share one radial
+contraction; a file in which they do not is refused. See {doc}`trexio` for the
+rest of the import.
+
+**Quantum ESPRESSO input.** The `pgto`, `pgto+pw` and `pgto+bspline` kinds of
+`jqmc-tool qe` emit uncontracted periodic Gaussians: every AO is one primitive
+with coefficient 1, so its contraction is already of unit norm. The projected
+MO coefficients are divided by the primitive normalization, so they refer to
+unit-norm AOs. The plane-wave and B-spline parts and the unit-cell
+normalization of the MOs are described in
+{ref}`the QE conversion section <subsec:qe_mo_normalization>`.
+
+**MO orthonormality.** Every MO set used by a geminal (SD, AGPn, or an AGP in
+an MO basis) is stored orthonormal in its AO overlap, $C^{*} S\,C^{T}=1$:
+every entry of $C^{*} S\,C^{T}-1$ is at most $10^{-8}$ in magnitude, in both
+precision modes. `Hamiltonian_data.sanity_check` and the Hamiltonian,
+twist-averaged and restart loaders refuse a wave function outside this
+contract. The TREXIO and QE converters produce orthonormal selected MO sets
+and refuse linearly dependent rows. The optimizer and
+`jqmc-tool vmc average-wf` restore the required form after an update or an
+average, using the overlap of the resulting basis.
+
+Files written before this convention, for example with MOs scaled by
+$\sqrt{\Omega}$, must be regenerated from their source; no conversion is
+provided. An SD is preserved up to a constant factor when its MO rows are
+restored to this form. For a closed-shell AGPn the geminal is preserved.
+
+**Pairing matrix.** The paired geminal of an AGP or AGPn,
+$G(\mathbf r_1,\mathbf r_2)=\sum_{ab}\phi_a(\mathbf r_1)\lambda_{ab}\psi_b(\mathbf r_2)$,
+is stored normalized to the number of pairs $N_{\rm pairs}=N_\downarrow$:
+
+```{math}
+\langle G|G\rangle = \mathrm{Tr}\big(\lambda_p^{\dagger} M_\uparrow \lambda_p M_\downarrow^{T}\big) = N_{\rm pairs},
+\qquad (M_\uparrow)_{ac} = \langle\phi_a|\phi_c\rangle,\quad (M_\downarrow)_{bd} = \langle\psi_b|\psi_d\rangle,
+```
+
+Here $\lambda_p$ excludes the unpaired columns, and $M$ is the overlap of
+the orbitals the geminal is written in: the AO overlap for an AO-basis AGP,
+and $C^{*} S C^{T}$ for an MO-basis geminal. For an AGPn with orthonormal
+MOs the condition is $\sum_k\lambda_k^2=N_{\rm pairs}$. The same contract
+applies to every basis. A relative deviation
+$|\langle G|G\rangle/N_{\rm pairs}-1|>10^{-8}$ is refused wherever
+non-orthonormal MOs are refused. Files outside this convention must be
+regenerated. `AGP_data.normalized()` and `AGPn_data.normalized()` provide
+the normalization for a hand-built pairing matrix.
+
+Without time reversal, the global phase of a complex pairing matrix does
+not change observables. Accepted optimizer steps preserve phase continuity;
+a step whose new pairing matrix has zero overlap with the old one is
+refused because its relative phase is undefined.
+
+**Open-shell unpaired orbitals.** An open-shell geminal
+($N_\uparrow>N_\downarrow$) has $m=N_\uparrow-N_\downarrow$ unpaired
+orbitals $u_i=\sum_a U_{ai}\phi_a$ next to the paired block $\lambda_p$.
+Their stored canonical form requires
+$U^{\dagger}M_\uparrow U=1$ and
+$U^{\dagger}M_\uparrow\lambda_p Q^{\dagger}=0$, with $M_\uparrow$ the
+up-spin orbital overlap. Without time reversal $Q=1$; with time reversal,
+$Q$ is the overlap-metric projector onto the unpaired orbital space. The
+latter condition leaves the physical mixed paired/unpaired components
+unchanged. Rotations within the orthonormal unpaired space are not fixed.
+
+The canonical-form check uses a dimensionless residual with bound
+$10^{-8}$ in both precision modes, enforced by the same construction and
+load checks as MO orthonormality. An SD satisfies the form through its
+orthonormal MOs, and conversions from UHF or ROHF preserve their state.
+Constructors store the supplied parameters, so hand-built open-shell AGP
+and AGPn data must satisfy the contract or be passed through
+`Wavefunction_data.canonicalized()`. There is no conversion for older files
+outside the contract: regenerate them from their source.
+
+The converters, the optimizer and `jqmc-tool vmc average-wf` produce the
+normalization and canonical forms described here. These operations preserve
+the wave function up to a constant factor; implicit identity MOs and tiled
+orbitals retain their existing representation. The detailed MO-update and
+canonicalization methods are work in progress. See
+{doc}`../api_reference_cli_tool` for conversion and averaging options.
+
 ### Practical Tip
 
 In jQMC (JAX), Cartesian GTOs are computationally faster than spherical ones when using `jit` and `grad`, since they avoid branching logic by varying only polynomial exponents rather than basis-function forms.
@@ -237,16 +368,12 @@ components in addition to the harmonic part $\mathcal H_l$.
   real; at a non-$\Gamma$ twist it may be complex. The detailed formulation is
   work in progress.
 
-#### Component normalization and shell discovery
+#### Shell discovery
 
-TREXIO may fold `ao_normalization` into every expanded Cartesian AO, so within
-one physical contracted shell the primitive coefficient vectors are proportional
-rather than identical. jQMC groups AOs by atom, $l$, primitive exponents and
-proportional radial coefficient vectors, rescales them to a common Cartesian
-convention, and rejects missing or duplicate Cartesian monomials; the physical
-function is invariant under nonzero rescaling of Cartesian components. Distinct
-contractions with the same exponents but non-proportional coefficient vectors
-remain distinct shells.
+Every AO is unit-normalized (sec. {ref}`subsec:ao_unit_norm`), so all
+components of one contracted shell share one radial contraction. A shell is the
+set of AOs on one atom, with one $l$, that read the same radial contraction;
+missing or duplicate Cartesian monomials are rejected.
 
 #### Molecular and periodic implementation
 
@@ -459,6 +586,8 @@ For PW -> pGTO + B-spline, pGTO orbitals get a periodic B-spline correction. The
 
 Convergence caution: the fit residual does not certify the spline grid. With a 300 Ry plane-wave cutoff, `mesh_factor=0.5` can keep the residual small while biasing kinetic energy by several mHa per twist; keep the default `0.75` and converge VMC energy and variance with `mesh_factor`.
 
+(subsec:qe_mo_normalization)=
+
 ### MO normalization and restrictions
 
-All QE conversion kinds write unit-cell-normalized MOs. For `kind=pgto`, each twist-spin MO block is orthonormalized in the periodic AO metric of the emitted pGTO leaf; Gamma MOs stay real. Default `orthonormalize=True`; CLI `--orthonormalize/--no-orthonormalize`. `pgto+pw` and `pgto+bspline` are never orthonormalized: their metric requires the PW or spline block and cross overlap, so rescaling only the pGTO part would break the mixed orbital. Judge final orthonormality with an independently evaluated overlap, not the conversion residual alone.
+All QE conversion kinds write unit-cell-normalized MOs. After the occupation selection, the occupied rows of every kind and every twist-spin block (`pw` with or without a truncation cutoff, `bspline`, `pgto`, `pgto+pw`, `pgto+bspline`, also tiled) are orthonormalized in the full AO overlap of the emitted leaf, which for the mixed kinds includes the plane-wave or spline block and the cross block; see the MO orthonormality convention above. Gamma MOs stay real. For `bspline` the transform is folded into the per-band spline tables, so its MO matrix stays the identity; for `pgto+bspline` the spline block of the MO matrix carries it. A truncated or projected band is therefore not normalized to its projection norm: its normalization and its overlap with the other occupied bands are absorbed into the orthonormalization.

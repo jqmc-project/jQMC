@@ -1,0 +1,45 @@
+id: IMPL-WORKFLOW-PILOT-ESTIMATE-RELAUNCH-001
+kind: implementation
+name: A relaunched automatic VMC, MCMC or LRDMC workflow sizes its first production run for the current target error
+plain_language: >-
+  In automatic mode VMC_Workflow, MCMC_Workflow and LRDMC_Workflow (GFMC_t) estimate the steps of
+  the first production run from the error bar of their pilot and target_error. When a workflow
+  whose pilot finished and whose first production job was not recorded is launched again on the
+  same project with a tighter target_error, the production input it writes carries the step count
+  for the new target, not the count estimated by the earlier launch: (pilot measurement steps) x
+  (pilot error / target error)^2 x (pilot / production MPI processes), plus the warm-up steps
+  (MCMC steps per optimization step for VMC). The reference is this CLT scaling evaluated by hand
+  from the pilot numbers, with a pilot error and targets that are powers of two so the expected
+  counts are exact integers. When the pilot finished by the earlier launch is reused, the error,
+  the measurement step count and the walker population (walkers per process x MPI processes) of
+  the estimate are those of that same pilot, read from its own records (its input file and the MPI
+  process count its job record stores at submission), not the current pilot length, pilot queue or
+  walkers; the production population is the current one. A pilot whose record does not state its
+  MPI process count is not reused: a new pilot is run with the current settings and the estimate
+  comes from it. Relaunches that change only the pilot length (120 -> 70 or 220 steps), the pilot
+  queue (another label, or the same label edited, 1 -> 4 MPI processes) or the walkers per process
+  (4 -> 8) write the hand-computed count of the reused pilot (400 measurement steps, 200 for 8
+  production walkers), and a relaunch with a pilot record lacking the MPI count writes the count of
+  the rerun pilot, for MCMC, LRDMC GFMC_t, LRDMC GFMC_n and VMC; the stand-in pilot error obeys
+  error^2 x measurement steps x walkers x MPI processes = const, so any correct pairing gives the
+  same count. For MCMC and LRDMC (GFMC_t and GFMC_n) the measurement step count is the one behind
+  the pilot error bar, read from the pilot checkpoint as production continuation reads it: the
+  checkpoint step counter minus the warm-up steps and, for LRDMC, the weight-collection steps. A
+  pilot that stopped at max_time after 25 measurement steps (MCMC counter 45 with 20 warm-up
+  steps; LRDMC counter 55 with 5 collection and 25 warm-up steps; error 2^-7, target 2^-9, 4
+  walkers x 1 MPI process) gives 25 x 16 + warm-up = 420 (MCMC) / 425 (LRDMC) steps on the first
+  launch and on an unchanged relaunch, as does a pilot that completed its 100 measurement steps
+  (error 2^-8). A reused pilot whose checkpoint step counter cannot be read is not reused: a new
+  pilot is run and the estimate comes from it (a completed new pilot gives 420 / 425, not the 1620 /
+  1625 of the planned steps with the earlier error). This is a precision-independent Python
+  workflow contract, judged in full and mixed precision.
+verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001]
+required_evidence:
+- verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
+  nodes:
+  - pytest_node: tests/test_jqmc_workflow/test_pilot_estimate_on_relaunch.py::test_mcmc_relaunch_estimates_production_steps_for_the_new_target_error
+  - pytest_node: tests/test_jqmc_workflow/test_pilot_estimate_on_relaunch.py::test_lrdmc_relaunch_estimates_production_steps_for_the_new_target_error
+  - pytest_node: tests/test_jqmc_workflow/test_pilot_estimate_on_relaunch.py::test_vmc_relaunch_estimates_mcmc_steps_for_the_new_target_error
+  - pytest_node: tests/test_jqmc_workflow/test_pilot_estimate_on_relaunch.py::test_relaunch_estimate_uses_the_pilot_it_runs_with
+  - pytest_node: tests/test_jqmc_workflow/test_pilot_estimate_on_relaunch.py::test_pilot_estimate_counts_the_measurement_steps_of_the_checkpoint
+  - pytest_node: tests/test_jqmc_workflow/test_pilot_estimate_on_relaunch.py::test_pilot_without_a_readable_step_counter_is_run_again

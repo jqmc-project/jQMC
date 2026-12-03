@@ -242,7 +242,7 @@ class HamiltonianFixtureReceipt:
         if "J3" not in self.jastrow_components:
             if (self.j3_representation, self.j3_orbital_signature) != ("off", "not-applicable"):
                 raise AssertionError("J3 orbital without a J3 component")
-        elif self.j3_representation not in {"AO", "MO"} or self.j3_orbital_signature not in signatures:
+        elif self.j3_representation != "AO" or self.j3_orbital_signature not in signatures:
             raise AssertionError("invalid observed J3 orbital")
         elif self.j3_representation == "AO" and not self.j3_orbital_signature.startswith(
             ("gto-", "pgto-cartesian-", "pgto-spherical-")
@@ -424,10 +424,8 @@ def observe_hamiltonian(ham) -> HamiltonianFixtureReceipt:
     j3_representation, j3_signature = "off", "not-applicable"
     if "J3" in components:
         j3_orbital = jas.jastrow_three_body_data.orb_data
-        j3_representation = "MO" if type(j3_orbital) is MOs_data else "AO"
-        j3_signature = orbital(
-            j3_orbital.aos_data if type(j3_orbital) is MOs_data else j3_orbital, "jastrow.J3", determinant=False
-        )
+        j3_representation = "AO"
+        j3_signature = orbital(j3_orbital, "jastrow.J3", determinant=False)
     structure = ham.structure_data
     dtn_cusp = None
     if dtn is not None:

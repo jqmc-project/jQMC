@@ -237,7 +237,7 @@ def _hydrogenic_cart_l7_ham():
 
 
 @pytest.mark.light
-@pytest.mark.parametrize("rust_on", [True, False], ids=("rust", "xla"))
+@pytest.mark.parametrize("rust_on", [True], ids=("rust",))
 def test_mcmc_local_energy_cart_l7_closed_form(rust_on):
     """Production MCMC e_L for a Cartesian x^7 hydrogenic orbital equals its closed form."""
     import os

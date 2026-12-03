@@ -41,7 +41,7 @@ from collections.abc import Callable
 from importlib import import_module
 from datetime import datetime
 from logging import FileHandler, Formatter, StreamHandler, getLogger
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, NoReturn
 
 import jax
 import numpy as np
@@ -50,22 +50,22 @@ import toml
 
 # MPI
 from mpi4py import MPI
-from uncertainties import ufloat
 
-from ._build_info import log_build_info_once
+from . import _output_json as jsonl
+from ._build_info import _HEADER_ART_LINES, _HEADER_LICENSE_LINES, log_build_info_once
 from ._cli_entry import CLI_USAGE, parse_cli_arguments
+from ._block_history import has_enough_history_rows, jackknife_input_problem
 from ._checkpoint import merge_rank_checkpoints
 
 # jQMC
 from ._driver_helpers import _check_mpi4py_jax_distribution_consistency, _initialize_jax_distributed, num_sep_line
 from ._precision import configure as configure_precision
 from ._precision import mode_label as precision_mode_label
-from ._precision import zone_detail as precision_zone_detail
+from ._precision import zone_items as precision_zone_items
 from ._restart_policy import is_frozen, restored_frozen_values
 from ._setting import (
-    GFMC_MIN_BIN_BLOCKS,
-    GFMC_MIN_COLLECT_STEPS,
-    GFMC_MIN_WARMUP_STEPS,
+    gfmc_analysis_input_problem,
+    MAX_RESTART_CHK_SIZE_GB,
 )
 from .hamiltonians import Hamiltonian_data
 from .jqmc_gfmc import GFMC_n, GFMC_t, _validate_gfmc_alat, _validate_gfmc_tau
@@ -90,18 +90,13 @@ def _execution_backend_label() -> str:
 
     Rust augments rather than replaces XLA: JAX still owns setup and the parts of
     the workflow outside the native hot loops.  Report ``XLA + Rust`` only when
-    the same flag/platform/precision conditions used by the production drivers
-    hold and the native extension can actually be imported.
+    the route rule of the production drivers (``_driver_helpers.rust_route_active``)
+    holds and the native extension can actually be imported. Mixed precision on
+    the Rust route raises here, before any Hamiltonian or checkpoint is read.
     """
-    from . import _setting
+    from ._driver_helpers import rust_route_active
 
-    env_rust = os.environ.get("JQMC_FLAG_RUST_ON_CPU")
-    if env_rust is None:
-        rust_requested = _setting.flag_rust_on_CPU
-    else:
-        rust_requested = env_rust.strip().lower() not in ("0", "false", "no", "off", "")
-
-    if not rust_requested or jax.default_backend() != "cpu":
+    if not rust_route_active():
         return "XLA"
 
     try:
@@ -111,7 +106,7 @@ def _execution_backend_label() -> str:
     return "XLA + Rust"
 
 
-def _rs_thread_line() -> str:
+def _rs_thread_line() -> jsonl.Printed:
     """The ``Rust rayon threads = N`` banner line (call only when Rust is active).
 
     Initializes the rayon pool via ``configure_threads(None)`` BEFORE reading the
@@ -124,7 +119,7 @@ def _rs_thread_line() -> str:
     import jqmc_rs
 
     jqmc_rs.configure_threads(None)
-    return f"Rust rayon threads = {jqmc_rs.current_num_threads()} (per MPI rank)."
+    return jsonl.RUST_THREADS(rust_threads=jqmc_rs.current_num_threads())
 
 
 def _jax_environment_info() -> str:
@@ -144,37 +139,18 @@ def _jax_environment_info() -> str:
 
 def _print_header() -> None:
     """Print Header."""
-    logger.info(f"Program starts {datetime.today().strftime('%Y-%m-%d %H:%M:%S')}")
-    logger.info("")
-    logger.info("-" * 48)
-    logger.info("      d8b  .d88888b.  888b     d888  .d8888b.   ")
-    logger.info('      Y8P d88P" "Y88b 8888b   d8888 d88P  Y88b  ')
-    logger.info("          888     888 88888b.d88888 888    888  ")
-    logger.info("     8888 888     888 888Y88888P888 888         ")
-    logger.info("      888 888     888 888 Y888P 888 888         ")
-    logger.info("      888 888 Y8b 888 888  Y8P  888 888    888  ")
-    logger.info("      888 Y88b.Y8b88P 888       888 Y88b  d88P  ")
-    logger.info('      888  "Y888888"  888       888   Y8888P    ')
-    logger.info("      888        Y8b                            ")
-    logger.info("     d88P                                       ")
-    logger.info("   888P                           Made on earth ")
-    logger.info("-" * 48)
-    logger.info("")
+    logger.info(jsonl.PROGRAM_STARTS(started=datetime.today().strftime("%Y-%m-%d %H:%M:%S")))
+    for line in _HEADER_ART_LINES:
+        logger.info(line)
     logger.info("jQMC: Python-based real-space ab-initio Quantum Monte Carlo package.")
     log_build_info_once(logger)
-    logger.info("")
-    logger.info("Authors: Kosuke Nakano [kousuke_1123@icloud.com]")
-    logger.info("")
-    logger.info("***The 3-Clause BSD License***")
-    logger.info("")
-    logger.info("Copyright (C) 2024- Kosuke Nakano")
-    logger.info("All rights reserved.")
-    logger.info("")
+    for line in _HEADER_LICENSE_LINES:
+        logger.info(line)
 
 
 def _print_footer() -> None:
     """Print Footer."""
-    logger.info(f"Program ends {datetime.today().strftime('%Y-%m-%d %H:%M:%S')}")
+    logger.info(jsonl.PROGRAM_ENDS(ended=datetime.today().strftime("%Y-%m-%d %H:%M:%S")))
 
 
 def _resolve_twist_dispatch(
@@ -219,26 +195,23 @@ def _log_twist_average_result(result: "TwistAverageResult", *, with_force: bool)
     """
     energy = result.energy
     logger.info("Final output(s):")
-    logger.info(
-        f"  BZ-averaged Energy: E_TA = {energy.E_TA:.5f} +- {energy.E_TA_std:.5f} Ha (s_twist = {energy.s_twist:.5f} Ha)."
-    )
+    logger.info(jsonl.TWIST_AVERAGE_ENERGY(energy=energy.E_TA, energy_error=energy.E_TA_std, s_twist=energy.s_twist))
     if result.mpc is not None:
         correction = result.mpc.correction
         corrected = result.mpc.energy
         logger.info(
-            f"  BZ-averaged MPC correction: dE_MPC = {correction.E_TA:+.5f} +- "
-            f"{correction.E_TA_std:.5f} Ha (cutoff = {result.mpc.cutoff} Ha)."
+            jsonl.TWIST_AVERAGE_MPC_CORRECTION(
+                dE_mpc=correction.E_TA, dE_mpc_error=correction.E_TA_std, _cutoff=result.mpc.cutoff
+            )
         )
-        logger.info(f"  BZ-averaged Total Energy (MPC-corrected): E_MPC = {corrected.E_TA:.5f} +- {corrected.E_TA_std:.5f} Ha.")
+        logger.info(jsonl.TWIST_AVERAGE_MPC_ENERGY(energy_mpc=corrected.E_TA, energy_mpc_error=corrected.E_TA_std))
     sep = 16 * 3
     logger.info("  Per-twist energy (Level-1 outputs):")
     logger.info("  " + "-" * sep)
     logger.info("  twist  k_point                 E_k (Ha)")
     logger.info("  " + "-" * sep)
     for ik, (k, Ek, sigma_k) in enumerate(zip(result.k_points, result.per_twist_E, result.per_twist_E_std)):
-        k_repr = "Gamma" if k is None else f"({k[0]:+.3f},{k[1]:+.3f},{k[2]:+.3f})"
-        val = f"{ufloat(float(Ek), float(sigma_k)):+2uS}"
-        logger.info(f"  {ik:5d}  {k_repr.ljust(22)}  {val}")
+        logger.info(jsonl.TWIST_ENERGY_ROW(twist=ik, k_point=k, energy=float(Ek), energy_error=float(sigma_k)))
     logger.info("  " + "-" * sep)
     if with_force and result.force is not None:
         logger.info("  BZ-averaged Atomic Forces:")
@@ -248,8 +221,10 @@ def _log_twist_average_result(result: "TwistAverageResult", *, with_force: bool)
         logger.info("  atom    Fx(Ha/bohr)  Fy(Ha/bohr)  Fz(Ha/bohr)")
         logger.info("  " + "-" * sep)
         for ia in range(F.shape[0]):
-            row = [f"{ufloat(float(F[ia, d]), float(F_std[ia, d])):+2uS}" for d in range(3)]
-            logger.info("  " + f"{ia:4d}    " + " ".join(v.ljust(12) for v in row))
+            components = {}
+            for d, name in enumerate(("Fx", "Fy", "Fz")):
+                components[name], components[f"{name}_err"] = float(F[ia, d]), float(F_std[ia, d])
+            logger.info(jsonl.TWIST_FORCE_ROW(label=str(ia), **components))
         logger.info("  " + "-" * sep)
     if result.stress is not None:
         T = result.stress.F_TA
@@ -348,12 +323,12 @@ def _log_restored_from_checkpoint(section: str, dict_toml: dict, checkpoint_driv
     """
     for toml_section, key, value in restored_frozen_values(section, dict_toml, checkpoint_driver_config):
         if value is None:
-            logger.info(f"[{toml_section}] {key} is restored from the checkpoint.")
+            logger.info(jsonl.RESTORED_NONSCALAR(_section=toml_section, name=key))
         else:
-            logger.info(f"The value of {key} = {value} (restored from the checkpoint).")
-    logger.info(f"The number of MPI process = {mpi_size}.")
+            logger.info(jsonl.RESTORED_VALUE(name=key, value=value))
+    logger.info(jsonl.MPI_PROCESSES(num_mpi_processes=mpi_size))
     if "num_walkers" in checkpoint_driver_config:
-        logger.info(f"The number of walkers assigned for each MPI process = {checkpoint_driver_config['num_walkers']}.")
+        logger.info(jsonl.WALKERS_PER_PROCESS(num_walkers_per_process=checkpoint_driver_config["num_walkers"]))
 
 
 def _restart_force_stress_switches(section: str, dict_toml: dict, atomic_force, compute_stress, driver) -> tuple:
@@ -404,6 +379,21 @@ def _validate_job_type(job_type) -> None:
     """
     if not (isinstance(job_type, str) and job_type in _SUPPORTED_JOB_TYPES):
         raise ValueError(f"Unsupported [control] job_type = {job_type!r}. Expected one of {' / '.join(_SUPPORTED_JOB_TYPES)}.")
+
+
+def _exit_missing_key(key: str) -> NoReturn:
+    """Log that the required ``key`` is missing and exit with status 1.
+
+    The ``SystemExit`` carries the logged text, so the ``error`` record of
+    jqmc_output.jsonl gives it as its ``message`` (issue #1145). Its ``code``
+    is 1, so Python prints nothing more and the exit status is that of
+    ``sys.exit(1)``.
+    """
+    message = f"{key} should be specified."
+    logger.error(message)
+    exc = SystemExit(message)
+    exc.code = 1
+    raise exc
 
 
 def _warn_unknown_toml_keys(dict_toml: dict, job_type: str) -> None:
@@ -519,10 +509,16 @@ def _run_twist_average_dispatch(
     restart_chk: str,
     mpi_comm: MPI.Comm,
     mpi_rank: int,
+    max_restart_chk_size_gb: float = MAX_RESTART_CHK_SIZE_GB,
+    session: "jsonl.Session | None" = None,
 ) -> None:
     """Twist-averaged dispatch -- runs the right
     ``run_twist_average_*`` for ``job_type`` on every twist of the combined
     input file and logs the BZ-mean summary.
+
+    ``session`` is the ``jqmc_output.jsonl`` session of the CLI run: its run
+    record is written just before the twist driver samples, as a single-twist
+    run writes it before sampling.
 
     ``restart_chk`` is interpreted as a *checkpoint directory* in this
     mode (``twist_NNN.h5 + shared_state.h5`` layout). When ``restart``
@@ -550,19 +546,18 @@ def _run_twist_average_dispatch(
     weights = meta.weights
     n_twist = int(meta.n_twist)
     logger.info(
-        "Twist-averaged dispatch: %d twists detected in %s (BZ sum w = %.6f).",
-        n_twist,
-        hamiltonian_h5,
-        float(meta.bz_weight_sum),
+        jsonl.TWIST_DISPATCH(num_twists=n_twist, hamiltonian_file=hamiltonian_h5, bz_weight_sum=float(meta.bz_weight_sum))
     )
 
     def log_summary() -> None:
         # Printed after the section checks, just before the twist driver runs.
         # Rank 0 samples twist 0 (split_world_for_twists assigns rank // group
         # size), so this loads only the Hamiltonian the driver reuses from the
-        # lazy view.
+        # lazy view. The run record of jqmc_output.jsonl follows it.
         if mpi_rank == 0:
             _log_hamiltonian_summary(ham_list[0])
+        if session is not None:
+            session.write_run()
 
     # The checkpoint directory is shared across all job_types; on a
     # fresh run we write to it, on resume we skip completed twists.
@@ -581,6 +576,7 @@ def _run_twist_average_dispatch(
             "mpc_cutoff": mpc_cutoff,
             "comput_log_WF_param_deriv": bool(sec["parameter_derivatives"]),
             "retain_derivative_sources": False,
+            "max_restart_chk_size_gb": max_restart_chk_size_gb,
         }
         log_summary()
         result = run_twist_average_from_hamiltonians(
@@ -599,7 +595,10 @@ def _run_twist_average_dispatch(
             checkpoint_dir=checkpoint_dir,
             resume=bool(restart),
         )
-        _log_twist_average_result(result, with_force=bool(sec["atomic_force"]))
+        # None: a twist stopped early has too few samples for the final output. The
+        # driver wrote every checkpoint and logged the reason, as the single-twist job does.
+        if result is not None:
+            _log_twist_average_result(result, with_force=bool(sec["atomic_force"]))
         return
 
     if job_type == "vmc":
@@ -640,6 +639,7 @@ def _run_twist_average_dispatch(
             "epsilon_AS": sec["epsilon_AS"],
             "mpc": mpc,
             "mpc_cutoff": mpc_cutoff,
+            "max_restart_chk_size_gb": max_restart_chk_size_gb,
         }
         log_summary()
         run_twist_average_optimize(
@@ -672,12 +672,13 @@ def _run_twist_average_dispatch(
         _merge_section_into_parameters(parameters, dict_toml, section)
         sec = parameters[section]
         gfmc_kind = "n" if job_type == "lrdmc-bra" else "tau"
-        if sec["num_gfmc_warmup_steps"] < GFMC_MIN_WARMUP_STEPS:
-            raise ValueError(f"num_gfmc_warmup_steps ({sec['num_gfmc_warmup_steps']}) must be >= {GFMC_MIN_WARMUP_STEPS}.")
-        if sec["num_gfmc_bin_blocks"] < GFMC_MIN_BIN_BLOCKS:
-            raise ValueError(f"num_gfmc_bin_blocks ({sec['num_gfmc_bin_blocks']}) must be >= {GFMC_MIN_BIN_BLOCKS}.")
-        if sec["num_gfmc_collect_steps"] < GFMC_MIN_COLLECT_STEPS:
-            raise ValueError(f"num_gfmc_collect_steps ({sec['num_gfmc_collect_steps']}) must be >= {GFMC_MIN_COLLECT_STEPS}.")
+        problem = gfmc_analysis_input_problem(
+            num_gfmc_warmup_steps=sec["num_gfmc_warmup_steps"],
+            num_gfmc_bin_blocks=sec["num_gfmc_bin_blocks"],
+            num_gfmc_collect_steps=sec["num_gfmc_collect_steps"],
+        )
+        if problem is not None:
+            raise ValueError(problem)
         if not restart and sec["num_mcmc_steps"] - sec["num_gfmc_warmup_steps"] < sec["num_gfmc_bin_blocks"]:
             raise ValueError("(num_mcmc_steps - num_gfmc_warmup_steps) must be at least num_gfmc_bin_blocks.")
         gfmc_kwargs = {
@@ -686,6 +687,7 @@ def _run_twist_average_dispatch(
             "use_swct": sec["use_swct"],
             "mpc": mpc,
             "mpc_cutoff": mpc_cutoff,
+            "max_restart_chk_size_gb": max_restart_chk_size_gb,
         }
         if job_type == "lrdmc-tau":
             gfmc_kwargs["tau"] = sec["tau"]
@@ -715,7 +717,8 @@ def _run_twist_average_dispatch(
             checkpoint_dir=checkpoint_dir,
             resume=bool(restart),
         )
-        _log_twist_average_result(result, with_force=bool(sec.get("atomic_force", False)))
+        if result is not None:
+            _log_twist_average_result(result, with_force=bool(sec.get("atomic_force", False)))
         return
 
     raise ValueError(
@@ -746,10 +749,10 @@ def _log_precision_section() -> None:
     logger.info("=" * num_sep_line)
     logger.info("Printing out precision information.")
     logger.info("=" * num_sep_line)
-    logger.info("Precision: %s", precision_mode_label())
+    logger.info(jsonl.PRECISION(precision_mode=precision_mode_label()))
     logger.debug("Zone detail:")
-    for line in precision_zone_detail().split("\n"):
-        logger.debug(line)
+    for zone, dtype in precision_zone_items():
+        logger.debug(jsonl.PRECISION_ZONE(name=zone, value=dtype))
     logger.info("=" * num_sep_line)
     logger.info("")
 
@@ -757,7 +760,7 @@ def _log_precision_section() -> None:
 def _dump_restart_checkpoint(driver, restart_chk: str, driver_type: str, mpi_comm) -> None:
     """Save per-rank HDF5 files and merge them into the single checkpoint ``restart_chk``."""
     mpi_rank = mpi_comm.Get_rank()
-    logger.info(f"Dump restart checkpoint file(s) to {restart_chk}.")
+    logger.info(jsonl.RESTART_CHECKPOINT(restart_checkpoint=restart_chk))
     logger.info("")
 
     tmp_h5 = f"._restart_rank{mpi_rank}.h5"
@@ -800,8 +803,41 @@ def _read_restart_driver_config(section: str, dict_toml: dict, restart_chk: str,
     return checkpoint_driver_config
 
 
-def _has_enough_samples(driver, num_warmup_steps: int, num_bin_blocks: int, mpi_comm) -> bool:
+def _require_two_jackknife_samples(section: str, num_walkers: int, mpi_size: int, num_bin_blocks: int) -> None:
+    """Refuse an MCMC/VMC setting whose final jackknife would be undefined, before any sampling.
+
+    The final estimators bin every walker of every rank separately, so the
+    jackknife has ``num_walkers * mpi_size * num_mcmc_bin_blocks`` samples
+    (``doc/api_reference_cli.md``); with fewer than 2 the delete-one mean is
+    ``0/0``. Same condition and wording as ``jqmc-tool``
+    (:func:`jqmc._block_history.jackknife_input_problem`).
+    """
+    num_samples = int(num_walkers) * int(mpi_size) * int(num_bin_blocks)
+    problem = jackknife_input_problem(num_samples)
+    if problem is not None:
+        raise ValueError(
+            f"[{section}] number_of_walkers ({num_walkers}) x MPI processes ({mpi_size}) x num_mcmc_bin_blocks "
+            f"({num_bin_blocks}): {problem} Use more walkers, MPI processes or bin blocks."
+        )
+
+
+def _refuse_nonfinite_final_energy(E_mean: float, E_std: float, Var_mean: float, Var_std: float) -> None:
+    """A non-finite final energy estimate is an error, never an output line followed by a normal end."""
+    values = (E_mean, E_std, Var_mean, Var_std)
+    if not all(np.isfinite(np.real(value)) for value in values):
+        raise FloatingPointError(
+            f"Final output: non-finite energy estimate E = {E_mean} +- {E_std} Ha, Var = {Var_mean} +- {Var_std} Ha^2; "
+            "refusing to report it. The checkpoint holds the samples."
+        )
+
+
+def _has_enough_samples(driver, num_warmup_steps: int, num_bin_blocks: int, mpi_comm, block_length: int = 1) -> bool:
     """Whether the stored history suffices for the binned estimators (same condition as ``get_E``).
+
+    ``block_length`` is the number of measurement steps per history row: 1 for
+    the LRDMC drivers, the history block length for the MCMC driver. Bins are
+    groups of whole rows, and the run already checked that the warmup is a
+    multiple of the block length.
 
     A run stopped early by ``max_time`` may not have enough samples yet. Its
     checkpoint is already written, so it can be continued with ``restart = true``.
@@ -817,7 +853,7 @@ def _has_enough_samples(driver, num_warmup_steps: int, num_bin_blocks: int, mpi_
         rank=mpi_comm.Get_rank(),
         agreed={"mcmc_counter": int(driver.mcmc_counter)},
     )
-    if driver.mcmc_counter - num_warmup_steps >= num_bin_blocks:
+    if has_enough_history_rows(driver.mcmc_counter, block_length, num_warmup_steps, num_bin_blocks):
         return True
     logger.warning(
         f"Not enough samples for the final output yet: {max(driver.mcmc_counter, 0)} measurements, "
@@ -826,6 +862,11 @@ def _has_enough_samples(driver, num_warmup_steps: int, num_bin_blocks: int, mpi_
     )
     logger.info("")
     return False
+
+
+def _force_row(label: str, mean: npt.ArrayLike, std: npt.ArrayLike) -> jsonl.Printed:
+    """One row of the ``Atomic Forces:`` table: the label and ``Fx``/``Fy``/``Fz`` as ``value(error)``."""
+    return jsonl.FORCE_ROW(label=label, Fx=mean[0], Fx_err=std[0], Fy=mean[1], Fy_err=std[1], Fz=mean[2], Fz_err=std[2])
 
 
 def _log_stress_section(
@@ -838,9 +879,8 @@ def _log_stress_section(
     """Log the stress tensor (Ha/bohr^3) and the diagonal pressure (Ha/bohr^3).
 
     Format mirrors the ``Atomic Forces:`` table emitted alongside it
-    (whitespace-separated, ``uncertainties`` short ``+2uS``) so the
-    workflow-side parser uses the same ``parse_ufloat_short`` token
-    pattern. The six symmetric stress components are printed; the
+    (whitespace-separated, ``uncertainties`` short ``+2uS``); every row is a
+    recorded line of ``jqmc_output.jsonl``. The six symmetric stress components are printed; the
     diagonal pressure is the negation of the three normal stresses
     plus the hydrostatic mean for convenience.
 
@@ -871,8 +911,7 @@ def _log_stress_section(
         ("sigma_yz", 1, 2),
     )
     for label, i, j in _components:
-        val = f"{ufloat(float(sigma_mean[i, j]), float(sigma_std[i, j])):+2uS}"
-        logger.info(f"  {label.ljust(10)}  {val}")
+        logger.info(jsonl.STRESS_ROWS[label](**{label: float(sigma_mean[i, j]), f"{label}_err": float(sigma_std[i, j])}))
     logger.info("  " + "-" * sep)
 
     P_hydro_mean = float(P_mean[0] + P_mean[1] + P_mean[2]) / 3.0
@@ -881,14 +920,12 @@ def _log_stress_section(
     logger.info("  " + "-" * sep)
     logger.info("  Component   Value (Ha/bohr^3)")
     logger.info("  " + "-" * sep)
-    for label, k in (("P_x", 0), ("P_y", 1), ("P_z", 2)):
-        val = f"{ufloat(float(P_mean[k]), float(P_std[k])):+2uS}"
-        logger.info(f"  {label.ljust(10)}  {val}")
+    for label, key, k in (("P_x", "Px", 0), ("P_y", "Py", 1), ("P_z", "Pz", 2)):
+        logger.info(jsonl.PRESSURE_ROWS[label](**{key: float(P_mean[k]), f"{key}_err": float(P_std[k])}))
     if P_hydro is None:
-        # Refuse loudly instead of emitting a bare value. A P_hydro row without
-        # ``val(err)`` makes ``jqmc_workflow.forces_parser.parse_pressure_table``
-        # return None, which drops the ENTIRE pressure record -- Px/Py/Pz
-        # included -- while the run is still recorded as completed.
+        # Refuse loudly instead of emitting a bare value: a P_hydro row without
+        # ``val(err)`` would leave the pressure record without the hydrostatic
+        # error bar while the run is still recorded as completed.
         raise ValueError(
             "P_hydro replicates are unavailable, so the hydrostatic pressure has no error bar. "
             "Every caller must pass the covariance-aware (mean, std) pair from get_P_hydrostatic "
@@ -897,8 +934,7 @@ def _log_stress_section(
         )
     else:
         P_hydro_mean, P_hydro_std = float(P_hydro[0]), float(P_hydro[1])
-        val = f"{ufloat(P_hydro_mean, P_hydro_std):+2uS}"
-        logger.info(f"  {'P_hydro'.ljust(10)}  {val}")
+        logger.info(jsonl.PRESSURE_ROWS["P_hydro"](P_hydro=P_hydro_mean, P_hydro_err=P_hydro_std))
     logger.info("  " + "-" * sep)
 
 
@@ -906,11 +942,103 @@ _CLI_USAGE = CLI_USAGE
 
 
 def _cli() -> None:
-    """Main function."""
+    """Main function.
+
+    The values of the printed results are also written to ``jqmc_output.jsonl``
+    by rank 0 (issue #1145), or with a per-rank verbosity by every rank N to
+    ``jqmc_output_mpirank_N.jsonl``: an ``error`` record when an exception stops the run,
+    after a ``run`` record with ``job_type`` null when it stops before the run starts.
+    """
+    session = jsonl.Session(writer=MPI.COMM_WORLD.Get_rank() == 0)
+    try:
+        _run_cli(session)
+    except BaseException as exc:
+        # A failure of the writer must not replace the exception that stopped the run.
+        try:
+            session.fail(exc)
+        except Exception as write_error:
+            print(f"jqmc: the error record could not be written to {session.filename}: {write_error!r}", file=sys.stderr)
+        try:
+            session.detach()
+        except Exception as close_error:
+            print(f"jqmc: {session.filename} could not be closed: {close_error!r}", file=sys.stderr)
+        raise
+    # Without an exception, a failure to close the file is the error of the run.
+    session.detach()
+
+
+def _report_lrdmc_results(
+    lrdmc: GFMC_n | GFMC_t,
+    *,
+    energy: tuple[float, float],
+    variance: tuple[float, float],
+    mpc_estimates: tuple[float, float, float, float] | None,
+    num_gfmc_warmup_steps: int,
+    num_gfmc_bin_blocks: int,
+    atomic_force: bool,
+    compute_stress: bool,
+    mpc_cutoff: float,
+) -> None:
+    """Collect force/stress estimates and report final LRDMC observables.
+
+    The caller checks sample availability and collects energy, variance and
+    optional MPC estimates with its GFMC warmup/bin settings. Both drivers
+    then use the same force/stress analysis and JSONL output.
+    """
+    E_mean, E_std = energy
+    Var_mean, Var_std = variance
+    if atomic_force:
+        f_mean, f_std = lrdmc.get_aF(
+            num_mcmc_warmup_steps=num_gfmc_warmup_steps,
+            num_mcmc_bin_blocks=num_gfmc_bin_blocks,
+        )
+    if compute_stress:
+        sigma_mean, sigma_std = lrdmc.get_aT(
+            num_mcmc_warmup_steps=num_gfmc_warmup_steps,
+            num_mcmc_bin_blocks=num_gfmc_bin_blocks,
+        )
+        P_mean, P_std = lrdmc.get_aP(
+            num_mcmc_warmup_steps=num_gfmc_warmup_steps,
+            num_mcmc_bin_blocks=num_gfmc_bin_blocks,
+        )
+        P_hydro = lrdmc.get_P_hydrostatic(
+            num_mcmc_warmup_steps=num_gfmc_warmup_steps,
+            num_mcmc_bin_blocks=num_gfmc_bin_blocks,
+        )
+    logger.info("Final output(s):")
+    logger.info(jsonl.FINAL_ENERGY(energy=E_mean, energy_error=E_std))
+    logger.info(jsonl.FINAL_VARIANCE(variance=Var_mean, variance_error=Var_std))
+    if mpc_estimates is not None:
+        dE_mpc_mean, dE_mpc_std, E_mpc_mean, E_mpc_std = mpc_estimates
+        logger.info(jsonl.MPC_CORRECTION(dE_mpc=dE_mpc_mean, dE_mpc_error=dE_mpc_std, _cutoff=mpc_cutoff))
+        logger.info(jsonl.MPC_ENERGY(energy_mpc=E_mpc_mean, energy_mpc_error=E_mpc_std))
+    if atomic_force:
+        logger.info("  Atomic Forces:")
+        sep = 16 * 3
+        logger.info("  " + "-" * sep)
+        logger.info("  Label   Fx(Ha/bohr) Fy(Ha/bohr) Fz(Ha/bohr)")
+        logger.info("  " + "-" * sep)
+        for i in range(len(lrdmc.hamiltonian_data.structure_data.atomic_labels)):
+            atomic_label = str(lrdmc.hamiltonian_data.structure_data.atomic_labels[i])
+            logger.info(_force_row(atomic_label, f_mean[i], f_std[i]))
+        logger.info("  " + "-" * sep)
+    if compute_stress and lrdmc.hamiltonian_data.structure_data.pbc_flag:
+        _log_stress_section(sigma_mean, sigma_std, P_mean, P_std, P_hydro)
+    logger.info("")
+
+
+def _run_cli(session: jsonl.Session) -> None:
+    """Run the job of the TOML file named on the command line."""
     # The same check the light console entry (jqmc._cli_entry.main) runs before importing this module.
     toml_file = parse_cli_arguments(sys.argv[1:])
+    # Argument errors write no records, as with the jqmc console script, which checks them before loading this module.
+    session.begin()
     with open(toml_file) as f:
         dict_toml = toml.load(f)
+    control_toml = dict_toml.get("control", {})
+    restart_toml = control_toml.get("restart", cli_parameters["control"]["restart"]) if isinstance(control_toml, dict) else None
+    if isinstance(restart_toml, bool):
+        session.set_restart(restart_toml)
     removed_twist_controls = {"twist_average", "twist_index"}.intersection(dict_toml.get("control", {}))
     if removed_twist_controls:
         raise ValueError(
@@ -947,6 +1075,9 @@ def _cli() -> None:
         raise ValueError(
             f"Invalid control.verbosity {verbosity!r}; expected one of low, high, devel, mpi-low, mpi-high, mpi-devel."
         )
+    if verbosity in jsonl.PER_RANK_VERBOSITIES:
+        # Every rank prints its own log, so every rank writes the records of that log to its own file.
+        session.own(jsonl.output_filename(verbosity, mpi_rank))
 
     log = getLogger("jqmc")
     if log.hasHandlers():
@@ -999,21 +1130,21 @@ def _cli() -> None:
             log.addHandler(stream_handler)
     elif logger_level == "MPI-INFO":
         log.setLevel("INFO")
-        file_handler = FileHandler(f"log_jqmc_mpirank_{mpi_rank}.log", mode="w")
+        file_handler = FileHandler(jsonl.rank_log_filename(mpi_rank), mode="w")
         file_handler.setLevel("INFO")
         formatter = Formatter("%(message)s")
         file_handler.setFormatter(formatter)
         log.addHandler(file_handler)
     elif logger_level == "MPI-DEBUG":
         log.setLevel("DEBUG")
-        file_handler = FileHandler(f"log_jqmc_mpirank_{mpi_rank}.log", mode="w")
+        file_handler = FileHandler(jsonl.rank_log_filename(mpi_rank), mode="w")
         file_handler.setLevel("DEBUG")
         formatter = Formatter("%(message)s")
         file_handler.setFormatter(formatter)
         log.addHandler(file_handler)
     elif logger_level == "MPI-DEVEL":
         log.setLevel("DEVEL")
-        file_handler = FileHandler(f"log_jqmc_mpirank_{mpi_rank}.log", mode="w")
+        file_handler = FileHandler(jsonl.rank_log_filename(mpi_rank), mode="w")
         file_handler.setLevel("DEVEL")
         formatter = Formatter("%(message)s")
         file_handler.setFormatter(formatter)
@@ -1034,6 +1165,10 @@ def _cli() -> None:
             stream_handler.setFormatter(handler_format)
             log.addHandler(stream_handler)
 
+    if session.writer:
+        (output_handler,) = log.handlers
+        session.attach(output_handler)
+
     # print header
     _print_header()
 
@@ -1041,41 +1176,40 @@ def _cli() -> None:
     # Avoid JAX distributed init warnings/hangs due to proxy env vars.
     for _proxy_var in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
         os.environ.pop(_proxy_var, None)
-    try:
-        _initialize_jax_distributed()
+    # A run launched with several MPI processes initializes JAX distributed,
+    # and a failed initialization raises; a single process needs no
+    # distributed runtime and does not initialize it. An in-process caller
+    # (the MPI test harness, a user script) may have initialized it already;
+    # the rank-count check below verifies that runtime too.
+    if mpi_size > 1:
+        if not jax.distributed.is_initialized():
+            _initialize_jax_distributed()
         logger.info("JAX distributed initialization is successful.")
-        logger.info("")
-        jax_distributed_is_initialized = True
-    except Exception as e:
-        logger.info("Running on CPUs or single GPU. JAX distributed initialization is skipped.")
-        logger.debug(f"Distributed initialization Exception: {e}")
-        logger.info("")
-        jax_distributed_is_initialized = False
+    else:
+        logger.info(jsonl.JAX_DISTRIBUTED_SKIPPED())
+    logger.info("")
 
-    # Surface silently-failed distributed init: ``initialize`` may swallow
-    # exceptions (the try/except above) but if we are actually under
-    # ``mpirun -n N>=2`` and JAX still sees only 1 process, every downstream
-    # device-collective call would silently produce per-rank-local results.
+    # JAX must see every MPI process: otherwise each device-collective call
+    # would silently produce per-rank-local results.
     _check_mpi4py_jax_distribution_consistency()
 
-    if jax_distributed_is_initialized:
-        # global JAX device
-        global_device_info = jax.devices()
-        # local JAX device
-        num_devices = jax.local_devices()
-        device_info_str = f"Rank {mpi_rank}: {num_devices}"
-        local_device_info = mpi_comm.allgather(device_info_str)
-        # print recognized XLA devices
-        logger.info("*** XLA Global devices recognized by JAX***")
-        logger.info(global_device_info)
-        logger.info("*** XLA Local devices recognized by JAX***")
-        logger.info(local_device_info)
-        logger.info("")
+    # global JAX device
+    global_device_info = jax.devices()
+    # local JAX device
+    num_devices = jax.local_devices()
+    device_info_str = f"Rank {mpi_rank}: {num_devices}"
+    local_device_info = mpi_comm.allgather(device_info_str)
+    # print recognized XLA devices
+    logger.info("*** XLA Global devices recognized by JAX***")
+    logger.info(jsonl.JAX_GLOBAL_DEVICES(jax_devices=[repr(device) for device in global_device_info]))
+    logger.info("*** XLA Local devices recognized by JAX***")
+    logger.info(local_device_info)
+    logger.info("")
 
     # JAX environment info
-    logger.debug(_jax_environment_info())
+    logger.debug(jsonl.jax_environment(_jax_environment_info()))
 
-    logger.info(f"Input file = {toml_file}")
+    logger.info(jsonl.INPUT_FILE(input_file=toml_file))
     if not all([type(value) is dict for value in dict_toml.values()]):
         raise ValueError("The format of the toml file is wrong. See the tutorial.")
 
@@ -1083,9 +1217,9 @@ def _cli() -> None:
     logger.info("Input parameters are::")
     logger.info("")
     for section, dict_item in dict_toml.items():
-        logger.info(f"**section:{section}**")
+        logger.info(jsonl.INPUT_SECTION(section=section))
         for key, item in dict_item.items():
-            logger.info(f"  {key}={item}")
+            logger.info(jsonl.INPUT_ITEM(section=section, name=key, value=item))
         logger.info("")
     # Before any Hamiltonian or checkpoint file is read.
     _validate_toml_boolean_keys(dict_toml)
@@ -1102,9 +1236,9 @@ def _cli() -> None:
             sorted(extra_keys),
         )
     configure_precision(precision_mode)
-    logger.info(f"JAX backend = {jax.default_backend()}.")
+    logger.info(jsonl.JAX_BACKEND(jax_backend=jax.default_backend()))
     _backend = _execution_backend_label()
-    logger.info(f"Execution backend = {_backend}.")
+    logger.info(jsonl.EXECUTION_BACKEND(execution_backend=_backend))
     if _backend == "XLA + Rust":
         logger.info(_rs_thread_line())
     logger.info("")
@@ -1125,10 +1259,9 @@ def _cli() -> None:
             parameters[section][key] = dict_toml[section][key]
         except KeyError:
             if parameters[section][key] is None:
-                logger.error(f"{key} should be specified.")
-                sys.exit(1)
+                _exit_missing_key(key)
             elif not (restart_requested and is_frozen(section, key)):
-                logger.warning(f"The default value of {key} = {parameters[section][key]}.")
+                logger.warning(jsonl.DEFAULT_VALUE(name=key, value=parameters[section][key]))
 
     job_type = parameters["control"]["job_type"]
     _validate_job_type(job_type)
@@ -1138,11 +1271,14 @@ def _cli() -> None:
     restart = parameters["control"]["restart"]
     restart_chk = parameters["control"]["restart_chk"]
     hamiltonian_h5 = parameters["control"]["hamiltonian_h5"]
+    max_restart_chk_size_gb = parameters["control"]["max_restart_chk_size_gb"]
     if job_type == "lrdmc-tau" and "tau" in dict_toml.get("lrdmc-tau", {}):
         _validate_gfmc_tau(dict_toml["lrdmc-tau"]["tau"])
     if job_type in ("lrdmc-tau", "lrdmc-bra") and "alat" in dict_toml.get(job_type, {}):
         _validate_gfmc_alat(dict_toml[job_type]["alat"])
     twist_dispatch = _resolve_twist_dispatch(hamiltonian_h5, restart=restart, restart_chk=restart_chk)
+    # From here on a failure of this run is written as its error record.
+    session.activate(job_type, restart=restart)
     _warn_unknown_toml_keys(dict_toml, job_type)
 
     # --- [coulomb] section (optional; MPC finite-size correction) ---
@@ -1179,7 +1315,7 @@ def _cli() -> None:
         if restart:
             for key in parameters["control"]:
                 if is_frozen("control", key) and key not in dict_toml.get("control", {}):
-                    logger.warning(f"The default value of {key} = {parameters['control'][key]}.")
+                    logger.warning(jsonl.DEFAULT_VALUE(name=key, value=parameters["control"][key]))
         _run_twist_average_dispatch(
             job_type=job_type,
             hamiltonian_h5=hamiltonian_h5,
@@ -1192,10 +1328,13 @@ def _cli() -> None:
             max_time=max_time,
             restart=restart,
             restart_chk=restart_chk,
+            max_restart_chk_size_gb=max_restart_chk_size_gb,
             mpi_comm=mpi_comm,
             mpi_rank=mpi_rank,
+            session=session,
         )
         _print_footer()
+        session.finish()
         return
 
     if restart and job_type in ("mcmc", "vmc", "lrdmc-bra", "lrdmc-tau"):
@@ -1217,10 +1356,9 @@ def _cli() -> None:
                 parameters[section][key] = dict_toml[section][key]
             except KeyError:
                 if parameters[section][key] is None:
-                    logger.error(f"{key} should be specified.")
-                    sys.exit(1)
+                    _exit_missing_key(key)
                 elif not (restart and is_frozen(section, key)):
-                    logger.warning(f"The default value of {key} = {parameters[section][key]}.")
+                    logger.warning(jsonl.DEFAULT_VALUE(name=key, value=parameters[section][key]))
 
         # parameters
         num_mcmc_steps = parameters[section]["num_mcmc_steps"]
@@ -1249,11 +1387,13 @@ def _cli() -> None:
                 raise ValueError("num_mcmc_steps should be larger than num_mcmc_warmup_steps")
             if num_mcmc_steps - num_mcmc_warmup_steps < num_mcmc_bin_blocks:
                 raise ValueError("(num_mcmc_steps - num_mcmc_warmup_steps) should be larger than num_mcmc_bin_blocks.")
+            _require_two_jackknife_samples(section, number_of_walkers, mpi_size, num_mcmc_bin_blocks)
 
         if restart:
             logger.info(f"Read restart checkpoint file(s) from {restart_chk}.")
             _ckpt_cfg = _read_restart_driver_config(section, dict_toml, restart_chk, mpi_comm)
-            mcmc = MCMC.load_from_hdf5(restart_chk, rank=mpi_rank)
+            mcmc = MCMC.load_from_hdf5(restart_chk, rank=mpi_rank, max_restart_chk_size_gb=max_restart_chk_size_gb)
+            _require_two_jackknife_samples(section, mcmc.num_walkers, mpi_size, num_mcmc_bin_blocks)
             atomic_force, compute_stress = _restart_force_stress_switches(
                 section, dict_toml, atomic_force, compute_stress, mcmc
             )
@@ -1278,14 +1418,25 @@ def _cli() -> None:
                 use_swct=use_swct,
                 mpc=mpc,
                 mpc_cutoff=mpc_cutoff,
+                max_restart_chk_size_gb=max_restart_chk_size_gb,
             )
         _log_precision_section()
         _log_hamiltonian_summary(mcmc.hamiltonian_data)
-        mcmc.run(num_mcmc_steps=num_mcmc_steps, max_time=max_time)
+        session.write_run()
+        # The run fixes its history block length before sampling and checks the
+        # warmup and the number of bins of the final output against it.
+        mcmc.run(
+            num_mcmc_steps=num_mcmc_steps,
+            max_time=max_time,
+            num_mcmc_warmup_steps=num_mcmc_warmup_steps,
+            num_mcmc_bin_blocks=num_mcmc_bin_blocks,
+        )
         # Write the checkpoint before the final analysis so that a run stopped
         # early by max_time is never lost.
         _dump_restart_checkpoint(mcmc, restart_chk, "MCMC", mpi_comm)
-        if _has_enough_samples(mcmc, num_mcmc_warmup_steps, num_mcmc_bin_blocks, mpi_comm):
+        if _has_enough_samples(
+            mcmc, num_mcmc_warmup_steps, num_mcmc_bin_blocks, mpi_comm, block_length=mcmc.history_block_length
+        ):
             E_mean, E_std, Var_mean, Var_std = mcmc.get_E(
                 num_mcmc_warmup_steps=num_mcmc_warmup_steps,
                 num_mcmc_bin_blocks=num_mcmc_bin_blocks,
@@ -1319,12 +1470,13 @@ def _cli() -> None:
                     num_mcmc_warmup_steps=num_mcmc_warmup_steps,
                     num_mcmc_bin_blocks=num_mcmc_bin_blocks,
                 )
+            _refuse_nonfinite_final_energy(E_mean, E_std, Var_mean, Var_std)
             logger.info("Final output(s):")
-            logger.info(f"  Total Energy: E = {E_mean:.5f} +- {E_std:.5f} Ha.")
-            logger.info(f"  Variance: Var = {Var_mean:.5f} +- {Var_std:.5f} Ha^2.")
+            logger.info(jsonl.FINAL_ENERGY(energy=E_mean, energy_error=E_std))
+            logger.info(jsonl.FINAL_VARIANCE(variance=Var_mean, variance_error=Var_std))
             if mpc:
-                logger.info(f"  MPC correction: dE_MPC = {dE_mpc_mean:+.5f} +- {dE_mpc_std:.5f} Ha (cutoff = {mpc_cutoff} Ha).")
-                logger.info(f"  Total Energy (MPC-corrected): E_MPC = {E_mpc_mean:.5f} +- {E_mpc_std:.5f} Ha.")
+                logger.info(jsonl.MPC_CORRECTION(dE_mpc=dE_mpc_mean, dE_mpc_error=dE_mpc_std, _cutoff=mpc_cutoff))
+                logger.info(jsonl.MPC_ENERGY(energy_mpc=E_mpc_mean, energy_mpc_error=E_mpc_std))
             if atomic_force:
                 logger.info("  Atomic Forces:")
                 sep = 16 * 3
@@ -1333,9 +1485,7 @@ def _cli() -> None:
                 logger.info("  " + "-" * sep)
                 for i in range(len(mcmc.hamiltonian_data.structure_data.atomic_labels)):
                     atomic_label = str(mcmc.hamiltonian_data.structure_data.atomic_labels[i])
-                    row_values = [f"{ufloat(f_mean[i, j], f_std[i, j]):+2uS}" for j in range(3)]
-                    row_str = "  " + atomic_label.ljust(8) + " ".join(val.ljust(12) for val in row_values)
-                    logger.info(row_str)
+                    logger.info(_force_row(atomic_label, f_mean[i], f_std[i]))
                 logger.info("  " + "-" * sep)
             if compute_stress and mcmc.hamiltonian_data.structure_data.pbc_flag:
                 _log_stress_section(sigma_mean, sigma_std, P_mean, P_std, P_hydro)
@@ -1354,10 +1504,9 @@ def _cli() -> None:
                 parameters[section][key] = dict_toml[section][key]
             except KeyError:
                 if parameters[section][key] is None:
-                    logger.error(f"{key} should be specified.")
-                    sys.exit(1)
+                    _exit_missing_key(key)
                 elif not (restart and is_frozen(section, key)):
-                    logger.warning(f"The default value of {key} = {parameters[section][key]}.")
+                    logger.warning(jsonl.DEFAULT_VALUE(name=key, value=parameters[section][key]))
 
         logger.info("")
 
@@ -1420,13 +1569,21 @@ def _cli() -> None:
             raise ValueError("num_mcmc_steps should be larger than num_mcmc_warmup_steps")
         if num_mcmc_steps - num_mcmc_warmup_steps < num_mcmc_bin_blocks:
             raise ValueError("(num_mcmc_steps - num_mcmc_warmup_steps) should be larger than num_mcmc_bin_blocks.")
+        if not restart:
+            _require_two_jackknife_samples(section, number_of_walkers, mpi_size, num_mcmc_bin_blocks)
 
         _need_eL_deriv = bool(optimizer_kwargs.get("use_lm", False))
 
         if restart:
             logger.info(f"Read restart checkpoint file(s) from {restart_chk}.")
             _ckpt_cfg = _read_restart_driver_config(section, dict_toml, restart_chk, mpi_comm)
-            mcmc = MCMC.load_from_hdf5(restart_chk, rank=mpi_rank, require_local_energy_derivatives=_need_eL_deriv)
+            mcmc = MCMC.load_from_hdf5(
+                restart_chk,
+                rank=mpi_rank,
+                require_local_energy_derivatives=_need_eL_deriv,
+                max_restart_chk_size_gb=max_restart_chk_size_gb,
+            )
+            _require_two_jackknife_samples(section, mcmc.num_walkers, mpi_size, num_mcmc_bin_blocks)
         else:
             hamiltonian_data = Hamiltonian_data.load_from_hdf5(hamiltonian_h5)
 
@@ -1442,6 +1599,7 @@ def _cli() -> None:
                 comput_e_L_param_deriv=_need_eL_deriv,
                 mpc=mpc,
                 mpc_cutoff=mpc_cutoff,
+                max_restart_chk_size_gb=max_restart_chk_size_gb,
             )
         _log_precision_section()
         _log_hamiltonian_summary(mcmc.hamiltonian_data)
@@ -1473,7 +1631,7 @@ def _cli() -> None:
         )
         logger.info("")
 
-        logger.info(f"Dump restart checkpoint file(s) to {restart_chk}.")
+        logger.info(jsonl.RESTART_CHECKPOINT(restart_checkpoint=restart_chk))
         logger.info("")
 
         # Save per-rank HDF5 and merge into a single checkpoint.
@@ -1507,10 +1665,9 @@ def _cli() -> None:
                         # num_mcmc_per_measurement (required, no default): a
                         # restart takes the frozen value from the checkpoint.
                         continue
-                    logger.error(f"{key} should be specified.")
-                    sys.exit(1)
+                    _exit_missing_key(key)
                 elif not (restart and is_frozen(section, key)):
-                    logger.warning(f"The default value of {key} = {parameters[section][key]}.")
+                    logger.warning(jsonl.DEFAULT_VALUE(name=key, value=parameters[section][key]))
 
         logger.info("")
 
@@ -1542,16 +1699,13 @@ def _cli() -> None:
         epsilon_PW = parameters[section]["epsilon_PW"]
 
         # Enforce GFMC minimum thresholds (E_scf unreliable before step 25)
-        if num_gfmc_warmup_steps < GFMC_MIN_WARMUP_STEPS:
-            raise ValueError(
-                f"num_gfmc_warmup_steps ({num_gfmc_warmup_steps}) must be "
-                f">= {GFMC_MIN_WARMUP_STEPS}. E_scf is unreliable before "
-                f"step {GFMC_MIN_WARMUP_STEPS}."
-            )
-        if num_gfmc_bin_blocks < GFMC_MIN_BIN_BLOCKS:
-            raise ValueError(f"num_gfmc_bin_blocks ({num_gfmc_bin_blocks}) must be >= {GFMC_MIN_BIN_BLOCKS}.")
-        if num_gfmc_collect_steps < GFMC_MIN_COLLECT_STEPS:
-            raise ValueError(f"num_gfmc_collect_steps ({num_gfmc_collect_steps}) must be >= {GFMC_MIN_COLLECT_STEPS}.")
+        problem = gfmc_analysis_input_problem(
+            num_gfmc_warmup_steps=num_gfmc_warmup_steps,
+            num_gfmc_bin_blocks=num_gfmc_bin_blocks,
+            num_gfmc_collect_steps=num_gfmc_collect_steps,
+        )
+        if problem is not None:
+            raise ValueError(problem)
 
         # num_branching, num_gmfc_warmup_steps, num_gmfc_bin_blocks, num_gfmc_bin_collect
         if not restart:
@@ -1563,7 +1717,7 @@ def _cli() -> None:
         if restart:
             logger.info(f"Read restart checkpoint file(s) from {restart_chk}.")
             _ckpt_cfg = _read_restart_driver_config(section, dict_toml, restart_chk, mpi_comm)
-            lrdmc = GFMC_n.load_from_hdf5(restart_chk, rank=mpi_rank)
+            lrdmc = GFMC_n.load_from_hdf5(restart_chk, rank=mpi_rank, max_restart_chk_size_gb=max_restart_chk_size_gb)
             atomic_force, compute_stress = _restart_force_stress_switches(
                 section, dict_toml, atomic_force, compute_stress, lrdmc
             )
@@ -1588,9 +1742,11 @@ def _cli() -> None:
                 comput_stress=bool(compute_stress),
                 epsilon_PW=epsilon_PW,
                 use_swct=use_swct,
+                max_restart_chk_size_gb=max_restart_chk_size_gb,
             )
         _log_precision_section()
         _log_hamiltonian_summary(lrdmc.hamiltonian_data)
+        session.write_run()
         lrdmc.run(num_mcmc_steps=num_mcmc_steps, max_time=max_time)
         # Write the checkpoint before the final analysis so that a run stopped
         # early by max_time is never lost.
@@ -1611,45 +1767,17 @@ def _cli() -> None:
                     num_mcmc_warmup_steps=num_gfmc_warmup_steps,
                     num_mcmc_bin_blocks=num_gfmc_bin_blocks,
                 )
-            if atomic_force:
-                f_mean, f_std = lrdmc.get_aF(
-                    num_mcmc_warmup_steps=num_gfmc_warmup_steps,
-                    num_mcmc_bin_blocks=num_gfmc_bin_blocks,
-                )
-            if compute_stress:
-                sigma_mean, sigma_std = lrdmc.get_aT(
-                    num_mcmc_warmup_steps=num_gfmc_warmup_steps,
-                    num_mcmc_bin_blocks=num_gfmc_bin_blocks,
-                )
-                P_mean, P_std = lrdmc.get_aP(
-                    num_mcmc_warmup_steps=num_gfmc_warmup_steps,
-                    num_mcmc_bin_blocks=num_gfmc_bin_blocks,
-                )
-                P_hydro = lrdmc.get_P_hydrostatic(
-                    num_mcmc_warmup_steps=num_gfmc_warmup_steps,
-                    num_mcmc_bin_blocks=num_gfmc_bin_blocks,
-                )
-            logger.info("Final output(s):")
-            logger.info(f"  Total Energy: E = {E_mean:.5f} +- {E_std:.5f} Ha.")
-            logger.info(f"  Variance: Var = {Var_mean:.5f} +- {Var_std:.5f} Ha^2.")
-            if mpc:
-                logger.info(f"  MPC correction: dE_MPC = {dE_mpc_mean:+.5f} +- {dE_mpc_std:.5f} Ha (cutoff = {mpc_cutoff} Ha).")
-                logger.info(f"  Total Energy (MPC-corrected): E_MPC = {E_mpc_mean:.5f} +- {E_mpc_std:.5f} Ha.")
-            if atomic_force:
-                logger.info("  Atomic Forces:")
-                sep = 16 * 3
-                logger.info("  " + "-" * sep)
-                logger.info("  Label   Fx(Ha/bohr) Fy(Ha/bohr) Fz(Ha/bohr)")
-                logger.info("  " + "-" * sep)
-                for i in range(len(lrdmc.hamiltonian_data.structure_data.atomic_labels)):
-                    atomic_label = str(lrdmc.hamiltonian_data.structure_data.atomic_labels[i])
-                    row_values = [f"{ufloat(f_mean[i, j], f_std[i, j]):+2uS}" for j in range(3)]
-                    row_str = "  " + atomic_label.ljust(8) + " ".join(val.ljust(12) for val in row_values)
-                    logger.info(row_str)
-                logger.info("  " + "-" * sep)
-            if compute_stress and lrdmc.hamiltonian_data.structure_data.pbc_flag:
-                _log_stress_section(sigma_mean, sigma_std, P_mean, P_std, P_hydro)
-            logger.info("")
+            _report_lrdmc_results(
+                lrdmc,
+                energy=(E_mean, E_std),
+                variance=(Var_mean, Var_std),
+                mpc_estimates=(dE_mpc_mean, dE_mpc_std, E_mpc_mean, E_mpc_std) if mpc else None,
+                num_gfmc_warmup_steps=num_gfmc_warmup_steps,
+                num_gfmc_bin_blocks=num_gfmc_bin_blocks,
+                atomic_force=atomic_force,
+                compute_stress=compute_stress,
+                mpc_cutoff=mpc_cutoff,
+            )
 
     # LRDMC with fixed time!
     if job_type == "lrdmc-tau":
@@ -1662,10 +1790,9 @@ def _cli() -> None:
                 parameters[section][key] = dict_toml[section][key]
             except KeyError:
                 if parameters[section][key] is None:
-                    logger.error(f"{key} should be specified.")
-                    sys.exit(1)
+                    _exit_missing_key(key)
                 elif not (restart and is_frozen(section, key)):
-                    logger.warning(f"The default value of {key} = {parameters[section][key]}.")
+                    logger.warning(jsonl.DEFAULT_VALUE(name=key, value=parameters[section][key]))
 
         logger.info("")
 
@@ -1683,12 +1810,13 @@ def _cli() -> None:
         epsilon_PW = parameters[section]["epsilon_PW"]
 
         # Enforce GFMC minimum thresholds (same as lrdmc-bra and the twist route)
-        if num_gfmc_warmup_steps < GFMC_MIN_WARMUP_STEPS:
-            raise ValueError(f"num_gfmc_warmup_steps ({num_gfmc_warmup_steps}) must be >= {GFMC_MIN_WARMUP_STEPS}.")
-        if num_gfmc_bin_blocks < GFMC_MIN_BIN_BLOCKS:
-            raise ValueError(f"num_gfmc_bin_blocks ({num_gfmc_bin_blocks}) must be >= {GFMC_MIN_BIN_BLOCKS}.")
-        if num_gfmc_collect_steps < GFMC_MIN_COLLECT_STEPS:
-            raise ValueError(f"num_gfmc_collect_steps ({num_gfmc_collect_steps}) must be >= {GFMC_MIN_COLLECT_STEPS}.")
+        problem = gfmc_analysis_input_problem(
+            num_gfmc_warmup_steps=num_gfmc_warmup_steps,
+            num_gfmc_bin_blocks=num_gfmc_bin_blocks,
+            num_gfmc_collect_steps=num_gfmc_collect_steps,
+        )
+        if problem is not None:
+            raise ValueError(problem)
 
         # num_branching, num_gmfc_warmup_steps, num_gmfc_bin_blocks, num_gfmc_bin_collect
         if not restart:
@@ -1700,7 +1828,7 @@ def _cli() -> None:
         if restart:
             logger.info(f"Read restart checkpoint file(s) from {restart_chk}.")
             _ckpt_cfg = _read_restart_driver_config(section, dict_toml, restart_chk, mpi_comm)
-            lrdmc = GFMC_t.load_from_hdf5(restart_chk, rank=mpi_rank)
+            lrdmc = GFMC_t.load_from_hdf5(restart_chk, rank=mpi_rank, max_restart_chk_size_gb=max_restart_chk_size_gb)
             atomic_force, compute_stress = _restart_force_stress_switches(
                 section, dict_toml, atomic_force, compute_stress, lrdmc
             )
@@ -1724,9 +1852,11 @@ def _cli() -> None:
                 comput_stress=bool(compute_stress),
                 epsilon_PW=epsilon_PW,
                 use_swct=use_swct,
+                max_restart_chk_size_gb=max_restart_chk_size_gb,
             )
         _log_precision_section()
         _log_hamiltonian_summary(lrdmc.hamiltonian_data)
+        session.write_run()
         lrdmc.run(num_mcmc_steps=num_mcmc_steps, max_time=max_time)
         # Write the checkpoint before the final analysis so that a run stopped
         # early by max_time is never lost.
@@ -1747,47 +1877,20 @@ def _cli() -> None:
                     num_mcmc_warmup_steps=num_gfmc_warmup_steps,
                     num_mcmc_bin_blocks=num_gfmc_bin_blocks,
                 )
-            if atomic_force:
-                f_mean, f_std = lrdmc.get_aF(
-                    num_mcmc_warmup_steps=num_gfmc_warmup_steps,
-                    num_mcmc_bin_blocks=num_gfmc_bin_blocks,
-                )
-            if compute_stress:
-                sigma_mean, sigma_std = lrdmc.get_aT(
-                    num_mcmc_warmup_steps=num_gfmc_warmup_steps,
-                    num_mcmc_bin_blocks=num_gfmc_bin_blocks,
-                )
-                P_mean, P_std = lrdmc.get_aP(
-                    num_mcmc_warmup_steps=num_gfmc_warmup_steps,
-                    num_mcmc_bin_blocks=num_gfmc_bin_blocks,
-                )
-                P_hydro = lrdmc.get_P_hydrostatic(
-                    num_mcmc_warmup_steps=num_gfmc_warmup_steps,
-                    num_mcmc_bin_blocks=num_gfmc_bin_blocks,
-                )
-            logger.info("Final output(s):")
-            logger.info(f"  Total Energy: E = {E_mean:.5f} +- {E_std:.5f} Ha.")
-            logger.info(f"  Variance: Var = {Var_mean:.5f} +- {Var_std:.5f} Ha^2.")
-            if mpc:
-                logger.info(f"  MPC correction: dE_MPC = {dE_mpc_mean:+.5f} +- {dE_mpc_std:.5f} Ha (cutoff = {mpc_cutoff} Ha).")
-                logger.info(f"  Total Energy (MPC-corrected): E_MPC = {E_mpc_mean:.5f} +- {E_mpc_std:.5f} Ha.")
-            if atomic_force:
-                logger.info("  Atomic Forces:")
-                sep = 16 * 3
-                logger.info("  " + "-" * sep)
-                logger.info("  Label   Fx(Ha/bohr) Fy(Ha/bohr) Fz(Ha/bohr)")
-                logger.info("  " + "-" * sep)
-                for i in range(len(lrdmc.hamiltonian_data.structure_data.atomic_labels)):
-                    atomic_label = str(lrdmc.hamiltonian_data.structure_data.atomic_labels[i])
-                    row_values = [f"{ufloat(f_mean[i, j], f_std[i, j]):+2uS}" for j in range(3)]
-                    row_str = "  " + atomic_label.ljust(8) + " ".join(val.ljust(12) for val in row_values)
-                    logger.info(row_str)
-                logger.info("  " + "-" * sep)
-            if compute_stress and lrdmc.hamiltonian_data.structure_data.pbc_flag:
-                _log_stress_section(sigma_mean, sigma_std, P_mean, P_std, P_hydro)
-            logger.info("")
+            _report_lrdmc_results(
+                lrdmc,
+                energy=(E_mean, E_std),
+                variance=(Var_mean, Var_std),
+                mpc_estimates=(dE_mpc_mean, dE_mpc_std, E_mpc_mean, E_mpc_std) if mpc else None,
+                num_gfmc_warmup_steps=num_gfmc_warmup_steps,
+                num_gfmc_bin_blocks=num_gfmc_bin_blocks,
+                atomic_force=atomic_force,
+                compute_stress=compute_stress,
+                mpc_cutoff=mpc_cutoff,
+            )
 
     _print_footer()
+    session.finish()
 
 
 def _finalize_distributed_runtimes() -> None:

@@ -19,13 +19,13 @@ required_evidence:
 - verdict_method: VM-IMPL-BACKEND-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_dtn
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {pattern: mol_ecp_sphe_jdtn}
     - {pattern: mol_ecp_sphe_j3dtn}
     - {pattern: pbc_gamma_sphepgto_j3dtn}
   - pytest_node: tests/test_rs_kernel/test_param_grad_el.py::test_grad_el_twist_ecp_dtn
   - pytest_node: tests/test_rs_kernel/test_open_shell_ecp_dtn_parity.py::test_ecp_dtn_param_grads_open_shell
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {seed: 1}

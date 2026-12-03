@@ -51,6 +51,7 @@ from typing import Literal, TypeAlias
 
 import jax
 import jax.numpy as jnp
+from jax import typing as jnpt
 
 from jqmc.atomic_orbital import AOs_base_data, compute_AOs, compute_AOs_value_grad_lap
 from jqmc.derivatives.fast import resolve_geminal_inv
@@ -437,9 +438,20 @@ def _j2_hr(p: jax.Array | float, r: jax.Array, kind: str) -> _ArrayTriple:
     raise ValueError(kind)
 
 
-def _j1_fr(j1: Jastrow_one_body_data, dist: jax.Array) -> _ArrayTriple:
-    """One-body radial derivs f', f'', f''' (per electron x atom)."""
-    Z = jnp.asarray(j1.structure_data.atomic_numbers) - jnp.asarray(j1.core_electrons)
+def _j1_fr(
+    j1: Jastrow_one_body_data,
+    dist: jax.Array,
+    *,
+    charge_dtype: jnpt.DTypeLike | None = None,
+) -> _ArrayTriple:
+    """Return J1 radial derivatives (f', f'', f'''), each shaped (electron, atom).
+
+    ``dist`` has shape (electron, atom). ``charge_dtype`` casts the atomic and core
+    charges before subtraction; None preserves their inferred dtypes. The periodic
+    nuclear-force caller requires float64 charges. Parameter and distance dtypes
+    are retained, with ordinary JAX promotion determining the result dtypes.
+    """
+    Z = jnp.asarray(j1.structure_data.atomic_numbers, charge_dtype) - jnp.asarray(j1.core_electrons, charge_dtype)
     p = j1.jastrow_1b_param
     c = ((2.0 * Z) ** 0.25)[None, :]
     pref = (-((2.0 * Z) ** 0.75) if j1.jastrow_1b_type == "exp" else -2.0 * Z)[None, :]
@@ -462,12 +474,13 @@ def _leaf_ao_kinetic_kernels(
 ) -> _ArrayQuad:
     """(C, gA, gL, H) for one AO leaf: the cotangent map C (num_mo->leaf AO rank) and the per-AO
     grad / grad-of-laplacian / Hessian for the kinetic contraction. pgto -> de-tile+c2s to the cart
-    leaf (pgto_deriv kernels); plane-wave -> closed-form kernels (ao.pw_*), native rank, no fold."""
+    leaf (ao_deriv table, folded); plane-wave -> closed-form kernels (ao.pw_*), native rank, no fold."""
     from . import pgto_deriv as P
+    from .ao_deriv import ao_grad_gradlap_hessian
 
     if kind == "pgto":
         aos, T_mol = P.sphe_leaf_to_cart(leaf)
-        gA, gL, H = P.pgto_grad_gradlap_hessian(aos, r)  # one primitive sweep + one image fold
+        gA, gL, H = ao_grad_gradlap_hessian(aos, r)  # one primitive sweep + one image fold
         return jnp.asarray(C_leaf) @ jnp.asarray(T_mol), gA, gL, H
     if kind == "pw":
         from . import ao as A

@@ -15,11 +15,10 @@ plain_language: >-
   (fp64 loose), the XLA compute_Jastrow_DTN value and compute_grads_and_laplacian_Jastrow_DTN gradients and
   Laplacians agree between the bases within the jastrow_eval / jastrow_grad_lap strict zone tolerances, and the Rust
   compute_dtn_value and compute_grads_and_laplacian_dtn in every basis equal the XLA value of the identity basis
-  within the XLA-Rust consistency tolerance of the same zones. The Rust/XLA gradient and Laplacian comparison uses
-  the independent_fp32 pair, the sum of the strict single-route envelopes for two separate fp32 implementations;
-  in full precision that pair equals the strict fp64 pair. Rust gradients and Laplacians also agree between bases
-  within the strict jastrow_grad_lap consistency pair. The value comparison keeps the strict pair. Full and mixed
-  are each required.
+  within the XLA-Rust consistency tolerance of the same zones. The Rust/XLA gradient, Laplacian and value comparisons
+  use the strict fp64 backend pair. Rust gradients and Laplacians also agree between bases within the strict
+  jastrow_grad_lap consistency pair. XLA evidence is required in full and mixed precision; Rust evidence is required
+  in full precision.
 verdict_methods:
 - VM-MATH-REFERENCE-001
 required_evidence:
@@ -32,10 +31,13 @@ required_evidence:
     required_precision_modes: [full, mixed]
     required_parameter_cases: [{}]
   - pytest_node: tests/test_rs_kernel/test_jastrow_dtn.py::test_rust_periodic_dtn_default_value_is_basis_independent_on_oblique_lattices
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases: [{}]
   - pytest_node: tests/test_rs_kernel/test_jastrow_dtn.py::test_periodic_dtn_grad_lap_preserves_close_displacements_in_lattice_images
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {backend: rust}
+  - pytest_node: tests/test_jqmc_kernel/test_jastrow_dtn_periodic_xla.py::test_periodic_dtn_grad_lap_preserves_close_displacements_in_lattice_images
     required_precision_modes: [full, mixed]
     required_parameter_cases:
     - {backend: xla}
-    - {backend: rust}

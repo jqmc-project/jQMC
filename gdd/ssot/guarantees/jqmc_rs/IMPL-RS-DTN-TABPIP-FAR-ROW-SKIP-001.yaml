@@ -17,13 +17,13 @@ plain_language: >-
   JQMC_RS_DTN_TABPIP_NO_FAR_SKIP restores the evaluation of every row. On GFMC_t intervals of a molecular, a
   Gamma-point PBC and a complex-twist PBC DTN fixture rebuilt with short cutoffs (so far rows exist), the skip and
   the hook give byte-identical e_L, w_L, final walkers, sub-step counts and keys; the skip counts skipped rows and
-  the hook counts none (jqmc_rs.gfmc_route_counters index 72). Full and mixed are judged separately.
+  the hook counts none (jqmc_rs.gfmc_route_counters index 69). Full and mixed are judged separately.
 verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001]
 required_evidence:
 - verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_dtn_tabpip_far_row_skip.py::test_dtn_tabpip_far_row_skip_is_bitwise
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {pattern: mol_cart_sd_jdtn}
     - {pattern: pbc_gamma_sphepgto_jdtn}

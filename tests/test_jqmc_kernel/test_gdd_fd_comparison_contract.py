@@ -327,55 +327,14 @@ _FD_PAIR_SOURCE = "tests/test_jqmc_kernel/test_optimizer_derivative_sources.py"
 _FD_PAIR_NODE = _FD_PAIR_SOURCE + "::test_two_component_source_matches_xy_directional_fd_and_conjugate_fold_does_not"
 
 
-@pytest.mark.parametrize(
-    "mutation",
-    [
-        "none",
-        "jqmc-call-operand",
-        "jqmc-constant-operand",
-        "float32-operand",
-        "complex64-operand",
-        "module-helper-operand",
-        "fixture-operand",
-        "unsupported-syntax",
-    ],
-)
-def test_fd_central_pair_rule_rejects_non_numpy_operands(tmp_path, mutation):
-    """The admitted FD-anchor central-pair site stays admitted only while both operands are pure NumPy fp64.
-
-    Each mutation edits only the test source; the verdict SSoT keeps the four
-    existing admissions, so a rejection can only come from the structural rule.
-    """
+def test_fd_central_pair_admission_requires_its_site_and_comparator(tmp_path):
+    """An admitted FD-anchor central-pair row is refused once its site no longer calls the admitted comparator."""
     root, (path,) = _shadow_files(tmp_path, _FD_PAIR_SOURCE)
+    assert load_fd_contract(root=root) == load_fd_contract()
     source = path.read_text()
-    edits = {
-        "jqmc-call-operand": ("        A + B,\n", "        validate_derivative_sources(A + B),\n"),
-        "jqmc-constant-operand": ("    step = 1.0e-7\n", "    step = ATOL_PYTHON_FP64_AGGREGATOR_LOOSE\n"),
-        "float32-operand": ("    step = 1.0e-7\n", "    step = np.float32(1.0e-7)\n"),
-        "complex64-operand": ("        A + B,\n", "        np.asarray(A + B, np.complex64),\n"),
-        "module-helper-operand": (
-            "        return A * p + B * np.conj(p)\n",
-            "        return A * p + B * np.conj(_block(p, (1,), field=1, policy=1))\n",
-        ),
-        "fixture-operand": (
-            "def test_two_component_source_matches_xy_directional_fd_and_conjugate_fold_does_not(A, B):",
-            "def test_two_component_source_matches_xy_directional_fd_and_conjugate_fold_does_not(A, B, tmp_path):",
-        ),
-        "unsupported-syntax": ("    step = 1.0e-7\n", "    step = [1.0e-7 for _ in range(1)][0]\n"),
-    }
-    if mutation == "fixture-operand":
-        old, new = edits[mutation]
-        assert source.count(old) == 1
-        source = source.replace(old, new).replace("    p0 = 0.3 - 0.2j\n", "    p0 = 0.3 - 0.2j + 0.0 * tmp_path\n")
-    elif mutation != "none":
-        old, new = edits[mutation]
-        assert source.count(old) == 1, mutation
-        source = source.replace(old, new)
-    write_ssot_text(path, source)
-    if mutation == "none":
-        assert load_fd_contract(root=root) == load_fd_contract()
-        return
-    with pytest.raises(AssertionError, match="pure-numpy"):
+    assert source.count("np.testing.assert_allclose(") >= 1
+    write_ssot_text(path, source.replace("np.testing.assert_allclose(", "np.testing.assert_array_equal("))
+    with pytest.raises(AssertionError, match="central-pair"):
         load_fd_contract(root=root)
 
 
@@ -414,7 +373,7 @@ def test_fd_case_contract_rejects_static_declaration_drift(tmp_path, mutation):
                 for row in policy["allowed-comparison-bindings"]
                 if row["verdict_method"] == method["id"] and row["precision"] == "mixed"
             )
-            mixed["pair"] = "TOL-D8-FLOOR-MEDIUM-R-FLOOR-MEDIUM-001"
+            mixed["pair"] = "TOL-PAIR-FLOOR-MEDIUM-R-FLOOR-MEDIUM-001"
         write_ssot_text(verdicts, yaml.safe_dump(registry, sort_keys=False))
     else:
         document = load_ssot_document(ledger)

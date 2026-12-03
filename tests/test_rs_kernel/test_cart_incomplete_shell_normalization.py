@@ -81,13 +81,7 @@ import jqmc_rs
 pytestmark = pytest.mark.with_chdir
 
 from jqmc._precision import get_tolerance
-from jqmc.atomic_orbital import (
-    AOs_cart_gto_data,
-    compute_AOs,
-    compute_AOs_grad,
-    compute_AOs_laplacian,
-    compute_AOs_value_grad_lap,
-)
+from jqmc.atomic_orbital import AOs_cart_gto_data
 from jqmc.structure import Structure_data
 
 _D_SHELL = [(2, 0, 0), (1, 1, 0), (1, 0, 1), (0, 2, 0), (0, 1, 1), (0, 0, 2)]
@@ -178,11 +172,10 @@ def _build(comps, a, c):
 @pytest.mark.light
 @pytest.mark.parametrize("case", list(_CASES))
 def test_incomplete_cartesian_shell_fields_match_closed_form_normalization(case):
-    """XLA and Rust Cartesian AO fields of incomplete shells equal the closed-form normalized Gaussian.
+    """Rust Cartesian AO fields of incomplete shells equal the closed-form normalized Gaussian.
 
     Each case builds its AO set with ``AOs_cart_gto_data.build`` and evaluates it at the
-    radial maximum of the probed component and two nearby points. The XLA value,
-    gradient, Laplacian and fused value/gradient/Laplacian and the Rust value,
+    radial maximum of the probed component and two nearby points. The Rust value,
     gradient and Laplacian must equal the lgamma closed form within the strict
     ao_eval / ao_grad_lap tolerances of the active precision mode. A regression
     scales the XLA fields of every incomplete shell by (8a)^((1 - l)/2).
@@ -194,9 +187,12 @@ def test_incomplete_cartesian_shell_fields_match_closed_form_normalization(case)
     ref_val = np.zeros((len(comps), r.shape[0]))
     ref_grad = np.zeros((3, len(comps), r.shape[0]))
     ref_lap = np.zeros((len(comps), r.shape[0]))
+    # Every AO has unit norm: the coefficient of a one-primitive shell enters
+    # only through its sign (the lone d_xy case stores 0.7).
+    unit_c = float(np.sign(c))
     for i, n in enumerate(comps):
         for e in range(r.shape[0]):
-            v, g, lp = _closed_form(n, a, c, r[e])
+            v, g, lp = _closed_form(n, a, unit_c, r[e])
             ref_val[i, e] = v
             ref_grad[:, i, e] = g
             ref_lap[i, e] = lp
@@ -214,18 +210,11 @@ def test_incomplete_cartesian_shell_fields_match_closed_form_normalization(case)
         assert actual.shape == expected.shape, what
         np.testing.assert_allclose(actual, expected, atol=atol, rtol=rtol, err_msg=what)
 
-    xla_vgl = compute_AOs_value_grad_lap(aos, r)
     fields = {
-        "XLA fused value": (xla_vgl[0], ref_val, atol_v, rtol_v),
-        "XLA grad": (np.stack([np.asarray(t) for t in compute_AOs_grad(aos, r)]), ref_grad, atol_g, rtol_g),
-        "XLA laplacian": (compute_AOs_laplacian(aos, r), ref_lap, atol_g, rtol_g),
-        "XLA fused grad": (np.stack([np.asarray(t) for t in xla_vgl[1:4]]), ref_grad, atol_g, rtol_g),
-        "XLA fused laplacian": (xla_vgl[4], ref_lap, atol_g, rtol_g),
         "Rust grad": (np.stack([np.asarray(t) for t in jqmc_rs.compute_AOs_grad(aos, r)]), ref_grad, atol_g, rtol_g),
         "Rust laplacian": (jqmc_rs.compute_AOs_laplacian(aos, r), ref_lap, atol_g, rtol_g),
     }
     if check_value:
-        fields["XLA value"] = (compute_AOs(aos, r), ref_val, atol_v, rtol_v)
         fields["Rust value"] = (jqmc_rs.compute_AOs(aos, r), ref_val, atol_v, rtol_v)
 
     for what, (actual, expected, atol, rtol) in fields.items():

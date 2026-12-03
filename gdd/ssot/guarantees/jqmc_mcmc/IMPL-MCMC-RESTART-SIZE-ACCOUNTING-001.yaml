@@ -1,0 +1,24 @@
+id: IMPL-MCMC-RESTART-SIZE-ACCOUNTING-001
+kind: implementation
+name: Predicted restart-checkpoint bytes equal the written bytes
+plain_language: >-
+  The size terms from which the MCMC driver selects its block length (the fixed part: Hamiltonian, walker and
+  random-number state; and the bytes of one history row) reproduce exactly the array bytes of the checkpoint the
+  driver writes: the sum of size times item size over every dataset of the merged file. One sampled case with
+  atomic-force and stress buffers, integer equality, both precision modes. Optimizer sampling counts no history row
+  for the parameter derivatives, because every optimization step, accepted or rejected, consumes its samples: after
+  a rejected step the checkpoint holds exactly the fixed part, on both optimizer paths. This is a check of the
+  accounting, not a bound on any size.
+verdict_methods: [VM-IMPL-ROUTE-PARITY-001]
+required_evidence:
+- verdict_method: VM-IMPL-ROUTE-PARITY-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_mcmc_block_history.py::test_predicted_checkpoint_bytes_equal_written_bytes
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]
+  - pytest_node: tests/test_jqmc_kernel/test_optimizer_rejected_step_history.py::test_a_rejected_step_consumes_its_samples_on_both_optimizer_paths
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {rejection: non_finite_energy}
+    - {rejection: non_finite_update}
+    - {rejection: rejected_candidate}

@@ -23,7 +23,7 @@ required_evidence:
 - verdict_method: VM-MATH-NATIVE-GAUSSIAN-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_chain_modes.py::test_native_normal_inverse_transform_reference
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {key_words: [20260715, 9911], count: 1000000}
     - {key_words: [1234567, 890123], count: 1000000}
@@ -35,7 +35,6 @@ required_evidence:
         reference: {role: independent-inverse-function-values, expression: reference}
         precision:
           full: {policy: CMP-NATIVE-GAUSSIAN-F64-001}
-          mixed: {policy: CMP-NATIVE-GAUSSIAN-F64-001}
       forward-inverse-relation:
         site: tests/test_rs_kernel/test_chain_modes.py::test_native_normal_inverse_transform_reference#comparison-2
         comparator: numpy.testing.assert_allclose
@@ -43,7 +42,6 @@ required_evidence:
         reference: {role: independently-generated-specified-uniforms, expression: uniforms}
         precision:
           full: {policy: CMP-NATIVE-GAUSSIAN-F64-001}
-          mixed: {policy: CMP-NATIVE-GAUSSIAN-F64-001}
       xla-inverse-function:
         site: tests/test_rs_kernel/test_chain_modes.py::test_native_normal_inverse_transform_reference#comparison-3
         comparator: numpy.testing.assert_allclose
@@ -51,7 +49,6 @@ required_evidence:
         reference: {role: independent-inverse-function-values, expression: reference}
         precision:
           full: {policy: CMP-NATIVE-GAUSSIAN-F64-001}
-          mixed: {policy: CMP-NATIVE-GAUSSIAN-F64-001}
       same-input-backends:
         site: tests/test_rs_kernel/test_chain_modes.py::test_native_normal_inverse_transform_reference#comparison-4
         comparator: numpy.testing.assert_allclose
@@ -59,4 +56,3 @@ required_evidence:
         reference: {role: xla-Gaussian-values, expression: xla_values}
         precision:
           full: {policy: CMP-NATIVE-GAUSSIAN-F64-001}
-          mixed: {policy: CMP-NATIVE-GAUSSIAN-F64-001}

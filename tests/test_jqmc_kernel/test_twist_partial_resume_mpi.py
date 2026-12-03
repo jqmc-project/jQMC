@@ -51,6 +51,7 @@ from jqmc.jqmc_gfmc import GFMC_t
 from jqmc.jqmc_mcmc import MCMC
 from jqmc.trexio_wrapper import read_trexio_file
 from jqmc.wavefunction import Wavefunction_data
+from tests._mpi_collective_check import collective_check
 
 pytestmark = [pytest.mark.heavy, pytest.mark.without_chdir, pytest.mark.mpi_only]
 
@@ -552,7 +553,7 @@ def test_twist_stopped_on_max_time_is_rerun_on_resume(tmp_path, monkeypatch):
     # GFMC_MIN_STEPS requested, which leaves enough samples for the energy.
     def stopping_gfmc_run(real_run):
         # The twist driver passes max_time only to a ``run`` that names it.
-        def run(driver, num_mcmc_steps=50, max_time=86400):
+        def run(driver, num_mcmc_steps=50, max_time=86400, *, _manage_external_control=True):
             ticks = 0
 
             def clock():
@@ -563,7 +564,9 @@ def test_twist_stopped_on_max_time_is_rerun_on_resume(tmp_path, monkeypatch):
 
             with monkeypatch.context() as patch:
                 patch.setattr(jqmc_gfmc, "time", SimpleNamespace(perf_counter=clock))
-                return real_run(driver, num_mcmc_steps=num_mcmc_steps, max_time=max_time)
+                return real_run(
+                    driver, num_mcmc_steps=num_mcmc_steps, max_time=max_time, _manage_external_control=_manage_external_control
+                )
 
         return run
 
@@ -601,3 +604,127 @@ def test_twist_stopped_on_max_time_is_rerun_on_resume(tmp_path, monkeypatch):
             with h5py.File(twist_checkpoint_path(str(recovery), index), "r") as handle:
                 assert bool(handle["_meta"].attrs["converged"])
         assert_same_values(actual, expected)
+
+
+# Requested steps, warmup and bins of the CLI stop-report test, and the filled measurement rows at
+# which the clock of twist 1 passes max_time. The native MCMC energy route checks max_time only
+# between chunks of up to 500 steps, so the twist stops after 450 or 500 measurements depending on
+# the route; either leaves fewer rows after the warmup than the bins need.
+_STOP_REPORT_CASES = {
+    "mcmc": (600, 495, 10, 450, "measurements"),
+    "lrdmc-tau": (
+        2 * GFMC_MIN_STEPS,
+        GFMC_MIN_WARMUP_STEPS,
+        GFMC_MIN_BIN_BLOCKS,
+        GFMC_MIN_WARMUP_STEPS + GFMC_MIN_COLLECT_STEPS,
+        "branching steps",
+    ),
+}
+
+
+@pytest.mark.parametrize("job_type", ["mcmc", "lrdmc-tau"])
+@pytest.mark.gdd_electron_configuration(mode="required", position_source="production-driver-generated")
+def test_cli_twist_stopped_before_enough_samples_reports_the_stop(tmp_path, monkeypatch, capsys, job_type):
+    """The log of a twist run that stops before a twist holds enough samples reports that twist as stopped on max_time.
+
+    The actual two-rank CLI runs the first two lithium_twist_222.h5 twists
+    (the inputs of the CLI twist equivalence test), one rank each; the
+    stopped run sets ``max_time = 50`` and replaces only the sampler clocks:
+    the clock of twist 1 (world rank 1) passes max_time once a fixed number of
+    measurements are stored, before the history holds the requested bins
+    after the warmup; the clock of twist 0 never passes it, and twist 0
+    completes. The run in ``jqmc_output.jsonl``, which the workflow plugin
+    reads and which holds the values of every line of the rank-0 stdout,
+    must give ``stopped_by_max_time`` and not ``stopped_by_stop_flag``, list
+    twist 1 with the step count saved in its checkpoint, the requested steps
+    and ``max_time`` as its stop reason, and give no BZ average. A
+    restart of the same directory must then end without a stop and print the
+    BZ average of an uninterrupted run of the same input exactly. No sampler,
+    communication or reduction is mocked.
+    """
+    from types import SimpleNamespace
+
+    import h5py
+
+    from jqmc import jqmc_gfmc, jqmc_mcmc
+    from tests.test_jqmc_kernel._printed_output import capture_printed
+    from tests.test_jqmc_kernel.test_cli_twist_driver_equivalence_mpi import (
+        _assert_twist_json_matches_log,
+        _run_actual_cli,
+        _write_twist_input,
+    )
+
+    comm = MPI.COMM_WORLD
+    assert comm.Get_size() == 2
+    rank = comm.Get_rank()
+    root = Path(comm.bcast(str(tmp_path) if rank == 0 else None, root=0))
+    source = root / "combined.h5"
+    if rank == 0:
+        _write_twist_input(source)
+    comm.Barrier()
+    steps, warmup, bins, stop_after, unit = _STOP_REPORT_CASES[job_type]
+    if job_type == "mcmc":
+        values = dict(num_mcmc_steps=steps, num_mcmc_warmup_steps=warmup, num_mcmc_bin_blocks=bins, num_mcmc_per_measurement=1)
+        module, driver_class = jqmc_mcmc, MCMC
+    else:
+        values = dict(num_mcmc_steps=steps, num_gfmc_warmup_steps=warmup, num_gfmc_bin_blocks=bins)
+        module, driver_class = jqmc_gfmc, GFMC_t
+
+    captures = capture_printed(monkeypatch)
+
+    def cli_log(run_root, num_runs=1, **control):
+        _run_actual_cli(run_root, source, job_type, monkeypatch, values=values, control=control)
+        text = capsys.readouterr().out
+        run = None
+        with collective_check(comm, "jqmc_output.jsonl of the CLI twist run"):
+            if rank == 0:
+                # jqmc_output.jsonl holds the values of every line of this log (a restart appends its run).
+                run = _assert_twist_json_matches_log(captures[-1], run_root, job_type, num_runs=num_runs)
+        return comm.bcast((run, text) if rank == 0 else None, root=0)
+
+    uninterrupted, _ = cli_log(root / "uninterrupted")
+    assert uninterrupted["program_ended"] and not uninterrupted["stopped_by_max_time"]
+    assert uninterrupted["incomplete_twists"] == [] and uninterrupted["twist_average"] is not None
+
+    real_run = driver_class.run
+
+    # The LRDMC twist driver passes max_time only to a ``run`` that names it. Twist 0 gets a
+    # clock that never passes max_time, so a slow host cannot stop it on the wall clock.
+    def run_with_twist_one_stopped(driver, *args, max_time, **kwargs):
+        threshold = stop_after if rank == 1 else np.inf
+        ticks = 0
+
+        def clock():
+            nonlocal ticks
+            ticks += 1
+            if job_type == "mcmc":
+                filled = np.count_nonzero(np.any(np.asarray(driver.e_L) != 0, axis=1))
+            else:
+                filled = np.count_nonzero(np.asarray(driver._stored_e_L)[:, 0] != 0)
+            return (1000 if filled >= threshold else 0) + ticks * 1e-6
+
+        with monkeypatch.context() as patch:
+            patch.setattr(module, "time", SimpleNamespace(perf_counter=clock))
+            return real_run(driver, *args, max_time=max_time, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(driver_class, "run", run_with_twist_one_stopped)
+        stopped, text = cli_log(root / "stopped", max_time=50)
+    saved_steps = []
+    for index in range(2):
+        with h5py.File(twist_checkpoint_path(str(root / "stopped" / "checkpoint"), index), "r") as handle:
+            saved_steps.append(int(handle["rank_0/driver_config"].attrs["mcmc_counter"]))
+            assert bool(handle["_meta"].attrs["converged"]) == (index == 0)
+    assert saved_steps[0] == steps and stop_after <= saved_steps[1] < steps
+    assert stopped["program_ended"]
+    assert stopped["stopped_by_max_time"], "the stop of twist 1 is not reported in the rank-0 log"
+    assert not stopped["stopped_by_stop_flag"], "a max_time stop is reported as a stop-file stop"
+    assert stopped["incomplete_twists"] == [
+        {"twist": 1, "steps": saved_steps[1], "requested_steps": steps, "stopped_by": "max_time"}
+    ]
+    assert stopped["twist_average"] is None
+    assert f"Twist 1 stopped on max_time after {saved_steps[1]} of {steps} {unit}:" in text
+
+    resumed, _ = cli_log(root / "stopped", num_runs=2, restart=True)
+    assert resumed["program_ended"] and not resumed["stopped_by_max_time"] and resumed["incomplete_twists"] == []
+    assert resumed["twist_average"] == uninterrupted["twist_average"]

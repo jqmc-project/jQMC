@@ -99,6 +99,7 @@ get_tolerance_xla_rust_consistency = functools.partial(
 
 from tests.test_jqmc_kernel._generated_matrix_base import _build_ham_for_cell
 from tests.test_rs_kernel._rs_fixtures import rs_ham
+from jqmc.coulomb_potential import _ewald_cartesian_tables
 
 # Mandatory CWD classification (tests/conftest.py): every ham loads from an ABSOLUTE
 # committed-fixture path, so the autouse cwd isolation is harmless -> with_chdir.
@@ -138,6 +139,17 @@ def _randomize_j3(jastrow_data, seed: int = 0, scale: float = 0.05):
     nao = Jm.shape[0]
     Jm[:, :nao] = 0.5 * (Jm[:, :nao] + Jm[:, :nao].T)
     return jastrow_data.replace(jastrow_three_body_data=j3.replace(j_matrix=jnp.asarray(Jm)))
+
+
+def _gto_child_j3(ham):
+    """``ham`` with a J3 on the GTO/pGTO child of its composite determinant basis (zero ``j_matrix``)."""
+    from jqmc.jastrow_factor import Jastrow_three_body_data
+
+    aos = ham.wavefunction_data.geminal_data.orb_data_up_spin.aos_data
+    gto = next(child for child in aos.children if "gto" in type(child).__name__)
+    j3 = Jastrow_three_body_data.init_jastrow_three_body_data(orb_data=gto)
+    jd = ham.wavefunction_data.jastrow_data.replace(jastrow_three_body_data=j3)
+    return ham.replace(wavefunction_data=ham.wavefunction_data.replace(jastrow_data=jd))
 
 
 def _randomize_dtn(jastrow_data, seed: int = 0, scale: float = 0.05):
@@ -195,7 +207,7 @@ def _withj_ecp_row(row: str):
         ham = _cell("lithium_k025.h5", True, (("j3", "pgto"),), "SD")
         jd = _randomize_j3(ham.wavefunction_data.jastrow_data, seed=7)
     elif row == "composite_j123ao":
-        ham = _cell("QE:Li_gamma_pgto+pw", True, (("j3", "mo"),), "SD")
+        ham = _gto_child_j3(_cell("QE:Li_gamma_pgto+pw", True, None, "SD"))
         jd = _randomize_j3(ham.wavefunction_data.jastrow_data, seed=7)
     else:  # pragma: no cover
         raise ValueError(row)
@@ -387,9 +399,7 @@ def test_grad_eL_strain_complex_ECP_full():
     ed = cd.ewald_data
     sd = ham.structure_data
     eta = float(ed.eta)
-    ri = np.asarray(ed.real_image_list, float)
-    gv = np.asarray(ed.g_vectors, float)
-    gf = np.asarray(ed.g_factors, float)
+    ri, gv, gf = _ewald_cartesian_tables(ed)
     cell = np.asarray(sd.cell, float)
     nmax = int(sd._n_max)
     z = np.asarray(cd._effective_charges, float)
@@ -429,9 +439,7 @@ def test_grad_eL_R_complex_ECP_full():
     eta = float(ed.eta)
     cell = np.asarray(ed.structure_data.cell, float)
     nmax = int(gd.orb_data_up_spin.aos_data.structure_data._n_max)
-    ri = np.asarray(ed.real_image_list, float)
-    gv = np.asarray(ed.g_vectors, float)
-    gf = np.asarray(ed.g_factors, float)
+    ri, gv, gf = _ewald_cartesian_tables(ed)
     z = np.asarray(cd._effective_charges, float)
     rion = np.asarray(ed.structure_data.positions, float)
     atol, rtol = get_tolerance_min(("wf_kinetic", "coulomb", "ewald", "local_energy"), "medium")
@@ -565,37 +573,6 @@ def test_grad_T_withJ_J3_complex():
         st = np.asarray(jqmc_rs.grad_T_wrt_strain_withJ_complex(gd, jd, ru, rd))
         st_ref = _kinetic_strain_withJ_oracle(ham, ru, rd)
         np.testing.assert_allclose(st, st_ref, atol=atol_s, rtol=rtol_s, err_msg=f"stress seed={seed}")
-
-
-@pytest.mark.heavy
-def test_grad_T_withJ_J3_composite_complex():
-    """Complex-twist COMPOSITE pgto(+)pw J3 kinetic FORCE + STRESS (twist + J1/J2/J3,
-    randomized j_matrix): the J3 orbital is an MO-wrapped pgto(+)PW composite
-    (``_J3_KIND['composite'] == 'mo'`` -> ``MOs_data(AOs_composite_data)``): the
-    composite J3 force/stress case for the twisted (k != Gamma) system. The complex pGTO
-    child contributes the atom-centered J3 kinetic force + value/lap/gou field strain; the
-    complex plane-wave child (dAO/dR = 0) is zero force and strain-responsive only via |gk|
-    (lap/gou), mirroring the real-Gamma composite J3. Force vs jax.grad(Re kinetic); stress
-    vs the direct proper-strain jacrev oracle (J2 cell strained)."""
-    ham = _cell("QEPROJ:pgto+pw:H_k025:AE", True, (("j3", "mo"),), "SD")
-    gd = ham.wavefunction_data.geminal_data
-    jd = _randomize_j3(ham.wavefunction_data.jastrow_data, seed=7)
-    wf = ham.wavefunction_data.replace(jastrow_data=jd)
-    ham = ham.replace(wavefunction_data=wf)
-    pos = np.asarray(gd.orb_data_up_spin.aos_data.structure_data.positions)
-    # twist far-image AO cutoff floor (~2e-6) -> medium rtol, tight atol.
-    atol, rtol = _d8_backend_tolerance(("wf_kinetic", "swct", "jastrow_grad_lap", "mo_grad", "ao_eval"), level="medium")
-    for seed in (1, 2):
-        sample_label = str(seed)  # noqa: F841 - captured by the GDD iteration receipt
-        ru, rd = _cfg(ham, seed)
-        st = np.asarray(jqmc_rs.grad_T_wrt_strain_withJ_complex(gd, jd, ru, rd))
-        st_ref = _kinetic_strain_withJ_oracle(ham, ru, rd)
-        np.testing.assert_allclose(st, st_ref, atol=atol, rtol=rtol, err_msg=f"stress seed={seed}")
-        fc = np.asarray(jqmc_rs.grad_T_wrt_R_withJ_complex(gd, jd, ru, rd))
-        fref = np.asarray(
-            jax.grad(lambda P: compute_kinetic_energy(_inject_active_positions(wf, {"positions": P}), ru, rd).real)(pos)
-        )
-        np.testing.assert_allclose(fc, fref, atol=atol, rtol=rtol, err_msg=f"force seed={seed}")
 
 
 # --------------------------------------------------------------------------- #
@@ -835,7 +812,7 @@ def test_complex_composite_kinetic_stress_force():
     (g6w replacement); jax.grad(compute_kinetic_energy) for the force. The complex kernel
     accepts the REAL-Gamma plane-wave child (k = 0 degeneracy, gk == G) and reduces to the
     real result, so this is HARD-asserted against the jqmc oracle."""
-    ham0 = _cell("QE:Li_gamma_pgto+pw", True, (("j3", "mo"),), "SD")
+    ham0 = _gto_child_j3(_cell("QE:Li_gamma_pgto+pw", True, None, "SD"))
     jd = _randomize_j3(ham0.wavefunction_data.jastrow_data, seed=7)
     ham = ham0.replace(wavefunction_data=ham0.wavefunction_data.replace(jastrow_data=jd))
     wf = ham.wavefunction_data

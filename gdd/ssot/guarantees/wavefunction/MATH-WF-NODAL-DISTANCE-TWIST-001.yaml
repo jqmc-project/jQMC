@@ -1,0 +1,33 @@
+id: MATH-WF-NODAL-DISTANCE-TWIST-001
+kind: mathematical
+name: Nodal distance of a complex twisted wavefunction
+plain_language: >-
+  compute_nodal_distance returns a real, positive value equal to 1/|grad ln|Psi||
+  also for a complex (twisted) wavefunction, where grad ln|Psi| is the real part
+  of the complex gradient of ln Psi. The reference is an independent fourth-order
+  central finite difference (h = 1e-3 Bohr) of log|evaluate_wavefunction| over
+  every electron coordinate, on the complex twisted canonical patterns
+  WF-PATTERN-005, WF-PATTERN-006 and WF-PATTERN-008 at one fixed configuration
+  away from the node. The result is also required to carry a real dtype. Full and
+  Mixed execute separately under the medium zone budget. No accuracy promise is
+  made near nodes, where 1/|grad ln|Psi|| vanishes.
+verdict_methods:
+- VM-MATH-REFERENCE-001
+required_evidence:
+- verdict_method: VM-MATH-REFERENCE-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_wave_function.py::TestNodalDistance::test_nodal_distance_complex_twist_vs_finite_difference
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {pattern_id: WF-PATTERN-005}
+    - {pattern_id: WF-PATTERN-006}
+    - {pattern_id: WF-PATTERN-008}
+    executable_checks:
+      nodal-distance-vs-fd:
+        site: tests/test_jqmc_kernel/test_wave_function.py::TestNodalDistance.test_nodal_distance_complex_twist_vs_finite_difference#comparison-1
+        comparator: numpy.testing.assert_allclose
+        actual: {role: analytic-nodal-distance, expression: nd}
+        reference: {role: independent-fourth-order-central-fd-nodal-distance, expression: nd_reference}
+        precision:
+          full: {policy: CMP-ZONE-ALLCLOSE-MEDIUM-001, zones: [ao_eval, jastrow_eval, wf_kinetic]}
+          mixed: {policy: CMP-ZONE-ALLCLOSE-MEDIUM-001, zones: [ao_eval, jastrow_eval, wf_kinetic]}

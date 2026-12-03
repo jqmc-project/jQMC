@@ -1,10 +1,9 @@
-"""Issue #757: native complex-twist ECP mesh kernels keep their Jastrow ratio in the fp64 jastrow_ratio zone.
+"""Native complex-twist ECP mesh kernels on a twist fixture with a J3 (issue #757).
 
-The precision policy (``jqmc/_precision.py``) assigns the ECP / discretized-hop
-Jastrow ratio ``exp(J(R') - J(R))`` to ``jastrow_ratio`` (float64 in both modes);
-whole Jastrow values belong to ``jastrow_eval`` (float32 in mixed). Several
-native complex-twist kernels formed that ratio from two whole
-``jastrow_value_complex`` values, i.e. in ``jastrow_eval``:
+Several native complex-twist kernels used to form the ECP / discretized-hop Jastrow
+ratio ``exp(J(R') - J(R))`` from two whole ``jastrow_value_complex`` values (issue
+#757). The Rust route computes in fp64 only, so these tests check the native routes
+in full precision:
 
 * the mesh-force / mesh-strain fallbacks of ``gfmc_forces``
   (``gfmc_ecp_nonlocal_force_complex`` incl. its grouped ``MeshJasC`` path, which
@@ -16,9 +15,8 @@ native complex-twist kernels formed that ratio from two whole
 * the free ``complex_stress`` ECP non-local force / strain kernels
   (``grad_V_ecp_nonlocal_wrt_R_withJ_complex`` /
   ``grad_V_ecp_nonlocal_wrt_strain_withJ_complex``);
-* the full-recompute reference routes: ``compute_ecp_nonlocal_withj_complex``
-  (the complex e_L fallback, ``compute_ecp_nonlocal_withJ_complex``), the
-  reference branch of ``compute_ecp_nonlocal_mesh_complex`` and the reference
+* the production complex ECP energy entry ``compute_ecp_nonlocal_withJ_complex``,
+  the reference branch of ``compute_ecp_nonlocal_mesh_complex`` and the reference
   discretized-kinetic hops of the complex LRDMC e_L
   (``_gfmc_lrdmc_ecp_complex(..., fast=False)``, the injected-rotation chain).
 
@@ -28,31 +26,14 @@ complex Bloch pGTO J3), the three ``_walker_batch(seed=0)`` walkers and the thre
 production per-walker rotations of ``test_batch_mesh_per_walker`` on the default
 Nv mesh.
 
-Two detectors:
-
-* ``test_twist_ecp_mesh_kernels_do_not_read_jastrow_eval``: force / stress
-  outputs also legitimately cross ``jastrow_grad_lap`` (float32 in mixed), so
-  their whole mixed error cannot isolate the ratio. Each route is therefore
-  evaluated with the float64 policy except ``jastrow_eval``, which takes the
-  active mode's dtype (float32 in a mixed run); in a full run the policy is all
-  float64 (a same-case consistency check). None of these outputs consumes a whole
-  Jastrow value, so actual and reference execute the same float64 arithmetic on
-  the same serialized input and may differ by reduction order only
-  (``ATOL_REDUCTION_ORDER`` / ``RTOL_REDUCTION_ORDER``). A route that forms the
-  ratio from whole values in ``jastrow_eval`` makes the force / stress routes exceed
-  the strict float64 budget of their zones (max abs 5.5e-7, rel 4.5e-5 on near-zero
-  elements) and gives the reference energy routes a float32-sized error (2.1e-7 on
-  the ECP energy, 4.5e-6 on ``b_L``). The reference is an independently loaded full-precision Hamiltonian
-  of the same serialized input; the full MCMC force / stress must also equal XLA
-  at the strict float64 budget.
-* ``test_twist_ecp_reference_routes_match_full_precision_rebuild``: the ECP
-  non-local energy of the reference route and the reference LRDMC branching sum
-  ``b_L`` read only zones that are float64 in both modes at a twist
-  (``ao_bloch_eval``, ``mo_eval``, ``det_eval``, ``det_ratio``, ``jastrow_ratio``,
-  ``coulomb``), so under the actual mixed policy the native values run the same
-  float64 arithmetic as the full rebuild and must equal it to reduction order.
-  XLA's holomorphic ECP sum (whose mixed forward may cross float32 real-AO
-  zones) is held to the strict float64 budget of those zones.
+* ``test_twist_ecp_mesh_kernels_are_live_and_match_xla``: every route's outputs are
+  finite and live; the native MCMC force / stress equal XLA at the strict float64
+  budget; the grouped route counter shows which mesh-force reduction ran.
+* ``test_twist_ecp_reference_routes_match_full_precision_rebuild``: the native production
+  non-local ECP energy equals XLA's holomorphic ECP sum at the
+  strict float64 budget; it and the reference LRDMC ``b_L`` are finite and live.
+  The XLA mixed-against-full check of the same fixture is in
+  ``tests/test_jqmc_kernel/test_complex_ecp_mesh_jastrow_ratio_zone_xla.py``.
 """
 
 # Copyright (C) 2024- Kosuke Nakano
@@ -89,7 +70,6 @@ Two detectors:
 
 from __future__ import annotations
 
-import contextlib
 
 import jax
 import jax.numpy as jnp
@@ -97,11 +77,10 @@ import numpy as np
 import pytest
 
 import jqmc_rs
-from jqmc._precision import configure, get_tolerance_min, is_mixed_precision_enabled, precision_policy_snapshot
-from jqmc._setting import ATOL_REDUCTION_ORDER, RTOL_REDUCTION_ORDER, Nv_default
+from jqmc._precision import get_tolerance_min
+from jqmc._setting import Nv_default
 from jqmc.coulomb_potential import compute_ecp_non_local_parts_nearest_neighbors_holomorphic
 from jqmc.derivatives import assemble
-from tests._precision_fidelity import mixed_vs_full
 from tests.test_rs_kernel import test_batch_mesh_per_walker as per_walker
 from tests.test_rs_kernel._native_precision_fidelity import full_source_hamiltonian_factory
 from tests.test_rs_kernel._rs_fixtures import rs_ham
@@ -114,7 +93,7 @@ pytestmark = [pytest.mark.with_chdir]
 _PATTERN = "twist_sphepgto_j123"
 # Index of ``jqmc_rs.gfmc_route_counters()`` (append-only list in gfmc.rs): grouped complex
 # mesh-force candidates served by the fallback ``MeshJasC::ratio``.
-_CPLX_ECPF_GROUPED_JAS_RATIOS = 73
+_CPLX_ECPF_GROUPED_JAS_RATIOS = 70
 _ALAT = 0.3
 _NN = 1
 # Zones float64 in BOTH modes that these outputs cross; their strict budget is the
@@ -171,19 +150,16 @@ def _case(ham):
     return r_up, r_dn, rts, ginv
 
 
-def _native_route(ham, route, policy):
-    """Native outputs of one route with the native policy ``policy``."""
+def _native_route(ham, route):
+    """Native outputs of one route."""
     wf, cp = ham.wavefunction_data, ham.coulomb_potential_data
     gd, jd = wf.geminal_data, wf.jastrow_data
     r_up, r_dn, rts, ginv = _case(ham)
     nw = per_walker._NW
-    jqmc_rs.configure_native_precision(policy)
     out = {"r_up": r_up, "r_dn": r_dn}
     if route in _MCMC_ROUTES:
         jqmc_rs.gfmc_route_counters_reset()
-        ctx = jqmc_rs.build_obs_ctx(
-            gd, jd, cp, True, True, True, want_force=True, want_gfmc=False, want_param_deriv=False, precision_policy=policy
-        )
+        ctx = jqmc_rs.build_obs_ctx(gd, jd, cp, True, True, True, want_force=True, want_gfmc=False, want_param_deriv=False)
         gp_all = per_walker._GP @ rts
         g_r, g_up, g_dn = (
             np.asarray(x, float) for x in ctx.grad_e_L_pbc_complex_batch(r_up, r_dn, per_walker._W, gp_all, ginv)
@@ -242,21 +218,6 @@ def _xla_mcmc_force_stress(ham):
     return {"force_R": np.stack(f_r), "force_r": np.stack(f_e), "stress": np.stack(s)}
 
 
-@contextlib.contextmanager
-def _full_python_and_restored_native():
-    """Run the body under the full XLA policy; restore both backends' entry policies."""
-    was_mixed = is_mixed_precision_enabled()
-    native_entry = dict(jqmc_rs.native_precision_support())
-    configure("full")
-    try:
-        yield
-    finally:
-        try:
-            configure("mixed" if was_mixed else "full")
-        finally:
-            jqmc_rs.configure_native_precision(native_entry)
-
-
 _ROUTES = [
     pytest.param("mcmc_force_stress", marks=pytest.mark.light, id="mcmc_force_stress"),
     pytest.param("mcmc_force_stress_cart_grouped", marks=pytest.mark.light, id="mcmc_force_stress_cart_grouped"),
@@ -268,59 +229,37 @@ _ROUTES = [
 
 @pytest.mark.gdd_electron_configuration(mode="required", position_source="seeded-random")
 @pytest.mark.parametrize("route", _ROUTES)
-def test_twist_ecp_mesh_kernels_do_not_read_jastrow_eval(route):
-    """Native twist ECP mesh outputs with the mode's jastrow_eval dtype equal the float64 rebuild.
+def test_twist_ecp_mesh_kernels_are_live_and_match_xla(route):
+    """Native twist ECP mesh outputs are finite and live; the MCMC force / stress equal XLA.
 
     ``twist_sphepgto_j123``, ``_walker_batch(seed=0)`` walkers, the production
-    per-walker rotations, default Nv mesh, NN = 1, ``alat = 0.3``. The actual value
-    uses the all-float64 native policy except ``jastrow_eval``, which takes the
-    active mode's dtype (float32 in a mixed run); the reference uses the all-float64
-    native policy on an independently loaded Hamiltonian of the same serialized full
-    input (and, for the MCMC force / stress, XLA on that Hamiltonian). No output
-    here consumes a whole Jastrow value (the mesh ratio is ``jastrow_ratio``, the
-    drift / Pulay / strain fields ``jastrow_grad_lap``), so actual and reference run
-    the same float64 arithmetic and must agree elementwise to reduction order. The
-    full native MCMC force / stress must equal XLA at the strict float64 budget.
-    Outputs must be finite and live. ``mcmc_force_stress_cart_grouped`` is the same
-    input with only the determinant converted to Cartesian AOs, which selects the
-    grouped mesh-force reduction; a native route counter must show that its fallback
-    ratio ``MeshJasC::ratio`` ran (and that the spherical case does not reach it).
+    per-walker rotations, default Nv mesh, NN = 1, ``alat = 0.3``, on a Hamiltonian
+    loaded from the serialized full input. Every output must be finite and live. The
+    native MCMC force / stress must equal XLA on the same Hamiltonian at the strict
+    float64 budget. ``mcmc_force_stress_cart_grouped`` is the same input with only the
+    determinant converted to Cartesian AOs, which selects the grouped mesh-force
+    reduction; a native route counter must show that its fallback ratio
+    ``MeshJasC::ratio`` ran (and that the spherical case does not reach it).
     """
-    mode_jastrow_eval = precision_policy_snapshot()["jastrow_eval"]
-    with _full_python_and_restored_native():
-        full_policy = precision_policy_snapshot()
-        assert set(full_policy.values()) == {"float64"}
-        actual_policy = {**full_policy, "jastrow_eval": mode_jastrow_eval}
-        factory = full_source_hamiltonian_factory(_BUILDERS[route])
-        reference_ham = factory()
-        reference = _native_route(reference_ham, route, full_policy)
-        xla = _xla_mcmc_force_stress(reference_ham) if route in _MCMC_ROUTES else None
-        actual = _native_route(factory(), route, actual_policy)
-    np.testing.assert_array_equal(actual["r_up"], reference["r_up"])
-    np.testing.assert_array_equal(actual["r_dn"], reference["r_dn"])
+    factory = full_source_hamiltonian_factory(_BUILDERS[route])
+    reference_ham = factory()
+    reference = _native_route(reference_ham, route)
+    xla = _xla_mcmc_force_stress(reference_ham) if route in _MCMC_ROUTES else None
     atol, rtol = get_tolerance_min(_ZONES_F64, "strict")
     for key in sorted(set(reference) - {"r_up", "r_dn"}):
-        got, ref = np.asarray(actual[key]), np.asarray(reference[key])
-        assert got.shape == ref.shape and got.shape[0] == per_walker._NW, (key, got.shape, ref.shape)
-        assert np.all(np.isfinite(got)) and np.all(np.isfinite(ref)), f"{route} {key}: non-finite"
+        ref = np.asarray(reference[key])
+        assert ref.shape[0] == per_walker._NW, (key, ref.shape)
+        assert np.all(np.isfinite(ref)), f"{route} {key}: non-finite"
         assert np.max(np.abs(ref)) > 1.0, f"{route} {key}: inactive output"
         if xla is not None:
             # Independent implementation of the same full-precision quantity.
             np.testing.assert_allclose(ref, xla[key], atol=atol, rtol=rtol, err_msg=f"{route} {key}: native full vs XLA full")
-        for part, f in (("Re", np.real), ("Im", np.imag)):
-            np.testing.assert_allclose(
-                f(got),
-                f(ref),
-                atol=ATOL_REDUCTION_ORDER,
-                rtol=RTOL_REDUCTION_ORDER,
-                err_msg=f"{route} {key} ({part}): jastrow_eval={mode_jastrow_eval}",
-            )
 
 
 def _reference_energies(ham):
-    """Native reference-route ECP energy / LRDMC b_L and XLA's holomorphic ECP sum."""
+    """Native production ECP energy / reference LRDMC b_L and XLA's holomorphic ECP sum."""
     nw = per_walker._NW
-    native = _native_route(ham, "reference_energy", precision_policy_snapshot())
+    native = _native_route(ham, "reference_energy")
     r_up, r_dn, rts, _ = _case(ham)
     natom = np.asarray(ham.structure_data.positions).shape[0]
     xla = [
@@ -343,43 +282,24 @@ def _reference_energies(ham):
 
 @pytest.mark.light
 @pytest.mark.gdd_electron_configuration(mode="required", position_source="seeded-random")
-@pytest.mark.parametrize("backend", ["native", "xla"])
+@pytest.mark.parametrize("backend", ["native"])
 def test_twist_ecp_reference_routes_match_full_precision_rebuild(backend):
-    """Mixed twist reference ECP energy (and native reference LRDMC b_L) equal the full rebuild.
+    """The native twist production ECP energy equals XLA's; the reference LRDMC b_L is finite and live.
 
-    Same fixture, walkers and rotations as above. In mixed the actual values come
-    from a Hamiltonian loaded from the serialized full input under the mixed policy
-    (both backends) and the reference from an independently loaded full Hamiltonian;
-    in full both come from the same case (a consistency check). Native: the ECP
-    non-local energy of ``compute_ecp_nonlocal_withJ_complex`` (the complex e_L
-    fallback route) and ``b_L`` of the reference LRDMC branch
-    ``_gfmc_lrdmc_ecp_complex(..., fast=False)`` (reference discretized hops), held to
-    reduction order since every zone they read is float64 in both modes. XLA: the
-    holomorphic nearest-neighbour ECP sum at the strict float64 budget of those
-    zones. The full native ECP energy must equal XLA's at that budget. Values must
-    be finite and live.
+    Same fixture, walkers and rotations as above, on a Hamiltonian loaded from the
+    serialized full input. Native: the ECP non-local energy of
+    ``compute_ecp_nonlocal_withJ_complex`` (the production rank-1 route) must equal
+    XLA's holomorphic nearest-neighbour ECP sum at the strict float64 budget of its
+    zones, and ``b_L`` of the reference LRDMC branch ``_gfmc_lrdmc_ecp_complex(...,
+    fast=False)`` (reference discretized hops) must be finite and live, as must the
+    energy. The XLA mixed-against-full check of this fixture is
+    ``tests/test_jqmc_kernel/test_complex_ecp_mesh_jastrow_ratio_zone_xla.py``.
     """
-    factory = full_source_hamiltonian_factory(lambda: rs_ham(_PATTERN))
-    if is_mixed_precision_enabled():
-        result, full = mixed_vs_full(
-            factory,
-            _reference_energies,
-            configure_native=jqmc_rs.configure_native_precision,
-            native_policy_snapshot=jqmc_rs.native_precision_support,
-        )
-    else:
-        result = full = _reference_energies(factory())
-    np.testing.assert_array_equal(result["r_up"], full["r_up"])
-    np.testing.assert_array_equal(result["r_dn"], full["r_dn"])
+    full = _reference_energies(full_source_hamiltonian_factory(lambda: rs_ham(_PATTERN))())
     atol, rtol = get_tolerance_min(_ZONES_REFERENCE, "strict")
     np.testing.assert_allclose(full["vnl"], full["xla_vnl"], atol=atol, rtol=rtol, err_msg="native full vs XLA full ECP energy")
-    keys = ("vnl", "lrdmc_b_L") if backend == "native" else ("xla_vnl",)
-    if backend == "native":
-        atol, rtol = ATOL_REDUCTION_ORDER, RTOL_REDUCTION_ORDER
-    for key in keys:
-        got, ref = np.asarray(result[key]), np.asarray(full[key])
-        assert got.shape == ref.shape == (per_walker._NW,)
-        assert np.all(np.isfinite(got)) and np.all(np.isfinite(ref)), f"{key}: non-finite"
+    for key in ("vnl", "lrdmc_b_L"):
+        ref = np.asarray(full[key])
+        assert ref.shape == (per_walker._NW,)
+        assert np.all(np.isfinite(ref)), f"{key}: non-finite"
         assert np.max(np.abs(ref)) > 1.0, f"{key}: inactive"
-        for part, f in (("Re", np.real), ("Im", np.imag)):
-            np.testing.assert_allclose(f(got), f(ref), atol=atol, rtol=rtol, err_msg=f"{backend} {key} ({part})")

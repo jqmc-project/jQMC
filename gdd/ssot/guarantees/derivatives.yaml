@@ -79,26 +79,26 @@ baseline:
     symbol: REQUIRED_CASES
     snapshot:
       algorithm: sha256
-      value: 7c0ec7bfcc22d2b50dcc8ed3f2ee5875cacb17df3b6c9c91b5b1a0be4ae21ebe
+      value: 93619cfd36bba71e39f693ea742184680a987fce0ef56d3abd5f284f2beefd27
     obligations:
-      total: 979
+      total: 941
       required_precision:
       - full
       - mixed
       by_family:
-        ln_Psi: 377
-        e_L: 378
+        ln_Psi: 358
+        e_L: 359
         e_L_t: 135
         e_L_n: 89
   registered_evidence:
     path: tests/test_jqmc_kernel/analytic_coverage_registration.py
     symbol: NUMERICAL_CASES
-    expected_total: 979
+    expected_total: 941
   reviewed_matrices:
     continuous:
       operation: derivatives.continuous_fixture_matrix.v1
       algorithm: sha256
-      value: 96397978efbb1c3ad288a94346f4c3358cc2f2e7c7a00af95d35b39733c3b735
+      value: 6c0d1928db1104048da5f224423aae00c03cc70047787d89bb2d00d92120e9dc
     gfmc:
       operation: derivatives.gfmc_fixture_matrix.v1
       algorithm: sha256
@@ -111,8 +111,8 @@ baseline:
     path: tests/test_rs_kernel/analytic_coverage_manifest.py
     upstream_snapshot:
       algorithm: sha256
-      value: 7c0ec7bfcc22d2b50dcc8ed3f2ee5875cacb17df3b6c9c91b5b1a0be4ae21ebe
-    required_obligations: 979
+      value: 93619cfd36bba71e39f693ea742184680a987fce0ef56d3abd5f284f2beefd27
+    required_obligations: 941
     explicit_not_applicable: 0
   rust_completion_gate:
     path: tests/test_rs_kernel/test_analytic_coverage_completion_gate.py
@@ -319,45 +319,29 @@ domain:
         - MATH-DERIV-LOG-WAVEFUNCTION-001
     direct_autodiff_contract:
       exact-callsite-set-required: true
-      rule: A direct JAX differentiation transform in a production consumer is an explicitly reviewed alternate backend or
-        debug oracle. It cannot satisfy an analytical-route obligation or silently replace a required analytical entry.
+      rule: A direct JAX differentiation transform in a production consumer is a reviewed debug oracle that no driver
+        calls. It cannot satisfy an analytical-route obligation or silently replace a required analytical entry.
       reviewed-callsites:
-      - id: jqmc/jqmc_gfmc.py::GFMC_t.run::jax.grad::_real_e_L_t_with_position_mask
-        role: explicitly-disabled-alternate-backend
-        guarantee: MATH-DERIV-CONVENTIONAL-ALGORITHM-001
-        activation: ANALYTIC_GRAD_ENABLED-is-false
-      - id: jqmc/jqmc_gfmc.py::GFMC_t.run::jax.jacrev::_real_compute_local_energy_t_strained
-        role: explicitly-disabled-alternate-backend
-        guarantee: MATH-DERIV-CONVENTIONAL-ALGORITHM-001
-        activation: ANALYTIC_GRAD_ENABLED-is-false
-      - id: jqmc/jqmc_gfmc.py::GFMC_n.run::jax.grad::_real_e_L_n_with_position_mask
-        role: explicitly-disabled-alternate-backend
-        guarantee: MATH-DERIV-LOAD-BALANCED-ALGORITHM-001
-        activation: ANALYTIC_GRAD_ENABLED-is-false
-      - id: jqmc/jqmc_gfmc.py::GFMC_n.run::jax.jacrev::_real_compute_local_energy_n_strained
-        role: explicitly-disabled-alternate-backend
-        guarantee: MATH-DERIV-LOAD-BALANCED-ALGORITHM-001
-        activation: ANALYTIC_GRAD_ENABLED-is-false
-      - id: jqmc/jqmc_gfmc.py::_GFMC_t_debug.run::jax.grad::_real_compute_local_energy_t_debug
+      - id: jqmc/jqmc_gfmc.py::<module>::jax.grad::_real_e_L_t_with_position_mask
         role: debug-oracle
         guarantee: MATH-DERIV-CONVENTIONAL-ALGORITHM-001
-        activation: debug-class-only
-      - id: jqmc/jqmc_gfmc.py::_GFMC_t_debug.run::jax.jacrev::_real_e_L_t_strained
+        activation: reference-only
+      - id: jqmc/jqmc_gfmc.py::<module>::jax.jacrev::_real_compute_local_energy_t_strained
         role: debug-oracle
         guarantee: MATH-DERIV-CONVENTIONAL-ALGORITHM-001
-        activation: debug-class-only
-      - id: jqmc/jqmc_gfmc.py::_GFMC_n_debug.run::jax.grad::_real_compute_local_energy_n_debug
+        activation: reference-only
+      - id: jqmc/jqmc_gfmc.py::<module>::jax.grad::_real_e_L_n_with_position_mask
         role: debug-oracle
         guarantee: MATH-DERIV-LOAD-BALANCED-ALGORITHM-001
-        activation: debug-class-only
-      - id: jqmc/jqmc_gfmc.py::_GFMC_n_debug.run::jax.jacrev::_real_e_L_n_strained
+        activation: reference-only
+      - id: jqmc/jqmc_gfmc.py::<module>::jax.jacrev::_real_compute_local_energy_n_strained
         role: debug-oracle
         guarantee: MATH-DERIV-LOAD-BALANCED-ALGORITHM-001
-        activation: debug-class-only
+        activation: reference-only
     rust_backend_boundary:
       disposition: independently-covered
       authority: IMPL-DERIV-RUST-XLA-001
-      rule: NativeObsCtx method dispatch and exported Rust kernels are covered by the exact 979-obligation Rust manifest and
+      rule: NativeObsCtx method dispatch and exported Rust kernels are covered by the exact 941-obligation Rust manifest and
         1489-fragment completion universe; this Python source-boundary discovery must not replace that stronger gate.
   reviewed_branch_inventory:
     operation: derivatives.production_inventory.v1
@@ -375,7 +359,7 @@ domain:
     operation: derivatives.production_inventory.v1
     source_ids:
       first: P01
-      last: P15
+      last: P13
       count: 15
   reviewed_numerical_regime_inventory:
     operation: derivatives.production_inventory.v1
@@ -676,7 +660,7 @@ existing_test_integration:
       cross-precision-reference: forbidden
     completion:
       same-node-observation: precondition-and-production-route
-      R03: reexecutes-and-validates-P01-through-P15
+      R03: reexecutes-and-validates-P01-through-P13
       skip-or-xfail: fail-certificate
   fd_autodiff_sentinels:
     evidence_collection: connected
@@ -710,7 +694,7 @@ existing_test_integration:
   rust_xla_parity:
     evidence_collection: connected
     scope: every-xla-obligation-with-no-not-applicable-subtraction
-    expected-required-obligations: 979
+    expected-required-obligations: 941
     explicit-not-applicable: 0
     registration_operation: tests.test_rs_kernel.analytic_coverage_manifest.rust_gdd_binding_issues
     fragment_adapter: tests.test_rs_kernel._gdd_rust_adapters.RustCaseFragment
@@ -718,7 +702,7 @@ existing_test_integration:
     completion:
       geometry-and-gfmc-single-target-obligations: one-fragment
       c-axis-obligations: required-parameter-block-fragment-set
-      R03: derived-from-P01-through-P15-fragments
+      R03: derived-from-P01-through-P13-fragments
       R09: derived-from-tied-and-untied-spin-route-fragments
       cross-worker-aggregation-required: true
   cross_worker_completion:
@@ -731,12 +715,11 @@ existing_test_integration:
     - xla-full
     - mixed
     - rust-full
-    - rust-mixed
     exact_universes:
       xla:
-        full_obligations: 979
-        mixed_obligations: 979
-        sha256: 7d728a8597e6f8461ac3794afeaa5de761f5044565589781bafa41e373fd3523
+        full_obligations: 941
+        mixed_obligations: 941
+        sha256: b39cb04e5e4a4025ef75c2c2d79b0f4951b06643e1094819fbc913c00796424c
       fd:
         cases: 52
         groups: 15
@@ -744,19 +727,16 @@ existing_test_integration:
       mixed:
         routes: 10
       rust:
-        full_fragments: 1489
-        mixed_fragments: 1489
-        fragment-sha256: 0bdcd6d14b8d02bf3fbd071fd4ad8d2e9414429860bf7e5689f08fc1026317b5
-        full_obligations: 979
-        mixed_obligations: 979
-        obligation-sha256: 7d728a8597e6f8461ac3794afeaa5de761f5044565589781bafa41e373fd3523
+        full_fragments: 1427
+        fragment-sha256: 720f797f39064bede3311a9eee2e6586ca6d4269894b46405222844f39e9c22d
+        full_obligations: 941
+        obligation-sha256: b39cb04e5e4a4025ef75c2c2d79b0f4951b06643e1094819fbc913c00796424c
       # Per evidence lane, the exact receipt keys the collected cases close:
       # gdd.engine.derivative_closure.PINNED_UNIVERSE_SHA256.
       lane-sha256:
-        xla-full: eb8f7e989fc3447d54ef6388921d1874721453296d2e113f0934f87100fda3d1
-        mixed: e5190a58a18c0b7c31056fe3358ee565a996d08ffa27570677cec90e247b4b44
-        rust-full: 0bdcd6d14b8d02bf3fbd071fd4ad8d2e9414429860bf7e5689f08fc1026317b5
-        rust-mixed: 0bdcd6d14b8d02bf3fbd071fd4ad8d2e9414429860bf7e5689f08fc1026317b5
+        xla-full: 2f13ce69e86a7962c02567cb6ff66745671435bf4ce3ef47721e5e5e733f5aed
+        mixed: 72bdf6eb6d845cd01fe6445b62edd30e0a3f7d1d858699b9d510afd3c307481d
+        rust-full: 720f797f39064bede3311a9eee2e6586ca6d4269894b46405222844f39e9c22d
     integrity:
       per-record-sha256-required: true
       missing-receipt: fail-certificate
@@ -2171,7 +2151,7 @@ fixture_sets:
   required_precision:
   - full
   - mixed
-  expected_obligations: 979
+  expected_obligations: 941
   evidence_collection: connected
 - id: DERIV-FIX-XLA-RUST-001
   purpose: The exact required analytical fixture cells reused to compare XLA analytical and Rust analytical results. The Rust
@@ -2205,8 +2185,8 @@ fixture_sets:
   required_precision:
   - full
   - mixed
-  upstream_obligations: 979
-  expected_required_obligations: 979
+  upstream_obligations: 941
+  expected_required_obligations: 941
   evidence_collection: connected
 - id: DERIV-FIX-MIXED-SMOKE-001
   purpose: Deterministic inputs for mixed-precision execution, shape, and finite-output smoke checks. This set is not an analytical

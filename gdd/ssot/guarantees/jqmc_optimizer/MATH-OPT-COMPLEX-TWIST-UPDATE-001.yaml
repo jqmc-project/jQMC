@@ -15,7 +15,7 @@ required_evidence:
 - verdict_method: VM-MATH-REFERENCE-001
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_complex_twist_update.py::test_complex_twist_batch_matches_independent_coordinate_derivatives
-    required_parameter_cases: [{"case":"sr"},{"case":"lm"}]
+    required_parameter_cases: [{"case":"sr"},{"case":"lm"},{"case":"sr-geminal-basis"}]
     required_precision_modes: [full, mixed]
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_complex_twist_update.py::test_complex_twist_run_optimize_sr_update_matches_dense_recomputation
     required_parameter_cases: [{}]

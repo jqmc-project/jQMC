@@ -140,7 +140,6 @@ def test_projection_adapter_preserves_source_bands_and_explicit_spin_conjugation
         kind=kind,
         tiling_matrix=(2, 1, 1),
         supertwist=(0.26, 0.17, -0.09),
-        orthonormalize=False,
     )
     assert orbitals.num_mo == 2
     assert structure is orbitals.structure_data
@@ -210,7 +209,6 @@ def test_projection_adapter_preserves_source_bands_and_explicit_spin_conjugation
         supertwist=orbitals.supertwist,
         references_down=references,
         projections_down=down_projections,
-        orthonormalize=False,
     )
     assert not independent_sd.time_reversal
     np.testing.assert_allclose(
@@ -219,6 +217,81 @@ def test_projection_adapter_preserves_source_bands_and_explicit_spin_conjugation
         atol=atol,
         rtol=rtol,
     )
+
+
+@pytest.mark.parametrize("kind", ["pw", "bspline", "pgto"])
+@pytest.mark.parametrize("table", ["projection", "source"])
+@pytest.mark.parametrize("occupation", [0.7, 0.3])
+@pytest.mark.light
+def test_tiled_adapter_refuses_fractional_occupations_and_selects_bands_at_one(kind, table, occupation):
+    """The tiled QE adapter accepts only binary occupation tables and selects the bands at occupation 1.
+
+    The synthetic two-k source occupies source band 2 only, at projection row
+    0. A fractional value (0.7 or 0.3) in the projection occupation of that
+    row, or in the source occupation of that band, of the second k block must
+    raise the binary-occupation ``ValueError`` naming the band and its value.
+    A near-binary table (``1 - 1e-9`` on the occupied band, ``-1e-26`` and
+    ``1e-9`` on the empty ones, in both tables) is valid and selects exactly
+    source band 2 in every block, the hand-listed occupied band.
+    """
+    references, projections = _synthetic_source(kind)
+    if table == "projection":
+        bad_references = references
+        bad_projections = [projections[0], replace(projections[1], occupations=np.array([occupation, 0.0, 0.0]))]
+        band = 0
+    else:
+        source = references[1]
+        bad_source = replace(source, bands=replace(source.bands, occupations=np.array([0.0, 0.0, occupation])))
+        bad_references = [references[0], bad_source]
+        bad_projections = projections
+        band = 2
+    with pytest.raises(ValueError, match=rf"occupation of band {band} is {occupation:.6f}, neither 0 nor 1"):
+        build_tiled_wavefunction(
+            bad_references, bad_projections, kind=kind, tiling_matrix=(2, 1, 1), supertwist=(0.26, 0.17, -0.09)
+        )
+
+    near_references = [
+        replace(r, bands=replace(r.bands, occupations=np.array([-1.0e-26, 1.0e-9, 1.0 - 1.0e-9]))) for r in references
+    ]
+    near_projections = [replace(p, occupations=np.array([1.0 - 1.0e-9, -1.0e-26, 1.0e-9])) for p in projections]
+    _, orbitals, _ = build_tiled_wavefunction(
+        near_references,
+        near_projections,
+        kind=kind,
+        tiling_matrix=(2, 1, 1),
+        supertwist=(0.26, 0.17, -0.09),
+    )
+    assert [block.source_band_indices for block in orbitals.blocks] == [(2,), (2,)]
+
+
+@pytest.mark.parametrize("kind", ["pw", "bspline", "pgto"])
+@pytest.mark.parametrize("table", ["projection", "source"])
+@pytest.mark.parametrize("occupation", ["nan", "inf", "-inf"])
+@pytest.mark.light
+def test_tiled_adapter_refuses_nonfinite_occupations(kind, table, occupation):
+    """The tiled QE adapter refuses a NaN or infinite occupation of an empty band in either occupation table.
+
+    The synthetic two-k source occupies source band 2 only, at projection row
+    0. NaN, +inf or -inf in the projection occupation of row 1 or in the
+    source occupation of band 0 (both the empty source band 0) of the second
+    k block must raise the finite-occupation ``ValueError`` of that table
+    and k block, not leave the band out of the determinant as unoccupied.
+    """
+    references, projections = _synthetic_source(kind)
+    if table == "projection":
+        bad_references = references
+        bad_projections = [projections[0], replace(projections[1], occupations=np.array([1.0, float(occupation), 0.0]))]
+        message = r"k\[1\]: projected occupations must be a finite vector"
+    else:
+        source = references[1]
+        bad_source = replace(source, bands=replace(source.bands, occupations=np.array([float(occupation), 0.0, 1.0])))
+        bad_references = [references[0], bad_source]
+        bad_projections = projections
+        message = r"k\[1\]: source occupations must be a finite vector"
+    with pytest.raises(ValueError, match=message):
+        build_tiled_wavefunction(
+            bad_references, bad_projections, kind=kind, tiling_matrix=(2, 1, 1), supertwist=(0.26, 0.17, -0.09)
+        )
 
 
 @pytest.mark.heavy

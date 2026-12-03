@@ -19,7 +19,7 @@ required_evidence:
   - pytest_node: tests/test_jqmc_kernel/test_twist_average_two_comm.py::TestColumnClassifier::test_classify_block_columns_subset_size_matches_chosen_param_index
   - pytest_node: tests/test_jqmc_kernel/test_twist_average_two_comm.py::TestTwoCommPlanBRouting::test_planb_reduce_matrix_two_comm_uses_block_specific_normalisers
     executable_checks:
-      d8-n-034:
+      pair-n-034:
         site: tests/test_jqmc_kernel/test_twist_average_two_comm.py::TestTwoCommPlanBRouting.test_planb_reduce_matrix_two_comm_uses_block_specific_normalisers#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -31,11 +31,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
-      d8-n-035:
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+      pair-n-035:
         site: tests/test_jqmc_kernel/test_twist_average_two_comm.py::TestTwoCommPlanBRouting.test_planb_reduce_matrix_two_comm_uses_block_specific_normalisers#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -47,13 +47,13 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
   - pytest_node: tests/test_jqmc_kernel/test_twist_average_two_comm.py::TestTwoCommPlanBRouting::test_planb_reduce_vector_two_comm_uses_block_specific_normalisers
     executable_checks:
-      d8-n-036:
+      pair-n-036:
         site: tests/test_jqmc_kernel/test_twist_average_two_comm.py::TestTwoCommPlanBRouting.test_planb_reduce_vector_two_comm_uses_block_specific_normalisers#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -65,11 +65,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
-      d8-n-037:
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+      pair-n-037:
         site: tests/test_jqmc_kernel/test_twist_average_two_comm.py::TestTwoCommPlanBRouting.test_planb_reduce_vector_two_comm_uses_block_specific_normalisers#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -81,13 +81,13 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
   - pytest_node: tests/test_jqmc_kernel/test_twist_average_two_comm.py::TestTwoCommPlanBRouting::test_planb_reduce_matrix_handles_all_det_no_jastrow
     executable_checks:
-      d8-n-038:
+      pair-n-038:
         site: tests/test_jqmc_kernel/test_twist_average_two_comm.py::TestTwoCommPlanBRouting.test_planb_reduce_matrix_handles_all_det_no_jastrow#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -99,13 +99,13 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
   - pytest_node: tests/test_jqmc_kernel/test_twist_average_two_comm.py::TestTwoCommPlanBRouting::test_planb_reduce_matrix_handles_all_jastrow_no_det
     executable_checks:
-      d8-n-039:
+      pair-n-039:
         site: tests/test_jqmc_kernel/test_twist_average_two_comm.py::TestTwoCommPlanBRouting.test_planb_reduce_matrix_handles_all_jastrow_no_det#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -117,13 +117,14 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
   - pytest_node: tests/test_jqmc_kernel/test_twist_decomposition_mpi.py::test_optimization_step_energy_is_broadcast_after_twist_root_gather
+    required_execution_profiles: [{name: mpi, world_size: 2}]
     executable_checks:
-      d8-n-040:
+      pair-n-040:
         site: tests/test_jqmc_kernel/test_twist_decomposition_mpi.py::test_optimization_step_energy_is_broadcast_after_twist_root_gather#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -135,11 +136,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
-      d8-n-041:
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+      pair-n-041:
         site: tests/test_jqmc_kernel/test_twist_decomposition_mpi.py::test_optimization_step_energy_is_broadcast_after_twist_root_gather#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -151,11 +152,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
-      d8-n-042:
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+      pair-n-042:
         site: tests/test_jqmc_kernel/test_twist_decomposition_mpi.py::test_optimization_step_energy_is_broadcast_after_twist_root_gather#comparison-3
         comparator: numpy.testing.assert_allclose
         actual:
@@ -167,11 +168,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
-      d8-n-043:
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+      pair-n-043:
         site: tests/test_jqmc_kernel/test_twist_decomposition_mpi.py::test_optimization_step_energy_is_broadcast_after_twist_root_gather#comparison-4
         comparator: numpy.testing.assert_allclose
         actual:
@@ -183,15 +184,18 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
   - pytest_node: tests/test_jqmc_kernel/test_twist_decomposition_mpi.py::test_twist_result_keeps_all_k_points_on_every_rank
+    required_execution_profiles: [{name: mpi, world_size: 2}]
   - pytest_node: tests/test_jqmc_kernel/test_twist_decomposition_mpi.py::test_planb_lm_coordinate_selection_has_world_and_per_twist_consensus
+    required_execution_profiles: [{name: mpi, world_size: 2}]
   - pytest_node: tests/test_jqmc_kernel/test_twist_decomposition_mpi.py::TestTwistDecompositionMCMC::test_twist_optimizer_shared_jastrow_one_multi_and_resume
+    required_execution_profiles: [{name: mpi, world_size: 2}]
     executable_checks:
-      d8-n-044:
+      pair-n-044:
         site: tests/test_jqmc_kernel/test_twist_decomposition_mpi.py::TestTwistDecompositionMCMC.test_twist_optimizer_shared_jastrow_one_multi_and_resume#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -208,8 +212,9 @@ required_evidence:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-LOOSE-BITZERO-001
   - pytest_node: tests/test_jqmc_kernel/test_twist_decomposition_mpi.py::TestTwistDecompositionMCMC::test_mcmc_driver_decomposes_into_per_twist_chains
+    required_execution_profiles: [{name: mpi, world_size: 2}]
     executable_checks:
-      d8-n-045:
+      pair-n-045:
         site: tests/test_jqmc_kernel/test_twist_decomposition_mpi.py::TestTwistDecompositionMCMC.test_mcmc_driver_decomposes_into_per_twist_chains#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -225,7 +230,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-      d8-n-046:
+      pair-n-046:
         site: tests/test_jqmc_kernel/test_twist_decomposition_mpi.py::TestTwistDecompositionMCMC.test_mcmc_driver_decomposes_into_per_twist_chains#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -241,7 +246,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-      d8-n-047:
+      pair-n-047:
         site: tests/test_jqmc_kernel/test_twist_decomposition_mpi.py::TestTwistDecompositionMCMC.test_mcmc_driver_decomposes_into_per_twist_chains#comparison-3
         comparator: numpy.testing.assert_allclose
         actual:
@@ -257,7 +262,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-      d8-n-048:
+      pair-n-048:
         site: tests/test_jqmc_kernel/test_twist_decomposition_mpi.py::TestTwistDecompositionMCMC.test_mcmc_driver_decomposes_into_per_twist_chains#comparison-4
         comparator: numpy.testing.assert_allclose
         actual:
@@ -273,7 +278,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-      d8-n-049:
+      pair-n-049:
         site: tests/test_jqmc_kernel/test_twist_decomposition_mpi.py::TestTwistDecompositionMCMC.test_mcmc_driver_decomposes_into_per_twist_chains#comparison-5
         comparator: numpy.testing.assert_allclose
         actual:
@@ -289,7 +294,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-      d8-n-050:
+      pair-n-050:
         site: tests/test_jqmc_kernel/test_twist_decomposition_mpi.py::TestTwistDecompositionMCMC.test_mcmc_driver_decomposes_into_per_twist_chains#comparison-6
         comparator: numpy.testing.assert_allclose
         actual:
@@ -305,7 +310,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-      d8-n-051:
+      pair-n-051:
         site: tests/test_jqmc_kernel/test_twist_decomposition_mpi.py::TestTwistDecompositionMCMC.test_mcmc_driver_decomposes_into_per_twist_chains#comparison-7
         comparator: numpy.testing.assert_allclose
         actual:
@@ -321,7 +326,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-      d8-n-052:
+      pair-n-052:
         site: tests/test_jqmc_kernel/test_twist_decomposition_mpi.py::TestTwistDecompositionMCMC.test_mcmc_driver_decomposes_into_per_twist_chains#comparison-8
         comparator: numpy.testing.assert_allclose
         actual:
@@ -337,7 +342,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-      d8-n-053:
+      pair-n-053:
         site: tests/test_jqmc_kernel/test_twist_decomposition_mpi.py::TestTwistDecompositionMCMC.test_mcmc_driver_decomposes_into_per_twist_chains#comparison-12
         comparator: numpy.testing.assert_allclose
         actual:
@@ -349,11 +354,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
-      d8-n-054:
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+      pair-n-054:
         site: tests/test_jqmc_kernel/test_twist_decomposition_mpi.py::TestTwistDecompositionMCMC.test_mcmc_driver_decomposes_into_per_twist_chains#comparison-13
         comparator: numpy.testing.assert_allclose
         actual:
@@ -365,11 +370,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
-      d8-n-055:
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+      pair-n-055:
         site: tests/test_jqmc_kernel/test_twist_decomposition_mpi.py::TestTwistDecompositionMCMC.test_mcmc_driver_decomposes_into_per_twist_chains#comparison-14
         comparator: numpy.testing.assert_allclose
         actual:
@@ -381,11 +386,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
-      d8-n-056:
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+      pair-n-056:
         site: tests/test_jqmc_kernel/test_twist_decomposition_mpi.py::TestTwistDecompositionMCMC.test_mcmc_driver_decomposes_into_per_twist_chains#comparison-15
         comparator: numpy.testing.assert_allclose
         actual:
@@ -397,11 +402,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
-      d8-n-057:
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+      pair-n-057:
         site: tests/test_jqmc_kernel/test_twist_decomposition_mpi.py::TestTwistDecompositionMCMC.test_mcmc_driver_decomposes_into_per_twist_chains#comparison-16
         comparator: numpy.testing.assert_allclose
         actual:
@@ -413,11 +418,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
-      d8-n-058:
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+      pair-n-058:
         site: tests/test_jqmc_kernel/test_twist_decomposition_mpi.py::TestTwistDecompositionMCMC.test_mcmc_driver_decomposes_into_per_twist_chains#comparison-17
         comparator: numpy.testing.assert_allclose
         actual:
@@ -429,13 +434,14 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
   - pytest_node: tests/test_jqmc_kernel/test_twist_decomposition_mpi.py::TestTwistDecompositionGFMC::test_gfmc_driver_decomposes_into_per_twist_chains
+    required_execution_profiles: [{name: mpi, world_size: 2}]
     executable_checks:
-      d8-n-059:
+      pair-n-059:
         site: tests/test_jqmc_kernel/test_twist_decomposition_mpi.py::TestTwistDecompositionGFMC.test_gfmc_driver_decomposes_into_per_twist_chains#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -451,7 +457,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-      d8-n-060:
+      pair-n-060:
         site: tests/test_jqmc_kernel/test_twist_decomposition_mpi.py::TestTwistDecompositionGFMC.test_gfmc_driver_decomposes_into_per_twist_chains#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -467,7 +473,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-      d8-n-061:
+      pair-n-061:
         site: tests/test_jqmc_kernel/test_twist_decomposition_mpi.py::TestTwistDecompositionGFMC.test_gfmc_driver_decomposes_into_per_twist_chains#comparison-3
         comparator: numpy.testing.assert_allclose
         actual:
@@ -483,7 +489,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-      d8-n-062:
+      pair-n-062:
         site: tests/test_jqmc_kernel/test_twist_decomposition_mpi.py::TestTwistDecompositionGFMC.test_gfmc_driver_decomposes_into_per_twist_chains#comparison-4
         comparator: numpy.testing.assert_allclose
         actual:
@@ -499,7 +505,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-      d8-n-063:
+      pair-n-063:
         site: tests/test_jqmc_kernel/test_twist_decomposition_mpi.py::TestTwistDecompositionGFMC.test_gfmc_driver_decomposes_into_per_twist_chains#comparison-5
         comparator: numpy.testing.assert_allclose
         actual:
@@ -515,7 +521,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-      d8-n-064:
+      pair-n-064:
         site: tests/test_jqmc_kernel/test_twist_decomposition_mpi.py::TestTwistDecompositionGFMC.test_gfmc_driver_decomposes_into_per_twist_chains#comparison-6
         comparator: numpy.testing.assert_allclose
         actual:
@@ -531,7 +537,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-      d8-n-065:
+      pair-n-065:
         site: tests/test_jqmc_kernel/test_twist_decomposition_mpi.py::TestTwistDecompositionGFMC.test_gfmc_driver_decomposes_into_per_twist_chains#comparison-8
         comparator: numpy.testing.assert_allclose
         actual:
@@ -543,11 +549,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
-      d8-n-066:
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+      pair-n-066:
         site: tests/test_jqmc_kernel/test_twist_decomposition_mpi.py::TestTwistDecompositionGFMC.test_gfmc_driver_decomposes_into_per_twist_chains#comparison-9
         comparator: numpy.testing.assert_allclose
         actual:
@@ -559,13 +565,13 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
   - pytest_node: tests/test_jqmc_kernel/test_twist_average_optimize.py::TestTwistAverageOptimize::test_step_energy_is_aggregated_on_twist_roots_then_broadcast
     executable_checks:
-      d8-n-067:
+      pair-n-067:
         site: tests/test_jqmc_kernel/test_twist_average_optimize.py::TestTwistAverageOptimize.test_step_energy_is_aggregated_on_twist_roots_then_broadcast#comparison-3
         comparator: numpy.testing.assert_allclose
         actual:
@@ -577,11 +583,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
-      d8-n-068:
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+      pair-n-068:
         site: tests/test_jqmc_kernel/test_twist_average_optimize.py::TestTwistAverageOptimize.test_step_energy_is_aggregated_on_twist_roots_then_broadcast#comparison-4
         comparator: numpy.testing.assert_allclose
         actual:
@@ -593,11 +599,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
-      d8-n-069:
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+      pair-n-069:
         site: tests/test_jqmc_kernel/test_twist_average_optimize.py::TestTwistAverageOptimize.test_step_energy_is_aggregated_on_twist_roots_then_broadcast#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -609,11 +615,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
-      d8-n-070:
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+      pair-n-070:
         site: tests/test_jqmc_kernel/test_twist_average_optimize.py::TestTwistAverageOptimize.test_step_energy_is_aggregated_on_twist_roots_then_broadcast#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -625,13 +631,13 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
   - pytest_node: tests/test_jqmc_kernel/test_twist_average_optimize.py::TestTwistAverageOptimize::test_driver_wires_step_energy_aggregation_into_mcmc_optimizer
     executable_checks:
-      d8-n-071:
+      pair-n-071:
         site: tests/test_jqmc_kernel/test_twist_average_optimize.py::TestTwistAverageOptimize.test_driver_wires_step_energy_aggregation_into_mcmc_optimizer#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -643,11 +649,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
-      d8-n-072:
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+      pair-n-072:
         site: tests/test_jqmc_kernel/test_twist_average_optimize.py::TestTwistAverageOptimize.test_driver_wires_step_energy_aggregation_into_mcmc_optimizer#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -659,10 +665,10 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
   - pytest_node: tests/test_jqmc_kernel/test_twist_average_optimize.py::TestTwistAverageOptimize::test_driver_enables_deriv_caches_by_default
 - verdict_method: VM-ERROR-DISPOSITION-001
   nodes:

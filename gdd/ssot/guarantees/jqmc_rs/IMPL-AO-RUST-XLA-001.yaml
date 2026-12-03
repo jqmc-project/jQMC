@@ -35,10 +35,6 @@ required_evidence:
             policy: CMP-XLA-RUST-STRICT-001
             zones:
             - ao_eval
-          mixed:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - ao_eval
   - pytest_node: tests/test_rs_kernel/test_atomic_orbital.py::test_compute_aos_cart_matches_jax
     executable_checks:
       comparison-1:
@@ -55,10 +51,6 @@ required_evidence:
             policy: CMP-XLA-RUST-STRICT-001
             zones:
             - ao_eval
-          mixed:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - ao_eval
   - pytest_node: tests/test_rs_kernel/test_atomic_orbital.py::test_compute_aos_grad_sphe_matches_jax
     executable_checks:
       comparison-1:
@@ -72,10 +64,6 @@ required_evidence:
           expression: ref
         precision:
           full:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - ao_grad_lap
-          mixed:
             policy: CMP-XLA-RUST-STRICT-001
             zones:
             - ao_grad_lap
@@ -101,10 +89,6 @@ required_evidence:
             policy: CMP-XLA-RUST-STRICT-001
             zones:
             - ao_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - ao_grad_lap
         iterations:
           variable: axis
           required_values:
@@ -127,10 +111,6 @@ required_evidence:
             policy: CMP-XLA-RUST-STRICT-001
             zones:
             - ao_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - ao_grad_lap
   - pytest_node: tests/test_rs_kernel/test_atomic_orbital.py::test_compute_aos_laplacian_cart_matches_jax
     executable_checks:
       comparison-1:
@@ -144,10 +124,6 @@ required_evidence:
           expression: ref
         precision:
           full:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - ao_grad_lap
-          mixed:
             policy: CMP-XLA-RUST-STRICT-001
             zones:
             - ao_grad_lap
@@ -170,10 +146,6 @@ required_evidence:
             policy: CMP-XLA-RUST-STRICT-001
             zones:
             - ao_eval
-          mixed:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - ao_eval
         iterations:
           variable: tag
           required_values:
@@ -193,11 +165,6 @@ required_evidence:
           expression: ref
         precision:
           full:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - ao_eval
-            - ao_grad_lap
-          mixed:
             policy: CMP-XLA-RUST-STRICT-001
             zones:
             - ao_eval
@@ -231,11 +198,6 @@ required_evidence:
             zones:
             - ao_eval
             - ao_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - ao_eval
-            - ao_grad_lap
         iterations:
           variable: tag
           required_values:
@@ -255,11 +217,6 @@ required_evidence:
           expression: ref_v
         precision:
           full:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - ao_eval
-            - ao_grad_lap
-          mixed:
             policy: CMP-XLA-RUST-STRICT-001
             zones:
             - ao_eval
@@ -285,11 +242,6 @@ required_evidence:
             zones:
             - ao_eval
             - ao_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - ao_eval
-            - ao_grad_lap
         iterations:
           variable: seed_label
           required_values:
@@ -307,11 +259,6 @@ required_evidence:
           expression: gry
         precision:
           full:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - ao_eval
-            - ao_grad_lap
-          mixed:
             policy: CMP-XLA-RUST-STRICT-001
             zones:
             - ao_eval
@@ -337,11 +284,6 @@ required_evidence:
             zones:
             - ao_eval
             - ao_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - ao_eval
-            - ao_grad_lap
         iterations:
           variable: seed_label
           required_values:
@@ -363,11 +305,6 @@ required_evidence:
             zones:
             - ao_eval
             - ao_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - ao_eval
-            - ao_grad_lap
         iterations:
           variable: seed_label
           required_values:
@@ -376,7 +313,7 @@ required_evidence:
           - '2'
   - pytest_node: tests/test_rs_kernel/test_complex_ao.py::test_compute_aos_complex
     executable_checks:
-      d8-i-087:
+      pair-i-087:
         site: tests/test_rs_kernel/test_complex_ao.py::test_compute_aos_complex#inequality-1
         comparator: python.inequality
         actual:
@@ -387,10 +324,6 @@ required_evidence:
           expression: ref
         precision:
           full:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - ao_eval
-          mixed:
             policy: CMP-XLA-RUST-STRICT-001
             zones:
             - ao_eval
@@ -417,11 +350,6 @@ required_evidence:
             zones:
             - ao_eval
             - ao_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - ao_eval
-            - ao_grad_lap
         iterations:
           variable: seed_label
           required_values:
@@ -439,11 +367,6 @@ required_evidence:
           expression: grx
         precision:
           full:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - ao_eval
-            - ao_grad_lap
-          mixed:
             policy: CMP-XLA-RUST-STRICT-001
             zones:
             - ao_eval
@@ -469,11 +392,6 @@ required_evidence:
             zones:
             - ao_eval
             - ao_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - ao_eval
-            - ao_grad_lap
         iterations:
           variable: seed_label
           required_values:
@@ -495,11 +413,6 @@ required_evidence:
             zones:
             - ao_eval
             - ao_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - ao_eval
-            - ao_grad_lap
         iterations:
           variable: seed_label
           required_values:
@@ -517,11 +430,6 @@ required_evidence:
           expression: ref_lap
         precision:
           full:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - ao_eval
-            - ao_grad_lap
-          mixed:
             policy: CMP-XLA-RUST-STRICT-001
             zones:
             - ao_eval
@@ -549,11 +457,6 @@ required_evidence:
             zones:
             - ao_eval
             - ao_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - ao_eval
-            - ao_grad_lap
       comparison-2:
         site: tests/test_rs_kernel/test_ao_cart_deriv.py::test_value_grad_lap#comparison-2
         comparator: numpy.allclose
@@ -569,11 +472,6 @@ required_evidence:
             zones:
             - ao_eval
             - ao_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - ao_eval
-            - ao_grad_lap
       comparison-3:
         site: tests/test_rs_kernel/test_ao_cart_deriv.py::test_value_grad_lap#comparison-3
         comparator: numpy.allclose
@@ -585,11 +483,6 @@ required_evidence:
           expression: lap_ref
         precision:
           full:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - ao_eval
-            - ao_grad_lap
-          mixed:
             policy: CMP-XLA-RUST-STRICT-001
             zones:
             - ao_eval

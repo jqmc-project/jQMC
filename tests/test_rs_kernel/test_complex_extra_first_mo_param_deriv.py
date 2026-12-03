@@ -21,18 +21,10 @@ and from the MCMC driver adapter ``_RsComplexPdCtx.pd_el_mo`` (the direct-MO kin
 of ``dE_L/dc`` for ``opt_geminal``), must equal reverse-mode AD of the XLA
 ``Re compute_kinetic_energy`` with respect to the geminal, read at
 ``orb_data_{up,dn}_spin.mo_coefficients`` (the JAX convention for a real function of a
-complex leaf, ``dT/dRe C - i dT/dIm C``), in the active precision policy. The reference
-differentiates the kinetic energy itself and uses no Rust code. In full precision the same
+complex leaf, ``dT/dRe C - i dT/dIm C``), in full precision at the strict budget. The
+reference differentiates the kinetic energy itself and uses no Rust code. The same
 reference agrees with fourth-order central finite differences along Re and Im of the largest
-entries (recorded in issue #76); it is not repeated here because mixed precision has no
-finite-difference verdict.
-
-Precision scope (#163): the independent AD statements below apply in full at the strict budget.
-Mixed evaluates only the native analytical quantities against the identical native route rebuilt
-in full. Both policies load fresh Hamiltonians from the same full-precision serialized physical
-input and use identical deterministic coordinates. Each homogeneous parameter block meets the
-central fidelity budget and rejects an out-of-budget mixed perturbation. No native precision
-zone is promoted and no mixed case is skipped.
+entries (recorded in issue #76); it is not repeated here.
 """
 
 # Copyright (C) 2024- Kosuke Nakano
@@ -75,12 +67,7 @@ import numpy as np
 import pytest
 
 import jqmc_rs
-from jqmc._setting import get_tolerance_mixed_fidelity
-from tests._precision_fidelity import mixed_fidelity_blocks, mixed_vs_full, out_of_budget_mixed_block
-from tests.test_rs_kernel._native_precision_fidelity import (
-    full_source_hamiltonian_factory,
-)
-from jqmc._precision import get_tolerance_min, precision_policy_snapshot, is_mixed_precision_enabled
+from jqmc._precision import get_tolerance_min
 from jqmc.atomic_orbital import (
     AOs_bspline_complex_data,
     AOs_composite_data,
@@ -89,11 +76,6 @@ from jqmc.atomic_orbital import (
 from jqmc.jqmc_mcmc import _geminal_inv_batched, _RsComplexPdCtx
 from jqmc.wavefunction import compute_kinetic_energy
 from tests.test_rs_kernel._rs_fixtures import rs_ham
-
-
-def assert_parameter_derivative_mixed_fidelity(mixed, full, atol, rtol):
-    """Bind the central block norm directly to this module source."""
-    assert np.abs(mixed - full).max() <= atol + rtol * np.abs(full).max()
 
 
 jax.config.update("jax_enable_x64", True)
@@ -157,7 +139,7 @@ def _native_derivative_outputs(ham, r_up, r_dn):
         _geminal_inv_batched(geminal, jnp.asarray(r_up)[None], jnp.asarray(r_dn)[None])[1][0], dtype=np.complex128
     )
     free_up, free_dn = jqmc_rs.grad_T_mo_withJ_complex(geminal, jastrow, r_up, r_dn, geminal_inv)
-    ctx = jqmc_rs.build_obs_ctx(geminal, jastrow, coulomb, True, True, True, precision_policy=precision_policy_snapshot())
+    ctx = jqmc_rs.build_obs_ctx(geminal, jastrow, coulomb, True, True, True)
     adapter_up, adapter_dn = _RsComplexPdCtx(geminal, jastrow, coulomb, ctx).pd_el_mo(r_up, r_dn, geminal_inv)
 
     return {
@@ -174,45 +156,6 @@ def _native_derivative_outputs(ham, r_up, r_dn):
 @pytest.mark.gdd_electron_configuration(mode="required", position_source="seeded-random")
 def test_complex_composite_kinetic_mo_derivative_matches_ad_in_both_child_orders(pattern, order):
     """Native complex dRe T/dC equals AD of the kinetic energy for (pGTO, extra) and (extra, pGTO)."""
-    if is_mixed_precision_enabled():
-        entry_liveness = get_tolerance_min(_ZONES, "medium")
-
-        def analytical(fresh):
-            r_up, r_dn = _configuration(fresh)
-            values = _native_derivative_outputs(fresh, r_up, r_dn)
-            geminal = fresh.wavefunction_data.geminal_data
-            up_shape = np.asarray(geminal.orb_data_up_spin.mo_coefficients).shape
-            dn_shape = np.asarray(geminal.orb_data_dn_spin.mo_coefficients).shape
-            expected_shapes = {
-                "dT/dC up (free kernel)": up_shape,
-                "dT/dC dn (free kernel)": dn_shape,
-                "dT/dC up (driver adapter)": up_shape,
-                "dT/dC dn (driver adapter)": dn_shape,
-            }
-            assert set(values) == set(expected_shapes), values.keys()
-            live_atol, live_rtol = entry_liveness
-            for name, value in values.items():
-                assert value.shape == expected_shapes[name], (name, value.shape, expected_shapes[name])
-                assert np.all(np.isfinite(value)), (name, value)
-                assert np.max(np.abs(value)) > live_atol + live_rtol * np.max(np.abs(value)), (name, value)
-            return values
-
-        factory = full_source_hamiltonian_factory(lambda: _hamiltonian(pattern, order))
-        mixed, full = mixed_vs_full(
-            factory,
-            analytical,
-            configure_native=jqmc_rs.configure_native_precision,
-            native_policy_snapshot=jqmc_rs.native_precision_support,
-        )
-        blocks = mixed_fidelity_blocks(mixed, full)
-        atol, rtol = get_tolerance_mixed_fidelity("parameter_derivative")
-        for mixed_block, full_block in blocks:
-            assert_parameter_derivative_mixed_fidelity(mixed_block, full_block, atol, rtol)
-        mutated = out_of_budget_mixed_block(*blocks[0], atol=atol, rtol=rtol)
-        with pytest.raises(AssertionError):
-            assert_parameter_derivative_mixed_fidelity(mutated, blocks[0][1], atol, rtol)
-        return
-
     ham = _hamiltonian(pattern, order)
     r_up, r_dn = _configuration(ham)
     wf = ham.wavefunction_data

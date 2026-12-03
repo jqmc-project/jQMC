@@ -20,12 +20,12 @@ required_evidence:
 - verdict_method: VM-IMPL-BACKEND-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_gfmc_forces.py::test_gfmc_stress_ecp_pbc_dtn
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {seed: 0, dltmove: false}
     - {seed: 0, dltmove: true}
   - pytest_node: tests/test_rs_kernel/test_gfmc_complex_force_stress.py::test_gfmc_complex_stress
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {kind: dtn, nlm: tmove}
     - {kind: dtn, nlm: dltmove}

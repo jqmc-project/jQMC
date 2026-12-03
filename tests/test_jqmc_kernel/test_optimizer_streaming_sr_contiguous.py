@@ -48,10 +48,10 @@ from mpi4py import MPI
 
 from jqmc._setting import (
     ATOL_BIT_EXACT,
-    ATOL_C9_GAMMA_SR_UPDATE,
+    ATOL_GAMMA_SR_UPDATE,
     ATOL_PYTHON_FP64_LOOSE,
     OPTIMIZER_DERIVATIVE_SAMPLE_BATCH,
-    RTOL_C9_GAMMA_SR_UPDATE,
+    RTOL_GAMMA_SR_UPDATE,
     RTOL_PYTHON_FP64_LOOSE,
     RTOL_PYTHON_FP64_ZERO,
     min_S_diag_abs,
@@ -89,7 +89,7 @@ _CASE = "j2-j3-sd-complex-source"  # J2 + J3 tie + SD S-Stiefel MO rows, complex
 # (an in-place write at a nonzero offset) + 552-sample tail.
 _SAMPLE_CASES = {64: "tall", 1100: "tall", 1500: "wide", 2600: "wide"}
 # Same well-conditioned shift as the two-rank tall CG oracle: a CG stopping
-# residual of ATOL_PYTHON_FP64_LOOSE bounds the CG error at the C9 tolerances.
+# residual of ATOL_PYTHON_FP64_LOOSE bounds the CG error at the SR-update tolerances.
 _EPSILON = 0.2
 
 
@@ -215,14 +215,14 @@ def test_temporary_free_chunk_operators_match_direct_and_one_contiguous_piece(co
             pieces, b, _EPSILON, max_iter=500, tol=tol, x0=np.zeros_like(b)
         )
         assert residual <= ATOL_PYTHON_FP64_LOOSE
-        np.testing.assert_allclose(q, q_direct, rtol=RTOL_C9_GAMMA_SR_UPDATE, atol=ATOL_C9_GAMMA_SR_UPDATE)
+        np.testing.assert_allclose(q, q_direct, rtol=RTOL_GAMMA_SR_UPDATE, atol=ATOL_GAMMA_SR_UPDATE)
 
     q_tall_direct = solve_local_device_tall_real_direct(jnp.asarray(X), jnp.asarray(F), _EPSILON)
     tol = ATOL_PYTHON_FP64_LOOSE / np.linalg.norm(F)
     for pieces, piece_forces in ((chunks, forces), ((X,), (F,))):
         q, residual, *_ = solve_local_device_tall_real_cg_chunks(pieces, piece_forces, _EPSILON, max_iter=500, tol=tol)
         assert residual <= ATOL_PYTHON_FP64_LOOSE
-        np.testing.assert_allclose(q, q_tall_direct, rtol=RTOL_C9_GAMMA_SR_UPDATE, atol=ATOL_C9_GAMMA_SR_UPDATE)
+        np.testing.assert_allclose(q, q_tall_direct, rtol=RTOL_GAMMA_SR_UPDATE, atol=ATOL_GAMMA_SR_UPDATE)
 
 
 @pytest.mark.parametrize("samples", sorted(_SAMPLE_CASES))
@@ -238,7 +238,7 @@ def test_streaming_device_sr_matches_dense_oracle_and_is_reproducible(samples):
     for run_regime, result in runs:
         assert run_regime == regime
         assert result.residual_norm <= ATOL_PYTHON_FP64_LOOSE
-        np.testing.assert_allclose(result.q, dense.q, rtol=RTOL_C9_GAMMA_SR_UPDATE, atol=ATOL_C9_GAMMA_SR_UPDATE)
+        np.testing.assert_allclose(result.q, dense.q, rtol=RTOL_GAMMA_SR_UPDATE, atol=ATOL_GAMMA_SR_UPDATE)
         np.testing.assert_allclose(
             result.prepared.metric_diagonal,
             dense.prepared.metric_diagonal,
@@ -269,7 +269,7 @@ def test_streaming_device_sr_frozen_coordinates_keep_contiguous_route():
     )
     assert streamed.prepared.frozen_coordinate_groups == dense.prepared.frozen_coordinate_groups
     assert streamed.residual_norm <= ATOL_PYTHON_FP64_LOOSE
-    np.testing.assert_allclose(streamed.q, dense.q, rtol=RTOL_C9_GAMMA_SR_UPDATE, atol=ATOL_C9_GAMMA_SR_UPDATE)
+    np.testing.assert_allclose(streamed.q, dense.q, rtol=RTOL_GAMMA_SR_UPDATE, atol=ATOL_GAMMA_SR_UPDATE)
 
     # epsilon = 0 is a valid shift: the zero frozen rows of the full-row
     # matrix must not make the direct solves singular. Device single-k direct

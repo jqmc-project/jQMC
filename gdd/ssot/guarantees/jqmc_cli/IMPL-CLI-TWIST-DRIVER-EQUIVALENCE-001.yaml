@@ -14,3 +14,4 @@ required_evidence:
 - verdict_method: VM-IMPL-ROUTE-PARITY-001
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_cli_twist_driver_equivalence_mpi.py::test_cli_twist_job_equals_direct_orchestrator
+    required_execution_profiles: [{name: mpi, world_size: 2}]

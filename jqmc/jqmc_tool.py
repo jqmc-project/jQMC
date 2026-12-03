@@ -48,7 +48,7 @@ import re
 import sys
 from enum import Enum
 from logging import Formatter, StreamHandler, getLogger
-from typing import Any
+from typing import Any, Literal
 
 import click
 import h5py
@@ -60,18 +60,20 @@ import tomlkit
 import typer
 from uncertainties import ufloat
 
+from . import _output_json_tool as tool_jsonl
 from ._build_info import build_info
+from ._output_json import OUTPUT_FILENAME, read_runs
+from ._block_history import jackknife_input_problem, warmup_rows
 from ._checkpoint import (
     compute_retained_accumulated_weights,
     load_driver_config_from_checkpoint,
     load_hamiltonian_from_checkpoint,
     load_observables_from_checkpoint,
     open_observable_datasets,
+    read_mcmc_history_layout,
 )
 from ._setting import (
-    GFMC_MIN_BIN_BLOCKS,
-    GFMC_MIN_COLLECT_STEPS,
-    GFMC_MIN_WARMUP_STEPS,
+    gfmc_analysis_input_problem,
     PGTO_EXP_TAIL_EPS_USER_DEFAULT,
     Bohr_to_Angstrom,
 )
@@ -95,13 +97,12 @@ from .jastrow_factor import (
     Jastrow_one_body_data,
     Jastrow_three_body_data,
     Jastrow_two_body_data,
-    _phase_free_j3_orbitals,
+    _DTN_PRESET_MAP,
 )
 from .jqmc_miscs import GENERATED_INPUT_OMITTED_KEYS, cli_parameters
 from .molecular_orbital import MOs_data
-from .output_parser import parse_vmc_steps
 from .structure import Structure_data
-from .trexio_wrapper import convert_trexio_to_twist_average_input, read_trexio_file
+from .trexio_wrapper import _read_trexio_twists, _write_trexio_twist_average_input, read_trexio_file
 from .wavefunction import Wavefunction_data
 
 log = getLogger("jqmc")
@@ -138,14 +139,17 @@ def _cli() -> None:
     """The jQMC tools."""
     # Every subcommand run reports where its code comes from. stderr keeps the
     # commands' stdout (parsed by jqmc_workflow) unchanged.
-    click.echo("\n".join(build_info().banner_lines()), err=True)
+    banner = build_info().banner_lines()
+    click.echo("\n".join(banner), err=True)
+    # The covered commands record these values in jqmc_tool_output.jsonl.
+    click.get_current_context().meta[tool_jsonl.BANNER_KEY] = banner
 
 
 # trexio_app
 trexio_app = typer.Typer(help="Read and Convert TREXIO files.")
 
 
-@trexio_app.command("show-info")
+@trexio_app.command("show-info", cls=tool_jsonl.command("trexio show-info"))
 def trexio_show_info(
     filename: str = typer.Argument(..., help="TREXIO file name."),
 ) -> None:
@@ -153,17 +157,17 @@ def trexio_show_info(
     (structure_data, aos_data, mos_data_up, mos_data_dn, geminal_data, coulomb_potential_data) = read_trexio_file(filename)
 
     for line in structure_data._get_info():
-        typer.echo(line)
+        tool_jsonl.echo(line)
     for line in aos_data._get_info():
-        typer.echo(line)
+        tool_jsonl.echo(line)
     for line in mos_data_up._get_info():
-        typer.echo(line)
+        tool_jsonl.echo(line)
     for line in mos_data_dn._get_info():
-        typer.echo(line)
+        tool_jsonl.echo(line)
     for line in geminal_data._get_info():
-        typer.echo(line)
+        tool_jsonl.echo(line)
     for line in coulomb_potential_data._get_info():
-        typer.echo(line)
+        tool_jsonl.echo(line)
 
 
 @trexio_app.command("show-detail")
@@ -181,11 +185,33 @@ def trexio_show_detail(
     typer.echo(coulomb_potential_data)
 
 
+class orbital_selection_type(str, Enum):
+    """Rule choosing the determinant orbitals from the source occupations (``--orbital-selection``)."""
+
+    integer = "integer"
+    occupation = "occupation"
+
+
+_ORBITAL_SELECTION_HELP = (
+    "Rule choosing the determinant orbitals from the source occupations. 'integer' (default): the orbitals with "
+    "occupation 1; fractional occupations are refused. 'occupation': per spin, clip every occupation to [0, 1], "
+    "sort largest first (stable, ties keep the source order k index, band index) and take the first N_up / N_dn; "
+    "accepts smeared occupations with warnings. N_up / N_dn come from the source metadata; non-integer spin "
+    "populations are refused."
+)
+
+
+def _orbital_selection_value(value: Any) -> str:
+    """The plain string of a ``--orbital-selection`` value (enum, string or typer default)."""
+    if isinstance(value, typer.models.OptionInfo):
+        value = value.default
+    return str(getattr(value, "value", value))
+
+
 class orbital_type(str, Enum):
-    """Orbital type."""
+    """J3 basis type (``-j3``): a GTO/pGTO AO basis choice or ``none``."""
 
     ao = "ao"
-    mo = "mo"
     ao_full = "ao-full"
     ao_small = "ao-small"
     ao_medium = "ao-medium"
@@ -248,14 +274,6 @@ _J3_SHELL_L_MAP = {"s": 0, "p": 1, "d": 2, "f": 3, "g": 4, "h": 5}
 # builder, but owns its DTN builder because the library entry point
 # (jqmc.jqmc_qe.run_qe2jqmc) must not raise click-specific exceptions.
 # ---------------------------------------------------------------------------
-
-
-_DTN_PRESET_MAP: dict[str, tuple[bool, bool, bool]] = {
-    "u": (True, False, False),
-    "u_chi": (True, True, False),
-    "u_f": (True, False, True),
-    "u_chi_f": (True, True, True),
-}
 
 
 def _build_jastrow_dtn_from_cli(
@@ -367,7 +385,7 @@ def _resolve_j3_gto_leaf(aos_data: AOs_base_data) -> AOs_GTO_base_data:
         if len(gto_children) == 0:
             raise NotImplementedError(
                 "J3 ao-basis on a composite AO container with no GTO/pGTO child "
-                "(plane-wave / B-spline only) is not supported; use j3_basis_type='mo'."
+                "(plane-wave / B-spline only) is not supported: J3 requires a GTO/pGTO AO basis."
             )
         if len(gto_children) > 1:
             raise NotImplementedError(
@@ -378,30 +396,38 @@ def _resolve_j3_gto_leaf(aos_data: AOs_base_data) -> AOs_GTO_base_data:
         return aos_data
     raise NotImplementedError(
         f"J3 ao-basis is not supported for AO container {type(aos_data).__name__} "
-        "(plane-wave / B-spline have no GTO shells); use j3_basis_type='mo'."
+        "(plane-wave / B-spline have no GTO shells): J3 requires a GTO/pGTO AO basis."
     )
+
+
+#: The ``-j3`` / ``j3_basis_type`` values. J3 is always a GTO/pGTO AO basis.
+J3_BASIS_CHOICES = ("none", "ao", "ao-full", "ao-small", "ao-medium", "ao-large")
+_J3_AO_CHOICES = frozenset(J3_BASIS_CHOICES[1:])
+
+
+def validate_j3_basis_type(j3_choice):
+    """Return the lower-case J3 basis choice, or raise ``ValueError`` before any source I/O.
+
+    The J3 basis is a GTO (Cartesian/spherical) or periodic pGTO AO basis; any
+    other value (including ``mo``) is refused.
+    """
+    value = "none" if j3_choice is None else str(getattr(j3_choice, "value", j3_choice)).lower()
+    if value not in J3_BASIS_CHOICES:
+        raise ValueError(
+            f"Invalid J3 basis type {value!r}; use none, ao, ao-small, ao-medium, ao-large or ao-full "
+            "(J3 requires a GTO/pGTO AO basis)."
+        )
+    return value
 
 
 def resolve_twist_average_j3_choice(j3_choice):
     """Return the AO J3 choice shared by every untiled twist, or ``None``.
 
     A combined twist input stores one phase-free J3 in ``/shared``. An AO basis
-    is k-independent, so one ordinary periodic copy serves every twist. MO J3
-    orbitals are the Bloch MOs of one twist and cannot be one shared object, so
-    ``mo`` is rejected before any source I/O.
+    is k-independent, so one ordinary periodic copy serves every twist.
     """
-    value = "none" if j3_choice is None else str(getattr(j3_choice, "value", j3_choice)).lower()
-    if value == "none":
-        return None
-    if value == "mo":
-        raise ValueError(
-            "Untiled twist averaging does not support an MO-based J3 (-j3 mo / j3_basis_type='mo'): its orbitals "
-            "are the Bloch MOs of one twist, so they are twist-dependent, while every twist must share one "
-            "phase-free J3 basis. Use ao, ao-small, ao-medium, ao-large or ao-full."
-        )
-    if value not in {"ao", "ao-full", "ao-small", "ao-medium", "ao-large"}:
-        raise ValueError(f"Invalid J3 basis type {value!r}; use none, ao, ao-small, ao-medium, ao-large or ao-full.")
-    return value
+    value = validate_j3_basis_type(j3_choice)
+    return None if value == "none" else value
 
 
 def build_supercell_jastrow_three_body(structure_data, shells_per_atom, j3_choice="ao-small"):
@@ -417,8 +443,8 @@ def build_supercell_jastrow_three_body(structure_data, shells_per_atom, j3_choic
 
     if not structure_data.pbc_flag:
         raise ValueError("supercell J3 requires a periodic physical structure")
-    if j3_choice not in {"ao", "ao-full", "ao-small", "ao-medium", "ao-large"}:
-        raise ValueError("tiled conversion requires an independent J3 AO basis (ao-small/medium/large/full), not Slater MOs")
+    if j3_choice not in _J3_AO_CHOICES:
+        raise ValueError(f"Invalid J3 basis type {j3_choice!r}; use ao, ao-small, ao-medium, ao-large or ao-full.")
     prims = []
     nuclei = []
     if len(shells_per_atom) != structure_data.natom:
@@ -442,7 +468,7 @@ def build_supercell_jastrow_three_body(structure_data, shells_per_atom, j3_choic
         polynominal_order_y=tuple(p.ang[1] for p in prims),
         polynominal_order_z=tuple(p.ang[2] for p in prims),
     )
-    j3 = build_jastrow_three_body_for_basis(home, None, j3_choice)
+    j3 = build_jastrow_three_body_for_basis(home, j3_choice)
     periodic = _apply_image_expansion_complex(j3.orb_data, structure_data, k_point=None, tol=AO_IMAGE_TRUNCATION_ATOL)
     result = j3.replace(orb_data=periodic)
     result.sanity_check()
@@ -451,24 +477,20 @@ def build_supercell_jastrow_three_body(structure_data, shells_per_atom, j3_choic
 
 def build_jastrow_three_body_for_basis(
     aos_data: AOs_base_data,
-    mos_data: MOs_data,
     j3_choice: str | None,
 ) -> Jastrow_three_body_data | None:
-    """Build a ``Jastrow_three_body_data`` from an AO/MO container + choice.
+    """Build a GTO/pGTO ``Jastrow_three_body_data`` from an AO container + choice.
 
     Shared by the TREXIO (``trexio convert-to``) and QE (``run_qe2jqmc``) paths
     so both expose an identical J3 surface. ``j3_choice`` is the already-resolved
-    lower-case string (``None`` / ``"none"`` -> returns ``None``). For the
-    ``ao*`` choices, a composite container must contain exactly one GTO/pGTO
-    leaf. That leaf is uncontracted and filtered with the ao-small /
-    ao-medium / ao-large / ao-full shell-selection criterion.
-    Every J3 basis is phase-free. For MO-based J3 the fixed reference MO
-    coefficients are retained, not recomputed or projected to real numbers;
-    combined twist inputs must share this one resulting J3 object.
+    lower-case string (``None`` / ``"none"`` -> returns ``None``). A composite
+    container must contain exactly one GTO/pGTO leaf. That leaf is
+    uncontracted and filtered with the ao-small / ao-medium / ao-large /
+    ao-full shell-selection criterion. Every J3 basis is phase-free.
     """
 
     if j3_choice is not None:
-        if j3_choice in {"ao", "ao-full", "ao-small", "ao-medium", "ao-large"}:
+        if j3_choice in _J3_AO_CHOICES:
             aos_data = _resolve_j3_gto_leaf(aos_data)
             aos_data = aos_data._build_uncontracted_aos()
             # PBC pgto leaves carry tiled per-primitive arrays; the J3 trim
@@ -645,12 +667,9 @@ def build_jastrow_three_body_for_basis(
                 aos_data = _apply_image_expansion_complex(aos_data, aos_data.structure_data, k_point=None, tol=_pgto_tol)
 
             jastrow_threebody_data = Jastrow_three_body_data.init_jastrow_three_body_data(orb_data=aos_data)
-        elif j3_choice == "mo":
-            jastrow_threebody_data = Jastrow_three_body_data.init_jastrow_three_body_data(
-                orb_data=_phase_free_j3_orbitals(mos_data)
-            )
         else:
-            raise ImportError(f"Invalid j3_basis_type = {j3_choice}.")
+            validate_j3_basis_type(j3_choice)
+            raise ValueError(f"Invalid J3 basis type {j3_choice!r}.")
     else:
         jastrow_threebody_data = None
     return jastrow_threebody_data
@@ -684,7 +703,7 @@ def _parse_tiling_selection(tiling, supertwist, twist_average):
     return matrix, twist
 
 
-@trexio_app.command("convert-to")
+@trexio_app.command("convert-to", cls=tool_jsonl.command("trexio convert-to"))
 def trexio_convert_to(
     trexio_file: str = typer.Argument(..., help="TREXIO filename."),
     hamiltonian_file: str = typer.Option("hamiltonian_data.h5", "-o", "--output", help="Output file name."),
@@ -696,7 +715,7 @@ def trexio_convert_to(
         orbital_type.none,
         "-j3",
         "--jastrow-3b-basis-set-type",
-        help="Jastrow three-body basis-set type (use 'none' to disable atomic/molecular-orbital-based J3 term).",
+        help=("Jastrow three-body GTO/pGTO AO basis: none (disable J3), ao, ao-small, ao-medium, ao-large or ao-full."),
     ),
     jastrow_dtn: str = typer.Option(
         "none",
@@ -766,16 +785,18 @@ def trexio_convert_to(
     supertwist: str = typer.Option(
         None, "--supertwist", help='Select a fractional supercell twist, e.g. "0.2 0.1 0"; otherwise infer the single sector.'
     ),
+    orbital_selection: orbital_selection_type = typer.Option(
+        orbital_selection_type.integer, "--orbital-selection", help=_ORBITAL_SELECTION_HELP
+    ),
 ) -> None:
     """Convert a TREXIO file to hamiltonian_data."""
 
     # Allow direct string inputs when trexio_convert_to is called programmatically (e.g., in tests)
     if isinstance(j3_basis_type, str):
         try:
-            j3_basis_type = orbital_type(j3_basis_type)
-        except ValueError:
-            # Leave as-is; downstream validation will raise a clearer error message.
-            pass
+            j3_basis_type = orbital_type(validate_j3_basis_type(j3_basis_type))
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc), param_hint="-j3") from exc
 
     if isinstance(j1_type, typer.models.OptionInfo):
         j1_type = j1_type.default
@@ -787,6 +808,7 @@ def trexio_convert_to(
         twist_average = twist_average.default
 
     tiling_values, selected_twist = _parse_tiling_selection(tiling, supertwist, twist_average)
+    orbital_selection = _orbital_selection_value(orbital_selection)
     if (twist_average or tiling_values) and ao_conv_to is not None:
         raise click.ClickException("--twist-average/--tiling preserve the source angular form; omit --ao-conv-to.")
     if twist_average and not tiling_values:
@@ -796,15 +818,22 @@ def trexio_convert_to(
             raise click.ClickException(str(exc)) from exc
 
     if tiling_values:
-        from .orbital_tiling_sources import read_tiled_trexio_sector, select_tiling_sector, trexio_tiling_sectors
+        from .orbital_tiling_sources import (
+            read_tiled_trexio_sector,
+            select_tiling_sector,
+            tiled_trexio_twist_label,
+            trexio_tiling_sectors,
+        )
 
-        if getattr(j3_basis_type, "value", j3_basis_type) == "mo":
-            raise click.ClickException("Tiling requires an independent supercell J3 basis; choose ao-small/medium/large/full.")
         sectors = trexio_tiling_sectors(trexio_file, tiling_values)
         sector = sectors[0] if twist_average else select_tiling_sector(sectors, selected_twist)
-        loaded = read_tiled_trexio_sector(trexio_file, tiling_values, sector)
+        loaded = read_tiled_trexio_sector(trexio_file, tiling_values, sector, orbital_selection=orbital_selection)
+    elif twist_average:
+        # Every twist is read once; ik=0 also gives the shared basis of the Jastrow below.
+        twists = _read_trexio_twists(trexio_file, orbital_selection=orbital_selection)
+        loaded = twists.twist0
     else:
-        loaded = read_trexio_file(trexio_file, store_tuple=True, twist_ik=0 if twist_average else None)
+        loaded = read_trexio_file(trexio_file, store_tuple=True, twist_ik=None, orbital_selection=orbital_selection)
     (structure_data, aos_data, mos_data, _, geminal_data, coulomb_potential_data) = loaded
 
     if j1_parmeter is not None:
@@ -845,7 +874,7 @@ def trexio_convert_to(
     # Untiled twist averaging: the TREXIO AO basis is shared by every k point,
     # so the ik=0 basis yields the one phase-free J3 that /shared stores; the
     # builder drops the Bloch phase and keeps the source angular form.
-    jastrow_threebody_data = build_jastrow_three_body_for_basis(aos_data, mos_data, j3_choice)
+    jastrow_threebody_data = build_jastrow_three_body_for_basis(aos_data, j3_choice)
 
     # DTN polynomial Jastrow (CASINO-style u / chi / f cutoff polynomials).
     # Mutually exclusive with the Pade J1 + J2 + AO J3 family. The CLI
@@ -894,7 +923,9 @@ def trexio_convert_to(
     )
 
     if twist_average and not tiling_values:
-        convert_trexio_to_twist_average_input(trexio_file, hamiltonian_file, jastrow_data=jastrow_data)
+        _write_trexio_twist_average_input(
+            trexio_file, hamiltonian_file, twists, jastrow_data=jastrow_data, orbital_selection=orbital_selection
+        )
         typer.echo(f"Twist-average Hamiltonian data is saved in {hamiltonian_file}.")
         return
 
@@ -937,7 +968,10 @@ def trexio_convert_to(
                         AO_SPHERICAL_PROJECTION_RESIDUAL_THRESHOLD,
                     )
             jastrow_data = jastrow_data.to_spherical()
-            geminal_data = geminal_data.to_spherical()
+            # A lossy projection of orthonormal rows is not orthonormal; the
+            # projected occupied rows are orthonormalized like every stored MO set
+            # (same span, so each determinant changes by a constant only).
+            geminal_data = geminal_data.to_spherical().orthonormalized()
         else:
             raise ValueError(f"Invalid ao_conv_to = {ao_conv_to!r}. Must be 'cart', 'sphe', or None.")
 
@@ -957,15 +991,50 @@ def trexio_convert_to(
                 sd = (
                     geminal_data
                     if index == 0
-                    else read_tiled_trexio_sector(trexio_file, tiling_values, sector, expand_j3_basis=False)[4]
+                    else read_tiled_trexio_sector(
+                        trexio_file, tiling_values, sector, expand_j3_basis=False, orbital_selection=orbital_selection
+                    )[4]
                 )
                 writer.write_tiled_twist(index, sector[2], sd)
+        _write_trexio_orbital_selection(
+            hamiltonian_file,
+            trexio_file,
+            orbital_selection,
+            geminal_data,
+            [(s[1], tiled_trexio_twist_label(s)) for s in sectors],
+        )
         typer.echo(f"Tiled twist-average Hamiltonian data is saved in {hamiltonian_file}.")
         return
 
     hamiltonian_data.save_to_hdf5(hamiltonian_file)
+    if tiling_values:
+        twist_sources = [(sector[1], tiled_trexio_twist_label(sector))]
+    else:
+        twist_sources = [((0,), "twist 0")]
+    _write_trexio_orbital_selection(hamiltonian_file, trexio_file, orbital_selection, geminal_data, twist_sources)
 
     typer.echo(f"Hamiltonian data is saved in {hamiltonian_file}.")
+
+
+def _write_trexio_orbital_selection(hamiltonian_file, trexio_file, orbital_selection, geminal_data, twist_sources):
+    """Record the selected orbitals of every twist ``(k indices, label)`` in ``hamiltonian_file``."""
+    from .orbital_selection import OrbitalSelectionRecord, write_orbital_selection
+    from .trexio_wrapper import trexio_orbital_selection
+
+    write_orbital_selection(
+        hamiltonian_file,
+        OrbitalSelectionRecord(
+            selection=orbital_selection,
+            num_electron_up=int(geminal_data.num_electron_up),
+            num_electron_dn=int(geminal_data.num_electron_dn),
+            twists=tuple(
+                trexio_orbital_selection(
+                    trexio_file, k_indices, orbital_selection=orbital_selection, twist=label, log_warnings=False
+                )
+                for k_indices, label in twist_sources
+            ),
+        ),
+    )
 
 
 typer_click_trexio = typer.main.get_command(trexio_app)
@@ -979,7 +1048,7 @@ _cli.add_command(typer_click_trexio, "trexio")
 qe_app = typer.Typer(help="Read and convert Quantum ESPRESSO PW projections.")
 
 
-@qe_app.command("convert-to")
+@qe_app.command("convert-to", cls=tool_jsonl.command("qe"))
 def qe_convert_to(
     qe_save_dir: str = typer.Argument(
         ...,
@@ -1018,7 +1087,7 @@ def qe_convert_to(
             "Unfold complete QE k cosets into a supercell while retaining the primitive "
             'k blocks. Pass one quoted argument: --tiling "3 3 3" for a diagonal matrix, '
             'or --tiling "2 1 1 1 1 1 3 2 1" for a row-major full matrix. '
-            "Supports --kind pw/bspline/pgto/pgto+pw and --twist-average."
+            "Supports --kind pw/bspline/pgto/pgto+pw/pgto+bspline and --twist-average."
         ),
     ),
     supertwist: str = typer.Option(
@@ -1040,15 +1109,6 @@ def qe_convert_to(
     ),
     spline_order: int = typer.Option(
         5, "--spline-order", help="B-spline polynomial degree: 5 = quintic (C4, recommended for forces), 3 = cubic (C2)."
-    ),
-    orthonormalize: bool = typer.Option(
-        True,
-        "--orthonormalize/--no-orthonormalize",
-        help=(
-            "kind='pgto' only: orthonormalize the projected MOs of every (k, spin) block in the periodic "
-            "AO metric by band-order Cholesky (keeps the span of every lowest-N band subset). Ignored "
-            "for the other kinds."
-        ),
     ),
     ecutwfc: str = typer.Option(
         None,
@@ -1081,8 +1141,9 @@ def qe_convert_to(
         "-j3",
         "--jastrow-3b-basis-set-type",
         help=(
-            "Jastrow three-body basis: none, ao-small/medium/large/full, ao, or mo. "
-            "With tiling, ao* builds an independent supercell pGTO basis from UPF; mo is unavailable."
+            "Jastrow three-body GTO/pGTO AO basis: none, ao, ao-small, ao-medium, ao-large or ao-full. "
+            "For kind=pw/bspline, with tiling, or with twist averaging, ao* builds an independent "
+            "periodic pGTO basis from the UPF shells."
         ),
     ),
     jastrow_dtn: str = typer.Option(
@@ -1104,8 +1165,13 @@ def qe_convert_to(
     dtn_cutoff_ratio_f: float = typer.Option(
         DTN_DEFAULT_CUTOFF_RATIO, "--dtn-cutoff-ratio-f", help="PBC f cutoff ratio relative to R_ins/2."
     ),
-    ewald_tol: float = typer.Option(1.0e-10, "--ewald-tol", help="Per-channel truncation tolerance of the Ewald summation."),
+    ewald_tol: float = typer.Option(
+        1.0e-10, "--ewald-tol", help="Per-channel truncation tolerance of the Ewald summation, finite with 0 < tol <= exp(-1)."
+    ),
     ecp_z_cores: list[float] = typer.Option(None, "--ecp-z-core", help="Per-atom core-electron count."),
+    orbital_selection: orbital_selection_type = typer.Option(
+        orbital_selection_type.integer, "--orbital-selection", help=_ORBITAL_SELECTION_HELP
+    ),
     verbosity: str = typer.Option(None, "--verbosity", help="Logger verbosity ('low', 'high', ...)."),
 ) -> None:
     """Convert a QE 'prefix.save' directory to a jQMC Hamiltonian HDF5 file."""
@@ -1132,6 +1198,10 @@ def qe_convert_to(
         stream_handler.setLevel(log_level)
 
     tiling_values, selected_twist = _parse_tiling_selection(tiling, supertwist, twist_average)
+    try:
+        validate_j3_basis_type(_v(j3_basis_type))
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc), param_hint="-j3") from exc
 
     qe_params = {
         "qe_save_dir": qe_save_dir,
@@ -1146,9 +1216,9 @@ def qe_convert_to(
         "max_cond_number": _v(max_cond_number),
         "mesh_factor": _v(mesh_factor),
         "spline_order": _v(spline_order),
-        "orthonormalize": bool(_v(orthonormalize)),
         "ewald_tol": _v(ewald_tol),
         "ecp_z_cores": list(_v(ecp_z_cores) or []),
+        "orbital_selection": _orbital_selection_value(orbital_selection),
     }
     jastrow_params = {
         "j1_parameter": _v(j1_parameter),
@@ -1196,7 +1266,7 @@ _cli.add_command(typer_click_qe, "qe")
 hamiltonian_app = typer.Typer(help="Read and convert Hamiltonian data.")
 
 
-@hamiltonian_app.command("show-info")
+@hamiltonian_app.command("show-info", cls=tool_jsonl.command("hamiltonian show-info"))
 def hamiltonian_show_info(
     hamiltonian_data: str = typer.Argument(..., help="hamiltonian_data file, e.g. hamiltonian_data.h5"),
     twist_index: int = typer.Option(0, "--twist", help="Twist index to show for a twist-averaged input."),
@@ -1210,7 +1280,7 @@ def hamiltonian_show_info(
     hamiltonian = _load_hamiltonian_for_tool(hamiltonian_data, twist_index, echo_twist_table=True)
     hamiltonian.sanity_check()
     for line in hamiltonian._get_info():
-        typer.echo(line)
+        tool_jsonl.echo(line)
 
 
 def _load_hamiltonian_for_tool(path: str, twist_index: int, *, echo_twist_table: bool = False) -> Hamiltonian_data:
@@ -1233,7 +1303,7 @@ def _load_hamiltonian_for_tool(path: str, twist_index: int, *, echo_twist_table:
     return load_twist(path, twist_index)
 
 
-@hamiltonian_app.command("to-xyz")
+@hamiltonian_app.command("to-xyz", cls=tool_jsonl.command("hamiltonian to-xyz"))
 def hamiltonian_to_xyz(
     hamiltonian_data: str = typer.Argument(..., help="hamiltonian_data file, e.g. hamiltonian_data.h5"),
     xyz_file: str = typer.Option("struct.xyz", "-o", "--output", help="Output file name."),
@@ -1257,7 +1327,7 @@ class ansatz_type(str, Enum):
     jagpn = "jagpn"
 
 
-@hamiltonian_app.command("conv-wf")
+@hamiltonian_app.command("conv-wf", cls=tool_jsonl.command("hamiltonian conv-wf"))
 def hamiltonian_convert_wavefunction(
     hamiltonian_data_org_file: str = typer.Argument(..., help="hamiltonian_data file, e.g. hamiltonian_data.h5"),
     convert_to: ansatz_type = typer.Option(..., "-c", "--convert-to", help="Ansatz to convert to: jagp or jagpn."),
@@ -1302,6 +1372,46 @@ typer_click_hamiltonian = typer.main.get_command(hamiltonian_app)
 
 _cli.add_command(typer_click_hamiltonian, "hamiltonian")
 
+
+def _generate_input_file(
+    job_type: Literal["vmc", "mcmc", "lrdmc-bra"],
+    *,
+    flag: bool,
+    filename: str,
+    exclude_comment: bool,
+) -> None:
+    """Write the requested CLI template in control/job/coulomb section order.
+
+    LRDMC omits evolving restart keys from its job section so the generated
+    file can also be used for continuation after the user enables restart.
+    """
+    if not flag:
+        typer.echo("Activate the flag (-g) to generate an input file. See --help for more information.")
+        return
+
+    doc = tomlkit.document()
+    for section in ("control", job_type, "coulomb"):
+        table = tomlkit.table()
+        omitted_keys = GENERATED_INPUT_OMITTED_KEYS.get(section, ()) if section == "lrdmc-bra" else ()
+        for key, value in cli_parameters[section].items():
+            if key in omitted_keys:
+                continue
+            if value is None:
+                table[key] = str(value)
+            else:
+                table[key] = value
+            # tomlkit returns a boolean value as a plain bool, which cannot carry a comment.
+            if not exclude_comment and not isinstance(value, bool):
+                table[key].comment(cli_parameters[f"{section}_comments"][key])
+        if section == "control":
+            table["job_type"] = job_type
+        doc.add(section, table)
+
+    with open(filename, "w") as f:
+        f.write(tomlkit.dumps(doc))
+    typer.echo(f"Input file is generated: {filename}")
+
+
 # VMC app
 vmc_app = typer.Typer(help="Pre- and Post-Processing for VMC calculations.")
 
@@ -1313,52 +1423,16 @@ def vmc_generate_input(
     exclude_comment: bool = typer.Option(False, "-nc", "--without-comment", help="Exclude comments in the input file."),
 ) -> None:
     """Generate an input file for VMCopt calculations."""
-    if flag:
-        doc = tomlkit.document()
-
-        control_table = tomlkit.table()
-        for key, value in cli_parameters["control"].items():
-            if value is None:
-                control_table[key] = str(value)
-            else:
-                control_table[key] = value
-            # tomlkit returns a boolean value as a plain bool, which cannot carry a comment.
-            if not exclude_comment and not isinstance(value, bool):
-                control_table[key].comment(cli_parameters["control_comments"][key])
-        control_table["job_type"] = "vmc"
-        doc.add("control", control_table)
-
-        vmc_table = tomlkit.table()
-        for key, value in cli_parameters["vmc"].items():
-            if value is None:
-                vmc_table[key] = str(value)
-            else:
-                vmc_table[key] = value
-            if not exclude_comment and not isinstance(value, bool):
-                vmc_table[key].comment(cli_parameters["vmc_comments"][key])
-        doc.add("vmc", vmc_table)
-
-        coulomb_table = tomlkit.table()
-        for key, value in cli_parameters["coulomb"].items():
-            if value is None:
-                coulomb_table[key] = str(value)
-            else:
-                coulomb_table[key] = value
-            if not exclude_comment and not isinstance(value, bool):
-                coulomb_table[key].comment(cli_parameters["coulomb_comments"][key])
-        doc.add("coulomb", coulomb_table)
-
-        with open(filename, "w") as f:
-            f.write(tomlkit.dumps(doc))
-        typer.echo(f"Input file is generated: {filename}")
-
-    else:
-        typer.echo("Activate the flag (-g) to generate an input file. See --help for more information.")
+    _generate_input_file("vmc", flag=flag, filename=filename, exclude_comment=exclude_comment)
 
 
-@vmc_app.command("analyze-output")
+@vmc_app.command("analyze-output", cls=tool_jsonl.command("vmc analyze-output"))
 def vmc_analyze_output(
-    filenames: list[str] = typer.Argument(..., help="Output files of vmc optimizations."),
+    filenames: list[str] = typer.Argument(
+        ...,
+        help="jqmc_output.jsonl files written by jqmc for vmc optimizations "
+        "(or the jqmc_output_mpirank_N.jsonl of a run with a per-rank verbosity).",
+    ),
     plot_graph: bool = typer.Option(
         False,
         "-p",
@@ -1367,26 +1441,46 @@ def vmc_analyze_output(
     ),
     save_graph: str = typer.Option(None, "-s", "--save-graph", help="Specify a graph filename."),
 ) -> None:
-    """Analyze the output files of vmc optimizations.
+    """Analyze the jqmc_output.jsonl files of vmc optimizations.
 
-    Each file is read with jqmc.output_parser.parse_vmc_steps, so every value
-    stays with the "Optimization step" header it follows. A step whose energy,
-    force or signal-to-noise line is absent (a step that did not finish) is
-    shown with "-" and reported on stderr. A non-finite value is a diverged
-    optimization: its row is shown, the steps are named on stderr and the command
-    exits with status 1 without writing a graph. Input without any optimization
-    step is refused the same way.
+    Each file is read with jqmc._output_json.read_runs; the rows are the step
+    records of every run, in the order of the files and then of the runs in a
+    file (a restart appends its run to the same file). A run that ends with an
+    error record, or without an end record, did not finish: its steps are shown
+    and the run is named on stderr (with the recorded exception for an error).
+    A file that is not JSON Lines (for example a standard-output log) is
+    refused with status 1. A step whose energy, force or signal-to-noise value
+    is absent (a step that did not finish) is shown with "-" and reported on
+    stderr. A non-finite value is a diverged optimization: its row is shown,
+    the steps are named on stderr and the command exits with status 1 without
+    writing a graph. Input without any optimization step is refused the same way.
     """
     steps = []
     for filename in filenames:
-        with open(filename) as f:
-            file_steps = parse_vmc_steps(f.read())
+        try:
+            runs = read_runs(filename)
+        except (ValueError, KeyError, TypeError) as exc:
+            tool_jsonl.echo(
+                tool_jsonl.ERROR(
+                    message=f"{filename} is not a JSON Lines file of jqmc records ({exc}); "
+                    f"vmc analyze-output expects the {OUTPUT_FILENAME} written by jqmc."
+                ),
+                err=True,
+            )
+            raise typer.Exit(code=1) from exc
+        file_steps = []
+        for index, records in enumerate(runs, start=1):
+            file_steps.extend(record for record in records if record["record"] == "step")
+            if records[-1]["record"] == "error":
+                typer.echo(f"Warning: run {index} in {filename} stopped with an error: {records[-1]['exception']}.", err=True)
+            elif records[-1]["record"] != "end":
+                typer.echo(f"Warning: run {index} in {filename} did not finish (no end record).", err=True)
         if not file_steps:
-            typer.echo(f"Warning: {filename} contains no 'Optimization step' header; no rows were read from it.", err=True)
+            typer.echo(f"Warning: {filename} contains no optimization step record; no rows were read from it.", err=True)
         steps.extend((filename, step) for step in file_steps)
 
     if not steps:
-        typer.echo(f"Error: no VMC optimization step was found in {', '.join(filenames)}.", err=True)
+        tool_jsonl.echo(tool_jsonl.ERROR(message=f"no VMC optimization step was found in {', '.join(filenames)}."), err=True)
         raise typer.Exit(code=1)
 
     keys = ("energy", "energy_error", "max_force", "max_force_error", "signal_to_noise_ratio")
@@ -1430,14 +1524,16 @@ def vmc_analyze_output(
 
     if incomplete:
         typer.echo(
-            "Warning: optimization step(s) without an energy, max generalized force or signal-to-noise line "
+            "Warning: optimization step(s) without an energy, max generalized force or signal-to-noise value "
             f"(the step did not finish): {_step_names(incomplete)}.",
             err=True,
         )
     if nonfinite:
-        typer.echo(
-            f"Error: non-finite energy or generalized force in optimization step(s) {_step_names(nonfinite)}; "
-            "the optimization diverged and these rows are not a result.",
+        tool_jsonl.echo(
+            tool_jsonl.ERROR(
+                message=f"non-finite energy or generalized force in optimization step(s) {_step_names(nonfinite)}; "
+                "the optimization diverged and these rows are not a result."
+            ),
             err=True,
         )
         raise typer.Exit(code=1)
@@ -1908,6 +2004,139 @@ def _average_wf_pattern_warnings(digests: dict[str, list[bytes]], names: list[st
     return warnings if partial is None else [*warnings, partial]
 
 
+def _average_wf_write_like(dataset: h5py.Dataset, values: Any) -> None:
+    """Overwrite ``dataset`` in place with ``values`` in its stored shape and dtype."""
+    array = np.asarray(values)
+    if array.shape != dataset.shape:
+        raise _AverageWfRefusal(f"{dataset.name}: the orthonormalized values have shape {array.shape}, not {dataset.shape}.")
+    if dataset.dtype.kind != "c" and np.iscomplexobj(array):
+        if np.any(np.imag(array) != 0.0):
+            raise _AverageWfRefusal(f"{dataset.name}: the orthonormalized values of a real leaf are complex.")
+        array = np.real(array)
+    dataset[...] = array.astype(dataset.dtype)
+
+
+def _average_wf_object_at(root: Any, parts: list[str]) -> Any:
+    """The loaded object stored at the HDF5 group path ``parts`` below ``root`` (tuples are numbered groups)."""
+    for part in parts:
+        root = root[int(part)] if part.isdigit() else getattr(root, part)
+    return root
+
+
+def _average_wf_canonicalize(path: str, layout: str, averaged: list[str]) -> list[str]:
+    """Write the canonical form of every averaged part of the wave function.
+
+    The mean of S-orthonormal MO rows is not orthonormal (``M = 1 - Cov_S``),
+    a mean basis changes ``S`` itself, and the mean of unit-norm contractions
+    is not unit norm. The averaged wave function is loaded as a run loads it
+    and replaced by :meth:`jqmc.wavefunction.Wavefunction_data.canonicalized`:
+    every averaged Gaussian contraction is written back with unit norm (the
+    AOs are unchanged), every SD or AGPn determinant whose MOs, pairing
+    coefficients or AO basis were averaged gets its orthonormalized MO rows
+    (an SD changes by a constant factor only, a closed-shell AGPn keeps its
+    geminal matrix with new natural orbitals and occupations), an open-shell
+    geminal is written in the open-shell canonical form of its unpaired
+    orbitals, and every AGP / AGPn pairing matrix is then written normalized
+    to ``<G|G> = N_pairs`` (each a constant factor of the wave function).
+    Everything else is left bitwise. Returns the geminal groups whose MO rows
+    were rewritten.
+    """
+    from .determinant import AGPn_data, SD_data, _unwrap_aos_container
+
+    def touches(prefixes: tuple[str, ...]) -> bool:
+        return any(leaf.startswith(prefixes) for leaf in averaged)
+
+    if layout == "twist-average":
+        from ._twist_average import _load_twist_for_canonicalization, load_twist_average_input
+
+        shared = touches(("/shared/wavefunction_data/geminal_data/",))
+        targets = [
+            (f"/twists/twist_{index:03d}", index)
+            for index in range(load_twist_average_input(path).n_twist)
+            if shared
+            or touches(
+                (
+                    f"/twists/twist_{index:03d}/mo_coefficients_",
+                    f"/twists/twist_{index:03d}/aos_data_",
+                    f"/twists/twist_{index:03d}/lambda_matrix",
+                )
+            )
+        ]
+    else:
+        targets = [("/wavefunction_data/geminal_data", None)] if touches(("/wavefunction_data/geminal_data/",)) else []
+    with h5py.File(path, "r") as file:
+        radial_groups = sorted(
+            {
+                group_path
+                for group_path, name in (leaf.rsplit("/", 1) for leaf in averaged if "@" not in leaf)
+                if name in ("exponents", "coefficients")
+                and _average_wf_attr_str(file[group_path].attrs.get("_class_name")) == "AO_radial_shell_data"
+            }
+        )
+
+    canonical: dict[int | None, Hamiltonian_data] = {}
+
+    def canonical_hamiltonian(twist_index: int | None, context: str) -> Hamiltonian_data:
+        if twist_index not in canonical:
+            try:
+                # The mean MO rows are not orthonormal yet: load without the
+                # refusal; the canonical file is loaded by _average_wf_validate.
+                hamiltonian = (
+                    Hamiltonian_data._load_for_canonicalization(path)
+                    if twist_index is None
+                    else _load_twist_for_canonicalization(path, twist_index)
+                )
+                canonical[twist_index] = hamiltonian.replace(wavefunction_data=hamiltonian.wavefunction_data.canonicalized())
+            except (FloatingPointError, NotImplementedError, ValueError) as exc:
+                raise _AverageWfRefusal(
+                    f"the averaged wave function of {context} has no canonical form ({type(exc).__name__}: {exc}); a "
+                    "contraction or an orbital that changed sign between steps averages to a vanishing one."
+                ) from exc
+        return canonical[twist_index]
+
+    for group_path in radial_groups:
+        parts = group_path.strip("/").split("/")
+        if layout != "twist-average":
+            radial = _average_wf_object_at(canonical_hamiltonian(None, group_path), parts)
+        elif parts[0] == "shared":
+            radial = _average_wf_object_at(canonical_hamiltonian(0, group_path), parts[1:])
+        else:
+            spin = {"aos_data_up": "orb_data_up_spin", "aos_data_dn": "orb_data_dn_spin"}[parts[2]]
+            twist = canonical_hamiltonian(int(parts[1].removeprefix("twist_")), group_path)
+            aos = _unwrap_aos_container(getattr(twist.wavefunction_data.geminal_data, spin))
+            radial = _average_wf_object_at(aos, parts[3:])
+        with h5py.File(path, "r+") as out:
+            _average_wf_write_like(out[group_path]["coefficients"], radial.coefficients)
+
+    rewritten: list[str] = []
+    for group_path, twist_index in targets:
+        geminal = canonical_hamiltonian(twist_index, group_path).wavefunction_data.geminal_data
+        if not isinstance(geminal, (SD_data, AGPn_data)):
+            # AGP: no orbital orthonormality is assumed; an open shell is in the open-shell canonical form
+            # and the pairing matrix is normalized.
+            with h5py.File(path, "r+") as out:
+                _average_wf_write_like(out[group_path]["lambda_matrix"], geminal.lambda_matrix)
+            continue
+        up = np.asarray(geminal.orb_data_up_spin.mo_coefficients)
+        dn = np.asarray(geminal.orb_data_dn_spin.mo_coefficients)
+        with h5py.File(path, "r+") as out:
+            group = out[group_path]
+            if twist_index is None:
+                _average_wf_write_like(group["orb_data_up_spin/mo_coefficients"], up)
+                _average_wf_write_like(group["orb_data_dn_spin/mo_coefficients"], dn)
+                if isinstance(geminal, AGPn_data):
+                    _average_wf_write_like(group["lambda_diag"], geminal.lambda_diag)
+                    if np.asarray(geminal.lambda_unpaired).size:
+                        _average_wf_write_like(group["lambda_unpaired"], geminal.lambda_unpaired)
+            else:
+                _average_wf_write_like(group["mo_coefficients_up"], up)
+                _average_wf_write_like(group["mo_coefficients_dn"], dn)
+                if isinstance(geminal, AGPn_data):
+                    _average_wf_write_like(group["lambda_matrix"], geminal.lambda_matrix)
+        rewritten.append(group_path)
+    return rewritten
+
+
 def _average_wf_validate(path: str, layout: str) -> None:
     """Load the written file through the loaders a jQMC run uses."""
     try:
@@ -1945,10 +2174,26 @@ def average_opt_step_wavefunctions(inputs: list[str], output: str) -> dict[str, 
     those of the first input. Determinant MO rows whose coherence falls below
     :data:`jqmc._setting.OPT_STEP_AVERAGE_MIN_MO_ROW_COHERENCE` (a sign or
     phase jump of an orbital between steps) are refused, and so is a non-finite
-    variational parameter, whether or not it differs between the inputs. The averaged MOs are
-    not re-orthonormalized. The output is written atomically, after it has
-    loaded through :meth:`Hamiltonian_data.load_from_hdf5` or, for every
-    twist, :func:`jqmc._twist_average.load_twist`.
+    variational parameter, whether or not it differs between the inputs.
+
+    The mean is then brought to the canonical form of
+    :meth:`~jqmc.wavefunction.Wavefunction_data.canonicalized`
+    (:func:`_average_wf_canonicalize`). Every averaged Gaussian contraction
+    is written with unit norm, which leaves the AOs unchanged. Every SD or
+    AGPn determinant (per twist for a combined file) whose MO coefficients
+    or AO basis were averaged gets MO rows orthonormal in the overlap of the
+    averaged basis: an SD changes by a constant factor only, a closed-shell
+    AGPn keeps its geminal matrix with new natural orbitals and occupations.
+    An open-shell geminal whose pairing coefficients, MOs or AO basis were
+    averaged is written in the open-shell canonical form of its unpaired
+    orbitals, and every AGP / AGPn pairing matrix whose geminal was averaged is
+    then written normalized to ``<G|G> = N_pairs``; each changes the wave
+    function by a constant factor only. Those leaves are then no longer the plain mean; the geminal groups whose MO
+    rows were rewritten are recorded in the
+    ``opt_step_average_mo_orthonormalized`` root attribute. The output
+    is written atomically, after it has loaded through
+    :meth:`Hamiltonian_data.load_from_hdf5` or, for every twist,
+    :func:`jqmc._twist_average.load_twist`.
 
     Args:
         inputs: Hamiltonian files of one optimization (at least one).
@@ -1956,6 +2201,7 @@ def average_opt_step_wavefunctions(inputs: list[str], output: str) -> dict[str, 
 
     Returns:
         A summary with ``layout``, ``leaves`` (averaged leaf paths),
+        ``mo_orthonormalized`` (geminal groups rewritten),
         ``min_mo_row_coherence`` and ``warnings``.
 
     Raises:
@@ -2030,10 +2276,21 @@ def average_opt_step_wavefunctions(inputs: list[str], output: str) -> dict[str, 
         for file in files:
             file.close()
         files = []
+        orthonormalized = _average_wf_canonicalize(temporary, layouts[0], averaged)
+        with h5py.File(temporary, "r+") as out:
+            out.attrs[f"{_AVERAGE_WF_PROVENANCE_PREFIX}mo_orthonormalized"] = np.asarray(
+                orthonormalized, dtype=h5py.string_dtype()
+            )
         _average_wf_validate(temporary, layouts[0])
         os.replace(temporary, output)
         temporary = None
-        return {"layout": layouts[0], "leaves": averaged, "min_mo_row_coherence": min_coherence, "warnings": warnings}
+        return {
+            "layout": layouts[0],
+            "leaves": averaged,
+            "mo_orthonormalized": orthonormalized,
+            "min_mo_row_coherence": min_coherence,
+            "warnings": warnings,
+        }
     finally:
         for file in files:
             file.close()
@@ -2041,7 +2298,7 @@ def average_opt_step_wavefunctions(inputs: list[str], output: str) -> dict[str, 
             os.remove(temporary)
 
 
-@vmc_app.command("average-wf")
+@vmc_app.command("average-wf", cls=tool_jsonl.command("vmc average-wf"))
 def vmc_average_wf(
     hamiltonian_files: list[str] = typer.Argument(
         ..., help="hamiltonian_data_opt_step_*.h5 files of ONE optimization, e.g. its last 20 steps."
@@ -2053,14 +2310,16 @@ def vmc_average_wf(
     """Average the wavefunction parameters of several VMC optimization steps with uniform weights.
 
     Only the variational parameters that differ between the inputs are
-    averaged; everything else is copied bitwise from the first file. Inputs
-    that are not steps of one optimization are refused with exit status 1,
-    and nothing is written.
+    averaged; everything else is copied bitwise from the first file. The MO
+    rows of an SD or AGPn whose MOs or basis were averaged are then
+    orthonormalized in the averaged AO overlap, which keeps the wavefunction
+    (an SD up to a constant factor). Inputs that are not steps of one
+    optimization are refused with exit status 1, and nothing is written.
     """
     try:
         summary = average_opt_step_wavefunctions(list(hamiltonian_files), output)
     except _AverageWfRefusal as exc:
-        typer.echo(f"Error: {exc}", err=True)
+        tool_jsonl.echo(tool_jsonl.ERROR(message=str(exc)), err=True)
         raise typer.Exit(code=1) from exc
     for warning in summary["warnings"]:
         typer.echo(f"Warning: {warning}", err=True)
@@ -2073,6 +2332,8 @@ def vmc_average_wf(
         typer.echo("The inputs hold identical parameters; nothing was averaged.")
     if summary["min_mo_row_coherence"] is not None:
         typer.echo(f"Smallest MO-row coherence |sum_i c_ik| / sum_i |c_ik| = {summary['min_mo_row_coherence']:.6f}.")
+    for group in summary["mo_orthonormalized"]:
+        typer.echo(f"MO rows of {group} were orthonormalized in the averaged AO overlap (wavefunction kept).")
     typer.echo("All other data are copied bitwise from the first input.")
     typer.echo(f"Averaged Hamiltonian data is saved in {output}.")
 
@@ -2114,9 +2375,11 @@ def _require_checkpoint_driver(restart_chk: str, *, app: str, command: str) -> N
         if isinstance(driver_type, bytes):
             driver_type = driver_type.decode()
         if driver_type is not None and str(driver_type) not in accepted:
-            typer.echo(
-                f"Error: {path} was written by the {driver_type} driver, but `jqmc-tool {app} {command}` "
-                f"reads {' / '.join(accepted)} checkpoints only. Use `jqmc-tool {other_app} {command}` instead.",
+            tool_jsonl.echo(
+                tool_jsonl.ERROR(
+                    message=f"{path} was written by the {driver_type} driver, but `jqmc-tool {app} {command}` "
+                    f"reads {' / '.join(accepted)} checkpoints only. Use `jqmc-tool {other_app} {command}` instead."
+                ),
                 err=True,
             )
             raise typer.Exit(code=1)
@@ -2234,16 +2497,22 @@ def _require_consistent_twist_directory(restart_chk: str) -> None:
     try:
         _check_twist_directory_consistency(restart_chk, manifest)
     except ValueError as exc:
-        typer.echo(f"Error: {exc}", err=True)
+        tool_jsonl.echo(tool_jsonl.ERROR(message=str(exc)), err=True)
         raise typer.Exit(code=1) from exc
 
 
-def _check_mcmc_binning_inputs(rank_data: list, *, num_mcmc_bin_blocks: int, num_mcmc_warmup_steps: int, source: str) -> None:
-    """Refuse binning settings that would make the jackknife estimate meaningless.
+def _check_mcmc_binning_inputs(rank_data: list, *, num_mcmc_bin_blocks: int, num_mcmc_warmup_steps: int, source: str) -> int:
+    """Refuse binning settings that would make the jackknife estimate meaningless; return the first analysed row.
 
     Without these checks an over-long warmup or too many bins produced empty
     bins, and an all-zero-weight leave-one-out set divided by zero; either
     case printed a number instead of an error.
+
+    A history row of the checkpoint ``source`` holds the block length stored
+    with it (the weight sum and the weighted means of that many measurement
+    steps). The warmup must be a multiple of the block length and the bins
+    are groups of whole blocks; the returned index is the row at which the
+    analysed window starts (the warmup itself with one row per step).
     """
     if num_mcmc_bin_blocks < 1:
         raise typer.BadParameter(f"num_mcmc_bin_blocks = {num_mcmc_bin_blocks} must be >= 1.")
@@ -2251,23 +2520,40 @@ def _check_mcmc_binning_inputs(rank_data: list, *, num_mcmc_bin_blocks: int, num
         raise typer.BadParameter(f"num_mcmc_warmup_steps = {num_mcmc_warmup_steps} must be >= 0.")
     if not rank_data:
         raise typer.BadParameter(f"{source}: no MCMC observables found in the checkpoint.")
+    try:
+        layouts = read_mcmc_history_layout(source)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    if len(layouts) != len(rank_data) or len(set(layouts)) != 1:
+        raise typer.BadParameter(f"{source}: the ranks do not store one common history block length ({layouts}).")
+    block_length, partial_steps = layouts[0]
     for rank, obs in enumerate(rank_data):
-        n_total = int(np.shape(obs["e_L"])[0])
+        num_rows = int(np.shape(obs["e_L"])[0])
+        n_total = (num_rows - (1 if partial_steps else 0)) * block_length + partial_steps
         n_kept = n_total - num_mcmc_warmup_steps
         if n_kept < num_mcmc_bin_blocks:
             raise typer.BadParameter(
                 f"{source}: rank {rank} has {n_total} measurements; after discarding {num_mcmc_warmup_steps} "
                 f"warmup steps {max(n_kept, 0)} remain, fewer than num_mcmc_bin_blocks = {num_mcmc_bin_blocks}."
             )
+        try:
+            first_row = warmup_rows(
+                num_mcmc_warmup_steps,
+                num_mcmc_bin_blocks,
+                num_steps=n_total,
+                block_length=block_length,
+                source=f"{source} (rank {rank})",
+            )
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+    return first_row
 
 
 def _check_jackknife_inputs(w_L_binned: np.ndarray, *, source: str) -> None:
     """Every delete-one-bin weight sum must be positive and finite."""
-    if w_L_binned.size < 2:
-        raise typer.BadParameter(f"{source}: the jackknife needs at least 2 binned samples, got {w_L_binned.size}.")
-    leave_one_out = np.real(np.sum(w_L_binned) - w_L_binned)
-    if not np.all(np.isfinite(leave_one_out)) or np.any(leave_one_out <= 0.0):
-        raise typer.BadParameter(f"{source}: a delete-one-bin weight sum is zero, negative or non-finite.")
+    problem = jackknife_input_problem(w_L_binned.size, np.sum(w_L_binned) - w_L_binned)
+    if problem is not None:
+        raise typer.BadParameter(f"{source}: {problem}")
 
 
 def _check_energy_result(E_mean: float, E_std: float, *, source: str) -> None:
@@ -2288,25 +2574,13 @@ def _check_lrdmc_analysis_floors(
     ``extrapolate-energy``; the minima are those enforced for the
     ``lrdmc-bra``/``lrdmc-tau`` inputs.
     """
-    if num_gfmc_warmup_steps < GFMC_MIN_WARMUP_STEPS:
-        typer.echo(
-            f"Error: num_gfmc_warmup_steps ({num_gfmc_warmup_steps}) must be "
-            f">= {GFMC_MIN_WARMUP_STEPS}. E_scf is unreliable before "
-            f"step {GFMC_MIN_WARMUP_STEPS}.",
-            err=True,
-        )
-        raise typer.Exit(code=1)
-    if num_gfmc_bin_blocks < GFMC_MIN_BIN_BLOCKS:
-        typer.echo(
-            f"Error: num_gfmc_bin_blocks ({num_gfmc_bin_blocks}) must be >= {GFMC_MIN_BIN_BLOCKS}.",
-            err=True,
-        )
-        raise typer.Exit(code=1)
-    if num_gfmc_collect_steps < GFMC_MIN_COLLECT_STEPS:
-        typer.echo(
-            f"Error: num_gfmc_collect_steps ({num_gfmc_collect_steps}) must be >= {GFMC_MIN_COLLECT_STEPS}.",
-            err=True,
-        )
+    problem = gfmc_analysis_input_problem(
+        num_gfmc_warmup_steps=num_gfmc_warmup_steps,
+        num_gfmc_bin_blocks=num_gfmc_bin_blocks,
+        num_gfmc_collect_steps=num_gfmc_collect_steps,
+    )
+    if problem is not None:
+        tool_jsonl.echo(tool_jsonl.ERROR(message=problem), err=True)
         raise typer.Exit(code=1)
 
 
@@ -2372,6 +2646,7 @@ def _streamed_weighted_force_bins(
     """Bin sums of ``w_L * F`` for every per-atom force observable of one rank.
 
     ``w_L`` is the analysed weight window, i.e. the rows ``[shift:][num_warmup_steps:]``
+    (``num_warmup_steps`` counts history rows: for an MCMC checkpoint the warmup in units of its block length)
     of the stored history (``shift`` is 0 for MCMC and the collect length for
     LRDMC). For each observable ``F`` in ``_PER_ATOM_FORCE_KEYS`` the result is
     the ``(num_bin_blocks * walkers, atoms, 3)`` array of
@@ -2413,15 +2688,15 @@ def _mcmc_energy_estimate(
 ) -> tuple[dict[str, float | None], int, int]:
     """Compute one merged-checkpoint MCMC energy estimate."""
     rank_data = load_observables_from_checkpoint(restart_chk, ["e_L", "w_L", "mpc_dV"])
-    _check_mcmc_binning_inputs(
+    first_row = _check_mcmc_binning_inputs(
         rank_data, num_mcmc_bin_blocks=num_mcmc_bin_blocks, num_mcmc_warmup_steps=num_mcmc_warmup_steps, source=restart_chk
     )
     w_L_binned_list = []
     w_L_e_L_binned_list = []
 
     for obs in rank_data:
-        e_L = obs["e_L"][num_mcmc_warmup_steps:]
-        w_L = obs["w_L"][num_mcmc_warmup_steps:]
+        e_L = obs["e_L"][first_row:]
+        w_L = obs["w_L"][first_row:]
         w_L_split = np.array_split(w_L, num_mcmc_bin_blocks, axis=0)
         w_L_binned_list += list(np.ravel([np.sum(arr, axis=0) for arr in w_L_split]))
         w_L_e_L_split = np.array_split(w_L * e_L, num_mcmc_bin_blocks, axis=0)
@@ -2454,8 +2729,8 @@ def _mcmc_energy_estimate(
     if mpc_dV_per_rank and all(arr is not None and arr.size != 0 for arr in mpc_dV_per_rank):
         w_L_mpc_dV_binned_list = []
         for obs in rank_data:
-            mpc_dV = obs["mpc_dV"][num_mcmc_warmup_steps:]
-            w_L = obs["w_L"][num_mcmc_warmup_steps:]
+            mpc_dV = obs["mpc_dV"][first_row:]
+            w_L = obs["w_L"][first_row:]
             split = np.array_split(w_L * mpc_dV, num_mcmc_bin_blocks, axis=0)
             w_L_mpc_dV_binned_list += list(np.ravel([np.sum(arr, axis=0) for arr in split]))
         w_L_mpc_dV_binned = np.asarray(w_L_mpc_dV_binned_list)
@@ -2502,10 +2777,10 @@ def _combine_twist_energy_estimates(estimates: list[dict[str, float | None]], we
 
 def _echo_energy_estimate(estimate: dict[str, float | None]) -> None:
     """Print the stable jqmc-tool energy output consumed by workflows."""
-    typer.echo(f"E = {estimate['E']} +- {estimate['sigma_E']} Ha.")
+    tool_jsonl.echo(tool_jsonl.ENERGY(energy=estimate["E"], energy_error=estimate["sigma_E"]))
     if estimate["dE_mpc"] is not None:
-        typer.echo(f"MPC correction: dE_MPC = {estimate['dE_mpc']} +- {estimate['sigma_dE_mpc']} Ha.")
-        typer.echo(f"Total Energy (MPC-corrected): E_MPC = {estimate['E_mpc']} +- {estimate['sigma_E_mpc']} Ha.")
+        tool_jsonl.echo(tool_jsonl.MPC_CORRECTION(dE_mpc=estimate["dE_mpc"], dE_mpc_error=estimate["sigma_dE_mpc"]))
+        tool_jsonl.echo(tool_jsonl.MPC_ENERGY(energy_mpc=estimate["E_mpc"], energy_mpc_error=estimate["sigma_E_mpc"]))
 
 
 def _twist_force_estimate(
@@ -2522,8 +2797,11 @@ def _twist_force_estimate(
     window (``num_collect_steps`` rows shifted out, accumulated weights).
     """
     rank_data = load_observables_from_checkpoint(checkpoint_path, ["e_L", "w_L"])
+    # Rows to drop for the warmup: the warmup itself with one row per step (LRDMC, and MCMC
+    # with block length 1), else the warmup in units of the stored MCMC block length.
+    warmup_rows_to_drop = num_warmup_steps
     if num_collect_steps is None:
-        _check_mcmc_binning_inputs(
+        warmup_rows_to_drop = _check_mcmc_binning_inputs(
             rank_data, num_mcmc_bin_blocks=num_bin_blocks, num_mcmc_warmup_steps=num_warmup_steps, source=checkpoint_path
         )
     else:
@@ -2556,15 +2834,15 @@ def _twist_force_estimate(
             raw_e_L = obs["e_L"]
             if num_collect_steps is None:
                 shift = 0
-                w_L = obs["w_L"][num_warmup_steps:]
+                w_L = obs["w_L"][warmup_rows_to_drop:]
             else:
                 shift = num_collect_steps
                 w_L = lrdmc_w_L[index]
-            e_L = raw_e_L[shift:][num_warmup_steps:]
+            e_L = raw_e_L[shift:][warmup_rows_to_drop:]
             replicas[0].append(binned(w_L))
             replicas[1].append(binned(w_L * e_L))
             force_binned = _streamed_weighted_force_bins(
-                force_datasets[rank], w_L, shift=shift, num_warmup_steps=num_warmup_steps, num_bin_blocks=num_bin_blocks
+                force_datasets[rank], w_L, shift=shift, num_warmup_steps=warmup_rows_to_drop, num_bin_blocks=num_bin_blocks
             )
             for slot, values in zip(range(2, 5), force_binned, strict=True):
                 replicas[slot].append(values)
@@ -2654,6 +2932,14 @@ def _twist_force_pressure_summary(
     return force_mean, force_std, pressure_mean, pressure_std, atomic_labels
 
 
+def _force_row(atomic_label: str, force_mean: np.ndarray, force_std: np.ndarray) -> str:
+    """One row of the printed force table: the label and ``Fx``, ``Fy``, ``Fz`` with their errors."""
+    components = {}
+    for axis, name in enumerate(("Fx", "Fy", "Fz")):
+        components[name], components[f"{name}_err"] = float(force_mean[axis]), float(force_std[axis])
+    return tool_jsonl.FORCE_ROW(label=atomic_label, **components)
+
+
 def _echo_force_pressure_summary(
     force_mean: np.ndarray | None,
     force_std: np.ndarray | None,
@@ -2669,16 +2955,15 @@ def _echo_force_pressure_summary(
         typer.echo("Label   Fx(Ha/bohr) Fy(Ha/bohr) Fz(Ha/bohr)")
         typer.echo("-" * sep)
         for atom_idx, atomic_label in enumerate(atomic_labels):
-            row_values = [f"{ufloat(force_mean[atom_idx, axis], force_std[atom_idx, axis]):+2uS}" for axis in range(3)]
-            typer.echo(atomic_label.ljust(8) + " ".join(value.ljust(12) for value in row_values))
+            tool_jsonl.echo(_force_row(atomic_label, force_mean[atom_idx], force_std[atom_idx]))
         typer.echo("-" * sep)
     if pressure_mean is not None:
         typer.echo("Hydrostatic Pressure:")
         typer.echo("(per-twist pressure summaries stored by the run at its own warmup/bin settings; -b/-w/-c do not apply)")
-        typer.echo(f"P_hydro = {pressure_mean} +- {pressure_std} Ha/bohr^3.")
+        tool_jsonl.echo(tool_jsonl.PRESSURE(P_hydro=pressure_mean, P_hydro_err=pressure_std))
 
 
-@mcmc_app.command("compute-energy")
+@mcmc_app.command("compute-energy", cls=tool_jsonl.command("mcmc compute-energy"))
 def mcmc_compute_energy(
     restart_chk: str = typer.Argument(..., help="Restart checkpoint file, e.g. restart.h5"),
     num_mcmc_bin_blocks: int = typer.Option(
@@ -2707,15 +2992,15 @@ def mcmc_compute_energy(
             )
             estimates.append(estimate)
         weights = np.asarray([weight for _path, weight in manifest], dtype=np.float64)
-        typer.echo(f"Found {len(manifest)} twist checkpoints.")
+        tool_jsonl.echo(tool_jsonl.NUM_TWISTS(num_twists=len(manifest)))
         _echo_energy_estimate(_combine_twist_energy_estimates(estimates, weights))
         return
 
     """Load observables from the HDF5 checkpoint."""
     rank_data = load_observables_from_checkpoint(restart_chk, ["e_L", "w_L", "mpc_dV"])
     num_ranks = len(rank_data)
-    typer.echo(f"Found {num_ranks} MPI ranks.")
-    _check_mcmc_binning_inputs(
+    tool_jsonl.echo(tool_jsonl.NUM_MPI_RANKS(num_mpi_ranks=num_ranks))
+    first_row = _check_mcmc_binning_inputs(
         rank_data, num_mcmc_bin_blocks=num_mcmc_bin_blocks, num_mcmc_warmup_steps=num_mcmc_warmup_steps, source=restart_chk
     )
 
@@ -2723,8 +3008,8 @@ def mcmc_compute_energy(
     w_L_e_L_binned_list = []
 
     for obs in rank_data:
-        e_L = obs["e_L"][num_mcmc_warmup_steps:]
-        w_L = obs["w_L"][num_mcmc_warmup_steps:]
+        e_L = obs["e_L"][first_row:]
+        w_L = obs["w_L"][first_row:]
         w_L_split = np.array_split(w_L, num_mcmc_bin_blocks, axis=0)
         w_L_binned = list(np.ravel([np.sum(arr, axis=0) for arr in w_L_split]))
         w_L_e_L_split = np.array_split(w_L * e_L, num_mcmc_bin_blocks, axis=0)
@@ -2740,7 +3025,7 @@ def mcmc_compute_energy(
     w_L_e_L_binned_sum = np.sum(w_L_e_L_binned)
 
     M = w_L_binned.size
-    typer.echo(f"Total number of binned samples = {M}")
+    tool_jsonl.echo(tool_jsonl.NUM_BINNED_SAMPLES(num_binned_samples=M))
     _check_jackknife_inputs(w_L_binned, source=restart_chk)
 
     E_jackknife_binned = np.array(
@@ -2759,7 +3044,7 @@ def mcmc_compute_energy(
     E_std = float(np.sqrt(M - 1) * np.std(E_jackknife_binned))
     _check_energy_result(E_mean, E_std, source=restart_chk)
 
-    typer.echo(f"E = {E_mean} +- {E_std} Ha.")
+    tool_jsonl.echo(tool_jsonl.ENERGY(energy=E_mean, energy_error=E_std))
 
     # MPC finite-size correction (energy-only observable, ``physical = no``):
     # E_MPC = E_Ewald + <dV> with dV = V_ee^MPC - V_ee^Ewald. The key is absent
@@ -2773,8 +3058,8 @@ def mcmc_compute_energy(
         w_L_mpc_dV_binned_list = []
 
         for obs in rank_data:
-            mpc_dV = obs["mpc_dV"][num_mcmc_warmup_steps:]
-            w_L = obs["w_L"][num_mcmc_warmup_steps:]
+            mpc_dV = obs["mpc_dV"][first_row:]
+            w_L = obs["w_L"][first_row:]
             w_L_mpc_dV_split = np.array_split(w_L * mpc_dV, num_mcmc_bin_blocks, axis=0)
             w_L_mpc_dV_binned = list(np.ravel([np.sum(arr, axis=0) for arr in w_L_mpc_dV_split]))
             w_L_mpc_dV_binned_list += w_L_mpc_dV_binned
@@ -2794,16 +3079,16 @@ def mcmc_compute_energy(
         dE_mpc_mean = float(np.average(dE_mpc_jackknife_binned))
         dE_mpc_std = float(np.sqrt(M - 1) * np.std(dE_mpc_jackknife_binned))
 
-        typer.echo(f"MPC correction: dE_MPC = {dE_mpc_mean} +- {dE_mpc_std} Ha.")
+        tool_jsonl.echo(tool_jsonl.MPC_CORRECTION(dE_mpc=dE_mpc_mean, dE_mpc_error=dE_mpc_std))
         # E and dE_MPC are jackknife ratios over the same walkers and weights.
         # Independent quadrature under-reports their correlated error, so form
         # E_jk + dV_jk and take its jackknife error directly.
         E_mpc_jackknife_binned = E_jackknife_binned + dE_mpc_jackknife_binned
         E_mpc_std = float(np.sqrt(M - 1) * np.std(E_mpc_jackknife_binned))
-        typer.echo(f"Total Energy (MPC-corrected): E_MPC = {E_mean + dE_mpc_mean} +- {E_mpc_std} Ha.")
+        tool_jsonl.echo(tool_jsonl.MPC_ENERGY(energy_mpc=E_mean + dE_mpc_mean, energy_mpc_error=E_mpc_std))
 
 
-@mcmc_app.command("compute-force")
+@mcmc_app.command("compute-force", cls=tool_jsonl.command("mcmc compute-force"))
 def mcmc_compute_force(
     restart_chk: str = typer.Argument(..., help="Restart checkpoint file, e.g. restart.h5"),
     num_mcmc_bin_blocks: int = typer.Option(
@@ -2832,14 +3117,14 @@ def mcmc_compute_force(
     """Load the 2-D observables; the per-atom force observables are streamed by bin block below."""
     rank_data = load_observables_from_checkpoint(restart_chk, ["e_L", "w_L"])
     num_ranks = len(rank_data)
-    typer.echo(f"Found {num_ranks} MPI ranks.")
+    tool_jsonl.echo(tool_jsonl.NUM_MPI_RANKS(num_mpi_ranks=num_ranks))
 
     # Check that force computation was enabled
     cfg = load_driver_config_from_checkpoint(restart_chk, rank=0)
     if not cfg.get("comput_position_deriv", False):
-        typer.echo("Error: atomic_force was not enabled during the MCMC run. Cannot compute forces.")
+        tool_jsonl.echo(tool_jsonl.ERROR(message="atomic_force was not enabled during the MCMC run. Cannot compute forces."))
         raise typer.Exit(code=1)
-    _check_mcmc_binning_inputs(
+    first_row = _check_mcmc_binning_inputs(
         rank_data, num_mcmc_bin_blocks=num_mcmc_bin_blocks, num_mcmc_warmup_steps=num_mcmc_warmup_steps, source=restart_chk
     )
 
@@ -2854,8 +3139,8 @@ def mcmc_compute_force(
 
     with open_observable_datasets(restart_chk, _PER_ATOM_FORCE_KEYS) as force_datasets:
         for obs, datasets in zip(rank_data, force_datasets, strict=True):
-            e_L = obs["e_L"][num_mcmc_warmup_steps:]
-            w_L = obs["w_L"][num_mcmc_warmup_steps:]
+            e_L = obs["e_L"][first_row:]
+            w_L = obs["w_L"][first_row:]
 
             # split and binning with multiple walkers
             w_L_split = np.array_split(w_L, num_mcmc_bin_blocks, axis=0)
@@ -2867,7 +3152,7 @@ def mcmc_compute_force(
             w_L_force_HF_binned, w_L_force_PP_binned, w_L_E_L_force_PP_binned = (
                 list(values)
                 for values in _streamed_weighted_force_bins(
-                    datasets, w_L, shift=0, num_warmup_steps=num_mcmc_warmup_steps, num_bin_blocks=num_mcmc_bin_blocks
+                    datasets, w_L, shift=0, num_warmup_steps=first_row, num_bin_blocks=num_mcmc_bin_blocks
                 )
             )
 
@@ -2891,7 +3176,7 @@ def mcmc_compute_force(
     w_L_E_L_force_PP_binned_sum = np.sum(w_L_E_L_force_PP_binned, axis=0)
 
     M = w_L_binned.size
-    typer.echo(f"Total number of binned samples = {M}")
+    tool_jsonl.echo(tool_jsonl.NUM_BINNED_SAMPLES(num_binned_samples=M))
     _check_jackknife_inputs(w_L_binned, source=restart_chk)
 
     force_HF_jn = -1.0 * np.array(
@@ -2931,10 +3216,7 @@ def mcmc_compute_force(
     typer.echo("Label   Fx(Ha/bohr) Fy(Ha/bohr) Fz(Ha/bohr)")
     typer.echo("-" * sep)
     for i in range(len(atomic_labels)):
-        atomic_label = str(atomic_labels[i])
-        row_values = [f"{ufloat(force_mean[i, j], force_std[i, j]):+2uS}" for j in range(3)]
-        row_str = atomic_label.ljust(8) + " ".join(val.ljust(12) for val in row_values)
-        typer.echo(row_str)
+        tool_jsonl.echo(_force_row(str(atomic_labels[i]), force_mean[i], force_std[i]))
     typer.echo("-" * sep)
 
 
@@ -2945,46 +3227,7 @@ def mcmc_generate_input(
     exclude_comment: bool = typer.Option(False, "-nc", "--without-comment", help="Exclude comments in the input file."),
 ) -> None:
     """Generate an input file for MCMC calculations."""
-    if flag:
-        doc = tomlkit.document()
-
-        control_table = tomlkit.table()
-        for key, value in cli_parameters["control"].items():
-            if value is None:
-                control_table[key] = str(value)
-            else:
-                control_table[key] = value
-            if not exclude_comment and not isinstance(value, bool):
-                control_table[key].comment(cli_parameters["control_comments"][key])
-        control_table["job_type"] = "mcmc"
-        doc.add("control", control_table)
-
-        mcmc_table = tomlkit.table()
-        for key, value in cli_parameters["mcmc"].items():
-            if value is None:
-                mcmc_table[key] = str(value)
-            else:
-                mcmc_table[key] = value
-            if not exclude_comment and not isinstance(value, bool):
-                mcmc_table[key].comment(cli_parameters["mcmc_comments"][key])
-        doc.add("mcmc", mcmc_table)
-
-        coulomb_table = tomlkit.table()
-        for key, value in cli_parameters["coulomb"].items():
-            if value is None:
-                coulomb_table[key] = str(value)
-            else:
-                coulomb_table[key] = value
-            if not exclude_comment and not isinstance(value, bool):
-                coulomb_table[key].comment(cli_parameters["coulomb_comments"][key])
-        doc.add("coulomb", coulomb_table)
-
-        with open(filename, "w") as f:
-            f.write(tomlkit.dumps(doc))
-        typer.echo(f"Input file is generated: {filename}")
-
-    else:
-        typer.echo("Activate the flag (-g) to generate an input file. See --help for more information.")
+    _generate_input_file("mcmc", flag=flag, filename=filename, exclude_comment=exclude_comment)
 
 
 typer_click_mcmc = typer.main.get_command(mcmc_app)
@@ -3216,7 +3459,7 @@ def _lrdmc_extrapolation_mpc_cutoff(inputs: list[tuple[float, list[tuple[str, fl
     return cutoff
 
 
-@lrdmc_app.command("compute-energy")
+@lrdmc_app.command("compute-energy", cls=tool_jsonl.command("lrdmc compute-energy"))
 def lrdmc_compute_energy(
     restart_chk: str = typer.Argument(..., help="Restart checkpoint file, e.g. restart.h5"),
     num_gfmc_bin_block: int = typer.Option(
@@ -3260,7 +3503,7 @@ def lrdmc_compute_energy(
             )
             estimates.append(estimate)
         weights = np.asarray([weight for _path, weight in manifest], dtype=np.float64)
-        typer.echo(f"Found {len(manifest)} twist checkpoints.")
+        tool_jsonl.echo(tool_jsonl.NUM_TWISTS(num_twists=len(manifest)))
         _echo_energy_estimate(_combine_twist_energy_estimates(estimates, weights))
         return
 
@@ -3270,12 +3513,12 @@ def lrdmc_compute_energy(
         num_gfmc_warmup_steps=num_gfmc_warmup_steps,
         num_gfmc_collect_steps=num_gfmc_collect_steps,
     )
-    typer.echo(f"Found {num_ranks} MPI ranks.")
-    typer.echo(f"Total number of binned samples = {num_samples}")
+    tool_jsonl.echo(tool_jsonl.NUM_MPI_RANKS(num_mpi_ranks=num_ranks))
+    tool_jsonl.echo(tool_jsonl.NUM_BINNED_SAMPLES(num_binned_samples=num_samples))
     _echo_energy_estimate(estimate)
 
 
-@lrdmc_app.command("compute-force")
+@lrdmc_app.command("compute-force", cls=tool_jsonl.command("lrdmc compute-force"))
 def lrdmc_compute_force(
     restart_chk: str = typer.Argument(..., help="Restart checkpoint file, e.g. restart.h5"),
     num_gfmc_bin_block: int = typer.Option(
@@ -3321,12 +3564,12 @@ def lrdmc_compute_force(
     """Load the 2-D observables; the per-atom force observables are streamed by bin block below."""
     rank_data = load_observables_from_checkpoint(restart_chk, ["e_L", "w_L"])
     num_ranks = len(rank_data)
-    typer.echo(f"Found {num_ranks} MPI ranks.")
+    tool_jsonl.echo(tool_jsonl.NUM_MPI_RANKS(num_mpi_ranks=num_ranks))
 
     # Check that force computation was enabled
     cfg = load_driver_config_from_checkpoint(restart_chk, rank=0)
     if not cfg.get("comput_position_deriv", False):
-        typer.echo("Error: atomic_force was not enabled during the LRDMC run. Cannot compute forces.")
+        tool_jsonl.echo(tool_jsonl.ERROR(message="atomic_force was not enabled during the LRDMC run. Cannot compute forces."))
         raise typer.Exit(code=1)
     _check_lrdmc_binning_inputs(
         rank_data,
@@ -3395,7 +3638,7 @@ def lrdmc_compute_force(
     w_L_E_L_force_PP_binned_sum = np.sum(w_L_E_L_force_PP_binned, axis=0)
 
     M = w_L_binned.size
-    typer.echo(f"Total number of binned samples = {M}")
+    tool_jsonl.echo(tool_jsonl.NUM_BINNED_SAMPLES(num_binned_samples=M))
     _check_jackknife_inputs(w_L_binned, source=restart_chk)
 
     force_HF_jn = -1.0 * np.array(
@@ -3435,14 +3678,11 @@ def lrdmc_compute_force(
     typer.echo("Label   Fx(Ha/bohr) Fy(Ha/bohr) Fz(Ha/bohr)")
     typer.echo("-" * sep)
     for i in range(len(atomic_labels)):
-        atomic_label = str(atomic_labels[i])
-        row_values = [f"{ufloat(force_mean[i, j], force_std[i, j]):+2uS}" for j in range(3)]
-        row_str = atomic_label.ljust(8) + " ".join(val.ljust(12) for val in row_values)
-        typer.echo(row_str)
+        tool_jsonl.echo(_force_row(str(atomic_labels[i]), force_mean[i], force_std[i]))
     typer.echo("-" * sep)
 
 
-@lrdmc_app.command("extrapolate-energy")
+@lrdmc_app.command("extrapolate-energy", cls=tool_jsonl.command("lrdmc extrapolate-energy"))
 def lrdmc_extrapolate_energy(
     restart_chks: list[str] = typer.Argument(
         ...,
@@ -3504,7 +3744,7 @@ def lrdmc_extrapolate_energy(
         if mpc_cutoff is not None:
             energy_series["E_MPC"] = []
             quantity_keys["E_MPC"] = ("E_mpc", "sigma_E_mpc")
-            typer.echo(f"Extrapolating both E and E_MPC (mpc_cutoff = {mpc_cutoff} Ha).")
+            tool_jsonl.echo(tool_jsonl.MPC_CUTOFF(mpc_cutoff=mpc_cutoff))
         for a, manifest in inputs:
             estimates = []
             for checkpoint_path, _weight in manifest:
@@ -3514,8 +3754,11 @@ def lrdmc_extrapolate_energy(
                     num_gfmc_warmup_steps=num_gfmc_warmup_steps,
                     num_gfmc_collect_steps=num_gfmc_collect_steps,
                 )
-                typer.echo(f"Found {num_ranks} MPI ranks in {checkpoint_path}.")
-                typer.echo(f"  Total number of binned samples = {num_samples}")
+                tool_jsonl.echo(
+                    tool_jsonl.CHECKPOINT_SAMPLES(
+                        num_mpi_ranks=num_ranks, checkpoint=checkpoint_path, num_binned_samples=num_samples
+                    )
+                )
                 estimates.append(estimate)
             weights = np.asarray([weight for _path, weight in manifest], dtype=np.float64)
             combined = _combine_twist_energy_estimates(estimates, weights)
@@ -3525,14 +3768,14 @@ def lrdmc_extrapolate_energy(
                 if mean is None or sigma is None or not np.isfinite(mean) or not np.isfinite(sigma):
                     raise ValueError(f"a={a}: missing or non-finite BZ {label} energy or error bar.")
                 energy_series[label].append((mean, sigma))
-                typer.echo(f"  For a = {a} bohr: {label} = {mean} +- {sigma} Ha.")
+                tool_jsonl.echo(tool_jsonl.PER_ALAT_ENERGY(alat=a, quantity=label, energy=mean, energy_error=sigma))
     except (OSError, ValueError, KeyError) as exc:
         raise typer.BadParameter(str(exc)) from exc
 
     typer.echo("-" * sep)
 
     typer.echo("Extrapolation of the energy with respect to a^2.")
-    typer.echo(f"  Polynomial order = {polynomial_order}.")
+    tool_jsonl.echo(tool_jsonl.POLYNOMIAL_ORDER(polynomial_order=polynomial_order))
 
     # Prepare data for polynomial fitting
     interpolate_num = 1000
@@ -3558,7 +3801,11 @@ def lrdmc_extrapolate_energy(
         E_0_mean = float(intercept_row @ y)
         E_0_std = float(np.sqrt(np.sum((intercept_row * y_err) ** 2)))
         fits[label] = (E_0_mean, E_0_std, np.polyval(w, xs))
-        typer.echo(f"  For a -> 0 bohr: {label} = {E_0_mean} +- {E_0_std} Ha.")
+        if label == "E":
+            line = tool_jsonl.EXTRAPOLATED_ENERGY(extrapolated_energy=E_0_mean, extrapolated_energy_error=E_0_std)
+        else:
+            line = tool_jsonl.EXTRAPOLATED_ENERGY_MPC(extrapolated_energy_mpc=E_0_mean, extrapolated_energy_mpc_error=E_0_std)
+        tool_jsonl.echo(line)
     typer.echo("-" * sep)
 
     # plot graphs
@@ -3599,49 +3846,7 @@ def lrdmc_generate_input(
     exclude_comment: bool = typer.Option(False, "-nc", "--without-comment", help="Exclude comments in the input file."),
 ) -> None:
     """Generate an input file for LRDMC calculations."""
-    if flag:
-        doc = tomlkit.document()
-
-        control_table = tomlkit.table()
-        for key, value in cli_parameters["control"].items():
-            if value is None:
-                control_table[key] = str(value)
-            else:
-                control_table[key] = value
-            if not exclude_comment and not isinstance(value, bool):
-                control_table[key].comment(cli_parameters["control_comments"][key])
-        control_table["job_type"] = "lrdmc-bra"
-        doc.add("control", control_table)
-
-        lrdmc_table = tomlkit.table()
-        _omit = GENERATED_INPUT_OMITTED_KEYS.get("lrdmc-bra", ())
-        for key, value in cli_parameters["lrdmc-bra"].items():
-            if key in _omit:
-                continue
-            if value is None:
-                lrdmc_table[key] = str(value)
-            else:
-                lrdmc_table[key] = value
-            if not exclude_comment and not isinstance(value, bool):
-                lrdmc_table[key].comment(cli_parameters["lrdmc-bra_comments"][key])
-        doc.add("lrdmc-bra", lrdmc_table)
-
-        coulomb_table = tomlkit.table()
-        for key, value in cli_parameters["coulomb"].items():
-            if value is None:
-                coulomb_table[key] = str(value)
-            else:
-                coulomb_table[key] = value
-            if not exclude_comment and not isinstance(value, bool):
-                coulomb_table[key].comment(cli_parameters["coulomb_comments"][key])
-        doc.add("coulomb", coulomb_table)
-
-        with open(filename, "w") as f:
-            f.write(tomlkit.dumps(doc))
-        typer.echo(f"Input file is generated: {filename}")
-
-    else:
-        typer.echo("Activate the flag (-g) to generate an input file. See --help for more information.")
+    _generate_input_file("lrdmc-bra", flag=flag, filename=filename, exclude_comment=exclude_comment)
 
 
 typer_click_lrdmc = typer.main.get_command(lrdmc_app)

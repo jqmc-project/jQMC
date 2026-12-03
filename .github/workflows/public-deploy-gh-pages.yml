@@ -17,7 +17,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      RUSTFLAGS: ''
+      # The code generation of the published Linux x86_64 wheel.
+      RUSTFLAGS: '-C target-cpu=x86-64-v3'
       CARGO_BUILD_JOBS: '2'
       JAX_PLATFORMS: cpu
     steps:
@@ -28,6 +29,18 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
+      - name: Require an x86-64-v3 CPU (the level jqmc_rs is built for)
+        run: |
+          set -euo pipefail
+          flags=" $(grep -m1 '^flags' /proc/cpuinfo | cut -d: -f2) "
+          missing=""
+          for f in avx avx2 bmi1 bmi2 f16c fma abm movbe xsave; do
+            [[ "$flags" == *" $f "* ]] || missing="$missing $f"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::This runner's CPU lacks x86-64-v3 features:$missing; jqmc_rs is built with -C target-cpu=x86-64-v3."
+            exit 1
+          fi
       - name: Install MPI and select Rust
         run: |
           sudo apt-get update

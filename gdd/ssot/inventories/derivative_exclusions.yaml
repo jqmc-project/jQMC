@@ -304,6 +304,112 @@
       "predicate": "_agp_mo_constructible",
       "reason": "Same lambda-blind whitened MO-AGP fixture on the pGTO(+)PW composite at Gamma and at the twist.",
       "reviewer_note": "Vacuity exclusion; the composite keeps SD, AGPn and dense AO-AGP cells."
+    },
+    {
+      "rule_id": "DERIV-EXCL-J3-FLAT-LEAF-GAMMA",
+      "pattern": [
+        {
+          "axis": "ao",
+          "tokens": [
+            "bspline",
+            "plane_wave"
+          ]
+        },
+        {
+          "axis": "jas",
+          "tokens": [
+            "J3poly"
+          ]
+        },
+        {
+          "axis": "bc",
+          "tokens": [
+            "pbc_gamma"
+          ]
+        },
+        {
+          "axis": "gem",
+          "tokens": [
+            "AGPn",
+            "SD"
+          ]
+        }
+      ],
+      "expected_cells": 8,
+      "predicate": "_j3_basis_allowed",
+      "reason": "The three-body Jastrow basis is a GTO/pGTO AO basis; real-Gamma plane-wave and B-spline leaves are not a J3 basis.",
+      "reviewer_note": "Domain restriction. These AO families keep their none, J1, J2 and DTN cells; the J3 is covered on the GTO/pGTO families."
+    },
+    {
+      "rule_id": "DERIV-EXCL-J3-FLAT-LEAF-TWIST",
+      "pattern": [
+        {
+          "axis": "ao",
+          "tokens": [
+            "bspline_complex",
+            "plane_wave_complex"
+          ]
+        },
+        {
+          "axis": "jas",
+          "tokens": [
+            "J3poly"
+          ]
+        },
+        {
+          "axis": "bc",
+          "tokens": [
+            "twist"
+          ]
+        },
+        {
+          "axis": "gem",
+          "tokens": [
+            "AGPn",
+            "SD"
+          ]
+        }
+      ],
+      "expected_cells": 8,
+      "predicate": "_j3_basis_allowed",
+      "reason": "The three-body Jastrow basis is a GTO/pGTO AO basis; complex-twist plane-wave and B-spline leaves are not a J3 basis.",
+      "reviewer_note": "Domain restriction. These AO families keep their none, J1, J2 and DTN cells; the J3 is covered on the GTO/pGTO families."
+    },
+    {
+      "rule_id": "DERIV-EXCL-J3-COMPOSITE",
+      "pattern": [
+        {
+          "axis": "ao",
+          "tokens": [
+            "composite"
+          ]
+        },
+        {
+          "axis": "jas",
+          "tokens": [
+            "J3poly"
+          ]
+        },
+        {
+          "axis": "bc",
+          "tokens": [
+            "pbc_gamma",
+            "twist"
+          ]
+        },
+        {
+          "axis": "gem",
+          "tokens": [
+            "AGP",
+            "AGPn",
+            "SD"
+          ]
+        }
+      ],
+      "expected_cells": 12,
+      "predicate": "_j3_basis_allowed",
+      "reason": "The three-body Jastrow basis is a GTO/pGTO AO basis; pGTO(+)PW composite leaves are not a J3 basis.",
+      "reviewer_note": "Domain restriction. These AO families keep their none, J1, J2 and DTN cells; the J3 is covered on the GTO/pGTO families."
     }
   ],
   "realization_aliases": [

@@ -40,8 +40,7 @@
 use numpy::ndarray::{Array2, ArrayView2};
 
 use crate::ao_cart_deriv::pgto_derivs;
-use crate::atomic_orbital::{compute_pw, compute_pw_value_grad_lap, AosGtoData, AosPwData};
-use crate::bspline::AosBsplineData;
+use crate::atomic_orbital::AosGtoData;
 use crate::data::JastrowOneBodyData;
 
 /// Composite basis `(value, grad [3], laplacian, Hessian [3][3], grad-laplacian [3])`.
@@ -52,109 +51,6 @@ type BasisTables = (
     [[Array2<f64>; 3]; 3],
     [Array2<f64>; 3],
 );
-
-/// The non-atom-centred child of a REAL composite J3 orbital: the plane-wave child of a
-/// pGTO(+)PW composite or the B-spline child of a pGTO(+)B-spline composite (the two
-/// composites the QE converter writes at the Gamma point). The periodic cart J3 kernels
-/// stack its rows next to the pGTO block in `gto_first` order: they enter every J3
-/// cotangent through the (AO-rank, lowered) `j_matrix`, give zero nuclear force rows
-/// (dAO/dR = 0) and are strain-invariant in value (fractional coordinates are fixed under
-/// the affine strain), so only their gradient / Laplacian fields respond to a strain.
-#[derive(Clone, Copy)]
-pub enum J3Extra<'a> {
-    Pw(&'a AosPwData),
-    Bspline(&'a AosBsplineData),
-}
-
-/// Owned [`J3Extra`] (the per-context storage); [`J3ExtraOwned::view`] borrows it.
-#[derive(Clone)]
-pub enum J3ExtraOwned {
-    Pw(AosPwData),
-    Bspline(AosBsplineData),
-}
-
-impl J3ExtraOwned {
-    pub fn view(&self) -> J3Extra<'_> {
-        match self {
-            J3ExtraOwned::Pw(p) => J3Extra::Pw(p),
-            J3ExtraOwned::Bspline(b) => J3Extra::Bspline(b),
-        }
-    }
-}
-
-impl J3Extra<'_> {
-    /// Number of AO rows of the child.
-    pub fn num_ao(&self) -> usize {
-        match self {
-            J3Extra::Pw(p) => p.num_ao,
-            J3Extra::Bspline(b) => b.num_ao,
-        }
-    }
-
-    /// AO values `(num_ao, N)`.
-    pub fn value(&self, r: &ArrayView2<f64>) -> Array2<f64> {
-        match self {
-            J3Extra::Pw(p) => compute_pw(p, r),
-            J3Extra::Bspline(b) => b.value_grad_lap(r).0,
-        }
-    }
-
-    /// `(value, grad_x, grad_y, grad_z, laplacian)`, each `(num_ao, N)`.
-    #[allow(clippy::type_complexity)]
-    pub fn vgl(
-        &self,
-        r: &ArrayView2<f64>,
-    ) -> (
-        Array2<f64>,
-        Array2<f64>,
-        Array2<f64>,
-        Array2<f64>,
-        Array2<f64>,
-    ) {
-        match self {
-            J3Extra::Pw(p) => compute_pw_value_grad_lap(p, r),
-            J3Extra::Bspline(b) => b.value_grad_lap(r),
-        }
-    }
-
-    /// Electron-axis second/third derivative fields `(H[c][d] = d2AO/dr_c dr_d,
-    /// GL[c] = d(lap AO)/dr_c)`, each `(num_ao, N)`. `val`/`grad` are this child's
-    /// [`J3Extra::vgl`] value and gradient at the same `r` (the plane wave reuses them:
-    /// `H = -kappa_c kappa_d val`, `GL = -|kappa|^2 grad`).
-    #[allow(clippy::type_complexity)]
-    pub fn hess_gradlap(
-        &self,
-        r: &ArrayView2<f64>,
-        val: &Array2<f64>,
-        grad: &[Array2<f64>; 3],
-    ) -> ([[Array2<f64>; 3]; 3], [Array2<f64>; 3]) {
-        match self {
-            J3Extra::Pw(pw) => {
-                let mut ph: [[Array2<f64>; 3]; 3] = std::array::from_fn(|_| {
-                    std::array::from_fn(|_| Array2::<f64>::zeros(val.raw_dim()))
-                });
-                let mut pgl: [Array2<f64>; 3] =
-                    std::array::from_fn(|_| Array2::<f64>::zeros(val.raw_dim()));
-                for aidx in 0..pw.num_ao {
-                    let kap = [pw.gx[aidx], pw.gy[aidx], pw.gz[aidx]];
-                    for e in 0..val.ncols() {
-                        for c in 0..3 {
-                            pgl[c][[aidx, e]] = -pw.g2[aidx] * grad[c][[aidx, e]];
-                            for d in 0..3 {
-                                ph[c][d][[aidx, e]] = -kap[c] * kap[d] * val[[aidx, e]];
-                            }
-                        }
-                    }
-                }
-                (ph, pgl)
-            }
-            J3Extra::Bspline(bs) => {
-                let (_ga, gl, h) = bs.det_egrad_fields(r);
-                (h, gl)
-            }
-        }
-    }
-}
 
 /// Force contribution of one cart-pgto leaf: `-(CM_orb*gradAO + CM_lap*gradgrad^2AO)`
 /// scattered by `home_atom`. `c_cart` maps orbital->cart-AO (`orb = C_cart*AO`);
@@ -257,10 +153,7 @@ pub(crate) fn pgto_det_force_egrad(
     } else {
         None
     };
-    if std::env::var("JQMC_RS_MESH_TABLES").is_err()
-        && crate::mesh_vgs::supported(cart_aos)
-        && (out_r.is_none() || geom.is_some())
-    {
+    if crate::mesh_vgs::supported(cart_aos) && (out_r.is_none() || geom.is_some()) {
         {
             let r_w = crate::mcmc::wrap_rows(r, cell, &crate::ewald::inv3(cell));
             let std_c = |a: &Array2<f64>| a.as_standard_layout().to_owned();
@@ -290,15 +183,7 @@ pub(crate) fn pgto_det_force_egrad(
                 atom: vec![[0.0; 3]; n_atom],
                 strain: None,
             };
-            crate::mesh_vgs::kin_contract(
-                cart_aos,
-                &pts,
-                &w,
-                scr.value,
-                scr.high,
-                geom.as_ref(),
-                &mut o,
-            );
+            crate::mesh_vgs::kin_contract(cart_aos, &pts, &w, scr.deriv, geom.as_ref(), &mut o);
             if let Some(out) = out_r {
                 for a in 0..n_atom {
                     for d in 0..3 {
@@ -595,13 +480,6 @@ pub(crate) fn k_strict_lower(n: usize) -> Array2<f64> {
     m
 }
 
-/// Vertically stack the GTO block `gto` over the PW block `pw` in `gto_first` order
-/// (both `(n, n_elec)`) -> the concatenated composite AO field.
-fn stack_rows(gto: &Array2<f64>, pw: &Array2<f64>, gto_first: bool) -> Array2<f64> {
-    let (top, bot) = if gto_first { (gto, pw) } else { (pw, gto) };
-    numpy::ndarray::concatenate(Axis(0), &[top.view(), bot.view()]).unwrap()
-}
-
 /// PBC J3 Jastrow-side kinetic force.
 /// J3 basis = bare pgto leaf (sphe->cart via `t_mol`, `sphe=T*cart`), then the
 /// molecular dJ3/dA cotangent machinery + translation id + home-atom scatter.
@@ -620,22 +498,12 @@ pub fn j3_pbc_side(
     out: &mut Array2<f64>,
 ) {
     j3_pbc_side_w(
-        cart_j3, t_mol, j_matrix, r_up, r_dn, bg_up, bg_dn, cell, home_atom, None, None, true, out,
+        cart_j3, t_mol, j_matrix, r_up, r_dn, bg_up, bg_dn, cell, home_atom, None, out,
     )
 }
 
 /// `j3_pbc_side` with a per-electron kinetic weight `w` (global index; S' mask).
 /// `None` => all-1 (the full dT_J3/dR).
-///
-/// COMPOSITE (pgto(+)pw) J3 orbital: `pw = Some` appends the plane-wave child's
-/// value/grad/laplacian to the AO basis in `gto_first` order (the coefA/side/bar_a
-/// cotangent machinery couples every basis row through the symmetric j_matrix, so the
-/// PW rows DO enter the pGTO rows' cotangent). But the PW child is NOT atom-centered
-/// (dAO/dR = 0), so it contributes ZERO to the nuclear force -> only the pGTO rows are
-/// scattered (translation identity), exactly as `pgto_force_leaves` drops the PW child
-/// for the determinant side. `pw = None` => byte-identical single-leaf pgto J3. The same
-/// holds for the B-spline child of a pGTO(+)B-spline composite (`pw = Some(J3Extra::Bspline)`,
-/// a fixed cell-fractional grid: dAO/dR = 0); every J3 kernel below takes either child.
 #[allow(clippy::too_many_arguments)]
 pub fn j3_pbc_side_w(
     cart_j3: &AosGtoData,
@@ -648,16 +516,10 @@ pub fn j3_pbc_side_w(
     cell: &ArrayView2<f64>,
     home_atom: &[usize],
     w: Option<&[f64]>,
-    pw: Option<J3Extra<'_>>,
-    gto_first: bool,
     out: &mut Array2<f64>,
 ) {
-    // GTO-block sphe rank; PW child count; global offset of the gto block.
+    // pGTO sphe rank.
     let num_gto = t_mol.nrows();
-    let num_pw = pw.map_or(0, |p| p.num_ao());
-    let gto0 = if gto_first { 0 } else { num_pw };
-    // Full composite basis value/grad/lap (orb = num_gto+num_pw rows, gto_first order);
-    // Hessian/gradlap kept GTO-ONLY (num_gto rows) -- only the pGTO rows are scattered.
     let basis = |r: &ArrayView2<f64>| -> BasisTables {
         let dv = pgto_derivs(cart_j3, r, cell, true, true, true);
         let ag = t_mol.dot(dv.val.as_ref().unwrap());
@@ -684,20 +546,7 @@ pub fn j3_pbc_side_w(
         ];
         let gll = dv.gradlap.as_ref().unwrap();
         let gl = [t_mol.dot(&gll[0]), t_mol.dot(&gll[1]), t_mol.dot(&gll[2])];
-        match pw {
-            None => (ag, gog, log, h, gl),
-            Some(pw) => {
-                let (pv, pgx, pgy, pgz, pl) = pw.vgl(r);
-                let a = stack_rows(&ag, &pv, gto_first);
-                let go = [
-                    stack_rows(&gog[0], &pgx, gto_first),
-                    stack_rows(&gog[1], &pgy, gto_first),
-                    stack_rows(&gog[2], &pgz, gto_first),
-                ];
-                let lo = stack_rows(&log, &pl, gto_first);
-                (a, go, lo, h, gl)
-            }
-        }
+        (ag, gog, log, h, gl)
     };
     let (a_up, go_u, lo_u, hu, glu) = basis(r_up);
     let (a_dn, go_d, lo_d, hd, gld) = basis(r_dn);
@@ -776,8 +625,6 @@ pub fn j3_pbc_side_w(
     let bar_a_dn = bar_a(&bcoef_d, &kd, &m.t().dot(&bcoef_u_sum), n_dn);
 
     // force_side: s[d,a] = -(bar_A*gO + bar_gO*H + bar_lO*GL); scatter by home atom.
-    // Only the pGTO rows (local `ag`, global `gto0+ag`) are atom-centered -> scattered;
-    // cotangents (bar_a/bgo/blo/go) index the FULL composite row, while H/GL are GTO-only.
     let force_side = |bar_a: &Array2<f64>,
                       bgo: &[Array2<f64>; 3],
                       blo: &Array2<f64>,
@@ -787,7 +634,7 @@ pub fn j3_pbc_side_w(
                       out: &mut Array2<f64>| {
         let nc = bar_a.ncols();
         for ag in 0..num_gto {
-            let g = gto0 + ag;
+            let g = ag;
             let ia = home_atom[ag];
             for d in 0..3 {
                 let mut acc = 0.0;
@@ -819,31 +666,14 @@ pub fn grad_j3_wrt_r_pbc(
     home_atom: &[usize],
     n_atom: usize,
     cell: &ArrayView2<f64>,
-    pw: Option<J3Extra<'_>>,
-    gto_first: bool,
 ) -> Array2<f64> {
     let num_gto = t_mol.nrows();
-    let num_pw = pw.map_or(0, |p| p.num_ao());
-    let gto0 = if gto_first { 0 } else { num_pw };
     let basis = |r: &ArrayView2<f64>| {
         let dv = pgto_derivs(cart_j3, r, cell, true, false, false);
         let a = t_mol.dot(dv.val.as_ref().unwrap());
         let g = &dv.grad;
         let go = [t_mol.dot(&g[0]), t_mol.dot(&g[1]), t_mol.dot(&g[2])];
-        match pw {
-            None => (a, go),
-            Some(pw) => {
-                let (pv, pgx, pgy, pgz, _pl) = pw.vgl(r);
-                (
-                    stack_rows(&a, &pv, gto_first),
-                    [
-                        stack_rows(&go[0], &pgx, gto_first),
-                        stack_rows(&go[1], &pgy, gto_first),
-                        stack_rows(&go[2], &pgz, gto_first),
-                    ],
-                )
-            }
-        }
+        (a, go)
     };
     let (a_up, go_up) = basis(r_up);
     let (a_dn, go_dn) = basis(r_dn);
@@ -875,7 +705,7 @@ pub fn grad_j3_wrt_r_pbc(
     let mut do_side = |coef: &Array2<f64>, go: &[Array2<f64>; 3]| {
         let nc = coef.ncols();
         for (ag, home_atom_ag) in home_atom[..num_gto].iter().enumerate() {
-            let c = gto0 + ag;
+            let c = ag;
             let ia = *home_atom_ag;
             for d in 0..3 {
                 let mut acc = 0.0;
@@ -903,10 +733,6 @@ pub fn grad_j3_wrt_r_pbc(
 /// + full-image grad on both channels closes the per-config translation sum rule
 ///   `sum_I dln(J3)/dR_I = -sum_i dln(J3)/dr_i` to fp64 (otherwise the ~1e-9 single-vs-batch
 ///   image gap, Gaussian-curvature-amplified, is the residual). The batch path is kept for e_L.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "periodic J3 leaf, cell and composite-child inputs"
-)]
 pub fn grad_j3_wrt_r_e_pbc(
     cart_j3: &AosGtoData,
     t_mol: &Array2<f64>,
@@ -914,28 +740,13 @@ pub fn grad_j3_wrt_r_e_pbc(
     r_up: &ArrayView2<f64>,
     r_dn: &ArrayView2<f64>,
     cell: &ArrayView2<f64>,
-    pw: Option<J3Extra<'_>>,
-    gto_first: bool,
 ) -> (Array2<f64>, Array2<f64>) {
     let basis = |r: &ArrayView2<f64>| {
         let dv = pgto_derivs(cart_j3, r, cell, true, false, false);
         let a = t_mol.dot(dv.val.as_ref().unwrap());
         let g = &dv.grad;
         let go = [t_mol.dot(&g[0]), t_mol.dot(&g[1]), t_mol.dot(&g[2])];
-        match pw {
-            None => (a, go),
-            Some(pw) => {
-                let (pv, pgx, pgy, pgz, _pl) = pw.vgl(r);
-                (
-                    stack_rows(&a, &pv, gto_first),
-                    [
-                        stack_rows(&go[0], &pgx, gto_first),
-                        stack_rows(&go[1], &pgy, gto_first),
-                        stack_rows(&go[2], &pgz, gto_first),
-                    ],
-                )
-            }
-        }
+        (a, go)
     };
     let (a_up, go_up) = basis(r_up);
     let (a_dn, go_dn) = basis(r_dn);
@@ -982,8 +793,8 @@ pub fn grad_j3_wrt_r_e_pbc(
 }
 
 /// Periodic J3 electron-axis kinetic `dT_J3/dr` (accumulate into `dt (Ne,3)`),
-/// per-electron weighted `w` (S' mask). Mirror of the molecular
-/// `stress::j3_grad_wrt_r` with the periodic sphe basis (T*pgto derivs).
+/// per-electron weighted `w` (S' mask). Builds the periodic sphe basis
+/// (T*pgto derivs), then uses the shared J3 electron-gradient contraction.
 #[allow(clippy::too_many_arguments)]
 pub fn j3_pbc_egrad_side(
     cart_j3: &AosGtoData,
@@ -994,8 +805,6 @@ pub fn j3_pbc_egrad_side(
     cot: &Array2<f64>,
     w: Option<&[f64]>,
     cell: &ArrayView2<f64>,
-    pw: Option<J3Extra<'_>>,
-    gto_first: bool,
     dt: &mut Array2<f64>,
 ) {
     let basis = |r: &ArrayView2<f64>| -> BasisTables {
@@ -1024,124 +833,11 @@ pub fn j3_pbc_egrad_side(
         ];
         let gll = dv.gradlap.as_ref().unwrap();
         let gl = [t_mol.dot(&gll[0]), t_mol.dot(&gll[1]), t_mol.dot(&gll[2])];
-        match pw {
-            None => (a, go, lo, h, gl),
-            Some(pw) => {
-                let (pv, pgx, pgy, pgz, pl) = pw.vgl(r);
-                let pg = [pgx, pgy, pgz];
-                let (ph, pgl) = pw.hess_gradlap(r, &pv, &pg);
-                (
-                    stack_rows(&a, &pv, gto_first),
-                    std::array::from_fn(|c| stack_rows(&go[c], &pg[c], gto_first)),
-                    stack_rows(&lo, &pl, gto_first),
-                    std::array::from_fn(|c| {
-                        std::array::from_fn(|d| stack_rows(&h[c][d], &ph[c][d], gto_first))
-                    }),
-                    std::array::from_fn(|c| stack_rows(&gl[c], &pgl[c], gto_first)),
-                )
-            }
-        }
+        (a, go, lo, h, gl)
     };
     let (a_up, go_u, lo_u, hu, glu) = basis(r_up);
     let (a_dn, go_d, lo_d, hd, gld) = basis(r_dn);
-    let orb_n = a_up.nrows();
-    let n_up = a_up.ncols();
-    let n_dn = a_dn.ncols();
-    let ku = k_strict_lower(n_up);
-    let kd = k_strict_lower(n_dn);
-    let m = j_matrix.slice(numpy::ndarray::s![.., 0..orb_n]).to_owned();
-    let j1col = j_matrix.column(orb_n).to_owned();
-    let s_up = a_up.sum_axis(Axis(1));
-    let s_dn = a_dn.sum_axis(Axis(1));
-    let m_s_dn = m.dot(&s_dn);
-    let mt_s_up = m.t().dot(&s_up);
-    let mk =
-        |a: &Array2<f64>, k: &Array2<f64>, cross: &numpy::ndarray::Array1<f64>| -> Array2<f64> {
-            let mut g = m.dot(a).dot(k) + m.t().dot(a).dot(&k.t());
-            let nc = a.ncols();
-            for p in 0..orb_n {
-                for c in 0..nc {
-                    g[[p, c]] += j1col[p] + cross[p];
-                }
-            }
-            g
-        };
-    let coef_up = mk(&a_up, &ku, &m_s_dn);
-    let coef_dn = mk(&a_dn, &kd, &mt_s_up);
-    let side = |coef: &Array2<f64>,
-                go: &[Array2<f64>; 3],
-                lo: &Array2<f64>,
-                off: usize|
-     -> (Array2<f64>, [Array2<f64>; 3], Array2<f64>) {
-        let nc = coef.ncols();
-        let mut bcoef = Array2::<f64>::zeros((orb_n, nc));
-        let mut bgo = [
-            Array2::<f64>::zeros((orb_n, nc)),
-            Array2::<f64>::zeros((orb_n, nc)),
-            Array2::<f64>::zeros((orb_n, nc)),
-        ];
-        let mut blo = Array2::<f64>::zeros((orb_n, nc));
-        for a in 0..orb_n {
-            for k in 0..nc {
-                let wk = w.map_or(1.0, |w| w[off + k]);
-                let mut acc = 0.0;
-                for d in 0..3 {
-                    acc += cot[[off + k, d]] * go[d][[a, k]];
-                    bgo[d][[a, k]] = -wk * cot[[off + k, d]] * coef[[a, k]];
-                }
-                bcoef[[a, k]] = wk * (-0.5 * lo[[a, k]] - acc);
-                blo[[a, k]] = -0.5 * wk * coef[[a, k]];
-            }
-        }
-        (bcoef, bgo, blo)
-    };
-    let (bcoef_u, bgo_u, blo_u) = side(&coef_up, &go_u, &lo_u, 0);
-    let (bcoef_d, bgo_d, blo_d) = side(&coef_dn, &go_d, &lo_d, n_up);
-    let de_side = |bcoef: &Array2<f64>,
-                   bgo: &[Array2<f64>; 3],
-                   blo: &Array2<f64>,
-                   go: &[Array2<f64>; 3],
-                   h: &[[Array2<f64>; 3]; 3],
-                   gl: &[Array2<f64>; 3],
-                   k: &Array2<f64>,
-                   off: usize,
-                   dt: &mut Array2<f64>| {
-        let nc = bcoef.ncols();
-        let bar_a = m.t().dot(bcoef).dot(&k.t()) + m.dot(bcoef).dot(k);
-        for e in 0..nc {
-            for c in 0..3 {
-                let mut acc = 0.0;
-                for a in 0..orb_n {
-                    acc += bar_a[[a, e]] * go[c][[a, e]];
-                    for d in 0..3 {
-                        acc += bgo[d][[a, e]] * h[c][d][[a, e]];
-                    }
-                    acc += blo[[a, e]] * gl[c][[a, e]];
-                }
-                dt[[off + e, c]] += acc;
-            }
-        }
-    };
-    de_side(&bcoef_u, &bgo_u, &blo_u, &go_u, &hu, &glu, &ku, 0, dt);
-    de_side(&bcoef_d, &bgo_d, &blo_d, &go_d, &hd, &gld, &kd, n_up, dt);
-    let bar_s_dn = m.t().dot(&bcoef_u.sum_axis(Axis(1)));
-    let bar_s_up = m.dot(&bcoef_d.sum_axis(Axis(1)));
-    for e in 0..n_dn {
-        for c in 0..3 {
-            let mut acc = 0.0;
-            for a in 0..orb_n {
-                acc += bar_s_dn[a] * go_d[c][[a, e]];
-            }
-            dt[[n_up + e, c]] += acc;
-        }
-    }
-    for e in 0..n_up {
-        for c in 0..3 {
-            let mut acc = 0.0;
-            for a in 0..orb_n {
-                acc += bar_s_up[a] * go_u[c][[a, e]];
-            }
-            dt[[e, c]] += acc;
-        }
-    }
+    crate::stress::accumulate_j3_kinetic_egrad(
+        j_matrix, &a_up, &a_dn, &go_u, &go_d, &lo_u, &lo_d, &hu, &hd, &glu, &gld, cot, w, dt,
+    );
 }

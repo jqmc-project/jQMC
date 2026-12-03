@@ -1,18 +1,19 @@
 id: IMPL-GFMC-INCREMENTAL-TWIN-EI-DISC-LIVE-001
 kind: implementation
-name: Driver-level incremental versus full-recompute GFMC twin in which the carried ei_disc rows are consumed (XLA)
+name: XLA GFMC production drivers versus the debug drivers where the carried ei_disc rows are consumed
 plain_language: >-
-  GFMC_t and GFMC_n production runs (incremental interval potential) and JQMC_GFMC_POT_FULL_RECOMPUTE=1 runs on
-  H4_pbc_ae_cart.h5 (periodic, all-electron, J1 + J2; seed 3446, two walkers, three stored steps, alat 0.30) start with
-  same-spin pairs 0.1 bohr on either side of a proton, inside the alat floor and across the exchange node. Stored w_L,
-  e_L and e_L2 agree in real and imaginary parts at the incremental-twin tolerance, walkers and PRNG keys are
-  byte-identical, the incremental branch is traced with positive per-walker update counts and the twin reports zeros.
-  Liveness is a verdict of its own: with the production advance replaced by one that writes the moved electron's
-  ei_disc row as 1.5 times its value, or does not write it, the same comparison fails for both drivers, so the carried
-  ei_disc row update reaches the stored observables in this configuration (from the random start of
-  IMPL-GFMC-INCREMENTAL-TWIN-AE-PBC-DRIVER-001 both faults leave every stored value bit-identical). Full and mixed are
-  judged separately with the same twin policy. Whether a floor-active (discretized differs from bare) moved row is
-  selected at driver level is not asserted here; the state-level check is IMPL-GFMC-INCREMENTAL-POT-AE-PBC-001.
+  GFMC_t and GFMC_n production runs (incremental interval potential) and the debug drivers _GFMC_t_debug /
+  _GFMC_n_debug on H4_pbc_ae_cart.h5 (periodic, all-electron, J1 + J2; seed 3446, two walkers, three stored steps, alat
+  0.30) start with same-spin pairs 0.1 bohr on either side of a proton, inside the alat floor and across the exchange
+  node. Stored w_L, e_L and e_L2 agree in real and imaginary parts at the production-vs-debug medium zone policy, PRNG
+  keys are byte-identical, walkers are byte-identical for GFMC_t and within the debug-parity walker pair for GFMC_n,
+  and the incremental branch is traced with positive per-walker update counts. Liveness is a verdict of its own: with
+  the production advance replaced by one that writes the moved electron's ei_disc row as 1.5 times its value, or does
+  not write it, the same comparison fails for both drivers in both modes (on w_L and e_L in full, on w_L in mixed), so
+  the carried ei_disc row update reaches the stored observables in this configuration (from the random start of
+  IMPL-GFMC-INCREMENTAL-TWIN-AE-PBC-DRIVER-001 both faults leave every stored value bit-identical). Whether a
+  floor-active (discretized differs from bare) moved row is selected at driver level is not asserted here; the
+  state-level check is IMPL-GFMC-INCREMENTAL-POT-AE-PBC-001.
 verdict_methods: [VM-IMPL-ROUTE-PARITY-001]
 required_evidence:
 - verdict_method: VM-IMPL-ROUTE-PARITY-001

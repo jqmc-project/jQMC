@@ -24,15 +24,8 @@ rotation), both obtained by reverse-mode AD in the active precision policy with 
 electrons strained together (``Hamiltonian_data._apply_strain`` and ``r @ F.T``). The reference
 differentiates the scalar functions themselves and uses no Rust code and no analytic stress
 formula. In full precision it agrees with a fourth-order central finite difference of the same
-functions to 1.1e-10 (recorded in issue #57); mixed precision has no finite-difference verdict, so
-each mode is judged against AD in its own precision.
-
-Precision scope (#163): the independent AD statements below apply in full at the strict budget.
-Mixed evaluates only the native analytical quantities against the identical native route rebuilt
-in full. Both policies load fresh Hamiltonians from the same full-precision serialized physical
-input and use identical deterministic coordinates. Each homogeneous parameter block meets the
-central fidelity budget and rejects an out-of-budget mixed perturbation. No native precision
-zone is promoted and no mixed case is skipped.
+functions to 1.1e-10 (recorded in issue #57). The independent AD statements below apply at the
+strict budget.
 """
 
 # Copyright (C) 2024- Kosuke Nakano
@@ -75,23 +68,13 @@ import numpy as np
 import pytest
 
 import jqmc_rs
-from jqmc._setting import get_tolerance_mixed_fidelity
-from tests._precision_fidelity import mixed_fidelity_blocks, mixed_vs_full, out_of_budget_mixed_block
-from tests.test_rs_kernel._native_precision_fidelity import (
-    full_source_hamiltonian_factory,
-)
-from jqmc._precision import get_tolerance_min, is_mixed_precision_enabled
+from jqmc._precision import get_tolerance_min
 from jqmc.atomic_orbital import AOs_bspline_complex_data, AOs_plane_wave_complex_data
 from jqmc.hamiltonians import compute_local_energy
 from jqmc.jqmc_mcmc import _NV_BASE_MESH, Nv_default
 from jqmc.wavefunction import evaluate_ln_wavefunction
 from tests.test_rs_kernel._rs_fixtures import rs_ham
 from tests.test_rs_kernel.test_gfmc_complex_pw_first_stress import _configuration, _pw_first_orb
-
-
-def assert_parameter_derivative_mixed_fidelity(mixed, full, atol, rtol):
-    """Bind the central block norm directly to this module source."""
-    assert np.abs(mixed - full).max() <= atol + rtol * np.abs(full).max()
 
 
 jax.config.update("jax_enable_x64", True)
@@ -175,38 +158,6 @@ def _native_derivative_outputs(ham, r_up, r_dn):
 @pytest.mark.gdd_electron_configuration(mode="required", position_source="seeded-random")
 def test_vmc_complex_composite_stress_matches_strain_ad_in_both_child_orders(pattern, order):
     """Rust complex VMC Pulay and HF stress equal strain AD of ln|Psi| and e_L for both child orders."""
-    if is_mixed_precision_enabled():
-        entry_liveness = {
-            "Pulay stress": get_tolerance_min(_PULAY_ZONES, "medium"),
-            "HF stress": get_tolerance_min(_HF_ZONES, "medium"),
-        }
-
-        def analytical(fresh):
-            values = _native_derivative_outputs(fresh, *_configuration(fresh))
-            assert set(values) == set(entry_liveness), values.keys()
-            for name, value in values.items():
-                assert value.shape == (3, 3), (name, value.shape)
-                # Keep the original per-entry predicate, using the mixed-entry
-                # policy's medium threshold even during the full callback.
-                _assert_nonvacuous(value, entry_liveness[name])
-            return values
-
-        factory = full_source_hamiltonian_factory(lambda: _hamiltonian(pattern, order))
-        mixed, full = mixed_vs_full(
-            factory,
-            analytical,
-            configure_native=jqmc_rs.configure_native_precision,
-            native_policy_snapshot=jqmc_rs.native_precision_support,
-        )
-        blocks = mixed_fidelity_blocks(mixed, full)
-        atol, rtol = get_tolerance_mixed_fidelity("parameter_derivative")
-        for mixed_block, full_block in blocks:
-            assert_parameter_derivative_mixed_fidelity(mixed_block, full_block, atol, rtol)
-        mutated = out_of_budget_mixed_block(*blocks[0], atol=atol, rtol=rtol)
-        with pytest.raises(AssertionError):
-            assert_parameter_derivative_mixed_fidelity(mutated, blocks[0][1], atol, rtol)
-        return
-
     ham = _hamiltonian(pattern, order)
     r_up, r_dn = _configuration(ham)
     wf = ham.wavefunction_data

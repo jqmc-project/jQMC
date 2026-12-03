@@ -57,10 +57,10 @@ that node:
 |---|---|
 | 1. QE `pw.x` (1 rank) | 4 s |
 | 2. `jqmc-tool qe --kind bspline` | 2 s |
-| 3. VMC optimisation, 200 steps | 80 min |
+| 3. VMC optimisation, 200 steps | 93 min |
 | 4. MCMC, 5000 steps | 1 min |
-| 5. LRDMC `lrdmc-tau`, 5000 branchings | 7 min |
-| 6. Mixed-precision MPC MCMC, 5000 steps | 3 min (23 s of it is the one-time MPC table setup) |
+| 5. LRDMC `lrdmc-tau`, 5000 branchings | 3.3 min |
+| 6. MPC MCMC, 5000 steps | 1.8 min (25 s of it is the one-time MPC table setup) |
 
 QMC numbers are stochastic: with a different number of ranks, walkers or
 seeds you will get statistically compatible but not identical values.
@@ -177,7 +177,7 @@ jqmc-tool hamiltonian show-info hamiltonian_data.h5
 **Jastrow_DTN_data
   terms: use_u=True, use_chi=True, use_f=True; electron-nucleus cusp constrained; C=4
   orders: N_u=8, N_chi=8, N_eN=4, N_ee=4
-  cutoffs: L_u=2.7887, L_chi=[2.7886553386790753], L_f=[1.3943276693395377]
+  cutoffs: L_u=3.4154, L_chi=[3.4153913241259723], L_f=[1.7076956620629862]
   cutoff ratios: u=0.9500, chi=[0.95], f=[0.95] (comoving volumetric stress policy)
   indep coefs: alpha=(2, 8), beta=(1, 8), gamma=(1, 57)
 ==================================================================
@@ -218,8 +218,8 @@ The VMC input `02vmc_JSD/vmc.toml` is set up so that **only DTN Jastrow
 channels are optimised** (81 parameters); everything else (Slater
 determinant, J1 / J2 / J3, lambda basis exponents / coefficients, DTN
 cutoffs) is frozen. Each optimization step samples 500 measurements per
-walker, discards the first 30 and estimates errors from 10 bins (the minimum
-warmup and bin counts the code accepts).
+walker, discards the first 30 and estimates errors from 10 bins (the recommended
+minimum warmup and bin counts; they are not enforced).
 
 <!-- include: 02vmc_JSD/vmc.toml -->
 ```toml
@@ -236,8 +236,8 @@ verbosity = "high"
 [vmc]
 num_mcmc_steps = 500
 num_mcmc_per_measurement = 40
-num_mcmc_warmup_steps = 30       # Initial measurements discarded per optimization step (code minimum: 30).
-num_mcmc_bin_blocks = 10         # Bins per rank and walker for the error estimate (code minimum: 10).
+num_mcmc_warmup_steps = 30       # Initial measurements discarded per optimization step (recommended minimum, not enforced: 30).
+num_mcmc_bin_blocks = 10         # Bins per rank and walker for the error estimate (recommended minimum, not enforced: 10).
 Dt = 1.5                  # MCMC step size (bohr).
 epsilon_AS = 0.0
 num_opt_steps = 200
@@ -280,37 +280,37 @@ mpiexec -n 4 -map-by ppr:4:node jqmc vmc.toml \
       > out_vmc 2> out_vmc.e                         # GPU MPI
 ```
 
-With 128 ranks one optimization step took about 24 s (80 min for 200
-steps). Monitor the optimisation with:
+With 128 ranks one optimization step took about 28 s (93 min for 200
+steps). Monitor the optimisation steps recorded in `jqmc_output.jsonl` with:
 
 ```bash
-jqmc-tool vmc analyze-output out_vmc
-jqmc-tool vmc analyze-output out_vmc -p -s vmc.jpg
+jqmc-tool vmc analyze-output jqmc_output.jsonl
+jqmc-tool vmc analyze-output jqmc_output.jsonl -p -s vmc.jpg
 ```
 
 ```text
 ------------------------------------------------------
 Iter     E (Ha)     Max generalized force (Ha/a.u.)  Max force S/N
 ------------------------------------------------------
-   1  -7.0652(26)  -6.498(28)   229.056
-   2  -7.1127(23)  -5.584(24)   237.377
-   3  -7.1566(21)  -4.714(19)   242.426
+   1  -7.2803(13)  -2.127(11)   201.884
+   2  -7.2999(11)  -1.7613(90)   196.385
+   3  -7.3124(10)  -1.4855(81)   183.858
 ...
-  50  -7.3290(12)  -0.0950(70)    16.118
+  50  -7.35462(90)  -0.0318(65)     4.888
 ...
- 100  -7.3294(13)  -0.0600(70)     9.154
+ 100  -7.35424(91)  +0.0280(69)     5.867
 ...
- 196  -7.3296(13)  -0.0260(70)     3.563
- 197  -7.3293(13)  -0.0300(70)     4.841
- 198  -7.3297(13)  -0.0170(50)     3.519
- 199  -7.3284(13)  -0.0210(70)     2.833
- 200  -7.3298(13)  -0.0180(50)     3.906
+ 196  -7.35540(91)  -0.0081(66)     1.924
+ 197  -7.35687(90)  +0.0072(39)     1.862
+ 198  -7.35639(91)  +0.0260(70)     3.751
+ 199  -7.35686(91)  +0.0087(69)     1.774
+ 200  -7.35524(90)  -0.0076(37)     2.086
 ------------------------------------------------------
 ```
 
-The energy drops by about 0.26 Ha in the first ~50 steps and then stays flat
+The energy drops by about 75 mHa in the first ~50 steps and then stays flat
 within its error bar, while the maximum generalized force keeps shrinking.
-By the last ~20 steps `Max force S/N` is about 3-5, i.e. the remaining
+By the last ~20 steps `Max force S/N` is about 1-4, i.e. the remaining
 forces are near the noise level. If your run does not get there, continue it
 with `restart = true` or adjust `delta` in `optimizer_kwargs` (see
 `jqmc-example01`).
@@ -329,9 +329,8 @@ python ../../copy_optimized_hamiltonian.py --average-last 20 ../02vmc_JSD hamilt
 
 > [!NOTE]
 > The helper averages the wave-function parameters of the last 20 dumps (here steps 181-200) with
-> `jqmc-tool vmc average-wf`; see [Averaging the last optimization steps](../../doc/notes/wavefunction_optimization.md). The numbers quoted below were not sampled from this average: the reference run handed over the single last dump with
-> `python ../../copy_optimized_hamiltonian.py ../02vmc_JSD hamiltonian_data.h5`, which printed
-> `Copied optimized trial: ../02vmc_JSD/hamiltonian_data_opt_step_200.h5 -> hamiltonian_data.h5`.
+> `jqmc-tool vmc average-wf`; see [Averaging the last optimization steps](../../doc/notes/wavefunction_optimization.md). It prints
+> `Averaged optimized trial: 20 dumps, steps 181-200 of ../02vmc_JSD -> hamiltonian_data.h5`.
 
 <!-- include: 03mcmc_JSD/mcmc.toml -->
 ```toml
@@ -368,12 +367,12 @@ mpirun -np 128 jqmc mcmc.toml > out_mcmc 2> out_mcmc.e
 jqmc-tool mcmc compute-energy restart.h5 -b 10 -w 30
 ```
 
-End of `out_mcmc` (128 ranks, 57 s):
+End of `out_mcmc` (128 ranks, 60 s):
 
 ```text
 Final output(s):
-  Total Energy: E = -7.32927 +- 0.00040 Ha.
-  Variance: Var = 0.31764 +- 0.00054 Ha^2.
+  Total Energy: E = -7.35537 +- 0.00028 Ha.
+  Variance: Var = 0.16438 +- 0.00035 Ha^2.
 ```
 
 `compute-energy` recomputes the energy from the checkpoint with the same
@@ -384,7 +383,7 @@ without rerunning:
 Read restart checkpoint file(s) from restart.h5.
 Found 128 MPI ranks.
 Total number of binned samples = 5120
-E = -7.3292702927407944 +- 0.0003965920698677399 Ha.
+E = -7.3553672436767545 +- 0.00028150767035118007 Ha.
 ```
 
 This is the VMC energy per 2-Si cell at Gamma (Ewald interaction, no
@@ -439,22 +438,22 @@ mpirun -np 128 jqmc lrdmc_tau.toml > out_lrdmc_tau 2> out_lrdmc_tau.e
 jqmc-tool lrdmc compute-energy restart.h5 -b 50 -w 50 -c 20
 ```
 
-End of `out_lrdmc_tau` (128 ranks, 7 min) and the `compute-energy` result:
+End of `out_lrdmc_tau` (128 ranks, 3.3 min) and the `compute-energy` result:
 
 ```text
-Survived walkers ratio = 98.33 %
+Survived walkers ratio = 98.74 %
 Average of the number of projections  = 27
 ...
 Final output(s):
-  Total Energy: E = -7.38236 +- 0.00070 Ha.
-  Variance: Var = 0.30771 +- 0.00062 Ha^2.
+  Total Energy: E = -7.38254 +- 0.00048 Ha.
+  Variance: Var = 0.16063 +- 0.00032 Ha^2.
 ```
 
 ```text
 Read restart checkpoint file(s) from restart.h5.
 Found 128 MPI ranks.
 Total number of binned samples = 50
-E = -7.382363176890383 +- 0.0006970338616170723 Ha.
+E = -7.382540831959023 +- 0.00047948241159055666 Ha.
 ```
 
 `lrdmc compute-energy` uses the same warmup (`-w 50`), bin count (`-b 50`)
@@ -465,10 +464,10 @@ Summary of the reference run (Ha per 2-Si cell, Gamma point, Ewald):
 
 | Method | Energy (Ha) | Variance (Ha^2) |
 |---|---|---|
-| VMC (step 4) | -7.32927(40) | 0.31764(54) |
-| LRDMC (`alat = 0.30`) | -7.38236(70) | 0.30771(62) |
+| VMC (step 4) | -7.35537(28) | 0.16438(35) |
+| LRDMC (`alat = 0.30`) | -7.38254(48) | 0.16063(32) |
 
-LRDMC lies about 53 mHa below VMC.
+LRDMC lies about 27 mHa below VMC.
 
 How the reported energy is measured: the walkers are propagated with a
 lattice-regularized Hamiltonian, but the energy that is printed is the
@@ -491,20 +490,15 @@ considerably more.
 > jQMC's GFMC drivers; this tutorial sets T-move (`"tmove"`, also the
 > default). The determinant-locality T-move (`"dltmove"`) is the alternative.
 
-## 6. Mixed-precision MPC energy recipe
+## 6. MPC energy recipe
 
 The following variant uses the same optimized, single-Gamma Hamiltonian but
-turns on two production features: mixed precision and the passive Model
-Periodic Coulomb (MPC) energy correction.
-
-Mixed precision (`[precision] mode = "mixed"`) is an opt-in speed setting;
-the default `full` (all float64) used in steps 3-5 is the reference. Compare
-the mixed-precision energy with the step-4 value before relying on it, and see
-the technical note `doc/notes/mixed_precision.md`.
+turns on the passive Model Periodic Coulomb (MPC) energy correction. It runs
+in full precision like steps 3-5. Mixed precision runs on GPU only: on CPU jQMC uses the Rust kernels in fp64.
 
 ```bash
 cd ../..
-cd 05mcmc_JSD_mixed_mpc
+cd 05mcmc_JSD_mpc
 python ../../copy_optimized_hamiltonian.py --average-last 20 ../02vmc_JSD hamiltonian_data.h5
 mpirun -np 128 jqmc mcmc.toml > out_mcmc_mpc 2> out_mcmc_mpc.e
 jqmc-tool mcmc compute-energy restart.h5 -b 10 -w 30
@@ -512,10 +506,9 @@ jqmc-tool mcmc compute-energy restart.h5 -b 10 -w 30
 
 > [!NOTE]
 > The helper averages the wave-function parameters of the last 20 dumps (here steps 181-200) with
-> `jqmc-tool vmc average-wf`; see [Averaging the last optimization steps](../../doc/notes/wavefunction_optimization.md). The numbers quoted below were not sampled from this average: the reference run handed over the single last dump with
-> `python ../../copy_optimized_hamiltonian.py ../02vmc_JSD hamiltonian_data.h5`.
+> `jqmc-tool vmc average-wf`; see [Averaging the last optimization steps](../../doc/notes/wavefunction_optimization.md). The run below sampled this average.
 
-<!-- include: 05mcmc_JSD_mixed_mpc/mcmc.toml -->
+<!-- include: 05mcmc_JSD_mpc/mcmc.toml -->
 ```toml
 [control]
 job_type = "mcmc"
@@ -545,18 +538,7 @@ mpc = true
 mpc_cutoff = 30.0
 
 [precision]
-mode = "mixed"
-```
-
-The log confirms the mixed-precision zones (`ao_eval` and the Jastrow
-evaluation in float32, everything else float64):
-
-```text
-Precision: Mixed Precision (FP32 + FP64)
-Zone detail:
-  ao_eval: float32
-  ao_grad_lap: float64
-...
+mode = "full"
 ```
 
 Before sampling starts, rank 0 builds the MPC tables and broadcasts them to
@@ -565,22 +547,22 @@ the other ranks; the log reports each stage:
 ```text
 MPC setup: building the tables on rank 0 and broadcasting them to 128 ranks.
 MPC setup: cutoff = 30.0 Ha, grid = (64, 64, 64), n_max = 3; g_G is extrapolated from the N, 2N and 4N grids.
-  MPC setup: g_G on the 1N grid (64, 64, 64) done in 1.4 sec.
-  MPC setup: g_G on the 2N grid (128, 128, 128) done in 3.0 sec.
-  MPC setup: g_G on the 4N grid (256, 256, 256) done in 14.0 sec.
-  MPC setup: trial density on the (64, 64, 64) grid done in 3.0 sec.
-MPC setup: done in 23.3 sec.
+  MPC setup: g_G on the 1N grid (64, 64, 64) done in 2.1 sec.
+  MPC setup: g_G on the 2N grid (128, 128, 128) done in 2.9 sec.
+  MPC setup: g_G on the 4N grid (256, 256, 256) done in 14.5 sec.
+  MPC setup: trial density on the (64, 64, 64) grid done in 2.7 sec.
+MPC setup: done in 24.5 sec.
 ```
 
-In the reference run the whole job took 3 min; the 5000 MCMC steps
-themselves took 95 s. End of `out_mcmc_mpc`:
+In the reference run the whole job took 1.8 min; the 5000 MCMC steps
+themselves took 74 s. End of `out_mcmc_mpc`:
 
 ```text
 Final output(s):
-  Total Energy: E = -7.32971 +- 0.00040 Ha.
-  Variance: Var = 0.31777 +- 0.00043 Ha^2.
-  MPC correction: dE_MPC = +0.15725 +- 0.00011 Ha (cutoff = 30.0 Ha).
-  Total Energy (MPC-corrected): E_MPC = -7.17246 +- 0.00046 Ha.
+  Total Energy: E = -7.35527 +- 0.00028 Ha.
+  Variance: Var = 0.16483 +- 0.00057 Ha^2.
+  MPC correction: dE_MPC = +0.14132 +- 0.00010 Ha (cutoff = 30.0 Ha).
+  Total Energy (MPC-corrected): E_MPC = -7.21396 +- 0.00033 Ha.
 ```
 
 and `compute-energy` from the checkpoint:
@@ -589,18 +571,15 @@ and `compute-energy` from the checkpoint:
 Read restart checkpoint file(s) from restart.h5.
 Found 128 MPI ranks.
 Total number of binned samples = 5120
-E = -7.32971212970956 +- 0.00039500091424805135 Ha.
-MPC correction: dE_MPC = 0.1572482284955083 +- 0.00010566904218679545 Ha.
-Total Energy (MPC-corrected): E_MPC = -7.172463901214052 +- 0.00045765355075302357 Ha.
+E = -7.355271555365181 +- 0.0002817581310326447 Ha.
+MPC correction: dE_MPC = 0.141316240031015 +- 9.884846064188313e-05 Ha.
+Total Energy (MPC-corrected): E_MPC = -7.213955315334165 +- 0.0003285033522884039 Ha.
 ```
-
-The mixed-precision energy, -7.32971(40) Ha, agrees with the full-precision
-step-4 energy, -7.32927(40) Ha, within the combined error bar.
 
 `E` is the energy with the Ewald electron-electron interaction; `E_MPC`
 replaces it by the model periodic Coulomb interaction, which reduces the
 finite-size error. For this 8-electron cell the correction is large
-(+0.157 Ha), a reminder that a single 2-atom cell at Gamma is far from the
+(+0.141 Ha), a reminder that a single 2-atom cell at Gamma is far from the
 thermodynamic limit. MPC is passive: sampling, branching, forces, stress and
 parameter gradients remain on the Ewald Hamiltonian. `mpc_cutoff` is a
 numerical convergence parameter in Hartree, so repeat the run with a larger
@@ -609,7 +588,7 @@ cutoff until the MPC correction is stable.
 ## Forces / stress
 
 The main VMC/LRDMC path deliberately keeps the scope minimal: **no forces, no
-stress**. The optional section above adds mixed-precision MPC energy only.
+stress**. The optional section above adds the MPC energy only.
 It is not a force-equivalence reference between the QE plane-wave orbital and
 the spline approximant. The force machinery is exercised in:
 

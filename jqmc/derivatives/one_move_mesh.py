@@ -143,8 +143,7 @@ def warn_streamed_fallback(site: str, reason: str, jastrow_data: Jastrow_data) -
 
 
 def _fast_reject_reason(jd: Jastrow_data) -> str | None:
-    """Shared capability rejections (None = servable). Kept in one place so the
-    S-prime (:mod:`fast_mesh`) and ECP quadrature predicates cannot drift."""
+    """Capability rejections of the ECP quadrature mesh (None = servable)."""
     if jd.jastrow_two_body_data is not None and jd.jastrow_two_body_data.jastrow_2b_type not in ("pade", "exp"):
         return f"non-pade/exp J2 kernel '{jd.jastrow_two_body_data.jastrow_2b_type}'"
     if jd.jastrow_one_body_data is not None and jd.jastrow_one_body_data.jastrow_1b_type not in ("pade", "exp"):
@@ -493,16 +492,10 @@ def j3_base(
     """Base J3 fields: AO matrix A (n, Ne), grads gA (3, n, Ne), the symmetric block J,
     the J1-like column, S = sum_i a_i, JS, V3 = j1 + J(S - a_m) per electron.
     """
-    from .assemble import _j3_mo_to_bare_ao
-
-    j3d = _j3_mo_to_bare_ao(j3d)  # MO-backed J3 -> equivalent bare-AO J3 (bit-identical value)
     Jm = j3d._j_matrix_jnp
     j1v = Jm[:, -1]
     J = Jm[:, :-1]
-    # Leaf-agnostic J3 orbital value: ``j3d.orb_data`` is the bare AO leaf (MO-backed folded above),
-    # so ``compute_AOs`` (dispatches every AOs_base_data subtype, incl. plane-wave / B-spline /
-    # composite) is bit-identical to ``compute_orb_api`` for gto/pgto/composite AND additionally
-    # serves standalone plane-wave / B-spline J3 leaves that ``compute_orb_api`` does not whitelist.
+    # ``j3d.orb_data`` is the GTO/pGTO J3 leaf; ``compute_AOs`` is ``compute_orb_api``.
     A_up = jnp.real(compute_AOs(j3d.orb_data, r_up))
     A_dn = jnp.real(compute_AOs(j3d.orb_data, r_dn))
     A = jnp.concatenate([A_up, A_dn], axis=1)  # (n, Ne)
@@ -524,10 +517,10 @@ def j3_mesh(
     """J3 one-move deltas: value delta (K,), spectator drift corr (K, Ne, 3), moved-slot
     drift (K, 3), plus the one-point AO stacks (for the c-axis / force reuse).
     """
-    j3d = jb["j3d"]  # bare-AO form (converted in j3_base)
+    j3d = jb["j3d"]
     J, j1v, A, gA, S = jb["J"], jb["j1v"], jb["A"], jb["gA"], jb["S"]
     Ne = A.shape[1]
-    Ap = jnp.real(compute_AOs(j3d.orb_data, pts))  # (n, K); bare-AO leaf-agnostic (PW/bspline/composite)
+    Ap = jnp.real(compute_AOs(j3d.orb_data, pts))  # (n, K) GTO/pGTO J3 AO values
     gxp, gyp, gzp = compute_AOs_grad(j3d.orb_data, pts)
     gAp = jnp.real(jnp.stack([gxp, gyp, gzp], 0))  # (3, n, K)
     a_e = A[:, e_idx]  # (n, K)
@@ -725,7 +718,7 @@ def mesh_ratio_and_drift(
 # --------------------------------------------------------------------------- #
 # weighted mesh fields: sum_k w_k field(config_k) without per-config fields
 # --------------------------------------------------------------------------- #
-# The ECP non-local (and S-prime) derivatives only consume weighted sums over the
+# The ECP non-local derivatives only consume weighted sums over the
 # K = Ne * Nv one-move configurations, e.g. ``sum_k w_k O(config_k)``.  Every rank-one
 # correction is linear in the moved row/column, so the weighted sum is formed by
 # contracting the weights into the rank-one factors first: per-electron segment sums
@@ -929,6 +922,43 @@ def _sm_geminal_inv_one(
     matching slice of :func:`_sm_geminal_inv_mesh`; used inside bounded mesh maps so the full
     ``(K, N_up, N_up)`` tensor is never materialised -- only ``(chunk, N_up, N_up)`` is live."""
     return Ginv - jnp.outer(u, v) / r
+
+
+def ratio_weighted_inverse_aux(
+    base: Mapping[str, object],
+    dm: Mapping[str, object],
+) -> tuple[jax.Array, tuple[jax.Array, ...]]:
+    """Compact per-config factors of the ratio-weighted inverse ``N'_k = R_k G'_k^{-1}``.
+
+    Returns ``(Ginv, (U, V, r, k, up))``: the base inverse and, per mesh config, the rank-1
+    vectors and ratio of :func:`_sm_geminal_inv_aux`, the moved electron's index within its
+    spin and whether it is an up move (up-move configs first).  :func:`ratio_weighted_inverse_one`
+    rebuilds one config's ``N'`` inside a bounded mesh map.  ``N' = R G'^{-1} = adj(G') / det G``
+    is a polynomial in the base inverse and the moved row/column: exact through a node of ``G'``
+    (``R = 0``), O(N^2) per config and with no inverse of the possibly near-singular ``G'`` (a
+    fresh inverse loses ``eps kappa(G') / |R|`` there).  A determinant field linear in the
+    inverse, evaluated with ``N'``, is ``R`` times its value (its numerator); issue #1332 (D3).
+    """
+    Ginv, U, V, r = _sm_geminal_inv_aux(base, dm)
+    Ku, Kd = dm["eU"].shape[0], dm["jD"].shape[0]
+    k = jnp.concatenate([dm["eU"], dm["jD"]], 0)
+    up = jnp.concatenate([jnp.ones(Ku, dtype=bool), jnp.zeros(Kd, dtype=bool)], 0)
+    return Ginv, (U, V, r, k, up)
+
+
+def ratio_weighted_inverse_one(
+    Ginv: jax.Array,
+    u: jax.Array,
+    v: jax.Array,
+    r: jax.Array,
+    k: jax.Array,
+    up: jax.Array,
+) -> jax.Array:
+    """One config's ``N' = r Ginv - outer(u, v)`` (:func:`ratio_weighted_inverse_aux`) with its
+    moved slice written exactly: column ``k`` is ``Ginv[:, k] = u`` for an up move, row ``k`` is
+    ``Ginv[k, :] = v`` for a dn move (the slice ``adj(G') / det G`` keeps from the base)."""
+    num = r * Ginv - jnp.outer(u, v)
+    return jnp.where(up, num.at[:, k].set(u), num.at[k, :].set(v))
 
 
 def _sm_geminal_inv_mesh(
@@ -1156,7 +1186,6 @@ def mesh_stress_weighted(
     """
     from . import pbc_stress
     from .ao_deriv import j3_basis_derivs
-    from .assemble import _j3_mo_to_bare_ao
 
     wf = hamiltonian_data.wavefunction_data
     gd = wf.geminal_data
@@ -1219,7 +1248,7 @@ def mesh_stress_weighted(
 
     # ---- J3: summed coefficient change at the base positions + moved columns at r' ----
     if jd.jastrow_three_body_data is not None:
-        j3 = _j3_mo_to_bare_ao(jd.jastrow_three_body_data)
+        j3 = jd.jastrow_three_body_data
         aos3 = j3.orb_data
         A_up = j3_basis_derivs(aos3, r_up)[0]  # (n, N_up)
         A_dn = j3_basis_derivs(aos3, r_dn)[0]
@@ -1257,12 +1286,6 @@ def mesh_stress_weighted(
 # --------------------------------------------------------------------------- #
 # force field d ln Psi / dR at every mesh config (molecular)
 # --------------------------------------------------------------------------- #
-def _orb_pieces(orb_data: AOs_base_data | MOs_data) -> tuple[AOs_base_data, jax.Array]:
-    if type(orb_data).__name__ == "MOs_data":
-        return orb_data.aos_data, jnp.asarray(orb_data._mo_coefficients_jnp)
-    return orb_data, jnp.eye(orb_data.num_ao)
-
-
 def mesh_force(
     hamiltonian_data: Hamiltonian_data,
     r_up: jnpt.ArrayLike,
@@ -1449,11 +1472,17 @@ def mesh_force_weighted(
     geminal_inv: jnpt.ArrayLike | None = None,
     *,
     include_dtn: bool = True,
+    det_only: bool = False,
 ) -> jax.Array:
     """``sum_k w_k OR(config_k)`` (n_atom, 3) for weights ``w`` (Ne, Nv) or (K,): the
     weighted sum of the :func:`mesh_force` field, with the weights contracted into the
     rank-one factors (no per-config (K, 3, n_AO) corrections, one atom scatter per AO
     leaf).  ``state`` from :func:`mesh_ratio_state`.
+
+    ``det_only``: the determinant Pulay force ``d ln det / dR`` only (base
+    ``grad_lndet_wrt_R``, no J1/J3/DTN rows), i.e. the weighted :func:`mesh_force` of the
+    Jastrow-free wavefunction.  Its determinant rows ride the SAME rank-one ``state`` as
+    the full force, so a ``det_only`` sum and a full sum differ by the Jastrow rows alone.
 
     Each per-config det Pulay correction of :func:`mesh_force` is ``(u_k / R_k) (dg_k - h_k)``
     on the moved spin's leaf (``u_k = CM[:, e_k]``, ``dg_k`` the moved AO-gradient column
@@ -1462,7 +1491,7 @@ def mesh_force_weighted(
     the moved electron and GEMMs over the configurations.
     """
     from . import pgto_deriv
-    from .assemble import _force_lnPsi, _pgto_home_atom
+    from .assemble import _force_lnPsi, _pgto_home_atom, grad_lndet_wrt_R
 
     wf = hamiltonian_data.wavefunction_data
     gd = wf.geminal_data
@@ -1476,7 +1505,10 @@ def mesh_force_weighted(
     wsum = jnp.sum(w)
 
     _holo = jnp.iscomplexobj(base["Ginv"])  # holomorphic base force at a twist (see mesh_force)
-    force_base = jnp.asarray(_force_lnPsi(hamiltonian_data, r_up, r_dn, take_real=not _holo, geminal_inv=geminal_inv))
+    if det_only:
+        force_base = jnp.asarray(grad_lndet_wrt_R(gd, r_up, r_dn, take_real=not _holo, geminal_inv=geminal_inv))
+    else:
+        force_base = jnp.asarray(_force_lnPsi(hamiltonian_data, r_up, r_dn, take_real=not _holo, geminal_inv=geminal_inv))
     out = wsum * force_base
 
     Ginv, WG, GQ, N_dn = base["Ginv"], base["WG"], base["GQ"], base["N_dn"]
@@ -1534,6 +1566,9 @@ def mesh_force_weighted(
             - jnp.einsum("dcl,lc->dc", gA, sD[:N_dn] @ delta.T)
         )
         out = out - _scatter(S, atom_idx)
+
+    if det_only:
+        return out
 
     # ---- J1 rows (moved electron only) ----
     if jd.jastrow_one_body_data is not None:
@@ -1602,12 +1637,6 @@ def fast_supported_c(hamiltonian_data: Hamiltonian_data) -> bool:
     gd = hamiltonian_data.wavefunction_data.geminal_data
     jd = hamiltonian_data.wavefunction_data.jastrow_data
     if "lambda_diag" in gd.__dataclass_fields__:
-        return False
-    from .assemble import _j3_has_opt_basis
-
-    if _j3_has_opt_basis(jd) and type(jd.jastrow_three_body_data.orb_data).__name__ == "MOs_data":
-        # J3-basis collapse assembles its cotangents in the BARE-AO basis; an MO-backed
-        # J3 leaf's basis contraction expects MO-rank cotangents -> streamed path.
         return False
     return True
 
@@ -1734,7 +1763,7 @@ def dV_ecp_dc_fast(
         j3c = jb["j3d"]
         A = jb["A"]  # (n, Ne)
         A_up, A_dn = A[:, :n_up], A[:, n_up:]
-        Ap = jnp.real(compute_AOs(j3c.orb_data, pts))  # (n, K); bare-AO leaf-agnostic (PW/bspline/composite)
+        Ap = jnp.real(compute_AOs(j3c.orb_data, pts))  # (n, K) GTO/pGTO J3 AO values
         delta = Ap - A[:, e_idx]  # (n, K)
         s_up = jnp.sum(A_up, axis=1)
         s_dn = jnp.sum(A_dn, axis=1)
@@ -1827,7 +1856,7 @@ def dV_ecp_dc_fast(
         jb = j3_base(j3d, r_up, r_dn)
         j3c = jb["j3d"]
         A, V3, J = jb["A"], jb["V3"], jb["J"]
-        Ap = jnp.real(compute_AOs(j3c.orb_data, pts))  # bare-AO leaf-agnostic (PW/bspline/composite)
+        Ap = jnp.real(compute_AOs(j3c.orb_data, pts))  # GTO/pGTO J3 AO values
         delta = Ap - A[:, e_idx]
         Jd = J @ delta  # (n, K)
         JdW = Jd @ Wg  # (n,) total
@@ -1836,11 +1865,21 @@ def dV_ecp_dc_fast(
         M_eff = JdW[:, None] - part - V3 * wtot_e[None, :]  # (n, Ne)
         barp = V3[:, e_idx] * Wg[None, :]  # (n, K)
         orb = j3c.orb_data
+
+        def _side(bar: jax.Array, r: jax.Array) -> tuple[jax.Array, jax.Array]:
+            # The J3 basis field is real (J3 consumes Re(orb)) and linear in the cotangent, so a
+            # complex (twist) weight keeps its imaginary part: field(Re bar) + i field(Im bar)
+            # (issue #1421; _side_j3_value Re-projects its result).
+            if not jnp.iscomplexobj(bar):
+                return _side_j3_value(orb, bar, r)
+            re, im = _side_j3_value(orb, jnp.real(bar), r), _side_j3_value(orb, jnp.imag(bar), r)
+            return re[0] + 1j * im[0], re[1] + 1j * im[1]
+
         pieces = [
-            _side_j3_value(orb, M_eff[:, :n_up], r_up),
-            _side_j3_value(orb, M_eff[:, n_up:], r_dn),
-            _side_j3_value(orb, barp[:, :Ku], pts_up),
-            _side_j3_value(orb, barp[:, Ku:], pts_dn),
+            _side(M_eff[:, :n_up], r_up),
+            _side(M_eff[:, n_up:], r_dn),
+            _side(barp[:, :Ku], pts_up),
+            _side(barp[:, Ku:], pts_dn),
         ]
         gZ = sum(p[0] for p in pieces)
         gc = sum(p[1] for p in pieces)

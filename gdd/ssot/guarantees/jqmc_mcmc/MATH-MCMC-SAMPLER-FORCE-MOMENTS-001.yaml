@@ -19,13 +19,11 @@ required_evidence:
   - pytest_node: tests/test_jqmc_kernel/test_mcmc_sampler_force_reference.py::test_mcmc_sampler_force_buffers_match_primal_derivatives
     required_precision_modes: [full, mixed]
     required_parameter_cases:
-    - {backend: xla, use_swct: false}
-    - {backend: xla, use_swct: true}
-    - {backend: rust, use_swct: false}
-    - {backend: rust, use_swct: true}
+    - {use_swct: false}
+    - {use_swct: true}
     executable_checks:
       walker-moments:
-        site: tests/test_jqmc_kernel/test_mcmc_sampler_force_reference.py::test_mcmc_sampler_force_buffers_match_primal_derivatives#comparison-1
+        site: tests/test_jqmc_kernel/test_mcmc_sampler_force_reference.py::_mcmc_sampler_force_buffers_match_primal_derivatives#comparison-1
         comparator: numpy.testing.assert_allclose
         actual: {role: actual-sampled-MCMC-force-buffer, expression: actual}
         reference: {role: independent-same-mode-primal-derivative-moment, expression: reference}
@@ -35,3 +33,19 @@ required_evidence:
         precision:
           full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, det_eval, wf_eval, wf_kinetic, coulomb, swct]}
           mixed: {policy: CMP-ZONE-ALLCLOSE-MEDIUM-001, zones: [ao_eval, ao_grad_lap, det_eval, wf_eval, wf_kinetic, coulomb, swct]}
+  - pytest_node: tests/test_jqmc_kernel/test_mcmc_sampler_force_reference.py::test_mcmc_sampler_force_buffers_match_primal_derivatives_rust
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {use_swct: false}
+    - {use_swct: true}
+    executable_checks:
+      walker-moments:
+        site: tests/test_jqmc_kernel/test_mcmc_sampler_force_reference.py::_mcmc_sampler_force_buffers_match_primal_derivatives#comparison-1
+        comparator: numpy.testing.assert_allclose
+        actual: {role: actual-sampled-MCMC-force-buffer, expression: actual}
+        reference: {role: independent-same-mode-primal-derivative-moment, expression: reference}
+        iterations:
+          variable: label
+          required_values: [0/e_L, 0/force_HF, 0/force_PP, 0/E_L_force_PP, 1/e_L, 1/force_HF, 1/force_PP, 1/E_L_force_PP]
+        precision:
+          full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, det_eval, wf_eval, wf_kinetic, coulomb, swct]}

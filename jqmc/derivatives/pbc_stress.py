@@ -47,8 +47,7 @@ from jqmc.hamiltonians import Hamiltonian_data
 from jqmc.jastrow_factor import Jastrow_data, Jastrow_one_body_data, Jastrow_three_body_data, Jastrow_two_body_data
 from jqmc.structure import Structure_data, _inv_3x3
 
-from .ao_deriv import ao_grad as _cart_ao_grad
-from .ao_deriv import ao_grad_gradlap_hessian as _k_grad_gradlap_hessian
+from .ao_deriv import ao_grad, ao_grad_gradlap_hessian
 from . import pgto_deriv as P
 from .fast import geminal_value_tables, resolve_geminal_inv
 
@@ -84,10 +83,10 @@ def _pgto_stress_contrib(
     r_w = _wrap_into_cell_if_pbc(aos.structure_data, r_j)
     co = jnp.asarray(CM)  # (n_ao, N)
     R_mu = jnp.asarray(pos)[jnp.asarray(_pgto_home_atom(aos), jnp.int32)]  # (n_ao, 3)
-    gA = P.pgto_grad(aos, r)  # (3, n_ao, N) folded
+    gA = ao_grad(aos, r)  # (3, n_ao, N) folded
     rRk = r_w[None, :, :] - R_mu[:, None, :]  # (n_ao, N, 3)
     term1 = jnp.einsum("mk,cmk,mkd->cd", co, gA, rRk)
-    gK = _cart_ao_grad(aos, r_w)  # (3, M, N) kernel rank
+    gK = ao_grad(aos, r_w, kernel_rank=True)  # (3, M, N) kernel rank
     T, phase, home = P._pgto_kernel_image(aos)  # static lattice-image metadata
     co_k = co[jnp.asarray(home, jnp.int32)]  # (M, N) cotangent gathered to kernel rank
     restore = aos._restore_phase(r_j, "ao_grad_lap") if P._is_complex_pgto(aos) else jnp.ones(r_j.shape[0])
@@ -206,11 +205,9 @@ def _j3_pulay_strain(
     image-T), transformed sphe->cart and Re'd. The periodic analogue of the molecular J3 piece of
     _stress_lnPsi (drift.r + force.R), exactly as the det Pulay stress (grad_lndet_wrt_strain)."""
     from .ao_deriv import j3_basis_derivs
-    from .assemble import _j3_mo_to_bare_ao
 
-    j3 = _j3_mo_to_bare_ao(j3)  # real MO lowers to AO; a complex MO stays at orbital rank
     aos = j3.orb_data
-    A_up = j3_basis_derivs(aos, r_up)[0]  # Re J3 basis value, orbital (sphe / composite) rank
+    A_up = j3_basis_derivs(aos, r_up)[0]  # Re J3 basis value, AO (sphe / cart) rank
     A_dn = j3_basis_derivs(aos, r_dn)[0]
     gA_up, gA_dn = j3_strain_coefficients(j3, A_up, A_dn)
     return j3_strain_field(aos, gA_up, r_up) + j3_strain_field(aos, gA_dn, r_dn)
@@ -222,7 +219,7 @@ def j3_strain_coefficients(
     A_dn: jax.Array,
 ) -> _ArrayPair:
     """J3 linearized coefficients (gA_up (n, N_up), gA_dn (n, N_dn)) of the basis values ``A``:
-    ``d J3 = sum_k gA[:, k] . d A[:, k]`` (``j3`` already lowered by ``_j3_mo_to_bare_ao``)."""
+    ``d J3 = sum_k gA[:, k] . d A[:, k]``."""
     n_up, n_dn = A_up.shape[1], A_dn.shape[1]
     K_up = jnp.tril(jnp.ones((n_up, n_up)), -1)
     K_dn = jnp.tril(jnp.ones((n_dn, n_dn)), -1)
@@ -237,26 +234,17 @@ def j3_strain_coefficients(
 
 def j3_strain_field(aos: OrbitalData, coefA: jax.Array, r: jax.Array) -> jax.Array:
     r"""J3 basis-value strain field ``Re sum_k coefA[:, k] . d A(r_k) / d eps`` (3, 3) for one
-    spin's coefficients ``coefA`` (n, N) at positions ``r`` (N, 3); ``aos`` is the lowered J3 basis.
+    spin's coefficients ``coefA`` (n, N) at positions ``r`` (N, 3); ``aos`` is the GTO/pGTO J3 basis.
     """
     from jqmc.structure import _wrap_into_cell_if_pbc
 
     from .assemble import _pgto_home_atom
 
     out = jnp.zeros((3, 3))
-    # Per-AO-leaf strain contraction (a composite descends to its children by AO-row offset, the
-    # coupling gA staying at composite rank -- J3 couples across children): a GTO/pGTO child takes
-    # the virial + image-T field strain; a plane-wave / B-spline child's VALUE is affine-strain-
-    # invariant (G.r resp. frac = r.inv(cell) preserved under r->Fr, cell->F.cell) -> 0 Pulay
-    # contribution, exactly as the det Pulay stress (grad_lndet_wrt_strain) skips them.
-    # A single bare leaf is one "child" (bit-identical to the legacy path).
-    mo_rank = type(aos).__name__ == "MOs_data"
+    # The GTO/pGTO J3 leaf takes the virial + image-T field strain.
     off = 0
-    for leaf, C, kind in P.orbital_leaves(aos):
+    for leaf, _C, _kind in P.orbital_leaves(aos):
         n = int(leaf.num_ao)
-        if kind in ("pw", "bspline"):
-            off += n
-            continue
         cart, T_mol = P.sphe_leaf_to_cart(leaf)
         T = jnp.asarray(T_mol)
         pos = jnp.asarray(cart.structure_data.positions, jnp.float64)
@@ -264,9 +252,9 @@ def j3_strain_field(aos: OrbitalData, coefA: jax.Array, r: jax.Array) -> jax.Arr
         r_j = jnp.asarray(r, jnp.float64)
         r_w = _wrap_into_cell_if_pbc(cart.structure_data, r_j)
         restore = cart._restore_phase(r_j, "ao_grad_lap") if P._is_complex_pgto(cart) else jnp.ones(r_j.shape[0])
-        coef_leaf = jnp.asarray(C).T @ coefA if mo_rank else coefA[off : off + n]
+        coef_leaf = coefA[off : off + n]
         bA = T.T @ coef_leaf
-        s = _field_stress(cart, bA, P.pgto_grad(cart, r), _cart_ao_grad(cart, r_w), r_w, R_mu, restore)
+        s = _field_stress(cart, bA, ao_grad(cart, r), ao_grad(cart, r_w, kernel_rank=True), r_w, R_mu, restore)
         out = out + jnp.real(s)
         off += n
     return out
@@ -289,7 +277,7 @@ def j2_pair_strain(j2: Jastrow_two_body_data, disp: jax.Array) -> jax.Array:
     kind = j2.jastrow_2b_type
     if j2.structure_data.pbc_flag:
         cell = jnp.asarray(j2.structure_data._cell_jnp, jnp.float64)
-        d, dd = _dd_dstrain(disp, cell, jnp.linalg.inv(cell))
+        d, dd = _dd_dstrain(disp, cell, _inv_3x3(cell))
     else:
         # A cell-less J2 embedded in a periodic determinant remains Euclidean: there is no
         # J2 lattice metric to strain, only the affine electron-position virial.
@@ -500,8 +488,8 @@ def grad_T_wrt_strain_orbital(
             restore = aos._restore_phase(r_j, "ao_grad_lap") if P._is_complex_pgto(aos) else jnp.ones(r_j.shape[0])
             # One primitive sweep for the folded grad / gradlap / hessian and one for their
             # kernel-rank twins (issue #654), instead of one sweep per field and rank.
-            g_f, gl_f, h_f = P.pgto_grad_gradlap_hessian(aos, r)
-            g_k, gl_k, h_k = _k_grad_gradlap_hessian(aos, r_w)
+            g_f, gl_f, h_f = ao_grad_gradlap_hessian(aos, r)
+            g_k, gl_k, h_k = ao_grad_gradlap_hessian(aos, r_w, kernel_rank=True)
             s = _field_stress(aos, CM_orb, g_f, g_k, r_w, R_mu, restore)
             s = s + _field_stress(aos, CM_lap, gl_f, gl_k, r_w, R_mu, restore)
             s = s + _gou_field_stress(aos, CM_gou, h_f, h_k, r_w, R_mu, restore)
@@ -615,12 +603,11 @@ def _j3_kstress(
     eps) = d Re(field)/d eps -- consistent with the J3 = Re(AO) convention."""
     from jqmc.structure import _wrap_into_cell_if_pbc
 
-    from .assemble import _j3_mo_to_bare_ao, _pgto_home_atom
+    from .assemble import _pgto_home_atom
     from .ao_deriv import j3_basis_derivs
 
-    j3 = _j3_mo_to_bare_ao(j3)  # real MO lowers to AO; a complex MO stays at orbital rank
     aos = j3.orb_data
-    A_up, gOu, lOu, _, _ = j3_basis_derivs(aos, r_up)  # Re J3 basis (value/grad/lap), orbital rank
+    A_up, gOu, lOu, _, _ = j3_basis_derivs(aos, r_up)  # Re J3 basis (value/grad/lap), AO rank
     A_dn, gOd, lOd, _, _ = j3_basis_derivs(aos, r_dn)
     n_up, n_dn = A_up.shape[1], A_dn.shape[1]
     Ku = jnp.tril(jnp.ones((n_up, n_up)), -1)
@@ -662,42 +649,15 @@ def _j3_kstress(
     bar_A_dn = M.T @ bcA_d @ Kd.T + M @ bcA_d @ Kd + (M.T @ bcA_u.sum(1))[:, None]
 
     out = jnp.zeros((3, 3))
-    # Per-AO-leaf field strain (composite descends to children by AO-row offset; the coupling
-    # coefA / bar_* above stays at the full composite rank): a GTO/pGTO child de-tiles + c2s to its
-    # cart leaf and takes the value/lap virial + grad-of-grad image-T field strain; a plane-wave
-    # child's kinetic strain is the closed-form _pw_kinetic_stress_contrib (value affine-invariant;
-    # laplacian -|G|^2 val and gradient G_d dval respond through G -> F^-T G), with the SAME
-    # cotangent triple (bar_A -> CM_orb, bar_lO -> CM_lap, bar_gO -> CM_gou) the det orbital-side
-    # kinetic stress (grad_T_wrt_strain_orbital) feeds it. Single bare leaf == one child.
-    mo_rank = type(aos).__name__ == "MOs_data"
+    # The GTO/pGTO J3 leaf de-tiles + c2s to its cart leaf and takes the value/lap virial +
+    # grad-of-grad image-T field strain.
     for r, bar_A, bar_gO, bar_lO in ((r_up, bar_A_up, bgO_u, blO_u), (r_dn, bar_A_dn, bgO_d, blO_d)):
         off = 0
-        for leaf, C, kind in P.orbital_leaves(aos):
+        for leaf, _C, _kind in P.orbital_leaves(aos):
             n = int(leaf.num_ao)
-            if mo_rank:
-                cT = jnp.asarray(C).T
-                bar_A_leaf = cT @ bar_A
-                bar_lO_leaf = cT @ bar_lO
-                bar_gO_leaf = jnp.einsum("am,dmk->dak", cT, bar_gO)
-            else:
-                bar_A_leaf = bar_A[off : off + n]
-                bar_lO_leaf = bar_lO[off : off + n]
-                bar_gO_leaf = bar_gO[:, off : off + n]
-            if kind == "pw":
-                s = _pw_kinetic_stress_contrib(leaf, bar_A_leaf, bar_lO_leaf, bar_gO_leaf, r)
-                out = out + jnp.real(s)
-                off += n
-                continue
-            if kind == "bspline":
-                if "complex" in type(leaf).__name__:  # complex-twist Bloch spline J3 leaf: phase/k-aware kinetic stress
-                    from . import ao as A
-
-                    s = A.bspline_complex_kinetic_stress_contrib(leaf, bar_lO_leaf, bar_gO_leaf, r)
-                else:
-                    s = _bspline_kinetic_stress_contrib(leaf, bar_lO_leaf, bar_gO_leaf, r)
-                out = out + jnp.real(s)
-                off += n
-                continue
+            bar_A_leaf = bar_A[off : off + n]
+            bar_lO_leaf = bar_lO[off : off + n]
+            bar_gO_leaf = bar_gO[:, off : off + n]
             cart, T_mol = P.sphe_leaf_to_cart(leaf)  # de-tile + c2s -> cart leaf for the pgto kernels
             T = jnp.asarray(T_mol)  # (n_sphe, n_cart) real c2s
             pos = jnp.asarray(cart.structure_data.positions, jnp.float64)
@@ -708,8 +668,8 @@ def _j3_kstress(
             bA = T.T @ bar_A_leaf
             blO = T.T @ bar_lO_leaf
             bgO = jnp.einsum("sc,dsk->dck", T, bar_gO_leaf)
-            g_f, gl_f, h_f = P.pgto_grad_gradlap_hessian(cart, r)  # one sweep (issue #654)
-            g_k, gl_k, h_k = _k_grad_gradlap_hessian(cart, r_w)
+            g_f, gl_f, h_f = ao_grad_gradlap_hessian(cart, r)  # one sweep (issue #654)
+            g_k, gl_k, h_k = ao_grad_gradlap_hessian(cart, r_w, kernel_rank=True)
             s = _field_stress(cart, bA, g_f, g_k, r_w, R_mu, restore)
             s = s + _field_stress(cart, blO, gl_f, gl_k, r_w, R_mu, restore)
             s = s + _gou_field_stress(cart, bgO, h_f, h_k, r_w, R_mu, restore)
@@ -766,7 +726,7 @@ def grad_T_wrt_strain_jastrow(
         disp = all_e[ii] - all_e[jj]  # (P,3)
         if j2.structure_data.pbc_flag:
             cell = jnp.asarray(j2.structure_data._cell_jnp, jnp.float64)
-            d, gd, q, L, dd, dgd, dq, dL = _smooth_strain(disp, cell, jnp.linalg.inv(cell))
+            d, gd, q, L, dd, dgd, dq, dL = _smooth_strain(disp, cell, _inv_3x3(cell))
         else:
             # No owned J2 cell means Euclidean distance; only electron positions strain.
             d, gd, q, L, dd, dgd, dq, dL = _smooth_strain_fixed_cell(j2.structure_data, disp)

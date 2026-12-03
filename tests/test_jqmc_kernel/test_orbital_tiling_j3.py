@@ -42,22 +42,18 @@ from jqmc.determinant import SD_data
 from jqmc.hamiltonians import Hamiltonian_data, compute_local_energy
 from jqmc.jastrow_factor import Jastrow_three_body_data, compute_Jastrow_three_body
 from jqmc.jqmc_tool import build_supercell_jastrow_three_body
-from jqmc.molecular_orbital import MOs_data
 from jqmc.qe_to_jqmc import build_hamiltonian_from_wavefunction
 from jqmc.upf_wrapper import PrimitiveShell
 from jqmc.wavefunction import compute_kinetic_energy, evaluate_wavefunction
+from tests._orthonormal_fixture_mos import orthonormal_tiled_blocks
 from tests.test_jqmc_kernel.test_orbital_tiling_hdf5 import _hamiltonian
 from tests.test_jqmc_kernel.test_orbital_tiling_supercell import _expanded_mos, _source
 from tests.test_jqmc_kernel.test_qe_orbital_tiling import _explicit_supercell_pw_sd
 
 
-def _supercell_j3(structure, mo=False):
+def _supercell_j3(structure):
     shells = [PrimitiveShell(0, (0.8, 1.3), (1.0, 1.0), 0.0, 1.0)]
     j3 = build_supercell_jastrow_three_body(structure, [shells] * structure.natom, "ao-full")
-    if mo:
-        # Independent supercell MOs, deliberately unrelated to Slater bands.
-        coefficients = np.random.default_rng(89).normal(size=(3, j3.orb_num))
-        j3 = Jastrow_three_body_data.build(orb_data=MOs_data.build(aos_data=j3.orb_data, mo_coefficients=coefficients))
     matrix = np.random.default_rng(92).uniform(-0.03, 0.03, size=(j3.orb_num, j3.orb_num + 1))
     matrix[:, :-1] = (matrix[:, :-1] + matrix[:, :-1].T) / 2
     return j3.replace(j_matrix=matrix)
@@ -78,8 +74,9 @@ def _positions(structure):
 @pytest.mark.parametrize("restricted", [True, False])
 def test_supercell_j3_matches_expanded_determinant(backend, sector, restricted):
     """A nonzero cross-cell J3 preserves wavefunction and kinetic/local energy equality."""
-    source = _source(backend, sector)
-    down = None if restricted else _source(backend, sector, independent_down=True)
+    # Every k block constructed orthonormal in its primitive-cell overlap (NumPy Loewdin).
+    source = orthonormal_tiled_blocks(_source(backend, sector))
+    down = None if restricted else orthonormal_tiled_blocks(_source(backend, sector, independent_down=True))
     sd = SD_data.build_tiled(up_source=source, down_source=down)
     j3 = _supercell_j3(source.structure_data)
     assert j3.orb_num == 2 * source.structure_data.natom
@@ -113,11 +110,10 @@ def test_supercell_j3_matches_expanded_determinant(backend, sector, restricted):
 
 @pytest.mark.heavy
 @pytest.mark.without_chdir
-@pytest.mark.parametrize("mo", [False, True])
-def test_supercell_j3_matrix_gradient_and_hdf5_with_tiled_pw(mo, tmp_path):
+def test_supercell_j3_matrix_gradient_and_hdf5_with_tiled_pw(tmp_path):
     """J3 M remains optimizable; its independent basis and full matrix survive persistence."""
     ham = _hamiltonian("pw", True)
-    j3 = _supercell_j3(ham.structure_data, mo)
+    j3 = _supercell_j3(ham.structure_data)
     wf = ham.wavefunction_data.replace(jastrow_data=ham.wavefunction_data.jastrow_data.replace(jastrow_three_body_data=j3))
     ham = ham.replace(wavefunction_data=wf)
     ham.sanity_check()
@@ -166,8 +162,7 @@ def test_supercell_j3_matrix_gradient_and_hdf5_with_tiled_pw(mo, tmp_path):
 @pytest.mark.light
 @pytest.mark.without_chdir
 @pytest.mark.parametrize("flag", ["opt_J3_basis_exp", "opt_J3_basis_coeff"])
-@pytest.mark.parametrize("mo", [False, True])
-def test_tiled_j3_basis_flags_are_admitted(flag, mo):
+def test_tiled_j3_basis_flags_are_admitted(flag):
     """Determinant tiling does not disable the independent J3 basis flags.
 
     This is an admission contract, not a claim that the shared periodic-basis
@@ -177,7 +172,7 @@ def test_tiled_j3_basis_flags_are_admitted(flag, mo):
     from jqmc.jqmc_optimizer import ParameterSelection
 
     ham = _hamiltonian("pw", True)
-    j3 = _supercell_j3(ham.structure_data, mo)
+    j3 = _supercell_j3(ham.structure_data)
     wf = ham.wavefunction_data.replace(jastrow_data=ham.wavefunction_data.jastrow_data.replace(jastrow_three_body_data=j3))
     ham = ham.replace(wavefunction_data=wf)
     flags = dict(opt_geminal=False, **{flag: True})

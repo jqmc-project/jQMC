@@ -42,7 +42,7 @@ use numpy::ndarray::{s, Array2, ArrayView2};
 use numpy::{Complex64, IntoPyArray, PyArray2, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 
-use crate::complex_det::ComplexOrb;
+use crate::complex_det::{ComplexAoLeaf, ComplexOrb};
 
 struct OrbitalKBlock {
     backend_key: usize,
@@ -168,8 +168,8 @@ impl TiledOrbitalSet {
             };
             let count: usize = block.getattr("num_orbitals")?.extract()?;
             occupied += count;
-            // A composite owns one pGTO child and one PW child. Keep the
-            // pGTO image map beside the already shared native composite;
+            // A composite owns one pGTO child and one PW or B-spline child.
+            // Keep the pGTO image map beside the already shared native composite;
             // do not extract a second copy of either child's orbital data.
             let mut image_leaf = backend_py.clone();
             if backend_py.hasattr("children")? {
@@ -241,8 +241,8 @@ impl TiledOrbitalSet {
                 continue;
             }
             let orb = &block.backend;
-            let is_gto = !block.images.is_empty();
-            if matches!(coordinate, TiledCoordinate::Atoms) && !is_gto {
+            let has_gto = orb.gto_children().next().is_some();
+            if matches!(coordinate, TiledCoordinate::Atoms) && !has_gto {
                 continue;
             }
             let project = |bar: Option<&Array2<Complex64>>| {
@@ -265,23 +265,22 @@ impl TiledOrbitalSet {
             let cg: [Array2<Complex64>; 3] =
                 std::array::from_fn(|d| project(bar_grad.map(|g| &g[d])));
             let mut contribution = Array2::<Complex64>::zeros((rows, 3));
-            if is_gto {
-                let (rw, restore) = crate::complex_stress::wrap_restore(orb, r);
-                let (_, gx, gy, gz, _) = compute_aos_vgl_kernel(&orb.aos, &rw.view(), false);
+            for (child, gto) in orb.gto_children() {
+                let (rw, restore) = match &gto.wrap {
+                    Some(wrap) => wrap.wrap(r),
+                    None => (r.to_owned(), vec![Complex64::new(1.0, 0.0); r.nrows()]),
+                };
+                let (_, gx, gy, gz, _) = compute_aos_vgl_kernel(&gto.aos, &rw.view(), false);
                 let grad = [gx, gy, gz];
                 let gl =
-                    bar_lap.map(|_| compute_aos_gradlap_kernel_sphe(&orb.aos, &rw.view(), false));
+                    bar_lap.map(|_| compute_aos_gradlap_kernel_sphe(&gto.aos, &rw.view(), false));
                 let hess =
-                    bar_grad.map(|_| compute_aos_hessian_kernel_sphe(&orb.aos, &rw.view(), false));
-                let wrap = orb
+                    bar_grad.map(|_| compute_aos_hessian_kernel_sphe(&gto.aos, &rw.view(), false));
+                let wrap = gto
                     .wrap
                     .as_ref()
                     .expect("tiled pGTO requires primitive Bloch wrapping");
-                let gto_offset = if orb.gto_first {
-                    0
-                } else {
-                    orb.pw.as_ref().map_or(0, |pw| pw.num_ao)
-                };
+                assert_eq!(block.images.len(), gto.aos.num_ao_kernel);
                 for e in 0..r.nrows() {
                     let n0: [i128; 3] = std::array::from_fn(|d| {
                         (r[[e, 0]] * wrap.inv_cell[0][d]
@@ -289,9 +288,9 @@ impl TiledOrbitalSet {
                             + r[[e, 2]] * wrap.inv_cell[2][d])
                             .floor() as i128
                     });
-                    for kernel in 0..orb.aos.num_ao_kernel {
-                        let home = gto_offset + orb.aos.kernel_to_home[kernel];
-                        let phase = orb.image_phase[kernel] * restore[e];
+                    for kernel in 0..gto.aos.num_ao_kernel {
+                        let home = child.offset + gto.aos.kernel_to_home[kernel];
+                        let phase = gto.image_phase[kernel] * restore[e];
                         let image = block.images[kernel];
                         let label: [i128; 3] = std::array::from_fn(|d| {
                             ((0..3)
@@ -322,7 +321,7 @@ impl TiledOrbitalSet {
                                 TiledCoordinate::Strain => {
                                     for d in 0..3 {
                                         contribution[[c, d]] +=
-                                            field * (rw[[e, d]] - orb.aos.centers[[kernel, d]]);
+                                            field * (rw[[e, d]] - gto.aos.centers[[kernel, d]]);
                                     }
                                 }
                             }
@@ -331,42 +330,42 @@ impl TiledOrbitalSet {
                 }
             }
             if !matches!(coordinate, TiledCoordinate::Atoms)
-                && (orb.pw.is_some() || orb.bspline.is_some())
                 && (bar_grad.is_some()
                     || bar_lap.is_some()
                     || matches!(coordinate, TiledCoordinate::Electrons))
             {
-                let (grad, gl, h) = if let Some(pw) = &orb.pw {
-                    let (_, grad, _) = compute_pw_vgl_complex(pw, r);
-                    let gl = std::array::from_fn(|d| {
-                        Array2::from_shape_fn(grad[d].raw_dim(), |(a, e)| {
-                            -pw.gk[a].iter().map(|v| v * v).sum::<f64>() * grad[d][[a, e]]
-                        })
-                    });
-                    (grad, gl, compute_pw_hessian_complex(pw, r))
-                } else {
-                    orb.bspline
-                        .as_ref()
-                        .expect("supported primitive leaf")
-                        .det_egrad_fields(r)
-                };
-                let extra_offset = if orb.gto_first { orb.aos.num_ao } else { 0 };
-                for a in 0..grad[0].nrows() {
-                    for e in 0..r.nrows() {
-                        for c in 0..3 {
-                            if matches!(coordinate, TiledCoordinate::Strain) {
-                                for d in 0..3 {
-                                    contribution[[c, d]] -=
-                                        2.0 * cl[[a + extra_offset, e]] * h[c][d][[a, e]]
-                                            + cg[d][[a + extra_offset, e]] * grad[c][[a, e]];
+                for child in &orb.children {
+                    let (grad, gl, h) = match &child.leaf {
+                        ComplexAoLeaf::Pw(pw) => {
+                            let (_, grad, _) = compute_pw_vgl_complex(pw, r);
+                            let gl = std::array::from_fn(|d| {
+                                Array2::from_shape_fn(grad[d].raw_dim(), |(a, e)| {
+                                    -pw.gk[a].iter().map(|v| v * v).sum::<f64>() * grad[d][[a, e]]
+                                })
+                            });
+                            (grad, gl, compute_pw_hessian_complex(pw, r))
+                        }
+                        ComplexAoLeaf::Bspline(bspline) => bspline.det_egrad_fields(r),
+                        ComplexAoLeaf::Gto(_) => continue,
+                    };
+                    for a in 0..grad[0].nrows() {
+                        let row = child.offset + a;
+                        for e in 0..r.nrows() {
+                            for c in 0..3 {
+                                if matches!(coordinate, TiledCoordinate::Strain) {
+                                    for d in 0..3 {
+                                        contribution[[c, d]] -=
+                                            2.0 * cl[[row, e]] * h[c][d][[a, e]]
+                                                + cg[d][[row, e]] * grad[c][[a, e]];
+                                    }
+                                } else {
+                                    let mut field = cv[[row, e]] * grad[c][[a, e]]
+                                        + cl[[row, e]] * gl[c][[a, e]];
+                                    for d in 0..3 {
+                                        field += cg[d][[row, e]] * h[c][d][[a, e]];
+                                    }
+                                    contribution[[e, c]] += field;
                                 }
-                            } else {
-                                let mut field = cv[[a + extra_offset, e]] * grad[c][[a, e]]
-                                    + cl[[a + extra_offset, e]] * gl[c][[a, e]];
-                                for d in 0..3 {
-                                    field += cg[d][[a + extra_offset, e]] * h[c][d][[a, e]];
-                                }
-                                contribution[[e, c]] += field;
                             }
                         }
                     }

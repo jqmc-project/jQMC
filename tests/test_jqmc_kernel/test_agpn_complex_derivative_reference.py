@@ -41,7 +41,7 @@ from jqmc import derivatives
 from jqmc._precision import get_tolerance_min, is_mixed_precision_enabled
 from jqmc._setting import get_tolerance_mixed_fidelity
 from jqmc.atomic_orbital import compute_AOs
-from jqmc.derivatives import bridge
+from jqmc.derivatives import _auto, bridge
 from jqmc.hamiltonians import compute_local_energy
 from tests.test_jqmc_kernel._twist_geminal_cases import build_case
 from tests.test_rs_kernel.test_rs_analytic_matrix import _BLOCK_FLAGS
@@ -185,6 +185,46 @@ def test_agpn_complex_optimizer_sources_match_real_coordinate_reference(tmp_path
 
     if is_mixed_precision_enabled():
         _complex_agpn_mixed_fidelity(tmp_path, case, fixture_path, quantity)
+
+
+@pytest.mark.heavy
+@pytest.mark.gdd_electron_configuration(mode="required", position_source="seeded-random")
+@pytest.mark.parametrize(
+    "case,fixture_path",
+    [
+        ("closed-real", "tests/trexio_example_files/H4_pbc_ae_k025_cart.h5"),
+        ("open-real", "tests/qe_example_files/O-lsda_k025/out/o_k025.save"),
+        ("open-complex", "tests/qe_example_files/O-lsda_k025/out/o_k025.save"),
+    ],
+    ids=["closed-real", "open-real", "open-complex"],
+)
+def test_agpn_complex_autodiff_ln_psi_source_matches_real_coordinate_reference(tmp_path, case, fixture_path):
+    """The autodiff source d ln(Psi)/dc keeps the phase derivative of every real AGPn coordinate.
+
+    Same three inputs and the same independent real-coordinate log reference as
+    ``test_agpn_complex_optimizer_sources_match_real_coordinate_reference``. The
+    compared function is the autodiff debug ``_auto.compute_grad_ln_Psi`` with
+    ``wrt="c"`` and ``source_mode=True``: it differentiates the complex log
+    ln|Psi| + i arg(Psi), so its value along a real coordinate is complex. Full
+    uses central strict, mixed medium. Projecting away the imaginary part must
+    fail the same comparison.
+    """
+    ham, r_up, r_dn = _complex_agpn_case(tmp_path, case, fixture_path)
+    reference = _agpn_complex_forward_reference(ham, r_up, r_dn, "ln_Psi")
+    mask = derivatives._split_flags(_BLOCK_FLAGS["Det"])[0]
+    source = _auto.compute_grad_ln_Psi(ham, r_up, r_dn, wrt="c", mask=mask, source_mode=True).geminal_data
+    actual = {"lambda_diag": np.asarray(source.lambda_diag), "unpaired_real": np.asarray(source.lambda_unpaired)}
+    if case == "closed-real":
+        assert actual["unpaired_real"].size == 0
+    if case == "open-complex":
+        actual["unpaired_imag"] = 1j * actual["unpaired_real"]
+    level = "medium" if is_mixed_precision_enabled() else "strict"
+    atol, rtol = get_tolerance_min(_SOURCE_ZONES, level)
+    for name, expected in reference.items():
+        assert np.iscomplexobj(actual[name])
+        assert np.all(np.isfinite(actual[name])) and np.all(np.isfinite(expected))
+        np.testing.assert_allclose(actual[name], expected, atol=atol, rtol=rtol, equal_nan=False, err_msg=f"{case}/{name}")
+        assert np.any(np.abs(np.real(actual[name]) - expected) > atol + rtol * np.abs(expected))
 
 
 def _complex_agpn_assert_mixed_bound(mixed_block, full_block, atol, rtol, label):

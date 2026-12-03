@@ -1,0 +1,23 @@
+id: IMPL-HAM-LAMBDA-NORMALIZATION-REFUSAL-001
+kind: implementation
+name: Hamiltonian sanity check and every HDF5 load route refuse an AGP / AGPn pairing matrix that is not normalized
+plain_language: >-
+  The paired geminal of an AGP or AGPn is stored with <G|G> = Tr(lambda_p^H M_up lambda_p M_dn^T) = N_pairs, where
+  lambda_p is the paired block, M the Gram matrix of the orbitals the geminal is written in (AO overlap or
+  conj(C) S C^T, from the structured AO overlap) and N_pairs = num_electron_dn. Hamiltonian_data.sanity_check (build,
+  load_from_hdf5, the MCMC and GFMC constructors), load_twist and the driver checkpoint loader raise when
+  |<G|G>/N_pairs - 1| exceeds the strict det_eval atol or is not finite; a case whose overlap cannot be evaluated is
+  refused as well. On an MO-basis AGP of the periodic H4 k = 1/4 fixture a paired block scaled by sqrt(1 + 2 atol) is
+  refused and one scaled by sqrt(1 + atol / 2) accepted on each of the four routes. Full and mixed are judged
+  separately.
+verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001]
+required_evidence:
+- verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_lambda_normalization.py::test_unnormalized_pairing_matrix_is_refused_on_every_route
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {route: build}
+    - {route: load_from_hdf5}
+    - {route: load_twist}
+    - {route: checkpoint}

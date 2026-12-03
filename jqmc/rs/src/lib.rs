@@ -37,8 +37,6 @@
 
 use numpy::{PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::prelude::*;
-use std::cell::Cell;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 // Thread-local-heap allocator: under `mpirun -np 30` the e_L's transient GEMM /
@@ -172,67 +170,6 @@ fn py_compute_bare_coulomb_potential(
 // --- Jastrow value functions. Take the Python dataclass object directly and
 // build the Rust struct through `from_py`. -------------------------------------------
 
-/// DEBUG: J1/J2 cell-straining kinetic stress with an
-/// ARBITRARY fixed cotangent, to isolate the J1/J2 kernel from the wf drift. (3x3.)
-#[pyfunction]
-#[pyo3(name = "_jastrow_kstress_debug", signature = (jastrow_data, cot, r_up_carts, r_dn_carts, with_j1, with_j2))]
-fn py_jastrow_kstress_debug(
-    py: Python<'_>,
-    jastrow_data: &Bound<'_, PyAny>,
-    cot: PyReadonlyArray2<f64>,
-    r_up_carts: PyReadonlyArray2<f64>,
-    r_dn_carts: PyReadonlyArray2<f64>,
-    with_j1: bool,
-    with_j2: bool,
-) -> PyResult<Py<PyAny>> {
-    let j1o = jastrow_data.getattr("jastrow_one_body_data")?;
-    let j2o = jastrow_data.getattr("jastrow_two_body_data")?;
-    let j1 = if with_j1 && !j1o.is_none() {
-        Some(data::JastrowOneBodyData::from_py(&j1o)?)
-    } else {
-        None
-    };
-    let j2 = if with_j2 && !j2o.is_none() {
-        Some(data::JastrowTwoBodyData::from_py(&j2o)?)
-    } else {
-        None
-    };
-    let mut out = numpy::ndarray::Array2::<f64>::zeros((3, 3));
-    let cot = cot.as_array().to_owned();
-    stress_pbc::jastrow_kstress(
-        j1.as_ref(),
-        j2.as_ref(),
-        &cot,
-        &r_up_carts.as_array(),
-        &r_dn_carts.as_array(),
-        &mut out,
-    );
-    Ok(out.into_pyarray(py).into_any().unbind())
-}
-
-/// DEBUG: Williamson smooth distance (d, g, q, L) for x, cell. For FD-checking the Hessian.
-#[pyfunction]
-#[pyo3(name = "_smooth_dist_debug")]
-fn py_smooth_dist_debug(x: [f64; 3], cell: PyReadonlyArray2<f64>) -> (f64, [f64; 3], f64, f64) {
-    let ci = jastrow_factor::CellInfo::new(&cell.as_array());
-    jastrow_factor::smooth_dist(x, &ci)
-}
-
-/// DEBUG: Williamson smooth dist + Hessian + grad-Laplacian (d, g, q, L, H 3x3 flat, gL).
-#[pyfunction]
-#[pyo3(name = "_smooth_dist_hess_debug")]
-fn py_smooth_dist_hess_debug(
-    x: [f64; 3],
-    cell: PyReadonlyArray2<f64>,
-) -> (f64, [f64; 3], f64, f64, Vec<f64>, [f64; 3]) {
-    let ci = jastrow_factor::CellInfo::new(&cell.as_array());
-    let (d, g, q, l, h, gl) = jastrow_factor::smooth_dist_hess(x, &ci);
-    let hflat = vec![
-        h[0][0], h[0][1], h[0][2], h[1][0], h[1][1], h[1][2], h[2][0], h[2][1], h[2][2],
-    ];
-    (d, g, q, l, hflat, gl)
-}
-
 #[pyfunction]
 #[pyo3(name = "compute_Jastrow_one_body")]
 fn py_compute_jastrow_one_body(
@@ -287,7 +224,7 @@ fn py_jastrow_1b2b_ratio(
     moved_index: usize,
     new_pos: PyReadonlyArray1<f64>,
 ) -> PyResult<f64> {
-    let data = data::JastrowData::from_py_complex_aware(jastrow_data)?;
+    let data = data::JastrowData::from_py(jastrow_data)?;
     let p = new_pos.as_slice()?;
     Ok(jastrow_factor::jastrow_1b2b_ratio(
         &data,
@@ -633,19 +570,6 @@ fn py_compute_aos_value_fast_cut(
                 }
             }
         }
-        "single_f32" => {
-            // The per-move FAST orbital route of an fp32 `ao_eval` zone
-            // (`eval_orb_into`): the screened single-position fp32 kernel
-            // (molecular or periodic, image-folded).
-            let mut ao = vec![0.0_f64; num_ao];
-            for e in 0..n {
-                let pos = [r[[e, 0]], r[[e, 1]], r[[e, 2]]];
-                atomic_orbital::compute_aos_single_f32_into(&data, pos, true, &mut ao);
-                for a in 0..num_ao {
-                    out[[a, e]] = ao[a];
-                }
-            }
-        }
         "mesh_dot" => {
             let mut w = vec![0.0_f64; num_ao];
             let mut dots = vec![0.0_f64; n];
@@ -695,7 +619,7 @@ fn py_compute_aos_value_fast_cut(
         _ => {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
                 "compute_AOs_value_fast_cut: unknown route {route:?} \
-                 (mo_single | single_f32 | mesh_dot | dot_single | candidate)"
+                 (mo_single | mesh_dot | dot_single | candidate)"
             )))
         }
     }
@@ -1025,8 +949,7 @@ fn py_compute_local_energy(
     let h = hamiltonian_data;
     let wf = h.getattr("wavefunction_data")?;
     let gem = determinant::GeminalData::from_py(&wf.getattr("geminal_data")?)?;
-    let jdata = data::JastrowData::from_py_complex_aware(&wf.getattr("jastrow_data")?)?;
-    jdata.require_real_three_body("compute_local_energy (real)")?;
+    let jdata = data::JastrowData::from_py(&wf.getattr("jastrow_data")?)?;
     let cp = h.getattr("coulomb_potential_data")?;
     let r_up = r_up_carts.as_array();
     let r_dn = r_dn_carts.as_array();
@@ -1175,7 +1098,7 @@ fn py_compute_local_energy(
             1, // NN_default = 1
             j3_ref,
             cell_nmax,
-            Some(&g_inv.view()),
+            &g_inv.view(),
             false, // bit-exact e_L (no mesh cutoff)
             None,
             None, // per-step/bit-exact: no sweep J3 state reuse (rebuild)
@@ -1233,63 +1156,11 @@ fn py_compute_local_energy_fast(
     )
 }
 
-/// TEST-ONLY: the screened FAST chunk e_L of a periodic real-Gamma MO-GTO Hamiltonian at
-/// `(r_up, r_dn)`, built from scratch as the chunk builds it: orbital values from the FAST
-/// screened single-electron evaluator (`mcmc::fast_orb_matrix`), the determinant state and
-/// inverse from those values, the FAST folded kinetic tables
-/// (`init_det_grad_lap_cache_folded`) and the ECP mesh AO cutoff. Returns
-/// `(e_L, geminal_inv)`. A definite function of the configuration, so finite differences of it
-/// are the reference for the periodic force / stress kernels, which differentiate this
-/// screened energy. Not on any production dispatch path.
-#[pyfunction]
-#[pyo3(name = "_e_L_fast_screened")]
-fn py_e_l_fast_screened(
-    py: Python<'_>,
-    hamiltonian_data: &Bound<'_, PyAny>,
-    r_up_carts: PyReadonlyArray2<f64>,
-    r_dn_carts: PyReadonlyArray2<f64>,
-    weights: PyReadonlyArray1<f64>,
-    grid_points: PyReadonlyArray2<f64>,
-) -> PyResult<(f64, Py<PyAny>)> {
-    let h = hamiltonian_data;
-    let wf = h.getattr("wavefunction_data")?;
-    let a = ClefArgs::from_py(
-        &wf.getattr("geminal_data")?,
-        &wf.getattr("jastrow_data")?,
-        &h.getattr("coulomb_potential_data")?,
-    )?;
-    let gem = &a.gem;
-    let (ru, rd) = (r_up_carts.as_array(), r_dn_carts.as_array());
-    let ruw = atomic_orbital::wrap_r(&gem.orb_up.aos, &ru);
-    let rdw = atomic_orbital::wrap_r(&gem.orb_dn.aos, &rd);
-    let st = determinant::init_det_ratio_state_from_orb_mats(
-        gem,
-        mcmc::fast_orb_matrix(&gem.orb_up, &ruw.view()),
-        mcmc::fast_orb_matrix(&gem.orb_dn, &rdw.view()),
-    );
-    let g = determinant::geminal_from_det_ratio_state(gem, &st);
-    let gi = determinant::inverse(&g.view());
-    let kin = determinant::init_det_grad_lap_cache_folded(gem, &ruw.view(), &rdw.view());
-    let e = a.compute(
-        &ru,
-        &rd,
-        weights.as_slice()?,
-        &grid_points.as_array(),
-        &gi.view(),
-        true,
-        Some(&st),
-        None,
-        Some(&kin),
-        None,
-    )?;
-    Ok((e, gi.into_pyarray(py).into_any().unbind()))
-}
-
 /// Complex-twist (k != Gamma) local energy reusing a caller-supplied complex
 /// geminal inverse -- the complex sibling of
 /// `compute_local_energy_fast`, returning `(re, im)`. The det ratio is complex at
 /// a twist, so the kinetic (`compute_kinetic_withj_complex_with_inv`) and the ECP
-/// non-local (`compute_ecp_nonlocal_withj_complex`, a complex det ratio) are
+/// non-local (`compute_ecp_nonlocal_withj_complex_fast`, a complex det ratio) are
 /// complex; the Ewald e-e/e-i/i-i and ECP-local are REAL distance functions
 /// (identical to the real path, no complex analog). Reuses the running complex SM
 /// inverse the MCMC path carries (the fresh `inverse_complex` NaNs at a
@@ -1458,12 +1329,8 @@ fn py_dtn_grad_lap_carry_probe(
 /// Parse the J3 `(orb_data, j_matrix)` pair that the free real wrappers thread explicitly
 /// next to `JastrowData`. An INACTIVE J3 (all-zero `j_matrix`) is identically zero and is
 /// skipped exactly as `data::JastrowData::from_py` skips it, so its orbital is never parsed
-/// or evaluated: re-reading it unconditionally made the real `OrbData` parser drop a complex
-/// plane-wave child of a composite J3 orbital and `matmul` overrun (issues #140, #170). An
-/// active J3 is parsed as before; one whose orbital the real parser cannot represent raises
-/// `NotImplementedError` (as `JastrowData::require_real_three_body`, #93) instead of being
-/// truncated. For value, energy and non-J3-derivative consumers only; a J3 `j_matrix`
-/// derivative uses [`parse_explicit_real_j3_for_jmatrix_deriv`].
+/// or evaluated (issues #140, #170). For value, energy and non-J3-derivative consumers
+/// only; a J3 `j_matrix` derivative uses [`parse_explicit_real_j3_for_jmatrix_deriv`].
 fn parse_explicit_real_j3(
     jastrow_data: &Bound<'_, PyAny>,
 ) -> PyResult<(
@@ -1478,8 +1345,7 @@ fn parse_explicit_real_j3(
 
 /// [`parse_explicit_real_j3`] for a J3 `j_matrix`-derivative consumer: the derivative of an
 /// inactive J3 is NOT zero (it is a product of J3 orbital values), so an inactive J3 is kept
-/// and parsed like an active one, and an orbital the real parser cannot represent raises
-/// `NotImplementedError` whatever the `j_matrix` (issue #170), pointing to the JAX route.
+/// and parsed like an active one (issue #170).
 fn parse_explicit_real_j3_for_jmatrix_deriv(
     jastrow_data: &Bound<'_, PyAny>,
 ) -> PyResult<(
@@ -1521,24 +1387,12 @@ fn parse_real_j3_parts(
         .call_method1("asarray", (j3d.getattr("j_matrix")?,))?
         .call_method1("astype", (np.getattr("float64")?,))?
         .extract()?;
-    let jm = jm.as_array().to_owned();
+    let jm = jm.as_array().as_standard_layout().into_owned();
     let inactive = jm.iter().all(|&x| x == 0.0);
     if inactive && !for_jmatrix_deriv {
         return Ok(None);
     }
-    let orb_py = j3d.getattr("orb_data")?;
-    if !data::j3_orbital_real_representable(&orb_py)? {
-        let what = if inactive {
-            "its j_matrix derivative is nonzero even for an all-zero j_matrix"
-        } else {
-            "refusing to evaluate the wavefunction without its J3"
-        };
-        return Err(pyo3::exceptions::PyNotImplementedError::new_err(format!(
-            "real native kernel: the J3 orbital (complex plane-wave / B-spline basis or a complex \
-             MO) is supported only by the complex native path, but the determinant selects the \
-             real path; {what}. Disable flag_rust_on_CPU to use the JAX path for this family."
-        )));
-    }
+    let orb_py = data::j3_orb_data(j3d)?;
     let orb = determinant::OrbData::from_py(&orb_py)?;
     Ok(Some((orb, jm)))
 }
@@ -1626,11 +1480,26 @@ fn py_compute_ecp_nonlocal_parts_all_pairs(
     };
     let cell_view = cell_owned.as_ref().map(|c| c.view());
     let cell_nmax = cell_view.as_ref().map(|v| (v, n_max));
+    let r_up = r_up_carts.as_array();
+    let r_dn = r_dn_carts.as_array();
+    let r_up_ao = gem
+        .orb_up
+        .wrap_electrons(&r_up)
+        .unwrap_or_else(|| r_up.to_owned());
+    let r_dn_ao = gem
+        .orb_dn
+        .wrap_electrons(&r_dn)
+        .unwrap_or_else(|| r_dn.to_owned());
+    let ao_up = determinant::orb_matrix_via_single(&gem.orb_up, &r_up_ao.view());
+    let ao_dn = determinant::orb_matrix_via_single(&gem.orb_dn, &r_dn_ao.view());
+    let det_state = determinant::init_det_ratio_state_from_orb_mats(&gem, ao_up, ao_dn);
+    let g = determinant::geminal_from_det_ratio_state(&gem, &det_state);
+    let g_inv = determinant::geminal_inverse_guarded(&g.view());
     Ok(coulomb_potential::compute_ecp_nonlocal_parts_all_pairs(
         &gem,
         &jdata,
-        &r_up_carts.as_array(),
-        &r_dn_carts.as_array(),
+        &r_up,
+        &r_dn,
         &positions.view(),
         &nuc,
         &angmom,
@@ -1643,9 +1512,9 @@ fn py_compute_ecp_nonlocal_parts_all_pairs(
         nn, // 0 => all-pairs (layer-1 test); >0 => NN nearest-nucleus filter
         j3_ref,
         cell_nmax,
-        None,  // standalone wrapper keeps the exact full-recompute reference
-        false, // bit-exact: no mesh AO cutoff
-        None,
+        &g_inv.view(),
+        true,
+        Some(&det_state),
         None, // standalone wrapper: no sweep J3 state reuse (rebuild)
     ))
 }
@@ -1658,96 +1527,6 @@ fn py_fast_ecp_nonlocal_radial_cut() -> f64 {
     coulomb_potential::FAST_ECP_NONLOCAL_RADIAL_CUT
 }
 
-/// Test-only probe of the FAST ECP non-local route with an explicit radial cut:
-/// the production FAST evaluation (Sherman-Morrison inverse of the base geminal,
-/// mesh AO cutoff, NN nearest ECP nuclei) of `compute_ecp_nonlocal_parts_all_pairs`
-/// with `radial_cut` (Ha) in place of `FAST_ECP_NONLOCAL_RADIAL_CUT`; `0.0` is the
-/// uncut FAST value. Returns `(value, kept_pairs, dropped_pairs)`. Molecular only.
-#[pyfunction]
-#[pyo3(name = "_ecp_nonlocal_fast_radial_cut_probe", signature = (geminal_data, jastrow_data, coulomb_potential_data, r_up_carts, r_dn_carts, weights, grid_points, radial_cut, nn=1))]
-#[allow(clippy::too_many_arguments)]
-fn py_ecp_nonlocal_fast_radial_cut_probe(
-    geminal_data: &Bound<'_, PyAny>,
-    jastrow_data: &Bound<'_, PyAny>,
-    coulomb_potential_data: &Bound<'_, PyAny>,
-    r_up_carts: PyReadonlyArray2<f64>,
-    r_dn_carts: PyReadonlyArray2<f64>,
-    weights: PyReadonlyArray1<f64>,
-    grid_points: PyReadonlyArray2<f64>,
-    radial_cut: f64,
-    nn: usize,
-) -> PyResult<(f64, u64, u64)> {
-    let gem = determinant::GeminalData::from_py(geminal_data)?;
-    let jdata = data::JastrowData::from_py(jastrow_data)?;
-    let cp = coulomb_potential_data;
-    let sd = cp.getattr("structure_data")?;
-    let pbc: bool = sd.getattr("pbc_flag")?.extract()?;
-    if pbc {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "_ecp_nonlocal_fast_radial_cut_probe: molecular input only",
-        ));
-    }
-    if radial_cut < 0.0 || radial_cut.is_nan() {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "_ecp_nonlocal_fast_radial_cut_probe: radial_cut must be >= 0",
-        ));
-    }
-    let positions = sd
-        .getattr("positions")?
-        .extract::<numpy::PyReadonlyArray2<f64>>()?
-        .as_array()
-        .to_owned();
-    let nuc: Vec<i64> = cp.getattr("_nucleus_index_non_local_part")?.extract()?;
-    let angmom: Vec<i64> = cp.getattr("_ang_mom_non_local_part")?.extract()?;
-    let exps: Vec<f64> = cp
-        .getattr("_exponents_non_local_part")?
-        .call_method0("tolist")?
-        .extract()?;
-    let coefs: Vec<f64> = cp
-        .getattr("_coefficients_non_local_part")?
-        .call_method0("tolist")?
-        .extract()?;
-    let powers: Vec<f64> = cp
-        .getattr("_powers_non_local_part")?
-        .call_method0("tolist")?
-        .extract()?;
-    let (j3_orb, j3_jm) = parse_explicit_real_j3(jastrow_data)?;
-    let j3 = match (&j3_orb, &j3_jm) {
-        (Some(o), Some(m)) => Some((o, m.view())),
-        _ => None,
-    };
-    let j3_ref = j3.as_ref().map(|(o, m)| (*o, m));
-    let r_up = r_up_carts.as_array();
-    let r_dn = r_dn_carts.as_array();
-    let g_base = determinant::compute_geminal_all_elements(&gem, &r_up, &r_dn);
-    let g_inv = determinant::inverse(&g_base.view());
-    Ok(
-        coulomb_potential::compute_ecp_nonlocal_parts_all_pairs_radial_cut(
-            &gem,
-            &jdata,
-            &r_up,
-            &r_dn,
-            &positions.view(),
-            &nuc,
-            &angmom,
-            &exps,
-            &coefs,
-            &powers,
-            weights.as_slice()?,
-            &grid_points.as_array(),
-            false,
-            nn,
-            j3_ref,
-            None,
-            Some(&g_inv.view()),
-            true, // FAST route: mesh AO cutoff + w-dot tables
-            None,
-            None,
-            radial_cut,
-        ),
-    )
-}
-
 #[pyfunction]
 #[pyo3(name = "compute_kinetic_energy")]
 fn py_compute_kinetic_energy(
@@ -1757,8 +1536,7 @@ fn py_compute_kinetic_energy(
     r_dn_carts: PyReadonlyArray2<f64>,
 ) -> PyResult<f64> {
     let gem = determinant::GeminalData::from_py(geminal_data)?;
-    let jdata = data::JastrowData::from_py_complex_aware(jastrow_data)?;
-    jdata.require_real_three_body("compute_kinetic_energy (real)")?;
+    let jdata = data::JastrowData::from_py(jastrow_data)?;
     Ok(wavefunction::compute_kinetic_energy(
         &gem,
         &jdata,
@@ -1926,6 +1704,78 @@ fn py_compute_aos_bspline_complex_vgl(
     ))
 }
 
+/// Test entry of a recomputed mesh candidate (issue #1332, D3): the determinant ratio `R` of
+/// the configuration `(moved_up, moved_dn)`, in which electron `index` of one spin moved from
+/// `(r_up, r_dn)`, and its determinant drift numerators `R d ln det G' / dr` (`(N_up, 3)`,
+/// `(N_dn, 3)`), formed as the production force and stress kernels form them: the
+/// ratio-weighted inverse `R G'^{-1}` off the base inverse
+/// (`determinant::moved_ratio_weighted_inverse`) supplied to `det_grad_field_gi`.
+#[pyfunction]
+#[pyo3(name = "_det_moved_candidate_drift_numerator", signature = (geminal_data, r_up_carts, r_dn_carts, moved_up_carts, moved_dn_carts, spin_up, index))]
+#[allow(clippy::too_many_arguments)]
+fn py_det_moved_candidate_drift_numerator(
+    py: Python<'_>,
+    geminal_data: &Bound<'_, PyAny>,
+    r_up_carts: PyReadonlyArray2<f64>,
+    r_dn_carts: PyReadonlyArray2<f64>,
+    moved_up_carts: PyReadonlyArray2<f64>,
+    moved_dn_carts: PyReadonlyArray2<f64>,
+    spin_up: bool,
+    index: usize,
+) -> PyResult<(f64, Py<PyAny>, Py<PyAny>)> {
+    let gem = determinant::GeminalData::from_py(geminal_data)?;
+    let (mu, md) = (moved_up_carts.as_array(), moved_dn_carts.as_array());
+    let base = determinant::moved_numerator_base(
+        &gem,
+        &r_up_carts.as_array(),
+        &r_dn_carts.as_array(),
+        None,
+    );
+    let (ratio, num) =
+        determinant::moved_ratio_weighted_inverse(&gem, &base, &mu, &md, spin_up, index);
+    let (gu, gd) = param_grad_el::det_grad_field_gi(&gem, &mu, &md, Some(&num.view()));
+    Ok((
+        ratio,
+        gu.into_pyarray(py).into_any().unbind(),
+        gd.into_pyarray(py).into_any().unbind(),
+    ))
+}
+
+/// Complex-twist twin of `_det_moved_candidate_drift_numerator`: `((Re R, Im R), drift_up,
+/// drift_dn)` with the complex numerators from `complex_det::moved_ratio_weighted_inverse_c`
+/// supplied to `grads_and_laplacian_ratio_det_complex_with_inv`.
+#[pyfunction]
+#[pyo3(name = "_det_moved_candidate_drift_numerator_complex", signature = (geminal_data, r_up_carts, r_dn_carts, moved_up_carts, moved_dn_carts, spin_up, index))]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn py_det_moved_candidate_drift_numerator_complex(
+    py: Python<'_>,
+    geminal_data: &Bound<'_, PyAny>,
+    r_up_carts: PyReadonlyArray2<f64>,
+    r_dn_carts: PyReadonlyArray2<f64>,
+    moved_up_carts: PyReadonlyArray2<f64>,
+    moved_dn_carts: PyReadonlyArray2<f64>,
+    spin_up: bool,
+    index: usize,
+) -> PyResult<((f64, f64), Py<PyAny>, Py<PyAny>)> {
+    let gem = complex_det::ComplexGeminal::from_py(geminal_data)?;
+    let (mu, md) = (moved_up_carts.as_array(), moved_dn_carts.as_array());
+    let base = complex_det::moved_numerator_base_c(
+        &gem,
+        &r_up_carts.as_array(),
+        &r_dn_carts.as_array(),
+        None,
+    );
+    let (ratio, num) =
+        complex_det::moved_ratio_weighted_inverse_c(&gem, &base, &mu, &md, spin_up, index);
+    let (gu, gd, _, _) =
+        complex_det::grads_and_laplacian_ratio_det_complex_with_inv(&gem, &mu, &md, &num.view());
+    Ok((
+        (ratio.re, ratio.im),
+        gu.into_pyarray(py).into_any().unbind(),
+        gd.into_pyarray(py).into_any().unbind(),
+    ))
+}
+
 /// Verify the complex per-move Sherman-Morrison det ratio (1a foundation): build the
 /// streaming state at (r_up,r_dn), G^-^1 = inverse_complex(G), then the rank-1 ratio for
 /// moving electron `idx` (spin `is_up`) to `new_pos`. Returns `(re, im)` of `det_t` -- the
@@ -1980,7 +1830,7 @@ fn py_grad_t_bspline_kinetic_strain(
     r_dn_carts: PyReadonlyArray2<f64>,
 ) -> PyResult<Py<PyAny>> {
     let gem = determinant::GeminalData::from_py(geminal_data)?;
-    if gem.orb_up.bspline.is_none() || gem.orb_dn.bspline.is_none() {
+    if !gem.orb_up.has_bspline() || !gem.orb_dn.has_bspline() {
         return Err(pyo3::exceptions::PyValueError::new_err(
             "determinant orbital is not a B-spline leaf",
         ));
@@ -2011,7 +1861,7 @@ fn py_grad_t_bspline_dcell(
     dcell: PyReadonlyArray2<f64>,
 ) -> PyResult<f64> {
     let gem = determinant::GeminalData::from_py(geminal_data)?;
-    if gem.orb_up.bspline.is_none() || gem.orb_dn.bspline.is_none() {
+    if !gem.orb_up.has_bspline() || !gem.orb_dn.has_bspline() {
         return Err(pyo3::exceptions::PyValueError::new_err(
             "determinant orbital is not a B-spline leaf",
         ));
@@ -2090,18 +1940,10 @@ fn py_grad_lndet_wrt_r_complex(
     let gem = complex_det::ComplexGeminal::from_py(geminal_data)?;
     // home-AO atom index (length num_ao) for the (possibly image-tiled) pgto leaf
     // (GTO child of a composite pgto(+)pw; PW has no atom force).
-    let aos_up = gto_leaf_of(
-        &geminal_data
-            .getattr("orb_data_up_spin")?
-            .getattr("aos_data")?,
-    )?;
-    let aos_dn = gto_leaf_of(
-        &geminal_data
-            .getattr("orb_data_dn_spin")?
-            .getattr("aos_data")?,
-    )?;
-    let nuc_up = pgto_home_atom(&aos_up)?;
-    let nuc_dn = pgto_home_atom(&aos_dn)?;
+    let nuc_up =
+        complex_gto_home_atoms(&orb_aos_leaf(&geminal_data.getattr("orb_data_up_spin")?)?)?;
+    let nuc_dn =
+        complex_gto_home_atoms(&orb_aos_leaf(&geminal_data.getattr("orb_data_dn_spin")?)?)?;
     let n_atom = geminal_data
         .getattr("orb_data_up_spin")?
         .getattr("structure_data")?
@@ -2123,23 +1965,11 @@ fn py_grad_lndet_wrt_r_complex(
 /// Complex PBC stress helper: extract home/kernel atom maps plus cell/positions.
 /// The GTO leaf of a (possibly pgto(+)pw composite) AO container -- for the pgto
 /// home/kernel/structure. Non-composite -> the leaf itself.
-fn gto_leaf_of<'p>(aos: &Bound<'p, PyAny>) -> PyResult<Bound<'p, PyAny>> {
-    if aos.hasattr("children")? {
-        let children = aos.getattr("children")?;
-        let c0 = children.get_item(0)?;
-        let c1 = children.get_item(1)?;
-        let c1_is_pw = c1.get_type().name()?.to_string().contains("plane_wave");
-        Ok(if c1_is_pw { c0 } else { c1 })
-    } else {
-        Ok(aos.clone())
-    }
-}
-
 /// The gto-block home atoms (per gto AO) of a complex geminal orb leaf's `aos_data`:
 /// `pgto_home_atom` of the gto child (composite pgto(+)pw / pgto(+)bspline) or the bare
 /// complex-pgto leaf, and EMPTY for a pure plane-wave / B-spline leaf (no atom-centered
 /// AO -> zero nuclear force, 0 gto rows). Robust to child order and to a pgto(+)bspline
-/// composite (unlike `gto_leaf_of`, which only special-cases the plane-wave child).
+/// composite, concatenated in Python child order.
 fn complex_gto_home_atoms(aos: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
     if aos.get_type().name()? == "TiledOrbitalSet_data" {
         // The provider owns its electron-dependent image -> physical atom map.
@@ -2148,15 +1978,16 @@ fn complex_gto_home_atoms(aos: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
     if aos.hasattr("children")? {
         let children = aos.getattr("children")?;
         let n: usize = children.len()?;
+        let mut out = Vec::new();
         for i in 0..n {
             let c = children.get_item(i)?;
             let is_pw = c.get_type().name()?.to_string().contains("plane_wave");
             let is_bs = c.hasattr("spline_coefficients")?;
             if !is_pw && !is_bs {
-                return pgto_home_atom(&c);
+                out.extend(pgto_home_atom(&c)?);
             }
         }
-        Ok(Vec::new())
+        Ok(out)
     } else if aos.get_type().name()?.to_string().contains("plane_wave")
         || aos.hasattr("spline_coefficients")?
     {
@@ -2164,18 +1995,6 @@ fn complex_gto_home_atoms(aos: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
     } else {
         pgto_home_atom(aos)
     }
-}
-
-/// The atom-centered pGTO leaf of a J3 orbital: unwrap the identity MO wrapper
-/// (`MOs_data` -> `aos_data`) then pick the GTO child of a pgto(+)pw composite. Used to
-/// build the J3 home/kernel atom maps (the PW child is R-independent -> no atom force).
-fn j3_gto_leaf<'p>(orb_data: &Bound<'p, PyAny>) -> PyResult<Bound<'p, PyAny>> {
-    let aos = if orb_data.get_type().name()?.to_string().contains("MOs_data") {
-        orb_data.getattr("aos_data")?
-    } else {
-        orb_data.clone()
-    };
-    gto_leaf_of(&aos)
 }
 
 /// The gto-block home + kernel atom maps of a complex geminal orb leaf's `aos_data`, for the
@@ -2190,15 +2009,18 @@ fn complex_gto_stress_maps(aos: &Bound<'_, PyAny>) -> PyResult<(Vec<usize>, Vec<
     if aos.hasattr("children")? {
         let children = aos.getattr("children")?;
         let n: usize = children.len()?;
+        let mut home = Vec::new();
+        let mut kernel = Vec::new();
         for i in 0..n {
             let c = children.get_item(i)?;
             let is_pw = c.get_type().name()?.to_string().contains("plane_wave");
             let is_bs = c.hasattr("spline_coefficients")?;
             if !is_pw && !is_bs {
-                return Ok((pgto_home_atom(&c)?, pgto_kernel_atom(&c)?));
+                home.extend(pgto_home_atom(&c)?);
+                kernel.extend(pgto_kernel_atom(&c)?);
             }
         }
-        Ok((Vec::new(), Vec::new()))
+        Ok((home, kernel))
     } else if aos.get_type().name()?.to_string().contains("plane_wave")
         || aos.hasattr("spline_coefficients")?
     {
@@ -2223,10 +2045,8 @@ fn complex_stress_args(geminal_data: &Bound<'_, PyAny>) -> PyResult<ComplexStres
     let aos_dn = orb_aos_leaf(&geminal_data.getattr("orb_data_dn_spin")?)?;
     let (home_up, kernel_up) = complex_gto_stress_maps(&aos_up)?;
     let (home_dn, kernel_dn) = complex_gto_stress_maps(&aos_dn)?;
-    // structure_data is carried by the pgto gto-leaf AND by a pure plane-wave / B-spline leaf,
-    // so `gto_leaf_of` (which falls through to the leaf itself when there is no gto child) always
-    // reaches a leaf that exposes cell/positions.
-    let sd = gto_leaf_of(&aos_up)?.getattr("structure_data")?;
+    // Every AO leaf and composite exposes the shared structure_data.
+    let sd = aos_up.getattr("structure_data")?;
     let cell = sd
         .getattr("cell")?
         .extract::<numpy::PyReadonlyArray2<f64>>()?
@@ -2259,7 +2079,7 @@ fn complex_j3_leaf(
     if j3d.is_none() {
         return Ok((None, None, None, None));
     }
-    let od = j3d.getattr("orb_data")?;
+    let od = data::j3_orb_data(&j3d)?;
     let np = jastrow_data.py().import("numpy")?;
     let jm: numpy::PyReadonlyArray2<f64> = np
         .call_method1("asarray", (j3d.getattr("j_matrix")?,))?
@@ -2267,9 +2087,9 @@ fn complex_j3_leaf(
         .extract()?;
     Ok((
         Some(complex_det::ComplexOrb::from_py(&od)?),
-        Some(jm.as_array().to_owned()),
-        Some(pgto_home_atom(&j3_gto_leaf(&od)?)?),
-        Some(pgto_kernel_atom(&j3_gto_leaf(&od)?)?),
+        Some(jm.as_array().as_standard_layout().into_owned()),
+        Some(pgto_home_atom(&od)?),
+        Some(pgto_kernel_atom(&od)?),
     ))
 }
 
@@ -2285,7 +2105,7 @@ fn py_grad_lnpsi_wrt_strain_complex(
 ) -> PyResult<Py<PyAny>> {
     let gem = complex_det::ComplexGeminal::from_py(geminal_data)?;
     let (hu, ku, hd, kd, cell, pos) = complex_stress_args(geminal_data)?;
-    let (jas, ..) = parse_jastrow_full_complex_aware(jastrow_data)?;
+    let (jas, ..) = parse_jastrow_full(jastrow_data)?;
     let (j3c, j3m, j3_home, j3_kernel) = complex_j3_leaf(jastrow_data)?;
     let g = complex_stress::grad_lnpsi_wrt_strain_complex(
         &gem,
@@ -2344,7 +2164,7 @@ fn py_grad_t_wrt_strain_withj_complex(
 ) -> PyResult<Py<PyAny>> {
     let gem = complex_det::ComplexGeminal::from_py(geminal_data)?;
     let (hu, ku, hd, kd, _, pos) = complex_stress_args(geminal_data)?;
-    let (jas, j3o, j3m) = parse_jastrow_full_complex_aware(jastrow_data)?;
+    let (jas, j3o, j3m) = parse_jastrow_full(jastrow_data)?;
     let j3v = j3m.as_ref().map(|m| m.view());
     let j1 = if jas.is_some() && !jastrow_data.getattr("jastrow_one_body_data")?.is_none() {
         Some(data::JastrowOneBodyData::from_py(
@@ -2365,13 +2185,12 @@ fn py_grad_t_wrt_strain_withj_complex(
     let (j3c, j3_home, j3_kernel) = if j3d.is_none() {
         (None, None, None)
     } else {
-        let od = j3d.getattr("orb_data")?;
+        let od = data::j3_orb_data(&j3d)?;
         let orb = complex_det::ComplexOrb::from_py(&od)?;
-        let gto_leaf = j3_gto_leaf(&od)?;
         (
             Some(orb),
-            Some(pgto_home_atom(&gto_leaf)?),
-            Some(pgto_kernel_atom(&gto_leaf)?),
+            Some(pgto_home_atom(&od)?),
+            Some(pgto_kernel_atom(&od)?),
         )
     };
     let g = complex_stress::grad_t_wrt_strain_complex_withj(
@@ -2476,9 +2295,12 @@ fn parse_jastrow_complex(
             .call_method1("asarray", (j3d.getattr("j_matrix")?,))?
             .call_method1("astype", (np.getattr("float64")?,))?
             .extract()?;
-        let orb = complex_det::ComplexOrb::from_py(&j3d.getattr("orb_data")?)?;
+        let orb = complex_det::ComplexOrb::from_py(&data::j3_orb_data(&j3d)?)?;
         orb.check_j3_matrix_shape(jm.as_array().nrows(), jm.as_array().ncols())?;
-        (Some(orb), Some(jm.as_array().to_owned()))
+        (
+            Some(orb),
+            Some(jm.as_array().as_standard_layout().into_owned()),
+        )
     };
     Ok((j1, j2, j3c, j3m))
 }
@@ -2498,7 +2320,7 @@ fn parse_j3_complex_ctx(
     if j3d.is_none() {
         return Ok((None, None, None, None));
     }
-    let od = j3d.getattr("orb_data")?;
+    let od = data::j3_orb_data(&j3d)?;
     let np = jastrow_data.py().import("numpy")?;
     let jm: numpy::PyReadonlyArray2<f64> = np
         .call_method1("asarray", (j3d.getattr("j_matrix")?,))?
@@ -2506,48 +2328,11 @@ fn parse_j3_complex_ctx(
         .extract()?;
     let orb = complex_det::ComplexOrb::from_py(&od)?;
     orb.check_j3_matrix_shape(jm.as_array().nrows(), jm.as_array().ncols())?;
-    // A PURE complex plane-wave / B-spline J3 leaf has no cart-lowerable AO and no atom
-    // center (`_nucleus_index_jnp` / `pgto_home_atom` would raise): its nuclear-force (R)
-    // Pulay and Pulay value-strain (eps) are exactly 0 (verified: the J3 R- and
-    // eps-contributions to dln|Psi| are 0 for pure PW / B-spline, real AND complex), and
-    // its electron drift (r) routes through the leaf-owning complex batch evaluator
-    // `complex_det::j3_grads_lap_complex` (holomorphic, `Re` LAST) instead. Signal it by
-    // `home == None` so `J3ComplexOwned::as_ref()` yields None (the cart complex J3
-    // force/stress kernels skip it, adding the correct zero) while the orb+jm survive for
-    // the batch drift the ln|Psi| caller adds.
-    if orb.aos.num_ao == 0 && (orb.bspline.is_some() || orb.pw.is_some()) {
-        return Ok((Some(orb), Some(jm.as_array().to_owned()), None, None));
-    }
-    // The atom-centered `home` / `kernel` maps describe ONLY the pGTO AO rows (the cart complex
-    // J3 nuclear-force / value-strain kernels scatter the pGTO block; the PW child, if any, is
-    // NOT atom-centered -> zero R-Pulay / value-strain). Navigate to the pGTO leaf: unwrap an
-    // (identity-)MO `MOs_data` to its `aos_data`, and for a composite pgto(+){pw,bspline} pick
-    // the gto child (the one that is neither a plane-wave nor a B-spline). A bare complex pgto
-    // leaf is its own gto leaf. Mirrors `ComplexOrb::from_py`'s child selection.
-    let leaf = if od.hasattr("aos_data")? {
-        od.getattr("aos_data")?
-    } else {
-        od.clone()
-    };
-    let gto_leaf = if leaf.hasattr("children")? {
-        let children = leaf.getattr("children")?;
-        let c0 = children.get_item(0)?;
-        let c1 = children.get_item(1)?;
-        let c0_extra = c0.hasattr("spline_coefficients")?
-            || c0.get_type().name()?.to_string().contains("plane_wave");
-        if c0_extra {
-            c1
-        } else {
-            c0
-        }
-    } else {
-        leaf
-    };
     Ok((
         Some(orb),
-        Some(jm.as_array().to_owned()),
-        Some(pgto_home_atom(&gto_leaf)?),
-        Some(pgto_kernel_atom(&gto_leaf)?),
+        Some(jm.as_array().as_standard_layout().into_owned()),
+        Some(pgto_home_atom(&od)?),
+        Some(pgto_kernel_atom(&od)?),
     ))
 }
 
@@ -2741,16 +2526,10 @@ fn py_grad_v_ecp_nonlocal_force_withj_complex(
     grid_points: PyReadonlyArray2<f64>,
 ) -> PyResult<Py<PyAny>> {
     let gem = complex_det::ComplexGeminal::from_py(geminal_data)?;
-    let nuc_up = pgto_home_atom(&gto_leaf_of(
-        &geminal_data
-            .getattr("orb_data_up_spin")?
-            .getattr("aos_data")?,
-    )?)?;
-    let nuc_dn = pgto_home_atom(&gto_leaf_of(
-        &geminal_data
-            .getattr("orb_data_dn_spin")?
-            .getattr("aos_data")?,
-    )?)?;
+    let nuc_up =
+        complex_gto_home_atoms(&orb_aos_leaf(&geminal_data.getattr("orb_data_up_spin")?)?)?;
+    let nuc_dn =
+        complex_gto_home_atoms(&orb_aos_leaf(&geminal_data.getattr("orb_data_dn_spin")?)?)?;
     let cp = coulomb_potential_data;
     let (pos, nuc, angmom, exps, coefs, powers) = parse_ecp_arrays(cp)?;
     let sd = cp.getattr("structure_data")?;
@@ -2761,12 +2540,12 @@ fn py_grad_v_ecp_nonlocal_force_withj_complex(
         .to_owned();
     let nmax: i32 = sd.getattr("_n_max")?.extract()?;
     let n_atom = pos.nrows();
-    let jas = data::JastrowData::from_py_complex_aware(jastrow_data)?;
+    let jas = data::JastrowData::from_py(jastrow_data)?;
     let j3d = jastrow_data.getattr("jastrow_three_body_data")?;
     let (j3c, j3m, j3_nuc) = if j3d.is_none() {
         (None, None, None)
     } else {
-        let od = j3d.getattr("orb_data")?;
+        let od = data::j3_orb_data(&j3d)?;
         let np = jastrow_data.py().import("numpy")?;
         let jm: numpy::PyReadonlyArray2<f64> = np
             .call_method1(
@@ -2776,8 +2555,8 @@ fn py_grad_v_ecp_nonlocal_force_withj_complex(
             .extract()?;
         (
             Some(complex_det::ComplexOrb::from_py(&od)?),
-            Some(jm.as_array().to_owned()),
-            Some(pgto_home_atom(&j3_gto_leaf(&od)?)?),
+            Some(jm.as_array().as_standard_layout().into_owned()),
+            Some(pgto_home_atom(&od)?),
         )
     };
     let g = complex_stress::grad_v_ecp_nonlocal_force_complex(
@@ -2834,7 +2613,7 @@ fn py_grad_v_ecp_nonlocal_strain_complex(
         .to_owned();
     let nmax: i32 = sd.getattr("_n_max")?.extract()?;
     let jas = match jastrow_data {
-        Some(j) if !j.is_none() => Some(data::JastrowData::from_py_complex_aware(j)?),
+        Some(j) if !j.is_none() => Some(data::JastrowData::from_py(j)?),
         _ => None,
     };
     let (j3c, j3m, j3_home, j3_kernel) = match jastrow_data {
@@ -2894,21 +2673,21 @@ fn py_grad_v_ecp_nonlocal_strain_withj_complex(
         .as_array()
         .to_owned();
     let nmax: i32 = sd.getattr("_n_max")?.extract()?;
-    let jas = data::JastrowData::from_py_complex_aware(jastrow_data)?;
+    let jas = data::JastrowData::from_py(jastrow_data)?;
     let j3d = jastrow_data.getattr("jastrow_three_body_data")?;
     let (j3c, j3m, j3_home, j3_kernel) = if j3d.is_none() {
         (None, None, None, None)
     } else {
-        let od = j3d.getattr("orb_data")?;
+        let od = data::j3_orb_data(&j3d)?;
         let np = jastrow_data.py().import("numpy")?;
         let jm: numpy::PyReadonlyArray2<f64> = np
             .call_method1("asarray", (j3d.getattr("j_matrix")?,))?
             .extract()?;
         (
             Some(complex_det::ComplexOrb::from_py(&od)?),
-            Some(jm.as_array().to_owned()),
-            Some(pgto_home_atom(&j3_gto_leaf(&od)?)?),
-            Some(pgto_kernel_atom(&j3_gto_leaf(&od)?)?),
+            Some(jm.as_array().as_standard_layout().into_owned()),
+            Some(pgto_home_atom(&od)?),
+            Some(pgto_kernel_atom(&od)?),
         )
     };
     let g = complex_stress::grad_v_ecp_nonlocal_strain_complex(
@@ -2953,16 +2732,10 @@ fn py_grad_t_wrt_r_complex(
     let gem = complex_det::ComplexGeminal::from_py(geminal_data)?;
     // Composite pgto(+)pw: the GTO home map comes from the pgto child (the PW is
     // R-independent -> no atom force).
-    let nuc_up = pgto_home_atom(&gto_leaf_of(
-        &geminal_data
-            .getattr("orb_data_up_spin")?
-            .getattr("aos_data")?,
-    )?)?;
-    let nuc_dn = pgto_home_atom(&gto_leaf_of(
-        &geminal_data
-            .getattr("orb_data_dn_spin")?
-            .getattr("aos_data")?,
-    )?)?;
+    let nuc_up =
+        complex_gto_home_atoms(&orb_aos_leaf(&geminal_data.getattr("orb_data_up_spin")?)?)?;
+    let nuc_dn =
+        complex_gto_home_atoms(&orb_aos_leaf(&geminal_data.getattr("orb_data_dn_spin")?)?)?;
     let n_atom = geminal_data
         .getattr("orb_data_up_spin")?
         .getattr("structure_data")?
@@ -2970,7 +2743,7 @@ fn py_grad_t_wrt_r_complex(
         .extract::<numpy::PyReadonlyArray2<f64>>()?
         .as_array()
         .nrows();
-    let (jas, j3o, j3m) = parse_jastrow_full_complex_aware(jastrow_data)?;
+    let (jas, j3o, j3m) = parse_jastrow_full(jastrow_data)?;
     let has_j = jas
         .as_ref()
         .is_some_and(|j| j.one_body.is_some() || j.two_body.is_some() || j.dtn.is_some())
@@ -3000,7 +2773,7 @@ fn py_grad_t_wrt_r_complex(
             .getattr("orb_data")?;
         (
             Some(complex_det::ComplexOrb::from_py(&od)?),
-            Some(pgto_home_atom(&j3_gto_leaf(&od)?)?),
+            Some(pgto_home_atom(&od)?),
         )
     } else {
         (None, None)
@@ -3037,16 +2810,10 @@ fn py_grad_t_wrt_r_withj_complex(
     let gem = complex_det::ComplexGeminal::from_py(geminal_data)?;
     // Composite pgto(+)pw: the GTO home map comes from the pgto child (the PW is
     // R-independent -> no atom force).
-    let nuc_up = pgto_home_atom(&gto_leaf_of(
-        &geminal_data
-            .getattr("orb_data_up_spin")?
-            .getattr("aos_data")?,
-    )?)?;
-    let nuc_dn = pgto_home_atom(&gto_leaf_of(
-        &geminal_data
-            .getattr("orb_data_dn_spin")?
-            .getattr("aos_data")?,
-    )?)?;
+    let nuc_up =
+        complex_gto_home_atoms(&orb_aos_leaf(&geminal_data.getattr("orb_data_up_spin")?)?)?;
+    let nuc_dn =
+        complex_gto_home_atoms(&orb_aos_leaf(&geminal_data.getattr("orb_data_dn_spin")?)?)?;
     let n_atom = geminal_data
         .getattr("orb_data_up_spin")?
         .getattr("structure_data")?
@@ -3054,7 +2821,7 @@ fn py_grad_t_wrt_r_withj_complex(
         .extract::<numpy::PyReadonlyArray2<f64>>()?
         .as_array()
         .nrows();
-    let (jas, j3o, j3m) = parse_jastrow_full_complex_aware(jastrow_data)?;
+    let (jas, j3o, j3m) = parse_jastrow_full(jastrow_data)?;
     let j3v = j3m.as_ref().map(|m| m.view());
     let j1 = if jas.is_some() && !jastrow_data.getattr("jastrow_one_body_data")?.is_none() {
         Some(data::JastrowOneBodyData::from_py(
@@ -3063,15 +2830,14 @@ fn py_grad_t_wrt_r_withj_complex(
     } else {
         None
     };
-    // Complex Bloch J3: its ComplexOrb + GTO-child->atom home map (MO-wrapped composite
-    // unwrapped; the PW child is R-independent so only the pGTO home map is needed).
+    // Complex Bloch J3: its ComplexOrb + pGTO->atom home map.
     let (j3c, nuc_j3) = if j3o.is_some() {
         let od = jastrow_data
             .getattr("jastrow_three_body_data")?
             .getattr("orb_data")?;
         (
             Some(complex_det::ComplexOrb::from_py(&od)?),
-            Some(pgto_home_atom(&j3_gto_leaf(&od)?)?),
+            Some(pgto_home_atom(&od)?),
         )
     } else {
         (None, None)
@@ -3360,8 +3126,17 @@ fn py_compute_ecp_nonlocal_complex(
         0
     };
     let cell_view = cell_owned.as_ref().map(|c| c.view());
-    let v = complex_ecp::compute_ecp_nonlocal_complex(
+    let jnone = data::JastrowData {
+        one_body: None,
+        two_body: None,
+        three_body: None,
+        dtn: None,
+    };
+    let v = complex_ecp::compute_ecp_nonlocal_withj_complex_fast(
         &gem,
+        &jnone,
+        None,
+        None,
         &r_up_carts.as_array(),
         &r_dn_carts.as_array(),
         &pos.view(),
@@ -3374,6 +3149,9 @@ fn py_compute_ecp_nonlocal_complex(
         &grid_points.as_array(),
         cell_view.as_ref(),
         nmax,
+        0,
+        false,
+        None,
     );
     Ok((v.re, v.im))
 }
@@ -3416,9 +3194,9 @@ fn py_compute_ecp_nonlocal_withj_complex(
     // the complex J3 leaf is parsed separately (issue #757).
     let jas = data::JastrowData::from_py_without_three_body(jastrow_data)?;
     let (j3c, j3m) = parse_j3_complex(jastrow_data)?;
-    let v = complex_ecp::compute_ecp_nonlocal_withj_complex(
+    let v = complex_ecp::compute_ecp_nonlocal_withj_complex_fast(
         &gem,
-        Some(&jas),
+        &jas,
         j3c.as_ref(),
         j3m.as_ref().map(|m| m.view()).as_ref(),
         &r_up_carts.as_array(),
@@ -3434,6 +3212,8 @@ fn py_compute_ecp_nonlocal_withj_complex(
         cell_view.as_ref(),
         nmax,
         0,
+        false,
+        None,
     );
     Ok((v.re, v.im))
 }
@@ -3448,7 +3228,7 @@ fn py_compute_kinetic_withj_complex(
     r_dn_carts: PyReadonlyArray2<f64>,
 ) -> PyResult<(f64, f64)> {
     let gem = complex_det::ComplexGeminal::from_py(geminal_data)?;
-    let (jas, _j3o, j3m) = parse_jastrow_full_complex_aware(jastrow_data)?;
+    let (jas, _j3o, j3m) = parse_jastrow_full(jastrow_data)?;
     let jas = jas.ok_or_else(|| pyo3::exceptions::PyValueError::new_err("jastrow_data is None"))?;
     let j3v = j3m.as_ref().map(|m| m.view());
     // complex Bloch-sphe J3 leaf (ComplexOrb), not the real cart OrbData
@@ -3456,7 +3236,7 @@ fn py_compute_kinetic_withj_complex(
     let j3c = if j3d.is_none() {
         None
     } else {
-        Some(complex_det::ComplexOrb::from_py(&j3d.getattr("orb_data")?)?)
+        Some(complex_det::ComplexOrb::from_py(&data::j3_orb_data(&j3d)?)?)
     };
     let j3 = match (&j3c, &j3v) {
         (Some(o), Some(v)) => Some((o, v)),
@@ -3567,25 +3347,53 @@ fn gto_leaf_obj<'py>(orb_data: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py,
     Ok(None)
 }
 
-/// `(ao_prim_to_shell_prim, n_shell_prim)` for the GTO AO leaf of an orb_data
-/// (the GTO child for a composite -- see `gto_leaf_obj`).
+/// Concatenated `(ao_prim_to_shell_prim, n_shell_prim)` for every GTO child of
+/// an orbital, in Python child order.  Each child's local shell indices are
+/// shifted onto the concatenated radial-parameter axis.
 fn radial_map(orb_data: &Bound<'_, PyAny>) -> PyResult<(Vec<usize>, usize)> {
-    let aos = gto_leaf_obj(orb_data)?.ok_or_else(|| {
-        pyo3::exceptions::PyNotImplementedError::new_err(
+    let aos = if orb_data.hasattr("aos_data")? {
+        orb_data.getattr("aos_data")?
+    } else {
+        orb_data.clone()
+    };
+    let leaves = if aos.hasattr("children")? {
+        aos.getattr("children")?
+            .try_iter()?
+            .filter_map(|child| match child {
+                Ok(child) => match child.hasattr("radial") {
+                    Ok(true) => Some(Ok(child)),
+                    Ok(false) => None,
+                    Err(error) => Some(Err(error)),
+                },
+                Err(error) => Some(Err(error)),
+            })
+            .collect::<PyResult<Vec<_>>>()?
+    } else if aos.hasattr("radial")? {
+        vec![aos]
+    } else {
+        Vec::new()
+    };
+    if leaves.is_empty() {
+        return Err(pyo3::exceptions::PyNotImplementedError::new_err(
             "radial_map: orbital leaf carries no GTO/pGTO `radial` child",
-        )
-    })?;
-    let py = aos.py();
+        ));
+    }
+    let py = leaves[0].py();
     let np = py.import("numpy")?;
-    let a2s: Vec<i64> = np
-        .call_method1("asarray", (aos.getattr("ao_prim_to_shell_prim")?,))?
-        .call_method0("tolist")?
-        .extract()?;
-    let exps: numpy::PyReadonlyArray1<f64> = np
-        .call_method1("asarray", (aos.getattr("radial")?.getattr("exponents")?,))?
-        .extract()?;
-    let n_shell = exps.as_array().len();
-    Ok((a2s.into_iter().map(|x| x as usize).collect(), n_shell))
+    let mut map = Vec::new();
+    let mut shell_offset = 0usize;
+    for leaf in leaves {
+        let local: Vec<i64> = np
+            .call_method1("asarray", (leaf.getattr("ao_prim_to_shell_prim")?,))?
+            .call_method0("tolist")?
+            .extract()?;
+        map.extend(local.into_iter().map(|index| shell_offset + index as usize));
+        let exponents: numpy::PyReadonlyArray1<f64> = np
+            .call_method1("asarray", (leaf.getattr("radial")?.getattr("exponents")?,))?
+            .extract()?;
+        shell_offset += exponents.as_array().len();
+    }
+    Ok((map, shell_offset))
 }
 
 /// Home-cell lattice `(3,3)` if the orb leaf is periodic (pbc_flag), else None.
@@ -3808,16 +3616,19 @@ fn radial_complex_re(
 }
 
 /// `O_k = dln|det|/dradial` for a COMPLEX-TWIST (Bloch) geminal -- the complex twin of
-/// `grad_ln_det_wrt_radial`. Holomorphic chain, `Re` taken LAST (see
-/// `param_grad_basis::grad_radial_complex`). Serves the complex sphe/cart-pGTO leaves
-/// and the pgto(+)pw composite at a twist (the pw child carries no radial DOF).
+/// `grad_ln_det_wrt_radial`. Holomorphic chain (see `param_grad_basis::grad_radial_complex`);
+/// `source_mode=false` takes `Re` LAST, `source_mode=true` returns the complete complex
+/// `d ln(det)/dradial` (the optimizer source of the real radial leaf). Serves the complex
+/// sphe/cart-pGTO leaves and the pgto(+)pw composite at a twist (the pw child carries no
+/// radial DOF).
 #[pyfunction]
-#[pyo3(name = "grad_ln_det_wrt_radial_complex", signature = (geminal_data, r_up_carts, r_dn_carts))]
+#[pyo3(name = "grad_ln_det_wrt_radial_complex", signature = (geminal_data, r_up_carts, r_dn_carts, source_mode=false))]
 fn py_grad_radial_basis_complex(
     py: Python<'_>,
     geminal_data: &Bound<'_, PyAny>,
     r_up_carts: PyReadonlyArray2<f64>,
     r_dn_carts: PyReadonlyArray2<f64>,
+    source_mode: bool,
 ) -> PyResult<Py<PyAny>> {
     let up_py = geminal_data.getattr("orb_data_up_spin")?;
     let dn_py = geminal_data.getattr("orb_data_dn_spin")?;
@@ -3831,7 +3642,7 @@ fn py_grad_radial_basis_complex(
     } else {
         Some(complex_lambda(py, geminal_data)?)
     };
-    let (up, dn) = param_grad_basis::grad_radial_complex_re(
+    let (up, dn) = param_grad_basis::grad_radial_complex(
         &gem,
         lam.as_ref().map(|l| l.view()).as_ref(),
         &a2s_up,
@@ -3841,7 +3652,11 @@ fn py_grad_radial_basis_complex(
         &r_up_carts.as_array(),
         &r_dn_carts.as_array(),
     );
-    radial_dict(py, up, dn)
+    if source_mode {
+        radial_dict_complex(py, up, dn)
+    } else {
+        radial_dict(py, radial_complex_re(up), radial_complex_re(dn))
+    }
 }
 
 /// `de_L/dradial = Re(dT_det/dradial)` for a COMPLEX-TWIST geminal -- the complex twin
@@ -3869,7 +3684,7 @@ fn py_grad_radial_kinetic_complex(
     let (jas, j3c, j3m) = match jastrow_data {
         Some(j) if !j.is_none() => {
             let (c, m) = parse_j3_complex(j)?;
-            (Some(data::JastrowData::from_py_complex_aware(j)?), c, m)
+            (Some(data::JastrowData::from_py(j)?), c, m)
         }
         _ => (None, None, None),
     };
@@ -3921,7 +3736,7 @@ fn py_grad_ecp_radial_complex(
     ensure_gto_radial(&up_py)?;
     ensure_gto_radial(&dn_py)?;
     let gem = complex_det::ComplexGeminal::from_py(geminal_data)?;
-    let jas = data::JastrowData::from_py_complex_aware(jastrow_data)?;
+    let jas = data::JastrowData::from_py(jastrow_data)?;
     let (a2s_up, nsh_up) = radial_map(&up_py)?;
     let (a2s_dn, nsh_dn) = radial_map(&dn_py)?;
     let (j3c, j3m) = parse_j3_complex(jastrow_data)?;
@@ -3980,7 +3795,7 @@ fn py_grad_j3_radial_complex(
             "grad_ln_Psi_jastrow_3b_radial_complex: missing J3 data",
         ));
     }
-    let orb_py = j3d.getattr("orb_data")?;
+    let orb_py = data::j3_orb_data(&j3d)?;
     ensure_gto_radial(&orb_py)?;
     let (a2s, nsh) = radial_map(&orb_py)?;
     let (orb, jm) = parse_j3_complex(jastrow_data)?;
@@ -4000,12 +3815,14 @@ fn py_grad_j3_radial_complex(
 /// Complex-Bloch J3 radial kinetic derivative `dT/dc`.
 #[pyfunction]
 #[pyo3(name = "grad_eL_wrt_jastrow_3b_radial_complex")]
+#[pyo3(signature = (geminal_data, jastrow_data, r_up_carts, r_dn_carts, source_mode=false))]
 fn py_grad_j3_radial_kinetic_complex(
     py: Python<'_>,
     geminal_data: &Bound<'_, PyAny>,
     jastrow_data: &Bound<'_, PyAny>,
     r_up_carts: PyReadonlyArray2<f64>,
     r_dn_carts: PyReadonlyArray2<f64>,
+    source_mode: bool,
 ) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
     let j3d = jastrow_data.getattr("jastrow_three_body_data")?;
     if j3d.is_none() {
@@ -4013,7 +3830,7 @@ fn py_grad_j3_radial_kinetic_complex(
             "grad_eL_wrt_jastrow_3b_radial_complex: missing J3 data",
         ));
     }
-    let orb_py = j3d.getattr("orb_data")?;
+    let orb_py = data::j3_orb_data(&j3d)?;
     ensure_gto_radial(&orb_py)?;
     let (a2s, nsh) = radial_map(&orb_py)?;
     let gem = complex_det::ComplexGeminal::from_py(geminal_data)?;
@@ -4021,6 +3838,19 @@ fn py_grad_j3_radial_kinetic_complex(
     let (orb, jm) = parse_j3_complex(jastrow_data)?;
     let orb = orb.ok_or_else(|| pyo3::exceptions::PyValueError::new_err("inactive complex J3"))?;
     let jm = jm.ok_or_else(|| pyo3::exceptions::PyValueError::new_err("inactive complex J3"))?;
+    if source_mode {
+        let (gz, gc) = param_grad_basis::grad_j3_radial_kinetic_complex_source(
+            &gem,
+            &jas,
+            &orb,
+            &jm.view(),
+            &a2s,
+            nsh,
+            &r_up_carts.as_array(),
+            &r_dn_carts.as_array(),
+        );
+        return Ok((vec_pyarray_c64(py, gz), vec_pyarray_c64(py, gc)));
+    }
     let (gz, gc) = param_grad_basis::grad_j3_radial_kinetic_complex(
         &gem,
         &jas,
@@ -4037,6 +3867,7 @@ fn py_grad_j3_radial_kinetic_complex(
 /// Complex-Bloch ECP non-local add for the J3 radial derivative.
 #[pyfunction]
 #[pyo3(name = "grad_eL_ecp_wrt_jastrow_3b_radial_complex")]
+#[pyo3(signature = (geminal_data, jastrow_data, coulomb_potential_data, r_up_carts, r_dn_carts, weights, grid_points, source_mode=false))]
 #[allow(clippy::too_many_arguments)]
 fn py_grad_ecp_j3_radial_complex(
     py: Python<'_>,
@@ -4047,6 +3878,7 @@ fn py_grad_ecp_j3_radial_complex(
     r_dn_carts: PyReadonlyArray2<f64>,
     weights: PyReadonlyArray1<f64>,
     grid_points: PyReadonlyArray2<f64>,
+    source_mode: bool,
 ) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
     let j3d = jastrow_data.getattr("jastrow_three_body_data")?;
     if j3d.is_none() {
@@ -4054,7 +3886,7 @@ fn py_grad_ecp_j3_radial_complex(
             "grad_eL_ecp_wrt_jastrow_3b_radial_complex: missing J3 data",
         ));
     }
-    let orb_py = j3d.getattr("orb_data")?;
+    let orb_py = data::j3_orb_data(&j3d)?;
     ensure_gto_radial(&orb_py)?;
     let (a2s, nsh) = radial_map(&orb_py)?;
     let gem = complex_det::ComplexGeminal::from_py(geminal_data)?;
@@ -4065,6 +3897,29 @@ fn py_grad_ecp_j3_radial_complex(
     let (pos, nuc, angmom, exps, coefs, powers) = parse_ecp_arrays(coulomb_potential_data)?;
     let (cell, nmax) = parse_ecp_cell(coulomb_potential_data)?;
     let cell_view = cell.as_ref().map(|c| c.view());
+    if source_mode {
+        let (gz, gc) = param_grad_twist::grad_ecp_j3_radial_twist_source(
+            &gem,
+            &jas,
+            &orb,
+            &jm.view(),
+            &a2s,
+            nsh,
+            &r_up_carts.as_array(),
+            &r_dn_carts.as_array(),
+            &pos.view(),
+            &nuc,
+            &angmom,
+            &exps,
+            &coefs,
+            &powers,
+            weights.as_slice()?,
+            &grid_points.as_array(),
+            cell_view.as_ref(),
+            nmax,
+        );
+        return Ok((vec_pyarray_c64(py, gz), vec_pyarray_c64(py, gc)));
+    }
     let (gz, gc) = param_grad_twist::grad_ecp_j3_radial_twist(
         &gem,
         &jas,
@@ -4100,45 +3955,15 @@ type JastrowJ3Parts = (
 /// Parse (JastrowData, Option<OrbData j3>, Option<Array2 j_matrix>) from a
 /// Python `jastrow_data` (or None for jnone).
 fn parse_jastrow_full(jastrow_data: &Bound<'_, PyAny>) -> PyResult<JastrowJ3Parts> {
-    parse_jastrow_full_impl(jastrow_data, false)
-}
-
-/// [`parse_jastrow_full`] for the complex-twist consumers, which evaluate the J3 through
-/// their own complex leaf: a complex-only J3 is not rejected (see
-/// [`data::JastrowData::from_py_complex_aware`]).
-#[allow(clippy::type_complexity)]
-fn parse_jastrow_full_complex_aware(
-    jastrow_data: &Bound<'_, PyAny>,
-) -> PyResult<(
-    Option<data::JastrowData>,
-    Option<determinant::OrbData>,
-    Option<numpy::ndarray::Array2<f64>>,
-)> {
-    parse_jastrow_full_impl(jastrow_data, true)
-}
-
-#[allow(clippy::type_complexity)]
-fn parse_jastrow_full_impl(
-    jastrow_data: &Bound<'_, PyAny>,
-    complex_aware: bool,
-) -> PyResult<(
-    Option<data::JastrowData>,
-    Option<determinant::OrbData>,
-    Option<numpy::ndarray::Array2<f64>>,
-)> {
     if jastrow_data.is_none() {
         return Ok((None, None, None));
     }
-    let jas = if complex_aware {
-        data::JastrowData::from_py_complex_aware(jastrow_data)?
-    } else {
-        data::JastrowData::from_py(jastrow_data)?
-    };
+    let jas = data::JastrowData::from_py(jastrow_data)?;
     let j3d = jastrow_data.getattr("jastrow_three_body_data")?;
     let (j3_orb, j3_jm) = if j3d.is_none() {
         (None, None)
     } else {
-        let orb = determinant::OrbData::from_py(&j3d.getattr("orb_data")?)?;
+        let orb = determinant::OrbData::from_py(&data::j3_orb_data(&j3d)?)?;
         let np = jastrow_data.py().import("numpy")?;
         let jm: numpy::PyReadonlyArray2<f64> = np
             .call_method1(
@@ -4146,7 +3971,10 @@ fn parse_jastrow_full_impl(
                 (j3d.getattr("j_matrix")?, np.getattr("float64")?),
             )?
             .extract()?;
-        (Some(orb), Some(jm.as_array().to_owned()))
+        (
+            Some(orb),
+            Some(jm.as_array().as_standard_layout().into_owned()),
+        )
     };
     Ok((Some(jas), j3_orb, j3_jm))
 }
@@ -4659,14 +4487,10 @@ fn py_grad_t_det_pbc_strain(
             );
         }
         let orb = determinant::OrbData::from_py(&od_py)?;
-        if let Some(pw) = &orb.pw {
-            let np = py.import("numpy")?;
-            let c_mo: numpy::PyReadonlyArray2<f64> = np
-                .call_method1("asarray", (od_py.getattr("mo_coefficients")?,))?
-                .extract()?;
-            let c = c_mo.as_array();
-            let pw0 = if orb.gto_first { orb.aos.num_ao } else { 0 };
-            let c_pw = c.slice(numpy::ndarray::s![.., pw0..pw0 + pw.num_ao]);
+        for (child, pw) in orb.pw_children() {
+            let c_pw = orb
+                .child_coeff_block(child)
+                .expect("stress requires MO coefficients");
             let cm_lap_pw = c_pw.t().dot(bar_lap);
             stress_pbc::pw_lap_stress(pw, &cm_lap_pw, r, &mut out);
         }
@@ -4739,114 +4563,10 @@ fn pgto_j3_stress_pieces(j3_leaf: &Bound<'_, PyAny>) -> PyResult<PgtoJ3StressPie
     }
 }
 
-/// J3 leaf pieces for the AO LEAF of a real periodic J3 orbital: a bare pGTO leaf or an
-/// `AOs_composite_data` pGTO(+)PW / pGTO(+)B-spline. Returns the pGTO child's cart AO +
-/// T_mol + both spherical-row (force) and Cartesian-row (stress) home-atom maps + the
-/// Cartesian kernel-atom map, plus the optional non-atom-centred child and `gto_first`.
-/// An MO-wrapped J3 must first be lowered to AO rank (`J3_ao = C^T J3_mo C`, see
-/// [`lower_real_j3`]); the pieces then describe exactly the AO basis the lowered
-/// `j_matrix` indexes, so they never depend on `C` (issue #104: passing the `MOs_data`
-/// wrapper here rejected the QE converter's dense `-j3 mo` orbital, and the B-spline
-/// child was misread as the pGTO child). `extra = None` reproduces the single-leaf path.
-#[allow(clippy::type_complexity)]
-fn pgto_j3_pieces_composite(
-    leaf: &Bound<'_, PyAny>,
-) -> PyResult<(
-    atomic_orbital::AosGtoData,
-    numpy::ndarray::Array2<f64>,
-    Vec<usize>,
-    Vec<usize>,
-    Vec<usize>,
-    Option<forces_pbc::J3ExtraOwned>,
-    bool,
-)> {
-    if leaf.hasattr("mo_coefficients")? {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "pgto_j3_pieces_composite takes the AO leaf of a J3 lowered to AO rank, not an MOs_data",
-        ));
-    }
-    if leaf.hasattr("children")? {
-        let children = leaf.getattr("children")?;
-        let n: usize = children.len()?;
-        let mut gto_child: Option<Bound<'_, PyAny>> = None;
-        let mut extra: Option<forces_pbc::J3ExtraOwned> = None;
-        let (mut gto_idx, mut extra_idx) = (0usize, 0usize);
-        for i in 0..n {
-            let child = children.get_item(i)?;
-            let name = child.get_type().name()?.to_string();
-            let is_extra =
-                child.hasattr("phase_is_sin")? || child.hasattr("spline_coefficients")?;
-            // Only one block per family is held (issues #104 and #176): a second
-            // plane-wave / B-spline child or a second GTO/pGTO child would leave the
-            // native AO rank below the j_matrix rank. Refuse it like the OrbData parser
-            // (issue #165); the free `_grad_lnJ3_pbc_strain` reaches this function
-            // without parsing an OrbData first.
-            if is_extra && extra.is_some() {
-                return Err(determinant::unsupported_composite_err(
-                    "real J3",
-                    &format!(
-                        "more than one plane-wave or B-spline child; got a second {name} child"
-                    ),
-                ));
-            }
-            if !is_extra && child.hasattr("_nucleus_index_jnp")? && gto_child.is_some() {
-                return Err(determinant::unsupported_composite_err(
-                    "real J3",
-                    &format!("more than one GTO/pGTO child; got a second {name} child"),
-                ));
-            }
-            if child.hasattr("phase_is_sin")? {
-                extra = Some(forces_pbc::J3ExtraOwned::Pw(
-                    atomic_orbital::AosPwData::from_py(&child)?,
-                ));
-                extra_idx = i;
-            } else if child.hasattr("spline_coefficients")? {
-                // `from_py` rejects a complex (twist) B-spline child.
-                extra = Some(forces_pbc::J3ExtraOwned::Bspline(
-                    bspline::AosBsplineData::from_py(&child)?,
-                ));
-                extra_idx = i;
-            } else if child.hasattr("_nucleus_index_jnp")? {
-                gto_idx = i;
-                gto_child = Some(child);
-            } else {
-                return Err(pyo3::exceptions::PyNotImplementedError::new_err(format!(
-                    "real periodic J3 force/stress has no kernel for a composite {name} child"
-                )));
-            }
-        }
-        let gto_child = gto_child.ok_or_else(|| {
-            pyo3::exceptions::PyValueError::new_err(
-                "composite J3 orbital without a gto child is unsupported",
-            )
-        })?;
-        let gto_first = extra.is_none() || gto_idx < extra_idx;
-        let force_home = pgto_home_atom(&gto_child)?;
-        let (cart_j3, t_mol, stress_home, kernel) = pgto_j3_stress_pieces(&gto_child)?;
-        Ok((
-            cart_j3,
-            t_mol,
-            force_home,
-            stress_home,
-            kernel,
-            extra,
-            gto_first,
-        ))
-    } else {
-        let force_home = pgto_home_atom(leaf)?;
-        let (cart_j3, t_mol, stress_home, kernel) = pgto_j3_stress_pieces(leaf)?;
-        Ok((cart_j3, t_mol, force_home, stress_home, kernel, None, true))
-    }
-}
-
-/// Lower a REAL periodic J3 (`orb_data`, `j_matrix`) to AO rank for the cart J3 kernels:
-/// `(J3 AO leaf, j_matrix_ao)`. An MO-wrapped J3 becomes `M_ao = C^T M_mo C`,
-/// `j1_ao = C^T j1_mo` over the MO's `aos_data` (`gfmc_forces::lower_j3_to_ao`; exact
-/// because the Gamma-point C is real); a raw-AO J3 passes through unchanged. Used by the
-/// free J3 force/stress bindings, which feed the same kernels as the driver contexts
-/// ([`j3_pbc_ctx_owned`], [`j3_stress_ctx_owned`]).
-#[allow(clippy::type_complexity)]
-fn lower_real_j3<'py>(
+/// The GTO/pGTO AO leaf of a real periodic J3 and its `j_matrix` (float64) for the cart
+/// J3 kernels. Used by the free J3 force/stress bindings, which feed the same kernels as
+/// the driver contexts ([`j3_pbc_ctx_owned`], [`j3_stress_ctx_owned`]).
+fn real_j3_leaf<'py>(
     j3d: &Bound<'py, PyAny>,
 ) -> PyResult<(Bound<'py, PyAny>, numpy::ndarray::Array2<f64>)> {
     let np = j3d.py().import("numpy")?;
@@ -4855,15 +4575,10 @@ fn lower_real_j3<'py>(
         (j3d.getattr("j_matrix")?, np.getattr("float64")?),
     )?;
     let jm: numpy::PyReadonlyArray2<f64> = jm_obj.extract()?;
-    let jm_arr = jm.as_array().to_owned();
-    let orb_py = j3d.getattr("orb_data")?;
-    if !orb_py.hasattr("mo_coefficients")? {
-        return Ok((orb_py, jm_arr));
-    }
-    let orb = determinant::OrbData::from_py(&orb_py)?;
-    let (_orb_low, jm_low) = gfmc_forces::lower_j3_to_ao(Some(&orb), Some(&jm_arr.view()))
-        .expect("lower_j3_to_ao returns Some when orb+jm present");
-    Ok((orb_py.getattr("aos_data")?, jm_low))
+    Ok((
+        data::j3_orb_data(j3d)?,
+        jm.as_array().as_standard_layout().into_owned(),
+    ))
 }
 
 /// PBC DTN value strain `dJ_DTN/deps` (3x3, u+chi+f) -- test hook for `dtn_value_strain`.
@@ -4892,8 +4607,8 @@ fn py_grad_lnj3_pbc_strain(
     let ru = r_up_carts.as_array();
     let rd = r_dn_carts.as_array();
     let j3d = jastrow_data.getattr("jastrow_three_body_data")?;
-    let (od, jm) = lower_real_j3(&j3d)?;
-    let (cart_j3, t_mol, _force_home, home, kernel, pw, gto_first) = pgto_j3_pieces_composite(&od)?;
+    let (od, jm) = real_j3_leaf(&j3d)?;
+    let (cart_j3, t_mol, home, kernel) = pgto_j3_stress_pieces(&od)?;
     let sd = od.getattr("structure_data")?;
     let cell = sd
         .getattr("cell")?
@@ -4916,8 +4631,6 @@ fn py_grad_lnj3_pbc_strain(
         &home,
         &kernel,
         &positions.view(),
-        pw.as_ref().map(|e| e.view()),
-        gto_first,
         &mut out,
     );
     Ok(out.into_pyarray(py).into_any().unbind())
@@ -5012,14 +4725,12 @@ fn py_grad_t_pbc(
             let j1 = data::JastrowOneBodyData::from_py(&j1_obj)?;
             forces_pbc::j1_pbc_side(&j1, &ru, &rd, &bar_gj, &mut out);
         }
-        // J3 PBC side (pgto leaf or pgto(+)PW / pgto(+)B-spline composite; an MO-wrapped J3
-        // is lowered to AO rank first)
+        // J3 PBC side (pGTO leaf).
         // `j3m` is `None` for an absent or inactive J3 (issue #170).
         if j3m.is_some() {
             let j3d = jastrow_data.getattr("jastrow_three_body_data")?;
-            let (j3_leaf, jm) = lower_real_j3(&j3d)?;
-            let (cart_j3, t_mol, home_j3, _stress_home, _kernel, pw, gto_first) =
-                pgto_j3_pieces_composite(&j3_leaf)?;
+            let (j3_leaf, jm) = real_j3_leaf(&j3d)?;
+            let (cart_j3, t_mol, home_j3) = pgto_j3_pieces(&j3_leaf)?;
             let n_up = ru.nrows();
             let bg_up = bar_gj.slice(numpy::ndarray::s![0..n_up, ..]).to_owned();
             let bg_dn = bar_gj.slice(numpy::ndarray::s![n_up.., ..]).to_owned();
@@ -5034,8 +4745,6 @@ fn py_grad_t_pbc(
                 &cell.view(),
                 &home_j3,
                 None,
-                pw.as_ref().map(|e| e.view()),
-                gto_first,
                 &mut out,
             );
         }
@@ -5099,10 +4808,11 @@ fn py_grad_t_pbc_det_wrt_r(
         // B-spline geminal electron-axis kinetic (fixed grid -> no nuclear force, but the
         // electron move drives the AO grad/lap).
         let orb = if off == 0 { &gem.orb_up } else { &gem.orb_dn };
-        if let Some(bs) = &orb.bspline {
+        for (child, bs) in orb.bspline_children() {
+            let coefficients = orb.child_coeff_block(child);
             forces_pbc::bspline_det_egrad_side(
                 bs,
-                orb.mo_coefficients.as_ref(),
+                coefficients.as_ref(),
                 bar_orb,
                 bar_lap,
                 None,
@@ -5151,17 +4861,15 @@ fn py_grad_t_pbc_withj_wrt_r(
     // Optional J3 context.
     let j3d = jastrow_data.getattr("jastrow_three_body_data")?;
     let j3_owned = j3_pbc_ctx_owned(&j3d)?;
-    let j3 = j3_owned.as_ref().map(
-        |(orb, cart, t, jm, home, pw, gto_first)| gfmc_forces::J3Pbc {
+    let j3 = j3_owned
+        .as_ref()
+        .map(|(orb, cart, t, jm, home)| gfmc_forces::J3Pbc {
             orb,
             cart_j3: cart,
             t_mol: t.view(),
             jm: jm.view(),
             home,
-            pw: pw.as_ref().map(|e| e.view()),
-            gto_first: *gto_first,
-        },
-    );
+        });
     let (_d_r, d_re) = gfmc_forces::pbc_kinetic_withj_grads(
         &gem,
         &jas,
@@ -5175,7 +4883,6 @@ fn py_grad_t_pbc_withj_wrt_r(
         None,
         None,
         None,
-        None,
     );
     Ok(d_re.into_pyarray(py).into_any().unbind())
 }
@@ -5183,25 +4890,11 @@ fn py_grad_t_pbc_withj_wrt_r(
 /// Extract the owned J3 periodic context `(OrbData, cart_j3, T_mol, j_matrix, home)`
 /// from a `jastrow_three_body_data` (None / all-zero j_matrix => no J3).
 #[allow(clippy::type_complexity)]
-fn j3_pbc_ctx_owned(
-    j3d: &Bound<'_, PyAny>,
-) -> PyResult<
-    Option<(
-        determinant::OrbData,
-        atomic_orbital::AosGtoData,
-        numpy::ndarray::Array2<f64>,
-        numpy::ndarray::Array2<f64>,
-        Vec<usize>,
-        Option<forces_pbc::J3ExtraOwned>,
-        bool,
-    )>,
-> {
+fn j3_pbc_ctx_owned(j3d: &Bound<'_, PyAny>) -> PyResult<Option<J3PbcOwned>> {
     if j3d.is_none() {
         return Ok(None);
     }
-    // `j_matrix` belongs to the jastrow evaluation zone and is therefore an
-    // fp32 Python array in mixed mode.  Rust owns f64 coefficients internally
-    // and selects f32 arithmetic from PrecisionPolicy, so widen once at this
+    // Rust owns f64 coefficients internally, so widen `j_matrix` once at this
     // construction boundary (never in the hot loop).
     let np = j3d.py().import("numpy")?;
     let jm_obj = np.call_method1(
@@ -5209,67 +4902,19 @@ fn j3_pbc_ctx_owned(
         (j3d.getattr("j_matrix")?, np.getattr("float64")?),
     )?;
     let jm: numpy::PyReadonlyArray2<f64> = jm_obj.extract()?;
-    let jm_arr = jm.as_array().to_owned();
+    let jm_arr = jm.as_array().as_standard_layout().into_owned();
     if jm_arr.iter().all(|&x| x == 0.0) {
         return Ok(None);
     }
-    let orb_py = j3d.getattr("orb_data")?;
+    let orb_py = data::j3_orb_data(j3d)?;
     let orb = determinant::OrbData::from_py(&orb_py)?;
-    // A PURE plane-wave / B-spline J3 leaf (no cart-lowerable pGTO AO) has NO
-    // `cart_j3`/`t_mol`/`home` for the cart `pgto_deriv` force/stress path: its nuclear
-    // Pulay is exactly 0 (verified: the J3 dR-contribution == 0 for both PW and B-spline,
-    // the orbital carries no atom center) and its electron drift routes through the
-    // leaf-owning batch evaluator instead (`j3_batch_ctx_owned` + the caller). Return None
-    // here so the cart J3 kernels skip it (adding the correct zero R-Pulay).
-    if j3_leaf_is_batch(&orb) {
-        return Ok(None);
-    }
-    // Lower an MO-wrapped J3 (num_mo != num_ao) to its exact AO-equivalent: a raw-AO
-    // orbital + AO-space j_matrix `M_ao = C^T M_mo C`, `j1_ao = C^T j1_mo` (see
-    // `gfmc_forces::lower_j3_to_ao`). The periodic J3 FORCE kernels (`j3_pbc_side_w`,
-    // `grad_j3_wrt_r_pbc`, `j3_pbc_egrad_side`) read the RAW `cart_j3`+`t_mol` basis and
-    // slice `jm[.., 0..num_ao]` -- a genuine MO J3 (production lithium is 1<-26) panicked
-    // that slice, so the periodic force stayed JAX-gated. Lowering is value/grad/lap
-    // invariant (R enters only via the R-independent-C AO centers), matching the molecular
-    // Pulay/HF path. VALID here because the periodic (real-Gamma) J3 `mo_coefficients` are
-    // real; a complex-C twist J3 (Re-per-MO, not bilinearly lowerable) routes to the complex
-    // ctx instead. `lower_j3_to_ao` is a bit-identical no-op for a raw-AO (non-MO) J3.
-    let (orb_low, jm_low) = gfmc_forces::lower_j3_to_ao(Some(&orb), Some(&jm_arr.view()))
-        .expect("lower_j3_to_ao returns Some when orb+jm present");
-    // The raw-AO leaf for `cart_j3`/`t_mol`/`home`: unwrap a `MOs_data` wrapper to its AO
-    // leaf so the pgto pieces describe the num_ao basis the lowered `jm_low` indexes.
-    let leaf_py = if orb.mo_coefficients.is_some() {
-        orb_py.getattr("aos_data")?
-    } else {
-        orb_py.clone()
-    };
-    let (cart_j3, t_mol, home, pw, gto_first) = if leaf_py.hasattr("children")? {
-        let (cart, t, home, _stress_home, _kernel, pw, first) = pgto_j3_pieces_composite(&leaf_py)?;
-        (cart, t, home, pw, first)
-    } else {
-        let (cart, t, home) = pgto_j3_pieces(&leaf_py)?;
-        (cart, t, home, None, true)
-    };
-    Ok(Some((orb_low, cart_j3, t_mol, jm_low, home, pw, gto_first)))
-}
-
-/// True when the J3 leaf is a PURE plane-wave or B-spline orbital (no cart-lowerable
-/// pGTO AO). Such a leaf has no atom-centered AO, so its nuclear-force (R) Pulay is
-/// exactly 0 and its electron-drift (r) routes through the leaf-owning batch evaluator
-/// [`jastrow_factor::compute_grads_and_laplacian_jastrow_three_body`] (which evaluates
-/// the orbital grad via `orb_value_grad_lap`, serving PW / B-spline identically to the
-/// determinant kinetic path), NOT the cart `pgto_deriv` kernels. A composite
-/// (pGTO(+)PW) leaf keeps `aos.num_ao > 0` and stays on the cart / composite path.
-fn j3_leaf_is_batch(orb: &determinant::OrbData) -> bool {
-    orb.aos.num_ao == 0 && (orb.bspline.is_some() || orb.pw.is_some())
+    let (cart_j3, t_mol, home) = pgto_j3_pieces(&orb_py)?;
+    Ok(Some((orb, cart_j3, t_mol, jm_arr, home)))
 }
 
 /// Real-path GFMC J3 parse shared by every projection / e_L entry point that feeds
 /// `gfmc::mesh_fast_state`: `(None, None)` for an absent or all-zero `j_matrix`
-/// (a vacuous J3 contributes nothing), else the owned `(orbital, j_matrix)`. A
-/// nonzero MOLECULAR MO-wrapped J3 (the production `-j3 mo` form) is lowered to its
-/// exact raw-AO equivalent (`gfmc::lower_molecular_mo_j3`) so the mesh
-/// streams it instead of taking the full-value J3 slow fallback.
+/// (a vacuous J3 contributes nothing), else the owned `(orbital, j_matrix)`.
 #[allow(clippy::type_complexity)]
 fn gfmc_real_j3_parse(
     j3d: &Bound<'_, PyAny>,
@@ -5281,41 +4926,26 @@ fn gfmc_real_j3_parse(
         return Ok((None, None));
     }
     let jm: numpy::PyReadonlyArray2<f64> = j3d.getattr("j_matrix")?.extract()?;
-    let jm_arr = jm.as_array().to_owned();
+    // C-contiguous at extraction: the GFMC J3 streaming state reads it as a slice.
+    let jm_arr = jm.as_array().as_standard_layout().into_owned();
     if jm_arr.iter().all(|&x| x == 0.0) {
         return Ok((None, None));
     }
-    let orb = determinant::OrbData::from_py(&j3d.getattr("orb_data")?)?;
-    let (orb, jm_arr) = gfmc::lower_molecular_mo_j3(orb, jm_arr);
+    let orb = determinant::OrbData::from_py(&data::j3_orb_data(j3d)?)?;
     Ok((Some(orb), Some(jm_arr)))
 }
 
-/// Owned `(OrbData, j_matrix)` for a PURE PW / B-spline J3 leaf; `None` for absent /
-/// all-zero / cart-lowerable J3. Companion to [`j3_pbc_ctx_owned`] (which returns None
-/// for the same batch leaves): the caller adds the batch electron drift on top of the
-/// J3-less base drift.
-#[allow(clippy::type_complexity)]
-fn j3_batch_ctx_owned(
-    j3d: &Bound<'_, PyAny>,
-) -> PyResult<Option<(determinant::OrbData, numpy::ndarray::Array2<f64>)>> {
-    if j3d.is_none() {
-        return Ok(None);
-    }
-    let np = j3d.py().import("numpy")?;
-    let jm_obj = np.call_method1(
-        "asarray",
-        (j3d.getattr("j_matrix")?, np.getattr("float64")?),
-    )?;
-    let jm: numpy::PyReadonlyArray2<f64> = jm_obj.extract()?;
-    let jm_arr = jm.as_array().to_owned();
-    if jm_arr.iter().all(|&x| x == 0.0) {
-        return Ok(None);
-    }
-    let orb = determinant::OrbData::from_py(&j3d.getattr("orb_data")?)?;
-    if j3_leaf_is_batch(&orb) {
-        Ok(Some((orb, jm_arr)))
-    } else {
-        Ok(None)
+/// Refuse a GFMC J3 that the projection mesh cannot stream
+/// ([`gfmc::j3_mesh_stream_check`]), e.g. a periodic pGTO J3 without the
+/// Hamiltonian's Ewald cell.
+fn gfmc_require_j3_stream(
+    j3_orb: Option<&determinant::OrbData>,
+    cell_present: bool,
+) -> PyResult<()> {
+    match j3_orb {
+        Some(orb) => gfmc::j3_mesh_stream_check(orb, cell_present)
+            .map_err(pyo3::exceptions::PyValueError::new_err),
+        None => Ok(()),
     }
 }
 
@@ -5446,14 +5076,10 @@ fn py_grad_t_pbc_strain(
         }
         // plane-wave child: lap (|kappa|^2) + gou (kappa<->kappa) strain
         let orb = determinant::OrbData::from_py(&od_py)?;
-        if let Some(pw) = &orb.pw {
-            let np = py.import("numpy")?;
-            let c_mo: numpy::PyReadonlyArray2<f64> = np
-                .call_method1("asarray", (od_py.getattr("mo_coefficients")?,))?
-                .extract()?;
-            let c = c_mo.as_array();
-            let pw0 = if orb.gto_first { orb.aos.num_ao } else { 0 };
-            let c_pw = c.slice(numpy::ndarray::s![.., pw0..pw0 + pw.num_ao]);
+        for (child, pw) in orb.pw_children() {
+            let c_pw = orb
+                .child_coeff_block(child)
+                .expect("stress requires MO coefficients");
             let cm_lap_pw = c_pw.t().dot(bar_lap);
             stress_pbc::pw_lap_stress(pw, &cm_lap_pw, r, &mut out);
             if with_j {
@@ -5497,14 +5123,12 @@ fn py_grad_t_pbc_strain(
         };
         // J1 and J2 Williamson metrics strain with the physical lattice.
         stress_pbc::jastrow_kstress(j1.as_ref(), j2.as_ref(), &cot, &ru, &rd, &mut out);
-        // J3 PBC kinetic stress (pgto leaf or pgto(+)PW / pgto(+)B-spline composite; an
-        // MO-wrapped J3 is lowered to AO rank first)
+        // J3 PBC kinetic stress (pGTO leaf).
         // `j3m` is `None` for an absent or inactive J3 (issue #170).
         if j3m.is_some() {
             let j3d = jastrow_data.getattr("jastrow_three_body_data")?;
-            let (j3_leaf, jm) = lower_real_j3(&j3d)?;
-            let (cart_j3, t_mol, _force_home, home_j3, kernel_j3, pw, gto_first) =
-                pgto_j3_pieces_composite(&j3_leaf)?;
+            let (j3_leaf, jm) = real_j3_leaf(&j3d)?;
+            let (cart_j3, t_mol, home_j3, kernel_j3) = pgto_j3_stress_pieces(&j3_leaf)?;
             // bar on gJ3 = -(gJ+gD) = -cot
             let bg_up = -&cot.slice(numpy::ndarray::s![0..n_up, ..]).to_owned();
             let bg_dn = -&cot.slice(numpy::ndarray::s![n_up.., ..]).to_owned();
@@ -5521,8 +5145,6 @@ fn py_grad_t_pbc_strain(
                 &home_j3,
                 &kernel_j3,
                 &positions.view(),
-                pw.as_ref().map(|e| e.view()),
-                gto_first,
                 &mut out,
             );
         }
@@ -5604,7 +5226,7 @@ type J3OrbParts = (
 /// kernels (`forces::grad_j3_wrt_r`, `forces::j3_side`, `stress::j3_grad_wrt_r`), which
 /// evaluate cartesian AO derivatives via `ao_cart_deriv` (empty `poly_x/y/z` on a sphe
 /// leaf -> panic). Reuses the established convention: `orbdata_to_cart` (raw sphe->cart
-/// via `_aos_sphe_to_cart`, or MO `to_cartesian`) yields an MO-wrapped cart orbital whose
+/// via `_aos_sphe_to_cart`) yields a cart orbital with a transform matrix whose
 /// `C` is the sphe->cart transform `T`, then `gfmc_forces::lower_j3_to_ao` lowers it to a
 /// RAW cart-AO orbital with `j_matrix_cart = T^T M T` (block) and `T^T j1`. The J3 factor
 /// `A^T M A` is basis-invariant, so every physical force/stress/drift observable is
@@ -5619,7 +5241,7 @@ fn parse_j3_cart_force(jastrow_data: &Bound<'_, PyAny>) -> PyResult<J3OrbParts> 
     if j3d.is_none() {
         return Ok((None, None, None));
     }
-    lower_j3_leaf_cart(&j3d.getattr("orb_data")?, &j3d.getattr("j_matrix")?)
+    lower_j3_leaf_cart(&data::j3_orb_data(&j3d)?, &j3d.getattr("j_matrix")?)
         .map(|(o, m, n)| (Some(o), Some(m), Some(n)))
 }
 
@@ -5633,8 +5255,7 @@ fn lower_j3_leaf_cart(
     numpy::ndarray::Array2<f64>,
     Vec<usize>,
 )> {
-    // See `j3_pbc_ctx_owned`: mixed precision supplies an fp32 j_matrix, while
-    // the owned Rust lowering representation is f64.
+    // See `j3_pbc_ctx_owned`: the owned Rust lowering representation is f64.
     let np = j_matrix.py().import("numpy")?;
     let jm_obj = np.call_method1("asarray", (j_matrix, np.getattr("float64")?))?;
     let jm: numpy::PyReadonlyArray2<f64> = jm_obj.extract()?;
@@ -5712,7 +5333,7 @@ fn py_grad_j3_r(
     r_dn_carts: PyReadonlyArray2<f64>,
 ) -> PyResult<Py<PyAny>> {
     let (orb, jm, nuc) = lower_j3_leaf_cart(
-        &jastrow_three_body_data.getattr("orb_data")?,
+        &data::j3_orb_data(jastrow_three_body_data)?,
         &jastrow_three_body_data.getattr("j_matrix")?,
     )?;
     let n_atom = jastrow_three_body_data
@@ -7071,7 +6692,7 @@ fn parse_j3_complex(
     if j3d.is_none() {
         return Ok((None, None));
     }
-    let od = j3d.getattr("orb_data")?;
+    let od = data::j3_orb_data(&j3d)?;
     let np = jastrow_data.py().import("numpy")?;
     let jm: numpy::PyReadonlyArray2<f64> = np
         .call_method1("asarray", (j3d.getattr("j_matrix")?,))?
@@ -7079,7 +6700,10 @@ fn parse_j3_complex(
         .extract()?;
     let orb = complex_det::ComplexOrb::from_py(&od)?;
     orb.check_j3_matrix_shape(jm.as_array().nrows(), jm.as_array().ncols())?;
-    Ok((Some(orb), Some(jm.as_array().to_owned())))
+    Ok((
+        Some(orb),
+        Some(jm.as_array().as_standard_layout().into_owned()),
+    ))
 }
 
 #[pyfunction]
@@ -7150,18 +6774,31 @@ fn py_grad_el_j2_twist(
 
 #[pyfunction]
 #[pyo3(name = "grad_eL_wrt_jastrow_3b_jmatrix_complex")]
+#[pyo3(signature = (geminal_data, jastrow_data, r_up_carts, r_dn_carts, source_mode=false))]
 fn py_grad_el_j3_twist(
     py: Python<'_>,
     geminal_data: &Bound<'_, PyAny>,
     jastrow_data: &Bound<'_, PyAny>,
     r_up_carts: PyReadonlyArray2<f64>,
     r_dn_carts: PyReadonlyArray2<f64>,
+    source_mode: bool,
 ) -> PyResult<Py<PyAny>> {
     let gem = complex_det::ComplexGeminal::from_py(geminal_data)?;
     let jas = data::JastrowData::from_py_without_three_body(jastrow_data)?;
     let (j3c, j3m) = parse_j3_complex(jastrow_data)?;
     let j3c = j3c.expect("grad_eL_wrt_jastrow_3b_jmatrix_complex: no jastrow_three_body_data");
     let j3m = j3m.unwrap();
+    if source_mode {
+        let g = param_grad_twist::grad_t_j3_twist_source(
+            &gem,
+            &jas,
+            &j3c,
+            &j3m.view(),
+            &r_up_carts.as_array(),
+            &r_dn_carts.as_array(),
+        );
+        return Ok(g.into_pyarray(py).into_any().unbind());
+    }
     let g = param_grad_twist::grad_t_j3_twist(
         &gem,
         &jas,
@@ -7184,7 +6821,7 @@ fn py_grad_j3_jmatrix_twist(
     r_up_carts: PyReadonlyArray2<f64>,
     r_dn_carts: PyReadonlyArray2<f64>,
 ) -> PyResult<Py<PyAny>> {
-    let orb = complex_det::ComplexOrb::from_py(&jastrow_three_body_data.getattr("orb_data")?)?;
+    let orb = complex_det::ComplexOrb::from_py(&data::j3_orb_data(jastrow_three_body_data)?)?;
     let g = param_grad_twist::grad_j3_jmatrix_complex(
         &orb,
         &r_up_carts.as_array(),
@@ -7244,11 +6881,7 @@ fn py_grad_el_lambda_diag_twist(
         (None, None, None)
     } else {
         let (j3c, j3m) = parse_j3_complex(jastrow_data)?;
-        (
-            Some(data::JastrowData::from_py_complex_aware(jastrow_data)?),
-            j3c,
-            j3m,
-        )
+        (Some(data::JastrowData::from_py(jastrow_data)?), j3c, j3m)
     };
     let (d, u) = param_grad_twist::grad_t_lambda_diag_twist(
         &gem,
@@ -7328,7 +6961,7 @@ fn py_grad_ecp_lambda_diag_twist(
     grid_points: PyReadonlyArray2<f64>,
 ) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
     let gem = complex_det::ComplexGeminal::from_py(geminal_data)?;
-    let jas = data::JastrowData::from_py_complex_aware(jastrow_data)?;
+    let jas = data::JastrowData::from_py(jastrow_data)?;
     let (j3c, j3m) = parse_j3_complex(jastrow_data)?;
     let (pos, nuc, angmom, exps, coefs, powers) = parse_ecp_arrays(coulomb_potential_data)?;
     let (cell_owned, n_max) = parse_ecp_cell(coulomb_potential_data)?;
@@ -7459,6 +7092,7 @@ fn py_grad_el_ecp_j2_twist(
 
 #[pyfunction]
 #[pyo3(name = "grad_eL_ecp_wrt_jastrow_3b_jmatrix_complex")]
+#[pyo3(signature = (geminal_data, jastrow_data, coulomb_potential_data, r_up_carts, r_dn_carts, weights, grid_points, source_mode=false))]
 #[allow(clippy::too_many_arguments)]
 fn py_grad_el_ecp_j3_twist(
     py: Python<'_>,
@@ -7469,6 +7103,7 @@ fn py_grad_el_ecp_j3_twist(
     r_dn_carts: PyReadonlyArray2<f64>,
     weights: PyReadonlyArray1<f64>,
     grid_points: PyReadonlyArray2<f64>,
+    source_mode: bool,
 ) -> PyResult<Py<PyAny>> {
     let gem = complex_det::ComplexGeminal::from_py(geminal_data)?;
     let jas = data::JastrowData::from_py_without_three_body(jastrow_data)?;
@@ -7478,6 +7113,27 @@ fn py_grad_el_ecp_j3_twist(
     let (pos, nuc, angmom, exps, coefs, powers) = parse_ecp_arrays(coulomb_potential_data)?;
     let (cell_owned, n_max) = parse_ecp_cell(coulomb_potential_data)?;
     let cell_view = cell_owned.as_ref().map(|c| c.view());
+    if source_mode {
+        let g = param_grad_twist::grad_ecp_j3_twist_source(
+            &gem,
+            &jas,
+            &j3c,
+            &j3m.view(),
+            &r_up_carts.as_array(),
+            &r_dn_carts.as_array(),
+            &pos.view(),
+            &nuc,
+            &angmom,
+            &exps,
+            &coefs,
+            &powers,
+            weights.as_slice()?,
+            &grid_points.as_array(),
+            cell_view.as_ref(),
+            n_max,
+        );
+        return Ok(g.into_pyarray(py).into_any().unbind());
+    }
     let g = param_grad_twist::grad_ecp_j3_twist(
         &gem,
         &jas,
@@ -7852,9 +7508,8 @@ fn py_compute_grads_and_laplacian_jastrow_part(
     r_up_carts: PyReadonlyArray2<f64>,
     r_dn_carts: PyReadonlyArray2<f64>,
 ) -> PyResult<PyObj4> {
-    // J1 + J2 + DTN only (the J3 grad / Laplacian is computed separately): a complex-only J3
-    // is not read here, so it is not rejected either.
-    let jdata = data::JastrowData::from_py_complex_aware(jastrow_data)?;
+    // J1 + J2 + DTN only (the J3 grad / Laplacian is computed separately).
+    let jdata = data::JastrowData::from_py(jastrow_data)?;
     let (gu, gd, lu, ld) = jastrow_factor::compute_grads_and_laplacian_jastrow_part(
         &jdata,
         &r_up_carts.as_array(),
@@ -8092,12 +7747,12 @@ fn py_gfmc_discretized_kinetic_elements(
         (None, None)
     } else {
         let jm: numpy::PyReadonlyArray2<f64> = j3d.getattr("j_matrix")?.extract()?;
-        let jm_arr = jm.as_array().to_owned();
+        let jm_arr = jm.as_array().as_standard_layout().into_owned();
         if jm_arr.iter().all(|&x| x == 0.0) {
             (None, None)
         } else {
             (
-                Some(determinant::OrbData::from_py(&j3d.getattr("orb_data")?)?),
+                Some(determinant::OrbData::from_py(&data::j3_orb_data(&j3d)?)?),
                 Some(jm_arr),
             )
         }
@@ -8167,6 +7822,7 @@ fn py_gfmc_lrdmc_ae(
         [r[[2, 0]], r[[2, 1]], r[[2, 2]]],
     ];
     let pbc_owned = crate::ewald::EwaldData::from_py(cp)?;
+    gfmc_require_j3_stream(j3_orb.as_ref(), pbc_owned.is_some())?;
     let pbc = pbc_owned.as_ref().map(|a| a.as_ref());
     let (e_l, _e_l_meas, b_l, _) = gfmc::gfmc_lrdmc_ae(
         &gem,
@@ -8216,7 +7872,7 @@ fn py_gfmc_stress_ae(
                 (None, None, None)
             } else {
                 let (o, m, n) =
-                    lower_j3_leaf_cart(&j3d.getattr("orb_data")?, &j3d.getattr("j_matrix")?)?;
+                    lower_j3_leaf_cart(&data::j3_orb_data(&j3d)?, &j3d.getattr("j_matrix")?)?;
                 (Some(o), Some(m), Some(n))
             }
         }
@@ -8372,7 +8028,7 @@ fn py_gfmc_stress_ecp_withj(
             (None, None, None)
         } else {
             let (o, m, n) =
-                lower_j3_leaf_cart(&j3d.getattr("orb_data")?, &j3d.getattr("j_matrix")?)?;
+                lower_j3_leaf_cart(&data::j3_orb_data(&j3d)?, &j3d.getattr("j_matrix")?)?;
             (Some(o), Some(m), Some(n))
         }
     };
@@ -8452,7 +8108,7 @@ fn py_gfmc_stress_ecp_withj(
 
 /// GFMC HF-stress `de_L^t/deps (3x3)` for the PBC (Ewald, Gamma) ECP jnone LRDMC diagonal e_L.
 #[pyfunction]
-#[pyo3(name = "_gfmc_stress_ecp_pbc_jnone", signature = (geminal_data, coulomb_potential_data, r_up_carts, r_dn_carts, alat, rt, weights, grid_points, nn, debug=false))]
+#[pyo3(name = "_gfmc_stress_ecp_pbc_jnone", signature = (geminal_data, coulomb_potential_data, r_up_carts, r_dn_carts, alat, rt, weights, grid_points, nn))]
 #[allow(clippy::too_many_arguments)]
 fn py_gfmc_stress_ecp_pbc_jnone(
     py: Python<'_>,
@@ -8465,7 +8121,6 @@ fn py_gfmc_stress_ecp_pbc_jnone(
     weights: PyReadonlyArray1<f64>,
     grid_points: PyReadonlyArray2<f64>,
     nn: usize,
-    debug: bool,
 ) -> PyResult<Py<PyAny>> {
     let gem = determinant::GeminalData::from_py(geminal_data)?; // native (composite-aware)
     let up_leaves = pgto_stress_leaves(&geminal_data.getattr("orb_data_up_spin")?)?;
@@ -8521,64 +8176,37 @@ fn py_gfmc_stress_ecp_pbc_jnone(
     let r_dn_v = r_dn_carts.as_array();
     let grid_v = grid_points.as_array();
     let weights_v = weights.as_slice()?;
-    let s = if debug {
-        gfmc_forces::gfmc_stress_ecp_pbc_jnone_debug(
-            &gem,
-            &up_leaves,
-            &dn_leaves,
-            &pos_v,
-            &eff_charges,
-            &r_up_v,
-            &r_dn_v,
-            alat,
-            &rtm,
-            &ew,
-            &nuc_l,
-            &e_l_p,
-            &c_l_p,
-            &p_l_p,
-            &nuc_n,
-            &am_n,
-            &e_n,
-            &c_n,
-            &p_n,
-            weights_v,
-            &grid_v,
-            nn,
-        )
-    } else {
-        gfmc_forces::gfmc_stress_ecp_pbc_jnone(
-            &gem,
-            &up_leaves,
-            &dn_leaves,
-            &pos_v,
-            &eff_charges,
-            &r_up_v,
-            &r_dn_v,
-            alat,
-            &rtm,
-            &ew,
-            &nuc_l,
-            &e_l_p,
-            &c_l_p,
-            &p_l_p,
-            &nuc_n,
-            &am_n,
-            &e_n,
-            &c_n,
-            &p_n,
-            weights_v,
-            &grid_v,
-            nn,
-        )
-    };
+    let s = gfmc_forces::gfmc_stress_ecp_pbc_jnone(
+        &gem,
+        &up_leaves,
+        &dn_leaves,
+        &pos_v,
+        &eff_charges,
+        &r_up_v,
+        &r_dn_v,
+        alat,
+        &rtm,
+        &ew,
+        &nuc_l,
+        &e_l_p,
+        &c_l_p,
+        &p_l_p,
+        &nuc_n,
+        &am_n,
+        &e_n,
+        &c_n,
+        &p_n,
+        weights_v,
+        &grid_v,
+        nn,
+    );
     Ok(s.into_pyarray(py).into_any().unbind())
 }
 
 /// GFMC HF-stress `de_L^t/deps (3x3)` for the PBC (Ewald, Gamma) ECP **withJ (J1/J2)**
 /// LRDMC diagonal e_L. J3/DTN guarded (no periodic J3 value-strain).
 #[pyfunction]
-#[pyo3(name = "_gfmc_stress_ecp_pbc_withj", signature = (geminal_data, jastrow_data, coulomb_potential_data, r_up_carts, r_dn_carts, alat, rt, weights, grid_points, nn, dltmove=false, debug=false))]
+#[pyo3(name = "_gfmc_stress_ecp_pbc_withj", signature = (geminal_data, jastrow_data, coulomb_potential_data, r_up_carts, r_dn_carts, alat, rt, weights, grid_points, nn, dltmove=false))]
 #[allow(clippy::too_many_arguments)]
 fn py_gfmc_stress_ecp_pbc_withj(
     py: Python<'_>,
@@ -8593,7 +8221,6 @@ fn py_gfmc_stress_ecp_pbc_withj(
     grid_points: PyReadonlyArray2<f64>,
     nn: usize,
     dltmove: bool,
-    debug: bool,
 ) -> PyResult<Py<PyAny>> {
     // Native geminal (composite pgto(+)pw aware; the cart-convert path raises on
     // composite). The stress leaves + PW blocks handle both representations.
@@ -8601,27 +8228,16 @@ fn py_gfmc_stress_ecp_pbc_withj(
     let jdata = data::JastrowData::from_py(jastrow_data)?;
     let j3d = jastrow_data.getattr("jastrow_three_body_data")?;
     let j3s_owned = j3_stress_ctx_owned(&j3d)?;
-    let j3_batch = if j3s_owned.is_none() {
-        j3_batch_ctx_owned(&j3d)?
-    } else {
-        None
-    };
-    let jm_v = j3_batch.as_ref().map(|(_, m)| m.view());
-    let batch = j3_batch.as_ref().map(|(o, _)| (o, jm_v.as_ref().unwrap()));
     let j3s = j3s_owned
         .as_ref()
-        .map(
-            |(orb, cart, t, jm, home, ker, pw, gto_first)| gfmc_forces::J3StressPbc {
-                orb,
-                cart_j3: cart,
-                t_mol: t.view(),
-                jm: jm.view(),
-                home,
-                kernel: ker,
-                pw: pw.as_ref().map(|e| e.view()),
-                gto_first: *gto_first,
-            },
-        );
+        .map(|(orb, cart, t, jm, home, ker)| gfmc_forces::J3StressPbc {
+            orb,
+            cart_j3: cart,
+            t_mol: t.view(),
+            jm: jm.view(),
+            home,
+            kernel: ker,
+        });
     let j1o = jastrow_data.getattr("jastrow_one_body_data")?;
     let j2o = jastrow_data.getattr("jastrow_two_body_data")?;
     let j1 = if j1o.is_none() {
@@ -8687,91 +8303,42 @@ fn py_gfmc_stress_ecp_pbc_withj(
     let r_dn_v = r_dn_carts.as_array();
     let grid_v = grid_points.as_array();
     let weights_v = weights.as_slice()?;
-    let s = if debug {
-        gfmc_forces::gfmc_stress_ecp_pbc_withj_debug(
-            &gem,
-            &jdata,
-            &up_leaves,
-            &dn_leaves,
-            &pos_v,
-            &eff_charges,
-            &r_up_v,
-            &r_dn_v,
-            alat,
-            &rtm,
-            &ew,
-            &nuc_l,
-            &e_l_p,
-            &c_l_p,
-            &p_l_p,
-            &nuc_n,
-            &am_n,
-            &e_n,
-            &c_n,
-            &p_n,
-            weights_v,
-            &grid_v,
-            nn,
-            dltmove,
-            j1.as_ref(),
-            j2.as_ref(),
-            jdata.dtn.as_ref(),
-            j3s.as_ref(),
-            batch,
-        )
-    } else {
-        gfmc_forces::gfmc_stress_ecp_pbc_withj(
-            &gem,
-            &jdata,
-            &up_leaves,
-            &dn_leaves,
-            &pos_v,
-            &eff_charges,
-            &r_up_v,
-            &r_dn_v,
-            alat,
-            &rtm,
-            &ew,
-            &nuc_l,
-            &e_l_p,
-            &c_l_p,
-            &p_l_p,
-            &nuc_n,
-            &am_n,
-            &e_n,
-            &c_n,
-            &p_n,
-            weights_v,
-            &grid_v,
-            nn,
-            dltmove,
-            j1.as_ref(),
-            j2.as_ref(),
-            jdata.dtn.as_ref(),
-            j3s.as_ref(),
-            batch,
-        )
-    };
+    let s = gfmc_forces::gfmc_stress_ecp_pbc_withj(
+        &gem,
+        &jdata,
+        &up_leaves,
+        &dn_leaves,
+        &pos_v,
+        &eff_charges,
+        &r_up_v,
+        &r_dn_v,
+        alat,
+        &rtm,
+        &ew,
+        &nuc_l,
+        &e_l_p,
+        &c_l_p,
+        &p_l_p,
+        &nuc_n,
+        &am_n,
+        &e_n,
+        &c_n,
+        &p_n,
+        weights_v,
+        &grid_v,
+        nn,
+        dltmove,
+        j1.as_ref(),
+        j2.as_ref(),
+        jdata.dtn.as_ref(),
+        j3s.as_ref(),
+    );
     Ok(s.into_pyarray(py).into_any().unbind())
 }
 
 /// J3 stress context (owned): `(drift orb, cart_j3, t_mol, jm, home, kernel)`.
 /// Returns None when J3 is absent or the j_matrix is all-zero.
-#[allow(clippy::type_complexity)]
-fn j3_stress_ctx_owned(
-    j3d: &Bound<'_, PyAny>,
-) -> PyResult<
-    Option<(
-        determinant::OrbData,
-        atomic_orbital::AosGtoData,
-        numpy::ndarray::Array2<f64>,
-        numpy::ndarray::Array2<f64>,
-        Vec<usize>,
-        Vec<usize>,
-        Option<forces_pbc::J3ExtraOwned>,
-        bool,
-    )>,
-> {
+fn j3_stress_ctx_owned(j3d: &Bound<'_, PyAny>) -> PyResult<Option<J3StressOwned>> {
     if j3d.is_none() {
         return Ok(None);
     }
@@ -8781,45 +8348,14 @@ fn j3_stress_ctx_owned(
         (j3d.getattr("j_matrix")?, np.getattr("float64")?),
     )?;
     let jm: numpy::PyReadonlyArray2<f64> = jm_obj.extract()?;
-    let jm_arr = jm.as_array().to_owned();
+    let jm_arr = jm.as_array().as_standard_layout().into_owned();
     if jm_arr.iter().all(|&x| x == 0.0) {
         return Ok(None);
     }
-    let orb_py = j3d.getattr("orb_data")?;
+    let orb_py = data::j3_orb_data(j3d)?;
     let orb = determinant::OrbData::from_py(&orb_py)?;
-    // A PURE plane-wave / B-spline J3 leaf has no cart-lowerable AO and no atom center: its
-    // Pulay VALUE-strain d(lnJ3)/deps is exactly 0 (affine-invariant; verified: the J3
-    // eps-contribution to dln|Psi|/deps == 0 for both PW and B-spline), so skip it here.
-    // (The e_L kinetic strain, which IS nonzero for these leaves, is a separate unported
-    // kernel guarded at its own caller.)
-    if j3_leaf_is_batch(&orb) {
-        return Ok(None);
-    }
-    // Lower an MO-wrapped J3 (num_mo != num_ao, e.g. production lithium 1<-26) to its exact
-    // AO-equivalent (raw-AO orbital + `M_ao = C^T M_mo C`), exactly as the FORCE ctx
-    // (`j3_pbc_ctx_owned`) does -- the stress field kernels (`j3_pbc_value_strain` /
-    // `j3_pbc_kstress_w`) index the raw cart/sphe AO basis, so an un-lowered MO J3 read
-    // `MOs_data.num_ao` (AttributeError) on the production lithium MCMC stress. Bilinear
-    // lowering is valid for a REAL C (real-Gamma); the complex-C twist J3 routes to the
-    // complex ctx. No-op for a raw-AO J3.
-    let (orb_low, jm_low) = gfmc_forces::lower_j3_to_ao(Some(&orb), Some(&jm_arr.view()))
-        .expect("lower_j3_to_ao returns Some when orb+jm present");
-    let leaf_py = if orb.mo_coefficients.is_some() {
-        orb_py.getattr("aos_data")?
-    } else {
-        orb_py.clone()
-    };
-    let (cart_j3, t_mol, home, kernel, pw, gto_first) = if leaf_py.hasattr("children")? {
-        let (cart, t, _force_home, stress_home, kernel, pw, first) =
-            pgto_j3_pieces_composite(&leaf_py)?;
-        (cart, t, stress_home, kernel, pw, first)
-    } else {
-        let (cart, t, home, kernel) = pgto_j3_stress_pieces(&leaf_py)?;
-        (cart, t, home, kernel, None, true)
-    };
-    Ok(Some((
-        orb_low, cart_j3, t_mol, jm_low, home, kernel, pw, gto_first,
-    )))
+    let (cart_j3, t_mol, home, kernel) = pgto_j3_stress_pieces(&orb_py)?;
+    Ok(Some((orb, cart_j3, t_mol, jm_arr, home, kernel)))
 }
 
 /// Canonical MPC (Model Periodic Coulomb) e-e potential (Ha) for one configuration,
@@ -8975,7 +8511,7 @@ fn py_gfmc_grad_e_l_ae(
             (None, None, None)
         } else {
             let (o, m, n) =
-                lower_j3_leaf_cart(&j3d.getattr("orb_data")?, &j3d.getattr("j_matrix")?)?;
+                lower_j3_leaf_cart(&data::j3_orb_data(&j3d)?, &j3d.getattr("j_matrix")?)?;
             (Some(o), Some(m), Some(n))
         }
     };
@@ -9171,7 +8707,7 @@ fn py_swct_corrections_batched(
 /// GFMC HF-force for the PBC (Ewald, Gamma) ECP case -- jnone or withJ (J1/J2).
 /// `de_L^t/d(R,r)`. DTN and J3 are follow-ups (guarded).
 #[pyfunction]
-#[pyo3(name = "_gfmc_grad_e_L_ecp_pbc", signature = (geminal_data, jastrow_data, coulomb_potential_data, r_up_carts, r_dn_carts, alat, rt, weights, grid_points, nn, dltmove=false, debug=false))]
+#[pyo3(name = "_gfmc_grad_e_L_ecp_pbc", signature = (geminal_data, jastrow_data, coulomb_potential_data, r_up_carts, r_dn_carts, alat, rt, weights, grid_points, nn, dltmove=false))]
 #[allow(clippy::too_many_arguments)]
 fn py_gfmc_grad_e_l_ecp_pbc(
     py: Python<'_>,
@@ -9186,30 +8722,20 @@ fn py_gfmc_grad_e_l_ecp_pbc(
     grid_points: PyReadonlyArray2<f64>,
     nn: usize,
     dltmove: bool,
-    debug: bool,
 ) -> PyResult<(Py<PyAny>, Py<PyAny>, Py<PyAny>)> {
     let gem = determinant::GeminalData::from_py(geminal_data)?; // native (composite-aware)
     let jdata = data::JastrowData::from_py(jastrow_data)?;
     let j3d = jastrow_data.getattr("jastrow_three_body_data")?;
     let j3_owned = j3_pbc_ctx_owned(&j3d)?;
-    let j3_batch = if j3_owned.is_none() {
-        j3_batch_ctx_owned(&j3d)?
-    } else {
-        None
-    };
-    let jm_v = j3_batch.as_ref().map(|(_, m)| m.view());
-    let batch = j3_batch.as_ref().map(|(o, _)| (o, jm_v.as_ref().unwrap()));
-    let j3 = j3_owned.as_ref().map(
-        |(orb, cart, t, jm, home, pw, gto_first)| gfmc_forces::J3Pbc {
+    let j3 = j3_owned
+        .as_ref()
+        .map(|(orb, cart, t, jm, home)| gfmc_forces::J3Pbc {
             orb,
             cart_j3: cart,
             t_mol: t.view(),
             jm: jm.view(),
             home,
-            pw: pw.as_ref().map(|e| e.view()),
-            gto_first: *gto_first,
-        },
-    );
+        });
     let up_leaves = pgto_force_leaves(&geminal_data.getattr("orb_data_up_spin")?)?;
     let dn_leaves = pgto_force_leaves(&geminal_data.getattr("orb_data_dn_spin")?)?;
     let cp = coulomb_potential_data;
@@ -9263,65 +8789,33 @@ fn py_gfmc_grad_e_l_ecp_pbc(
     let r_dn_v = r_dn_carts.as_array();
     let grid_v = grid_points.as_array();
     let weights_v = weights.as_slice()?;
-    let g = if debug {
-        gfmc_forces::gfmc_grad_e_l_ecp_pbc_debug(
-            &gem,
-            &jdata,
-            j3.as_ref(),
-            &up_leaves,
-            &dn_leaves,
-            &positions_v,
-            &eff_charges,
-            &r_up_v,
-            &r_dn_v,
-            alat,
-            &rtm,
-            &ew,
-            &nuc_l,
-            &e_l_p,
-            &c_l_p,
-            &p_l_p,
-            &nuc_n,
-            &am_n,
-            &e_n,
-            &c_n,
-            &p_n,
-            weights_v,
-            &grid_v,
-            nn,
-            dltmove,
-            batch,
-        )
-    } else {
-        gfmc_forces::gfmc_grad_e_l_ecp_pbc(
-            &gem,
-            &jdata,
-            j3.as_ref(),
-            &up_leaves,
-            &dn_leaves,
-            &positions_v,
-            &eff_charges,
-            &r_up_v,
-            &r_dn_v,
-            alat,
-            &rtm,
-            &ew,
-            &nuc_l,
-            &e_l_p,
-            &c_l_p,
-            &p_l_p,
-            &nuc_n,
-            &am_n,
-            &e_n,
-            &c_n,
-            &p_n,
-            weights_v,
-            &grid_v,
-            nn,
-            dltmove,
-            batch,
-        )
-    };
+    let g = gfmc_forces::gfmc_grad_e_l_ecp_pbc(
+        &gem,
+        &jdata,
+        j3.as_ref(),
+        &up_leaves,
+        &dn_leaves,
+        &positions_v,
+        &eff_charges,
+        &r_up_v,
+        &r_dn_v,
+        alat,
+        &rtm,
+        &ew,
+        &nuc_l,
+        &e_l_p,
+        &c_l_p,
+        &p_l_p,
+        &nuc_n,
+        &am_n,
+        &e_n,
+        &c_n,
+        &p_n,
+        weights_v,
+        &grid_v,
+        nn,
+        dltmove,
+    );
     Ok((
         g.d_r.into_pyarray(py).into_any().unbind(),
         g.d_rup.into_pyarray(py).into_any().unbind(),
@@ -9333,7 +8827,7 @@ fn py_gfmc_grad_e_l_ecp_pbc(
 /// for the periodic ECP twisted geminal. jnone + j12 (J1/J2) + DTN. GFMC_t and GFMC_n share
 /// this reduction; verify vs jqmc `gfmc.grad_e_L_{t,n}_wrt_positions`.
 #[pyfunction]
-#[pyo3(name = "_gfmc_grad_e_L_ecp_pbc_complex", signature = (geminal_data, jastrow_data, coulomb_potential_data, r_up_carts, r_dn_carts, alat, rt, weights, grid_points, nn, dltmove=false, debug=false))]
+#[pyo3(name = "_gfmc_grad_e_L_ecp_pbc_complex", signature = (geminal_data, jastrow_data, coulomb_potential_data, r_up_carts, r_dn_carts, alat, rt, weights, grid_points, nn, dltmove=false))]
 #[allow(clippy::too_many_arguments)]
 fn py_gfmc_grad_e_l_ecp_pbc_complex(
     py: Python<'_>,
@@ -9348,10 +8842,9 @@ fn py_gfmc_grad_e_l_ecp_pbc_complex(
     grid_points: PyReadonlyArray2<f64>,
     nn: usize,
     dltmove: bool,
-    debug: bool,
 ) -> PyResult<(Py<PyAny>, Py<PyAny>, Py<PyAny>)> {
     let gem = complex_det::ComplexGeminal::from_py(geminal_data)?;
-    let jdata = data::JastrowData::from_py_complex_aware(jastrow_data)?;
+    let jdata = data::JastrowData::from_py(jastrow_data)?;
     let (j3_orb, j3_jm, j3_home, j3_kernel) = parse_j3_complex_ctx(jastrow_data)?;
     let j3ctx = match (&j3_orb, &j3_jm, &j3_home, &j3_kernel) {
         (Some(o), Some(m), Some(h), Some(k)) => Some(gfmc_forces::J3PbcComplex {
@@ -9370,11 +8863,6 @@ fn py_gfmc_grad_e_l_ecp_pbc_complex(
         complex_gto_home_atoms(&orb_aos_leaf(&geminal_data.getattr("orb_data_up_spin")?)?)?;
     let nuc_dn =
         complex_gto_home_atoms(&orb_aos_leaf(&geminal_data.getattr("orb_data_dn_spin")?)?)?;
-    let j3_jm_v = j3_jm.as_ref().map(|m| m.view());
-    let batch_j3 = match (&j3_orb, &j3_jm_v, &j3_home) {
-        (Some(o), Some(m), None) => Some((o, m)),
-        _ => None,
-    };
     let cp = coulomb_potential_data;
     let ecp_flag = cp.getattr("ecp_flag")?.extract::<bool>()?;
     let sd = cp.getattr("structure_data")?;
@@ -9454,21 +8942,12 @@ fn py_gfmc_grad_e_l_ecp_pbc_complex(
         &grid_v,
         nn,
         dltmove,
-        batch_j3,
     );
-    let g = if debug {
-        gfmc_forces::gfmc_grad_e_l_ecp_pbc_complex_debug(
-            args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, args.8, args.9,
-            args.10, args.11, args.12, args.13, args.14, args.15, args.16, args.17, args.18,
-            args.19, args.20, args.21, args.22, args.23, args.24, args.25, args.26,
-        )
-    } else {
-        gfmc_forces::gfmc_grad_e_l_ecp_pbc_complex(
-            args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, args.8, args.9,
-            args.10, args.11, args.12, args.13, args.14, args.15, args.16, args.17, args.18,
-            args.19, args.20, args.21, args.22, args.23, args.24, args.25, args.26,
-        )
-    };
+    let g = gfmc_forces::gfmc_grad_e_l_ecp_pbc_complex(
+        args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, args.8, args.9, args.10,
+        args.11, args.12, args.13, args.14, args.15, args.16, args.17, args.18, args.19, args.20,
+        args.21, args.22, args.23, args.24, args.25,
+    );
     Ok((
         g.d_r.into_pyarray(py).into_any().unbind(),
         g.d_rup.into_pyarray(py).into_any().unbind(),
@@ -9479,7 +8958,7 @@ fn py_gfmc_grad_e_l_ecp_pbc_complex(
 /// COMPLEX-TWIST (k != 0) GFMC/LRDMC HF stress `de_L^t/deps` (real 3x3) for the periodic ECP
 /// twisted geminal. jnone + j12 (J1/J2) + DTN + j123ao (complex-sphe J3). Verify vs jqmc `gfmc.grad_e_L_{t,n}_wrt_strain`.
 #[pyfunction]
-#[pyo3(name = "_gfmc_stress_ecp_pbc_complex", signature = (geminal_data, jastrow_data, coulomb_potential_data, r_up_carts, r_dn_carts, alat, rt, weights, grid_points, nn, dltmove=false, debug=false))]
+#[pyo3(name = "_gfmc_stress_ecp_pbc_complex", signature = (geminal_data, jastrow_data, coulomb_potential_data, r_up_carts, r_dn_carts, alat, rt, weights, grid_points, nn, dltmove=false))]
 #[allow(clippy::too_many_arguments)]
 fn py_gfmc_stress_ecp_pbc_complex(
     py: Python<'_>,
@@ -9494,10 +8973,9 @@ fn py_gfmc_stress_ecp_pbc_complex(
     grid_points: PyReadonlyArray2<f64>,
     nn: usize,
     dltmove: bool,
-    debug: bool,
 ) -> PyResult<Py<PyAny>> {
     let gem = complex_det::ComplexGeminal::from_py(geminal_data)?;
-    let jdata = data::JastrowData::from_py_complex_aware(jastrow_data)?;
+    let jdata = data::JastrowData::from_py(jastrow_data)?;
     let (home_up, kernel_up, home_dn, kernel_dn, _cell0, _pos0) =
         complex_stress_args(geminal_data)?;
     let (j3_orb, j3_jm, j3_home, j3_kernel) = parse_j3_complex_ctx(jastrow_data)?;
@@ -9508,11 +8986,6 @@ fn py_gfmc_stress_ecp_pbc_complex(
             home: h,
             kernel: k,
         }),
-        _ => None,
-    };
-    let j3_jm_v = j3_jm.as_ref().map(|m| m.view());
-    let batch_j3 = match (&j3_orb, &j3_jm_v, &j3_home) {
-        (Some(o), Some(m), None) => Some((o, m)),
         _ => None,
     };
     let cp = coulomb_potential_data;
@@ -9562,71 +9035,36 @@ fn py_gfmc_stress_ecp_pbc_complex(
         [r[[1, 0]], r[[1, 1]], r[[1, 2]]],
         [r[[2, 0]], r[[2, 1]], r[[2, 2]]],
     ];
-    let s = if debug {
-        gfmc_forces::gfmc_stress_ecp_pbc_complex_debug(
-            &gem,
-            &jdata,
-            j3ctx.as_ref(),
-            &home_up,
-            &kernel_up,
-            &home_dn,
-            &kernel_dn,
-            &positions.view(),
-            &eff_charges,
-            &r_up_carts.as_array(),
-            &r_dn_carts.as_array(),
-            alat,
-            &rtm,
-            &ew,
-            ecp_flag,
-            &nuc_l,
-            &e_l_p,
-            &c_l_p,
-            &p_l_p,
-            &nuc_n,
-            &am_n,
-            &e_n,
-            &c_n,
-            &p_n,
-            weights.as_slice()?,
-            &grid_points.as_array(),
-            nn,
-            dltmove,
-            batch_j3,
-        )
-    } else {
-        gfmc_forces::gfmc_stress_ecp_pbc_complex(
-            &gem,
-            &jdata,
-            j3ctx.as_ref(),
-            &home_up,
-            &kernel_up,
-            &home_dn,
-            &kernel_dn,
-            &positions.view(),
-            &eff_charges,
-            &r_up_carts.as_array(),
-            &r_dn_carts.as_array(),
-            alat,
-            &rtm,
-            &ew,
-            ecp_flag,
-            &nuc_l,
-            &e_l_p,
-            &c_l_p,
-            &p_l_p,
-            &nuc_n,
-            &am_n,
-            &e_n,
-            &c_n,
-            &p_n,
-            weights.as_slice()?,
-            &grid_points.as_array(),
-            nn,
-            dltmove,
-            batch_j3,
-        )
-    };
+    let s = gfmc_forces::gfmc_stress_ecp_pbc_complex(
+        &gem,
+        &jdata,
+        j3ctx.as_ref(),
+        &home_up,
+        &kernel_up,
+        &home_dn,
+        &kernel_dn,
+        &positions.view(),
+        &eff_charges,
+        &r_up_carts.as_array(),
+        &r_dn_carts.as_array(),
+        alat,
+        &rtm,
+        &ew,
+        ecp_flag,
+        &nuc_l,
+        &e_l_p,
+        &c_l_p,
+        &p_l_p,
+        &nuc_n,
+        &am_n,
+        &e_n,
+        &c_n,
+        &p_n,
+        weights.as_slice()?,
+        &grid_points.as_array(),
+        nn,
+        dltmove,
+    );
     Ok(s.into_pyarray(py).into_any().unbind())
 }
 
@@ -9664,7 +9102,7 @@ fn py_gfmc_grad_e_l_ecp(
             (None, None, None)
         } else {
             let (o, m, n) =
-                lower_j3_leaf_cart(&j3d.getattr("orb_data")?, &j3d.getattr("j_matrix")?)?;
+                lower_j3_leaf_cart(&data::j3_orb_data(&j3d)?, &j3d.getattr("j_matrix")?)?;
             (Some(o), Some(m), Some(n))
         }
     };
@@ -10156,7 +9594,7 @@ fn py_gfmc_lrdmc_ae_complex(
     fast: bool,
 ) -> PyResult<(f64, f64, f64, f64)> {
     let gem = complex_det::ComplexGeminal::from_py(geminal_data)?;
-    let jdata = data::JastrowData::from_py_complex_aware(jastrow_data)?;
+    let jdata = data::JastrowData::from_py(jastrow_data)?;
     let (_, _, j3c, j3m) = parse_jastrow_complex(jastrow_data)?;
     let cp = coulomb_potential_data;
     let sd = cp.getattr("structure_data")?;
@@ -10217,7 +9655,7 @@ fn py_gfmc_lrdmc_ecp_complex(
     fast: bool,
 ) -> PyResult<(f64, f64, f64, f64, usize)> {
     let gem = complex_det::ComplexGeminal::from_py(geminal_data)?;
-    let jdata = data::JastrowData::from_py_complex_aware(jastrow_data)?;
+    let jdata = data::JastrowData::from_py(jastrow_data)?;
     let (_, _, j3c, j3m) = parse_jastrow_complex(jastrow_data)?;
     let cp = coulomb_potential_data;
     let sd = cp.getattr("structure_data")?;
@@ -10318,7 +9756,7 @@ fn py_gfmc_run_ae_complex(
     random_mesh: bool,
 ) -> PyResult<(f64, Vec<f64>, Vec<f64>)> {
     let gem = complex_det::ComplexGeminal::from_py(geminal_data)?;
-    let jdata = data::JastrowData::from_py_complex_aware(jastrow_data)?;
+    let jdata = data::JastrowData::from_py(jastrow_data)?;
     let (_, _, j3c, j3m) = parse_jastrow_complex(jastrow_data)?;
     let cp = coulomb_potential_data;
     let sd = cp.getattr("structure_data")?;
@@ -10396,6 +9834,7 @@ fn py_gfmc_run_ae(
         .call_method0("tolist")?
         .extract()?;
     let pbc_owned = crate::ewald::EwaldData::from_py(cp)?;
+    gfmc_require_j3_stream(j3_orb.as_ref(), pbc_owned.is_some())?;
     let pbc = pbc_owned.as_ref().map(|a| a.as_ref());
     let (e, eh, wh) = gfmc::gfmc_run_ae(
         &gem,
@@ -10440,6 +9879,8 @@ fn py_gfmc_run_ae_pop(
     let gem = determinant::GeminalData::from_py(geminal_data)?;
     let jdata = data::JastrowData::from_py(jastrow_data)?;
     let (j3_orb, j3_jm) = gfmc_real_j3_parse(&jastrow_data.getattr("jastrow_three_body_data")?)?;
+    // Molecular-only driver (no Ewald cell).
+    gfmc_require_j3_stream(j3_orb.as_ref(), false)?;
     let j3 = match (&j3_orb, &j3_jm) {
         (Some(o), Some(m)) => Some((o, m.view())),
         _ => None,
@@ -10499,6 +9940,8 @@ fn py_gfmc_run_ae_n(
     let gem = determinant::GeminalData::from_py(geminal_data)?;
     let jdata = data::JastrowData::from_py(jastrow_data)?;
     let (j3_orb, j3_jm) = gfmc_real_j3_parse(&jastrow_data.getattr("jastrow_three_body_data")?)?;
+    // Molecular-only driver (no Ewald cell).
+    gfmc_require_j3_stream(j3_orb.as_ref(), false)?;
     let j3 = match (&j3_orb, &j3_jm) {
         (Some(o), Some(m)) => Some((o, m.view())),
         _ => None,
@@ -10634,6 +10077,7 @@ fn py_gfmc_lrdmc_ecp(
         [r[[2, 0]], r[[2, 1]], r[[2, 2]]],
     ];
     let pbc_owned = crate::ewald::EwaldData::from_py(coulomb_potential_data)?;
+    gfmc_require_j3_stream(j3_orb.as_ref(), pbc_owned.is_some())?;
     let pbc = pbc_owned.as_ref().map(|a| a.as_ref());
     let (e_l, _e_l_meas, b_l, _, cands) = gfmc::gfmc_lrdmc_ecp(
         &gem,
@@ -10694,6 +10138,7 @@ fn py_gfmc_run_ecp(
     };
     let j3_ref = j3.as_ref().map(|(o, m)| (*o, m));
     let pbc_owned = crate::ewald::EwaldData::from_py(coulomb_potential_data)?;
+    gfmc_require_j3_stream(j3_orb.as_ref(), pbc_owned.is_some())?;
     let pbc = pbc_owned.as_ref().map(|a| a.as_ref());
     let (en, eh, wh) = gfmc::gfmc_run_ecp(
         &gem,
@@ -10759,6 +10204,7 @@ fn py_gfmc_run_ecp_n(
     };
     let j3_ref = j3.as_ref().map(|(o, m)| (*o, m));
     let pbc_owned = crate::ewald::EwaldData::from_py(coulomb_potential_data)?;
+    gfmc_require_j3_stream(j3_orb.as_ref(), pbc_owned.is_some())?;
     let pbc = pbc_owned.as_ref().map(|a| a.as_ref());
     let (en, eh, wh) = gfmc::gfmc_run_ecp_n(
         &gem,
@@ -10817,7 +10263,7 @@ fn py_gfmc_run_ecp_complex(
     random_mesh: bool,
 ) -> PyResult<(f64, Vec<f64>, Vec<f64>)> {
     let gem = complex_det::ComplexGeminal::from_py(geminal_data)?;
-    let jdata = data::JastrowData::from_py_complex_aware(jastrow_data)?;
+    let jdata = data::JastrowData::from_py(jastrow_data)?;
     let (_, _, j3c, j3m) = parse_jastrow_complex(jastrow_data)?;
     let cp = coulomb_potential_data;
     let sd = cp.getattr("structure_data")?;
@@ -11021,7 +10467,7 @@ fn _mcmc_sweep_complex(
     n_max: i32,
 ) -> PyResult<Py<PyAny>> {
     let gem = complex_det::ComplexGeminal::from_py(geminal_data)?;
-    let jas = data::JastrowData::from_py_complex_aware(jastrow_data)?;
+    let jas = data::JastrowData::from_py(jastrow_data)?;
     let (_j1, _j2, j3c, j3m) = parse_jastrow_complex(jastrow_data)?;
     let normals = injected_normals.as_slice()?;
     let cell_arr = cell.as_ref().map(|c| c.as_array());
@@ -11071,7 +10517,12 @@ fn _bench_orb_split(
     // AO only
     let t = Instant::now();
     for _ in 0..n {
-        let v = atomic_orbital::compute_aos_single(&gem.orb_up.aos, pos);
+        let v = atomic_orbital::compute_aos_single(
+            gem.orb_up
+                .sole_gto()
+                .expect("AO-only microbenchmark requires one GTO child"),
+            pos,
+        );
         acc += v[0];
     }
     let ao_us = t.elapsed().as_nanos() as f64 / n as f64 / 1000.0;
@@ -11346,40 +10797,6 @@ impl J3ComplexOwned {
             _ => None,
         }
     }
-
-    /// PURE PW / B-spline complex J3 leaf `(orb, jm)` (the leaves whose cart `home` is None so
-    /// [`Self::as_ref`] discards them): its kinetic SELF force/strain is served by the
-    /// leaf-owning complex kernels, threaded as `batch_j3` into the continuum kinetic force/stress
-    /// -- the complex twin of the real `j3_batch` channel. `None` for absent / cart-lowerable J3.
-    fn batch(
-        &self,
-    ) -> Option<(
-        &complex_det::ComplexOrb,
-        numpy::ndarray::ArrayView2<'_, f64>,
-    )> {
-        match (&self.orb, &self.jm, &self.home) {
-            (Some(o), Some(m), None) => Some((o, m.view())),
-            _ => None,
-        }
-    }
-
-    /// Electron drift `(dln J3/dr_up, dln J3/dr_dn)` (REAL, holomorphic `Re` LAST) for a
-    /// PURE PW / B-spline complex J3 leaf -- the leaves whose cart `home` is None so
-    /// [`Self::as_ref`] discards the cart J3 (its R-Pulay / eps-strain contribution is
-    /// exactly 0). `None` for absent / cart-lowerable J3 (those ride the cart complex path).
-    fn batch_drift(
-        &self,
-        r_up: &numpy::ndarray::ArrayView2<f64>,
-        r_dn: &numpy::ndarray::ArrayView2<f64>,
-    ) -> Option<(numpy::ndarray::Array2<f64>, numpy::ndarray::Array2<f64>)> {
-        match (&self.orb, &self.jm, &self.home) {
-            (Some(o), Some(m), None) => {
-                let (gu, gd, _, _) = complex_det::j3_grads_lap_complex(o, &m.view(), r_up, r_dn);
-                Some((gu, gd))
-            }
-            _ => None,
-        }
-    }
 }
 
 const RT_ID: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
@@ -11412,7 +10829,7 @@ impl SweepArgs {
         complex: bool,
         cgem: Option<Arc<complex_det::ComplexGeminal>>,
     ) -> PyResult<Self> {
-        let jas = data::JastrowData::from_py_complex_aware(jastrow_data)?;
+        let jas = data::JastrowData::from_py(jastrow_data)?;
         if complex {
             // Mirror `_mcmc_sweep_complex`'s parse exactly.
             let cgem = cgem.ok_or_else(|| {
@@ -11433,21 +10850,18 @@ impl SweepArgs {
                 j3c,
             })
         } else {
-            // Mirror `_mcmc_sweep`'s parse exactly (which rejects a complex-only J3).
-            jas.require_real_three_body("mcmc sweep (real)")?;
+            // Mirror `_mcmc_sweep`'s parse exactly.
             let gem = determinant::GeminalData::from_py(geminal_data)?;
             let j3d = jastrow_data.getattr("jastrow_three_body_data")?;
             // `jas.three_body` is `None` here only for an absent or INACTIVE (all-zero
-            // `j_matrix`) J3 (a complex-only active J3 was rejected just above). An inactive
-            // J3 is identically 0, so the sweep runs without it, as `JastrowData::from_py`
-            // does; re-reading its orbital would hand the real `OrbData` parser a complex
-            // child it drops (fewer AO rows than MO columns -> out-of-bounds panic, #157).
+            // `j_matrix`) J3. An inactive J3 is identically 0, so the sweep runs without it,
+            // as `JastrowData::from_py` does.
             let (j3_orb, j3_jm) = if j3d.is_none() || jas.three_body.is_none() {
                 (None, None)
             } else {
-                let orb = determinant::OrbData::from_py(&j3d.getattr("orb_data")?)?;
+                let orb = determinant::OrbData::from_py(&data::j3_orb_data(&j3d)?)?;
                 let jm: numpy::PyReadonlyArray2<f64> = j3d.getattr("j_matrix")?.extract()?;
-                let jm = jm.as_array().to_owned();
+                let jm = jm.as_array().as_standard_layout().into_owned();
                 check_j3_symmetric(jastrow_data.py(), &jm.view())?;
                 (Some(orb), Some(jm))
             };
@@ -11681,8 +11095,7 @@ impl ClefArgs {
         cp: &Bound<'_, PyAny>,
     ) -> PyResult<Self> {
         let gem = determinant::GeminalData::from_py(gem_py)?;
-        let jdata = data::JastrowData::from_py_complex_aware(jas_py)?;
-        jdata.require_real_three_body("compute_local_energy_fast (real)")?;
+        let jdata = data::JastrowData::from_py(jas_py)?;
         let sd = cp.getattr("structure_data")?;
         let positions = sd
             .getattr("positions")?
@@ -11755,22 +11168,17 @@ impl ClefArgs {
         // FAST chunk (det_state supplied => molecular MO-GTO, driver-gated): reuse
         // the sweep state for the det values/paired product + LEPSBAS grad/lap
         // cutoff (floor-compared). Exact path otherwise (bit-parity).
-        // Both precision modes: under an fp32 `ao_eval` zone the sweep state carries the
-        // zone-local fp32 values (`compute_aos_single_f32_into`, the `compute_AOs`
-        // convention), as on the molecular route; the derivative tables stay fp64
-        // (`ao_grad_lap`, `pz_deriv` screen).
         let fast_kin = det_state.is_some()
             && mesh_cutoff
-            && self.gem.orb_up.aos.n_image == self.gem.orb_dn.aos.n_image
-            && (self.gem.orb_up.aos.n_image == 1
-                || (!self.gem.orb_up.aos.shells.is_empty()
-                    && !self.gem.orb_dn.aos.shells.is_empty()))
-            && self.gem.orb_up.pw.is_none()
-            && self.gem.orb_up.bspline.is_none()
-            && self.gem.orb_dn.pw.is_none()
-            && self.gem.orb_dn.bspline.is_none()
+            && self.gem.orb_up.sole_gto().is_some_and(|up| {
+                self.gem.orb_dn.sole_gto().is_some_and(|dn| {
+                    up.n_image == dn.n_image
+                        && (up.n_image == 1 || (!up.shells.is_empty() && !dn.shells.is_empty()))
+                })
+            })
             && self.gem.orb_up.mo_coefficients.is_some()
-            && self.gem.orb_dn.mo_coefficients.is_some();
+            && self.gem.orb_dn.mo_coefficients.is_some()
+            || (det_state.is_some() && mesh_cutoff && det_gl_cache.is_some());
         let t = if fast_kin {
             crate::timed!(
                 "eL.kinetic",
@@ -11897,7 +11305,7 @@ impl ClefArgs {
                     1,
                     j3_ref,
                     cell_nmax,
-                    Some(g_inv),
+                    g_inv,
                     mesh_cutoff,
                     det_state,
                     j3_state,
@@ -11948,7 +11356,7 @@ impl ClefComplexArgs {
         // as a REAL `OrbData`: that would cast a complex MO to its real part
         // (ComplexWarning) and cannot read a complex B-spline child (issue #88).
         // J1/J2/DTN are read from `jas` (parsed above from the same attributes).
-        let jas = data::JastrowData::from_py_complex_aware(jas_py)?;
+        let jas = data::JastrowData::from_py(jas_py)?;
         let (_, _, j3c, j3m) = parse_jastrow_complex(jas_py)?;
         let sd = cp.getattr("structure_data")?;
         let positions = sd
@@ -12125,41 +11533,11 @@ impl ClefComplexArgs {
             );
             let cell_ref = cell_opt.as_ref().map(|(c, _)| *c);
             let nmax = self.ewald.as_ref().map(|ew| ew.n_max).unwrap_or(0);
-            // Rank-1 (Sherman-Morrison + incremental Jastrow) route; the full-recompute
-            // reference stays as the fallback and behind JQMC_RS_ECP_COMPLEX_REFERENCE.
-            let fast = if std::env::var_os("JQMC_RS_ECP_COMPLEX_REFERENCE").is_some() {
-                None
-            } else {
-                timed!(
-                    "eL_c.ecp_nl_fast",
-                    complex_ecp::compute_ecp_nonlocal_withj_complex_fast(
-                        &self.cgem,
-                        &self.jas,
-                        self.j3c.as_ref(),
-                        j3v.as_ref(),
-                        r_up,
-                        r_dn,
-                        &self.positions.view(),
-                        &e.nuc_n,
-                        &e.am,
-                        &e.e_n,
-                        &e.c_n,
-                        &e.p_n,
-                        weights,
-                        grid_points,
-                        cell_ref.as_ref(),
-                        nmax,
-                        1,
-                        mesh_wdot,
-                        det_seed.map(|d| (d, g_inv)),
-                    )
-                )
-            };
-            let vc = match fast {
-                Some(vc) => vc,
-                None => complex_ecp::compute_ecp_nonlocal_withj_complex(
+            let vc = timed!(
+                "eL_c.ecp_nl_fast",
+                complex_ecp::compute_ecp_nonlocal_withj_complex_fast(
                     &self.cgem,
-                    Some(&self.jas),
+                    &self.jas,
                     self.j3c.as_ref(),
                     j3v.as_ref(),
                     r_up,
@@ -12175,8 +11553,10 @@ impl ClefComplexArgs {
                     cell_ref.as_ref(),
                     nmax,
                     1,
-                ),
-            };
+                    mesh_wdot,
+                    det_seed.map(|d| (d, g_inv)),
+                )
+            );
             // Preserve VMC H Psi/Psi; fixed-phase LRDMC projection is separate.
             return Ok((t.re + v_re + vc.re, t.im + vc.im));
         }
@@ -12242,8 +11622,14 @@ impl MolForceArgs {
                 _ => false,
             },
         );
-        let needs_native_forward = native_gem.orb_up.aos.kind == atomic_orbital::AoKind::Sphe
-            || native_gem.orb_dn.aos.kind == atomic_orbital::AoKind::Sphe;
+        let needs_native_forward = native_gem
+            .orb_up
+            .sole_gto()
+            .is_some_and(|aos| aos.kind == atomic_orbital::AoKind::Sphe)
+            || native_gem
+                .orb_dn
+                .sole_gto()
+                .is_some_and(|aos| aos.kind == atomic_orbital::AoKind::Sphe);
         let gem_forward = (compatible_mo_rank && needs_native_forward).then_some(native_gem);
         let nuc_up = extract_nuc_cart(&geminal_data.getattr("orb_data_up_spin")?)?;
         let nuc_dn = extract_nuc_cart(&geminal_data.getattr("orb_data_dn_spin")?)?;
@@ -12617,14 +12003,11 @@ type J3PbcOwned = (
     numpy::ndarray::Array2<f64>,
     numpy::ndarray::Array2<f64>,
     Vec<usize>,
-    Option<forces_pbc::J3ExtraOwned>,
-    bool,
 );
 struct PbcForceArgs {
     gem: determinant::GeminalData,
     jdata: data::JastrowData,
     j3_owned: Option<J3PbcOwned>,
-    j3_batch: Option<(determinant::OrbData, numpy::ndarray::Array2<f64>)>,
     up_leaves: Vec<PgtoLeaf>,
     dn_leaves: Vec<PgtoLeaf>,
     positions: numpy::ndarray::Array2<f64>,
@@ -12643,7 +12026,6 @@ impl PbcForceArgs {
         let jdata = data::JastrowData::from_py(jastrow_data)?;
         let j3d = jastrow_data.getattr("jastrow_three_body_data")?;
         let j3_owned = j3_pbc_ctx_owned(&j3d)?;
-        let j3_batch = j3_batch_ctx_owned(&j3d)?;
         let up_leaves = pgto_force_leaves(&geminal_data.getattr("orb_data_up_spin")?)?;
         let dn_leaves = pgto_force_leaves(&geminal_data.getattr("orb_data_dn_spin")?)?;
         let sd = cp.getattr("structure_data")?;
@@ -12670,7 +12052,6 @@ impl PbcForceArgs {
             gem,
             jdata,
             j3_owned,
-            j3_batch,
             up_leaves,
             dn_leaves,
             positions,
@@ -12692,22 +12073,13 @@ impl PbcForceArgs {
         let j3 = self
             .j3_owned
             .as_ref()
-            .map(
-                |(orb, cart, t, jm, home, pw, gto_first)| gfmc_forces::J3Pbc {
-                    orb,
-                    cart_j3: cart,
-                    t_mol: t.view(),
-                    jm: jm.view(),
-                    home,
-                    pw: pw.as_ref().map(|e| e.view()),
-                    gto_first: *gto_first,
-                },
-            );
-        let jm_v = self.j3_batch.as_ref().map(|(_, m)| m.view());
-        let batch = self
-            .j3_batch
-            .as_ref()
-            .map(|(o, _)| (o, jm_v.as_ref().unwrap()));
+            .map(|(orb, cart, t, jm, home)| gfmc_forces::J3Pbc {
+                orb,
+                cart_j3: cart,
+                t_mol: t.view(),
+                jm: jm.view(),
+                home,
+            });
         let e = &self.ecp;
         let g = gfmc_forces::vmc_grad_e_l_pbc(
             &self.gem,
@@ -12735,7 +12107,6 @@ impl PbcForceArgs {
             &RT_ID,
             param_grad_ecp::NN_DEFAULT,
             Some(g_inv),
-            batch,
         );
         Ok((g.d_r, g.d_rup, g.d_rdn))
     }
@@ -12760,22 +12131,13 @@ impl PbcForceArgs {
         let j3 = self
             .j3_owned
             .as_ref()
-            .map(
-                |(orb, cart, t, jm, home, pw, gto_first)| gfmc_forces::J3Pbc {
-                    orb,
-                    cart_j3: cart,
-                    t_mol: t.view(),
-                    jm: jm.view(),
-                    home,
-                    pw: pw.as_ref().map(|e| e.view()),
-                    gto_first: *gto_first,
-                },
-            );
-        let jm_v = self.j3_batch.as_ref().map(|(_, m)| m.view());
-        let batch = self
-            .j3_batch
-            .as_ref()
-            .map(|(o, _)| (o, jm_v.as_ref().unwrap()));
+            .map(|(orb, cart, t, jm, home)| gfmc_forces::J3Pbc {
+                orb,
+                cart_j3: cart,
+                t_mol: t.view(),
+                jm: jm.view(),
+                home,
+            });
         let e = &self.ecp;
         let g = gfmc_forces::gfmc_grad_e_l_ecp_pbc(
             &self.gem,
@@ -12803,7 +12165,6 @@ impl PbcForceArgs {
             grid_points,
             param_grad_ecp::NN_DEFAULT,
             dltmove,
-            batch,
         );
         Ok((g.d_r, g.d_rup, g.d_rdn))
     }
@@ -12816,7 +12177,6 @@ struct PbcLnPsiArgs {
     gem: determinant::GeminalData,
     jdata: data::JastrowData,
     j3_owned: Option<J3PbcOwned>,
-    j3_batch: Option<(determinant::OrbData, numpy::ndarray::Array2<f64>)>,
     up_leaves: Vec<PgtoLeaf>,
     dn_leaves: Vec<PgtoLeaf>,
     cell: numpy::ndarray::Array2<f64>,
@@ -12828,7 +12188,6 @@ impl PbcLnPsiArgs {
         let jdata = data::JastrowData::from_py(jastrow_data)?;
         let j3d = jastrow_data.getattr("jastrow_three_body_data")?;
         let j3_owned = j3_pbc_ctx_owned(&j3d)?;
-        let j3_batch = j3_batch_ctx_owned(&j3d)?;
         let up_leaves = pgto_force_leaves(&geminal_data.getattr("orb_data_up_spin")?)?;
         let dn_leaves = pgto_force_leaves(&geminal_data.getattr("orb_data_dn_spin")?)?;
         let sd = geminal_data
@@ -12848,38 +12207,11 @@ impl PbcLnPsiArgs {
             gem,
             jdata,
             j3_owned,
-            j3_batch,
             up_leaves,
             dn_leaves,
             cell,
             n_atom,
         })
-    }
-
-    /// Add the PURE PW / B-spline J3 electron drift (leaf-owning batch evaluator) onto the
-    /// J3-less base drift. The R-Pulay is untouched (the J3 dR-contribution is exactly 0
-    /// for these atom-center-free leaves), and the determinant PW / B-spline drift already
-    /// rides `pbc_lndet_drift`.
-    fn add_batch_j3_drift(
-        &self,
-        r_up: &numpy::ndarray::ArrayView2<f64>,
-        r_dn: &numpy::ndarray::ArrayView2<f64>,
-        du: numpy::ndarray::Array2<f64>,
-        dd: numpy::ndarray::Array2<f64>,
-    ) -> (numpy::ndarray::Array2<f64>, numpy::ndarray::Array2<f64>) {
-        match &self.j3_batch {
-            None => (du, dd),
-            Some((orb, jm)) => {
-                let (j3u, j3d, _, _) =
-                    crate::jastrow_factor::compute_grads_and_laplacian_jastrow_three_body(
-                        orb,
-                        &jm.view(),
-                        r_up,
-                        r_dn,
-                    );
-                (du + &j3u, dd + &j3d)
-            }
-        }
     }
 
     fn compute(
@@ -12891,17 +12223,13 @@ impl PbcLnPsiArgs {
         let j3 = self
             .j3_owned
             .as_ref()
-            .map(
-                |(orb, cart, t, jm, home, pw, gto_first)| gfmc_forces::J3Pbc {
-                    orb,
-                    cart_j3: cart,
-                    t_mol: t.view(),
-                    jm: jm.view(),
-                    home,
-                    pw: pw.as_ref().map(|e| e.view()),
-                    gto_first: *gto_first,
-                },
-            );
+            .map(|(orb, cart, t, jm, home)| gfmc_forces::J3Pbc {
+                orb,
+                cart_j3: cart,
+                t_mol: t.view(),
+                jm: jm.view(),
+                home,
+            });
         let g = gfmc_forces::vmc_grad_ln_psi_pbc(
             &self.gem,
             &self.jdata,
@@ -12914,8 +12242,7 @@ impl PbcLnPsiArgs {
             r_dn,
             Some(g_inv),
         );
-        let (du, dd) = self.add_batch_j3_drift(r_up, r_dn, g.d_rup, g.d_rdn);
-        (g.d_r, du, dd)
+        (g.d_r, g.d_rup, g.d_rdn)
     }
 
     /// GFMC periodic Pulay with a FRESH LU (`g_inv=None`); ln|Psi| is LRDMC-independent
@@ -12929,17 +12256,13 @@ impl PbcLnPsiArgs {
         let j3 = self
             .j3_owned
             .as_ref()
-            .map(
-                |(orb, cart, t, jm, home, pw, gto_first)| gfmc_forces::J3Pbc {
-                    orb,
-                    cart_j3: cart,
-                    t_mol: t.view(),
-                    jm: jm.view(),
-                    home,
-                    pw: pw.as_ref().map(|e| e.view()),
-                    gto_first: *gto_first,
-                },
-            );
+            .map(|(orb, cart, t, jm, home)| gfmc_forces::J3Pbc {
+                orb,
+                cart_j3: cart,
+                t_mol: t.view(),
+                jm: jm.view(),
+                home,
+            });
         let g = gfmc_forces::vmc_grad_ln_psi_pbc(
             &self.gem,
             &self.jdata,
@@ -12952,8 +12275,7 @@ impl PbcLnPsiArgs {
             r_dn,
             None,
         );
-        let (du, dd) = self.add_batch_j3_drift(r_up, r_dn, g.d_rup, g.d_rdn);
-        (g.d_r, du, dd)
+        (g.d_r, g.d_rup, g.d_rdn)
     }
 }
 
@@ -12967,14 +12289,11 @@ type J3StressOwned = (
     numpy::ndarray::Array2<f64>,
     Vec<usize>,
     Vec<usize>,
-    Option<forces_pbc::J3ExtraOwned>,
-    bool,
 );
 struct PbcStressHfArgs {
     gem: determinant::GeminalData,
     jdata: data::JastrowData,
     j3s_owned: Option<J3StressOwned>,
-    j3_batch: Option<(determinant::OrbData, numpy::ndarray::Array2<f64>)>,
     up_leaves: Vec<PgtoStressLeaf>,
     dn_leaves: Vec<PgtoStressLeaf>,
     positions: numpy::ndarray::Array2<f64>,
@@ -12993,7 +12312,6 @@ impl PbcStressHfArgs {
         let jdata = data::JastrowData::from_py(jastrow_data)?;
         let j3d = jastrow_data.getattr("jastrow_three_body_data")?;
         let j3s_owned = j3_stress_ctx_owned(&j3d)?;
-        let j3_batch = j3_batch_ctx_owned(&j3d)?;
         let up_leaves = pgto_stress_leaves(&geminal_data.getattr("orb_data_up_spin")?)?;
         let dn_leaves = pgto_stress_leaves(&geminal_data.getattr("orb_data_dn_spin")?)?;
         let sd = cp.getattr("structure_data")?;
@@ -13020,7 +12338,6 @@ impl PbcStressHfArgs {
             gem,
             jdata,
             j3s_owned,
-            j3_batch,
             up_leaves,
             dn_leaves,
             positions,
@@ -13043,23 +12360,14 @@ impl PbcStressHfArgs {
         let j3s = self
             .j3s_owned
             .as_ref()
-            .map(
-                |(orb, cart, t, jm, home, ker, pw, gto_first)| gfmc_forces::J3StressPbc {
-                    orb,
-                    cart_j3: cart,
-                    t_mol: t.view(),
-                    jm: jm.view(),
-                    home,
-                    kernel: ker,
-                    pw: pw.as_ref().map(|e| e.view()),
-                    gto_first: *gto_first,
-                },
-            );
-        let jm_v = self.j3_batch.as_ref().map(|(_, m)| m.view());
-        let batch = self
-            .j3_batch
-            .as_ref()
-            .map(|(o, _)| (o, jm_v.as_ref().unwrap()));
+            .map(|(orb, cart, t, jm, home, ker)| gfmc_forces::J3StressPbc {
+                orb,
+                cart_j3: cart,
+                t_mol: t.view(),
+                jm: jm.view(),
+                home,
+                kernel: ker,
+            });
         let e = &self.ecp;
         let s = gfmc_forces::vmc_grad_e_l_eps_pbc(
             &self.gem,
@@ -13087,7 +12395,6 @@ impl PbcStressHfArgs {
             param_grad_ecp::NN_DEFAULT,
             Some(g_inv),
             fast_mesh,
-            batch,
         );
         Ok(s)
     }
@@ -13111,27 +12418,18 @@ impl PbcStressHfArgs {
         dltmove: bool,
     ) -> PyResult<numpy::ndarray::Array2<f64>> {
         let e = &self.ecp;
-        let jm_v = self.j3_batch.as_ref().map(|(_, m)| m.view());
-        let batch = self
-            .j3_batch
-            .as_ref()
-            .map(|(o, _)| (o, jm_v.as_ref().unwrap()));
         let s = {
-            let j3s =
-                self.j3s_owned
-                    .as_ref()
-                    .map(
-                        |(orb, cart, t, jm, home, ker, pw, gto_first)| gfmc_forces::J3StressPbc {
-                            orb,
-                            cart_j3: cart,
-                            t_mol: t.view(),
-                            jm: jm.view(),
-                            home,
-                            kernel: ker,
-                            pw: pw.as_ref().map(|e| e.view()),
-                            gto_first: *gto_first,
-                        },
-                    );
+            let j3s = self
+                .j3s_owned
+                .as_ref()
+                .map(|(orb, cart, t, jm, home, ker)| gfmc_forces::J3StressPbc {
+                    orb,
+                    cart_j3: cart,
+                    t_mol: t.view(),
+                    jm: jm.view(),
+                    home,
+                    kernel: ker,
+                });
             gfmc_forces::gfmc_stress_ecp_pbc_withj(
                 &self.gem,
                 &self.jdata,
@@ -13161,7 +12459,6 @@ impl PbcStressHfArgs {
                 self.jdata.two_body.as_ref(),
                 self.jdata.dtn.as_ref(),
                 j3s.as_ref(),
-                batch,
             )
         };
         Ok(s)
@@ -13220,18 +12517,14 @@ impl PbcStressPpArgs {
         let j3s = self
             .j3s_owned
             .as_ref()
-            .map(
-                |(orb, cart, t, jm, home, ker, pw, gto_first)| gfmc_forces::J3StressPbc {
-                    orb,
-                    cart_j3: cart,
-                    t_mol: t.view(),
-                    jm: jm.view(),
-                    home,
-                    kernel: ker,
-                    pw: pw.as_ref().map(|e| e.view()),
-                    gto_first: *gto_first,
-                },
-            );
+            .map(|(orb, cart, t, jm, home, ker)| gfmc_forces::J3StressPbc {
+                orb,
+                cart_j3: cart,
+                t_mol: t.view(),
+                jm: jm.view(),
+                home,
+                kernel: ker,
+            });
         gfmc_forces::vmc_grad_ln_psi_eps_pbc(
             &self.gem,
             &self.jdata,
@@ -13256,18 +12549,14 @@ impl PbcStressPpArgs {
         let j3s = self
             .j3s_owned
             .as_ref()
-            .map(
-                |(orb, cart, t, jm, home, ker, pw, gto_first)| gfmc_forces::J3StressPbc {
-                    orb,
-                    cart_j3: cart,
-                    t_mol: t.view(),
-                    jm: jm.view(),
-                    home,
-                    kernel: ker,
-                    pw: pw.as_ref().map(|e| e.view()),
-                    gto_first: *gto_first,
-                },
-            );
+            .map(|(orb, cart, t, jm, home, ker)| gfmc_forces::J3StressPbc {
+                orb,
+                cart_j3: cart,
+                t_mol: t.view(),
+                jm: jm.view(),
+                home,
+                kernel: ker,
+            });
         gfmc_forces::vmc_grad_ln_psi_eps_pbc(
             &self.gem,
             &self.jdata,
@@ -13314,7 +12603,7 @@ impl PbcForceComplexArgs {
         cp: &Bound<'_, PyAny>,
         gem: Arc<complex_det::ComplexGeminal>,
     ) -> PyResult<Self> {
-        let jdata = data::JastrowData::from_py_complex_aware(jastrow_data)?;
+        let jdata = data::JastrowData::from_py(jastrow_data)?;
         let j3 = J3ComplexOwned::from_py(jastrow_data)?;
         let nuc_up =
             complex_gto_home_atoms(&orb_aos_leaf(&geminal_data.getattr("orb_data_up_spin")?)?)?;
@@ -13363,8 +12652,6 @@ impl PbcForceComplexArgs {
         g_inv: Option<&numpy::ndarray::ArrayView2<numpy::Complex64>>,
     ) -> PyResult<Grad3> {
         let j3ctx = self.j3.as_ref();
-        let j3_batch = self.j3.batch();
-        let batch = j3_batch.as_ref().map(|(o, m)| (*o, m));
         let e = &self.ecp;
         let g = gfmc_forces::vmc_grad_e_l_pbc_complex(
             &self.gem,
@@ -13392,7 +12679,6 @@ impl PbcForceComplexArgs {
             &RT_ID,
             param_grad_ecp::NN_DEFAULT,
             g_inv,
-            batch,
         );
         Ok((g.d_r, g.d_rup, g.d_rdn))
     }
@@ -13417,8 +12703,6 @@ impl PbcForceComplexArgs {
         dltmove: bool,
     ) -> PyResult<Grad3> {
         let j3ctx = self.j3.as_ref();
-        let j3_batch = self.j3.batch();
-        let batch = j3_batch.as_ref().map(|(o, m)| (*o, m));
         let e = &self.ecp;
         let g = gfmc_forces::gfmc_grad_e_l_ecp_pbc_complex(
             &self.gem,
@@ -13447,7 +12731,6 @@ impl PbcForceComplexArgs {
             grid_points,
             nn,
             dltmove,
-            batch,
         );
         Ok((g.d_r, g.d_rup, g.d_rdn))
     }
@@ -13475,7 +12758,7 @@ impl PbcLnPsiComplexArgs {
         jastrow_data: &Bound<'_, PyAny>,
         gem: Arc<complex_det::ComplexGeminal>,
     ) -> PyResult<Self> {
-        let jdata = data::JastrowData::from_py_complex_aware(jastrow_data)?;
+        let jdata = data::JastrowData::from_py(jastrow_data)?;
         let j3 = J3ComplexOwned::from_py(jastrow_data)?;
         let nuc_up =
             complex_gto_home_atoms(&orb_aos_leaf(&geminal_data.getattr("orb_data_up_spin")?)?)?;
@@ -13516,10 +12799,7 @@ impl PbcLnPsiComplexArgs {
             r_dn,
             g_inv,
         );
-        match self.j3.batch_drift(r_up, r_dn) {
-            None => (g.d_r, g.d_rup, g.d_rdn),
-            Some((j3u, j3d)) => (g.d_r, g.d_rup + &j3u, g.d_rdn + &j3d),
-        }
+        (g.d_r, g.d_rup, g.d_rdn)
     }
 }
 
@@ -13556,7 +12836,7 @@ impl PbcStressHfComplexArgs {
         cp: &Bound<'_, PyAny>,
         gem: Arc<complex_det::ComplexGeminal>,
     ) -> PyResult<Self> {
-        let jdata = data::JastrowData::from_py_complex_aware(jastrow_data)?;
+        let jdata = data::JastrowData::from_py(jastrow_data)?;
         let (home_up, kernel_up, home_dn, kernel_dn, _cell0, _pos0) =
             complex_stress_args(geminal_data)?;
         let j3 = J3ComplexOwned::from_py(jastrow_data)?;
@@ -13606,8 +12886,6 @@ impl PbcStressHfComplexArgs {
         fast_mesh: bool,
     ) -> PyResult<numpy::ndarray::Array2<f64>> {
         let j3ctx = self.j3.as_ref();
-        let j3_batch = self.j3.batch();
-        let batch = j3_batch.as_ref().map(|(o, m)| (*o, m));
         let e = &self.ecp;
         Ok(gfmc_forces::vmc_grad_e_l_eps_pbc_complex(
             &self.gem,
@@ -13638,7 +12916,6 @@ impl PbcStressHfComplexArgs {
             param_grad_ecp::NN_DEFAULT,
             g_inv,
             fast_mesh,
-            batch,
         ))
     }
 
@@ -13662,8 +12939,6 @@ impl PbcStressHfComplexArgs {
         dltmove: bool,
     ) -> PyResult<numpy::ndarray::Array2<f64>> {
         let j3ctx = self.j3.as_ref();
-        let j3_batch = self.j3.batch();
-        let batch = j3_batch.as_ref().map(|(o, m)| (*o, m));
         let e = &self.ecp;
         Ok(gfmc_forces::gfmc_stress_ecp_pbc_complex(
             &self.gem,
@@ -13694,7 +12969,6 @@ impl PbcStressHfComplexArgs {
             grid_points,
             nn,
             dltmove,
-            batch,
         ))
     }
 
@@ -13716,8 +12990,6 @@ impl PbcStressHfComplexArgs {
         pp_gi: Option<&numpy::ndarray::ArrayView2<numpy::Complex64>>,
     ) -> PyResult<(numpy::ndarray::Array2<f64>, numpy::ndarray::Array2<f64>)> {
         let j3ctx = self.j3.as_ref();
-        let j3_batch = self.j3.batch();
-        let batch = j3_batch.as_ref().map(|(o, m)| (*o, m));
         let e = &self.ecp;
         Ok(gfmc_forces::gfmc_stress_ecp_pbc_complex_with_pp(
             &self.gem,
@@ -13748,7 +13020,6 @@ impl PbcStressHfComplexArgs {
             grid_points,
             nn,
             dltmove,
-            batch,
             pp_gi,
         ))
     }
@@ -13779,7 +13050,7 @@ impl PbcStressPpComplexArgs {
         jastrow_data: &Bound<'_, PyAny>,
         gem: Arc<complex_det::ComplexGeminal>,
     ) -> PyResult<Self> {
-        let jdata = data::JastrowData::from_py_complex_aware(jastrow_data)?;
+        let jdata = data::JastrowData::from_py(jastrow_data)?;
         let (home_up, kernel_up, home_dn, kernel_dn, cell0, pos0) =
             complex_stress_args(geminal_data)?;
         let j3 = J3ComplexOwned::from_py(jastrow_data)?;
@@ -13870,7 +13141,7 @@ impl GfmcArgs {
         complex: bool,
         shared_cgem: Option<Arc<complex_det::ComplexGeminal>>,
     ) -> PyResult<Self> {
-        let jdata = data::JastrowData::from_py_complex_aware(jastrow_data)?;
+        let jdata = data::JastrowData::from_py(jastrow_data)?;
         // Real geminal + real J3 (real path only). Complex-twist parses the complex
         // geminal / complex J3 instead (the complex e_L kernels are complex-native).
         let (gem, j3_orb, j3_jm, cgem, j3c, j3cm) = if complex {
@@ -13882,7 +13153,6 @@ impl GfmcArgs {
             let (_, _, j3c, j3cm) = parse_jastrow_complex(jastrow_data)?;
             (None, None, None, Some(cgem), j3c, j3cm)
         } else {
-            jdata.require_real_three_body("gfmc (real)")?;
             let gem = determinant::GeminalData::from_py(geminal_data)?;
             // J3 parse mirrors `gfmc_ecp_parse` exactly (incl. the all-zero j_matrix skip).
             let (j3_orb, j3_jm) =
@@ -13928,6 +13198,7 @@ impl GfmcArgs {
             None
         };
         let ewald = ewald::EwaldData::from_py(cp)?;
+        gfmc_require_j3_stream(j3_orb.as_ref(), ewald.is_some())?;
         if complex && ewald.is_none() {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "build_obs_ctx(want_gfmc, complex): complex-twist GFMC requires a periodic \
@@ -14005,8 +13276,6 @@ struct ParamDerivArgs {
     j2: Option<data::JastrowTwoBodyData>,
     j3_orb: Option<determinant::OrbData>,
     j3_jm: Option<numpy::ndarray::Array2<f64>>,
-    /// Inactive J3 whose orbital the real parser cannot represent (#157); see `j3_pd_orb`.
-    j3_real_unrepresentable: bool,
     dtn: Option<param_grad_dtn::DtnOkData>,
     ecp: Option<EcpPdChannels>,
     basis: Option<BasisPdArgs>,
@@ -14096,20 +13365,7 @@ impl ParamDerivArgs {
     ) -> PyResult<Self> {
         let gem = determinant::GeminalData::from_py(geminal_data)?;
         // jas (full) + j3 orb / j_matrix -- identical parse the e_L kinetic wrappers use.
-        // Exception (#157): a J3 whose orbital the real `OrbData` parser cannot represent
-        // (complex plane-wave / B-spline child or complex MO). `JastrowData::from_py`
-        // rejects it when ACTIVE, so past that call it is INACTIVE (all-zero `j_matrix`):
-        // identically 0, so every value / kinetic / MO / lambda consumer runs without it,
-        // while its own `j_matrix` derivative (nonzero) is refused by `j3_pd_orb`.
-        let j3_real_unrepresentable = !jastrow_data.is_none() && {
-            let j3a = jastrow_data.getattr("jastrow_three_body_data")?;
-            !j3a.is_none() && !data::j3_orbital_real_representable(&j3a.getattr("orb_data")?)?
-        };
-        let (jas, j3_orb, j3_jm) = if j3_real_unrepresentable {
-            (Some(data::JastrowData::from_py(jastrow_data)?), None, None)
-        } else {
-            parse_jastrow_full(jastrow_data)?
-        };
+        let (jas, j3_orb, j3_jm) = parse_jastrow_full(jastrow_data)?;
         let (j1, j2, dtn) = if jastrow_data.is_none() {
             (None, None, None)
         } else {
@@ -14170,11 +13426,7 @@ impl ParamDerivArgs {
             None
         };
         // J3 orbital AO radial basis-opt args -- built iff a three-body Jastrow is
-        // present AND its orbital resolves to a GTO/pGTO leaf (`radial_map` walks the
-        // MO wrapper / composite children exactly as the geminal path does). A pure
-        // PW / B-spline J3 orbital leaves this `None`, so the driver's j3-basis branch
-        // is inert -- matching `collect_param_grads`, which publishes no `j3_basis_*`
-        // block for such a leaf.
+        // present; its orbital is always a GTO/pGTO leaf.
         let j3_basis = if jastrow_data.is_none() {
             None
         } else {
@@ -14182,13 +13434,9 @@ impl ParamDerivArgs {
             if j3a.is_none() {
                 None
             } else {
-                let orb_py = j3a.getattr("orb_data")?;
-                if ensure_gto_radial(&orb_py).is_ok() {
-                    let (a2s, nsh) = radial_map(&orb_py)?;
-                    Some(J3BasisPdArgs { a2s, nsh })
-                } else {
-                    None
-                }
+                let orb_py = data::j3_orb_data(&j3a)?;
+                let (a2s, nsh) = radial_map(&orb_py)?;
+                Some(J3BasisPdArgs { a2s, nsh })
             }
         };
         Ok(ParamDerivArgs {
@@ -14198,7 +13446,6 @@ impl ParamDerivArgs {
             j2,
             j3_orb,
             j3_jm,
-            j3_real_unrepresentable,
             dtn,
             ecp,
             basis,
@@ -14207,21 +13454,7 @@ impl ParamDerivArgs {
     }
 
     /// The J3 orbital for a J3-parameter-derivative method (`pd_*_j3*`).
-    ///
-    /// Raises `NotImplementedError` for an inactive J3 whose orbital only the complex path
-    /// can evaluate (#157): its `j_matrix` / basis derivatives are nonzero, so neither a
-    /// truncated real orbital nor an omitted block is correct. Use the JAX route
-    /// (`JQMC_FLAG_RUST_ON_CPU=0`), as for the active case (#93).
     fn j3_pd_orb(&self) -> PyResult<&determinant::OrbData> {
-        if self.j3_real_unrepresentable {
-            return Err(pyo3::exceptions::PyNotImplementedError::new_err(
-                "native real parameter derivatives: the J3 orbital (complex plane-wave / \
-                 B-spline basis or a complex MO) is supported only by the complex native path, \
-                 but the determinant selects the real path; its j_matrix derivative is nonzero \
-                 even for an all-zero j_matrix. Disable flag_rust_on_CPU to use the JAX \
-                 param-deriv path for this family.",
-            ));
-        }
         self.j3_orb
             .as_ref()
             .ok_or_else(|| ctx_missing("param_deriv j3"))
@@ -14235,307 +13468,8 @@ impl ParamDerivArgs {
 // once instead of per walker per step.
 // ---------------------------------------------------------------------------
 
-/// Precision-zone wire schema shared with `jqmc._precision`. Python remains the
-/// source of truth for the selected dtype; Rust validates that every known zone
-/// is present before storing the immutable per-context snapshot.
-const PRECISION_ZONES: [&str; 23] = [
-    "ao_eval",
-    "ao_bloch_eval",
-    "ao_grad_lap",
-    "mo_eval",
-    "mo_grad",
-    "mo_lap",
-    "tiling_eval",
-    "tiling_grad",
-    "tiling_lap",
-    "jastrow_eval",
-    "jastrow_grad_lap",
-    "jastrow_grad_lap_carry",
-    "jastrow_ratio",
-    "det_eval",
-    "det_grad_lap",
-    "det_ratio",
-    "coulomb",
-    "ewald",
-    "wf_eval",
-    "wf_kinetic",
-    "wf_ratio",
-    "local_energy",
-    "swct",
-];
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RealDType {
-    F32,
-    F64,
-}
-
-impl RealDType {
-    fn parse(value: &str) -> PyResult<Self> {
-        match value {
-            "float32" => Ok(Self::F32),
-            "float64" => Ok(Self::F64),
-            other => Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "invalid native precision dtype {other:?}; expected 'float32' or 'float64'"
-            ))),
-        }
-    }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::F32 => "float32",
-            Self::F64 => "float64",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct PrecisionPolicy {
-    dtypes: [RealDType; PRECISION_ZONES.len()],
-}
-
-impl PrecisionPolicy {
-    fn full() -> Self {
-        Self {
-            dtypes: [RealDType::F64; PRECISION_ZONES.len()],
-        }
-    }
-
-    /// Parse a complete precision-zone policy dict. There is deliberately no
-    /// `None` -> full default here: a caller that omits the policy must fail
-    /// loudly instead of silently running fp64 kernels in a mixed run.
-    fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let mapping = value.downcast::<pyo3::types::PyDict>().map_err(|_| {
-            pyo3::exceptions::PyTypeError::new_err(
-                "precision_policy must be a dict containing all precision zones",
-            )
-        })?;
-        if mapping.len() != PRECISION_ZONES.len() {
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "precision_policy must contain exactly {} zones, got {}",
-                PRECISION_ZONES.len(),
-                mapping.len()
-            )));
-        }
-        let mut out = [RealDType::F64; PRECISION_ZONES.len()];
-        for (key, value) in mapping.iter() {
-            let key: String = key.extract()?;
-            let dtype: String = value.extract()?;
-            let index = PRECISION_ZONES
-                .iter()
-                .position(|known| *known == key)
-                .ok_or_else(|| {
-                    pyo3::exceptions::PyValueError::new_err(format!(
-                        "unknown native precision zone {key:?}"
-                    ))
-                })?;
-            out[index] = RealDType::parse(&dtype)?;
-        }
-        // The exact-length + no-unknown checks imply completeness for a Python
-        // dict (which cannot carry duplicate keys).
-        Ok(Self { dtypes: out })
-    }
-
-    fn to_pydict<'py>(self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
-        let out = pyo3::types::PyDict::new(py);
-        for (zone, dtype) in PRECISION_ZONES.iter().zip(self.dtypes) {
-            out.set_item(*zone, dtype.as_str())?;
-        }
-        Ok(out)
-    }
-
-    #[inline]
-    pub(crate) fn real(&self, zone: &str) -> RealDType {
-        let index = PRECISION_ZONES
-            .iter()
-            .position(|known| *known == zone)
-            .unwrap_or_else(|| panic!("unknown native precision zone {zone:?}"));
-        self.dtypes[index]
-    }
-
-    #[inline]
-    pub(crate) fn is_f32(&self, zone: &str) -> bool {
-        self.real(zone) == RealDType::F32
-    }
-
-    fn bitmask(&self) -> u32 {
-        self.dtypes
-            .iter()
-            .enumerate()
-            .fold(0_u32, |mask, (i, dtype)| {
-                mask | (u32::from(*dtype == RealDType::F32) << i)
-            })
-    }
-
-    fn from_bitmask(mask: u32) -> Self {
-        let mut dtypes = [RealDType::F64; PRECISION_ZONES.len()];
-        for (i, dtype) in dtypes.iter_mut().enumerate() {
-            if mask & (1_u32 << i) != 0 {
-                *dtype = RealDType::F32;
-            }
-        }
-        Self { dtypes }
-    }
-}
-
-// Standalone PyO3 kernels have no NativeObsCtx owner.  Their explicit session
-// policy is process-local and configured once by the parity harness / CLI run
-// head.  Production contexts do not read this atomic after construction.
-static STANDALONE_PRECISION_MASK: AtomicU32 = AtomicU32::new(0);
-
-thread_local! {
-    // NativeObsCtx construction is single-threaded. Nested from_py calls copy
-    // this policy into the numerical data they create; the guard below restores
-    // the previous value, so contexts with different policies coexist safely.
-    static CONSTRUCTION_PRECISION: Cell<PrecisionPolicy> = Cell::new(PrecisionPolicy::full());
-}
-
-pub(crate) fn standalone_precision_policy() -> PrecisionPolicy {
-    PrecisionPolicy::from_bitmask(STANDALONE_PRECISION_MASK.load(Ordering::Relaxed))
-}
-
-pub(crate) fn construction_precision_policy() -> PrecisionPolicy {
-    CONSTRUCTION_PRECISION.with(Cell::get)
-}
-
-struct ConstructionPrecisionGuard {
-    previous: PrecisionPolicy,
-}
-
-impl ConstructionPrecisionGuard {
-    fn enter(policy: PrecisionPolicy) -> Self {
-        let previous = CONSTRUCTION_PRECISION.with(|slot| slot.replace(policy));
-        Self { previous }
-    }
-}
-
-impl Drop for ConstructionPrecisionGuard {
-    fn drop(&mut self) {
-        CONSTRUCTION_PRECISION.with(|slot| slot.set(self.previous));
-    }
-}
-
-/// Scoped construction policy for the context-less `jqmc_rs` free kernels.
-///
-/// A free kernel parses its Python data on the calling thread, and the parsed
-/// leaves capture the construction policy (`AosGtoData::precision_policy` and
-/// friends). Without a scope that is the thread's standalone setting, which a
-/// production run never configures (it would silently run fp64 in a mixed
-/// run). Production adapters that call free kernels (the complex-twist
-/// parameter-derivative adapter) therefore enter this scope with the policy of
-/// the run's `NativeObsCtx`:
-///
-/// ```python
-/// with jqmc_rs.NativeConstructionPrecision(ctx.precision_policy()):
-///     jqmc_rs.grad_ln_det_mo_complex(...)
-/// ```
-///
-/// The previous thread-local policy is restored on exit; the process-wide
-/// standalone setting is neither read nor written.
-#[pyclass(name = "NativeConstructionPrecision", unsendable)]
-struct NativeConstructionPrecision {
-    policy: PrecisionPolicy,
-    previous: Option<PrecisionPolicy>,
-}
-
-#[pymethods]
-impl NativeConstructionPrecision {
-    #[new]
-    fn new(policy: &Bound<'_, PyAny>) -> PyResult<Self> {
-        Ok(Self {
-            policy: PrecisionPolicy::from_py(policy)?,
-            previous: None,
-        })
-    }
-
-    fn __enter__(mut slf: PyRefMut<'_, Self>) -> PyRefMut<'_, Self> {
-        let policy = slf.policy;
-        slf.previous = Some(CONSTRUCTION_PRECISION.with(|slot| slot.replace(policy)));
-        slf
-    }
-
-    #[pyo3(signature = (_exc_type=None, _exc_value=None, _traceback=None))]
-    fn __exit__(
-        &mut self,
-        _exc_type: Option<&Bound<'_, PyAny>>,
-        _exc_value: Option<&Bound<'_, PyAny>>,
-        _traceback: Option<&Bound<'_, PyAny>>,
-    ) -> bool {
-        if let Some(previous) = self.previous.take() {
-            CONSTRUCTION_PRECISION.with(|slot| slot.set(previous));
-        }
-        false
-    }
-
-    /// The policy this scope installs (exact 18-zone dict).
-    fn precision_policy<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
-        self.policy.to_pydict(py)
-    }
-}
-
-#[pyfunction]
-#[pyo3(name = "configure_native_precision")]
-fn py_configure_native_precision(policy: &Bound<'_, PyAny>) -> PyResult<()> {
-    let policy = PrecisionPolicy::from_py(policy)?;
-    STANDALONE_PRECISION_MASK.store(policy.bitmask(), Ordering::Relaxed);
-    CONSTRUCTION_PRECISION.with(|slot| slot.set(policy));
-    Ok(())
-}
-
-/// Current implementation capability.  This is kept separate from the
-/// requested policy so an unsupported f32 request can still be reported as the
-/// f64 fallback selected by the native dispatcher.
-fn native_precision_support_policy() -> PrecisionPolicy {
-    let mut policy = PrecisionPolicy::full();
-    for zone in [
-        "ao_eval",
-        "jastrow_eval",
-        "jastrow_grad_lap",
-        "jastrow_ratio",
-    ] {
-        let index = PRECISION_ZONES
-            .iter()
-            .position(|known| *known == zone)
-            .unwrap();
-        policy.dtypes[index] = RealDType::F32;
-    }
-    policy
-}
-
-fn native_precision_dispatch_policy(requested: PrecisionPolicy) -> PrecisionPolicy {
-    let capability = native_precision_support_policy();
-    let mut selected = PrecisionPolicy::full();
-    for i in 0..PRECISION_ZONES.len() {
-        if requested.dtypes[i] == RealDType::F32 && capability.dtypes[i] == RealDType::F32 {
-            selected.dtypes[i] = RealDType::F32;
-        }
-    }
-    selected
-}
-
-#[pyfunction]
-#[pyo3(name = "native_precision_zones")]
-fn py_native_precision_zones() -> Vec<&'static str> {
-    PRECISION_ZONES.to_vec()
-}
-
-#[pyfunction]
-#[pyo3(name = "native_precision_support")]
-fn py_native_precision_support(py: Python<'_>) -> PyResult<Py<PyAny>> {
-    Ok(
-        native_precision_dispatch_policy(standalone_precision_policy())
-            .to_pydict(py)?
-            .into_any()
-            .unbind(),
-    )
-}
-
 #[pyclass(unsendable)]
 pub struct NativeObsCtx {
-    /// Immutable Python-resolved precision snapshot. Kernels do not consume it
-    /// yet; the separate native-support contract therefore honestly reports f64
-    /// and makes mixed-zone tests RED instead of pretending support exists.
-    precision_policy: PrecisionPolicy,
     /// Sweep-side extraction: the once-parsed Geminal/Jastrow/J3 that context-taking
     /// `mcmc_sweep[_complex]` reuse. Always built (the sweep is native on every run).
     sweep: Option<SweepArgs>,
@@ -14602,7 +13536,7 @@ fn _assert_obs_ctx_sync() {
 /// gate). An energy-only run therefore never pays the `MolForceArgs`/`PbcForceArgs`
 /// `pgto_force_leaves` extraction (the measured ~4.8 s on a 20-water cluster).
 #[pyfunction]
-#[pyo3(name = "build_obs_ctx", signature = (geminal_data, jastrow_data, coulomb_potential_data, complex, pbc, want_stress, want_force=true, want_gfmc=false, want_param_deriv=false, precision_policy=None))]
+#[pyo3(name = "build_obs_ctx", signature = (geminal_data, jastrow_data, coulomb_potential_data, complex, pbc, want_stress, want_force=true, want_gfmc=false, want_param_deriv=false))]
 #[allow(
     clippy::too_many_arguments,
     reason = "PyO3 entry point: the parameters are the Python signature"
@@ -14617,25 +13551,10 @@ fn py_build_obs_ctx(
     want_force: bool,
     want_gfmc: bool,
     want_param_deriv: bool,
-    precision_policy: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<NativeObsCtx> {
     let g = geminal_data;
     let j = jastrow_data;
     let cp = coulomb_potential_data;
-    // An omitted (or explicit `None`) policy is an
-    // error, never a silent full-precision default. Production passes
-    // `jqmc._precision.precision_policy_snapshot()`; a harness that forgets it
-    // would otherwise build fp64 kernels inside a mixed-precision run.
-    let Some(precision_policy) = precision_policy.filter(|value| !value.is_none()) else {
-        return Err(pyo3::exceptions::PyTypeError::new_err(
-            "build_obs_ctx requires an explicit precision_policy (pass \
-             jqmc._precision.precision_policy_snapshot()); there is no default, \
-             because omitting it would silently build full-precision (float64) \
-             kernels regardless of the active precision mode",
-        ));
-    };
-    let precision_policy = PrecisionPolicy::from_py(precision_policy)?;
-    let _precision_guard = ConstructionPrecisionGuard::enter(precision_policy);
     // A complex B-spline parse materializes grid-sized real/imag coefficient storage.
     // Parse it exactly once and share it across every fixed-per-run argument family.
     let shared_cgem = if complex {
@@ -14644,7 +13563,6 @@ fn py_build_obs_ctx(
         None
     };
     let mut ctx = NativeObsCtx {
-        precision_policy,
         sweep: Some(SweepArgs::from_py_with_cgem(
             g,
             j,
@@ -14872,7 +13790,8 @@ impl NativeObsCtx {
         // `ecp_wdot_ok` / `ecp_j3_wdot_ok` predicates). For molecular Cartesian
         // leaves the force then differentiates that same screened mesh term.
         let mol_cart = |o: &determinant::OrbData| {
-            o.aos.kind == atomic_orbital::AoKind::Cart && o.aos.n_image == 1
+            o.sole_gto()
+                .is_some_and(|aos| aos.kind == atomic_orbital::AoKind::Cart && aos.n_image == 1)
         };
         let ecp_screen = gfmc_forces::FastScreen {
             det: native_rng
@@ -14973,24 +13892,40 @@ impl NativeObsCtx {
             None
         };
 
-        let j3_carry_ok = native_rng && s.j3_orb.as_ref().is_some_and(|o| o.aos.n_image == 1);
+        let j3_carry_ok = native_rng
+            && s.j3_orb
+                .as_ref()
+                .is_some_and(|o| o.sole_gto().is_some_and(|aos| aos.n_image == 1));
         // Carry the sweep's streaming det state across the chunk's steps (and hand
         // it to the e_L). Molecular leaves, plus periodic MO-GTO leaves whose FAST
         // sweep evaluates every column with a screened periodic kernel
-        // (`compute_aos_single_fold_cutoff_into` for fp64 `ao_eval`,
-        // `compute_aos_single_f32_into` with its `pz_val` shell screen for fp32
-        // `ao_eval`), so the carried columns, the carried G and the e_L's det tables
-        // share one AO convention.
+        // (`compute_aos_single_fold_cutoff_into`), so the carried columns, the
+        // carried G and the e_L's det tables share one AO convention.
         let periodic_fast_gto = |o: &crate::determinant::OrbData| {
-            o.aos.n_image > 1
-                && o.pw.is_none()
-                && o.bspline.is_none()
-                && o.mo_coefficients.is_some()
-                && !o.aos.shells.is_empty()
+            o.sole_gto().is_some_and(|aos| {
+                aos.n_image > 1 && o.mo_coefficients.is_some() && !aos.shells.is_empty()
+            })
         };
+        // Leaves that carried before the composite AO layout: no Gaussian child
+        // (plane-wave or B-spline), or exactly one Gaussian child with one image.
+        // A composite with two or more Gaussian children is not carried.
+        let carry_leaf = |o: &crate::determinant::OrbData| {
+            let mut gtos = o.gto_children();
+            match (gtos.next(), gtos.next()) {
+                (None, _) => true,
+                (Some((_, aos)), None) => aos.n_image == 1,
+                _ => false,
+            }
+        };
+        // Every other leaf class that the GFMC carries with the folded derivative
+        // tables (`fast_generic_det_gradlap_cell`: periodic pGTO, pure plane-wave or
+        // B-spline, and composites of any children, molecular or periodic) is carried
+        // here the same way: the determinant state and the folded kinetic tables.
+        let generic_folded = crate::gfmc::fast_generic_det_gradlap_cell(gem, cell_nmax.is_some());
         let det_carry_ok = native_rng
-            && ((gem.orb_up.aos.n_image == 1 && gem.orb_dn.aos.n_image == 1)
-                || (periodic_fast_gto(&gem.orb_up) && periodic_fast_gto(&gem.orb_dn)));
+            && ((carry_leaf(&gem.orb_up) && carry_leaf(&gem.orb_dn))
+                || (periodic_fast_gto(&gem.orb_up) && periodic_fast_gto(&gem.orb_dn))
+                || generic_folded);
         let mut j3_carry: Option<crate::jastrow_factor::J3RatioState> = None;
         // FAST chunk, molecular MO-GTO determinant: carry the kinetic MO
         // derivative tables across the chunk's steps and refresh only the
@@ -15001,23 +13936,22 @@ impl NativeObsCtx {
         // single-position kernel + `project5`, the per-hop GFMC chain (floor-level
         // vs the batch build, FAST chunk only). Never crosses a chunk boundary.
         let mol_mo_gto = |o: &crate::determinant::OrbData| {
-            o.aos.n_image == 1
-                && o.pw.is_none()
-                && o.bspline.is_none()
-                && o.mo_coefficients.is_some()
-                && !o.aos.shells.is_empty()
+            o.sole_gto().is_some_and(|aos| {
+                aos.n_image == 1 && o.mo_coefficients.is_some() && !aos.shells.is_empty()
+            })
         };
         // Periodic MO-GTO twin (the det state is carried, `det_carry_ok`): the
         // image-folded GFMC tables (`init/update_det_grad_lap_cache_folded`, the
         // screened periodic value + `pz_deriv` derivative family) on home-cell
         // wrapped positions, as the per-e_L FAST kinetic wraps them.
         // Force / stress runs take this FAST kinetic too: their periodic derivative kernels
-        // differentiate the SAME screened energy (`gfmc_forces::fast_screens`), so a
-        // force/stress run reports the e_L of an energy-only run.
+        // take the same e_L screens (`gfmc_forces::fast_screens`: value screen on values,
+        // derivative screen on derivatives), so a force/stress run reports the e_L of an
+        // energy-only run.
         let kin_carry_periodic = native_rng
             && det_carry_ok
-            && periodic_fast_gto(&gem.orb_up)
-            && periodic_fast_gto(&gem.orb_dn);
+            && ((periodic_fast_gto(&gem.orb_up) && periodic_fast_gto(&gem.orb_dn))
+                || generic_folded);
         // Molecular: carried in force/stress runs too, so their e_L is the same FAST
         // kinetic route as the energy-only run (the force differentiates that same
         // screened kinetic, see `gfmc_forces::FastScreen`).
@@ -15033,11 +13967,9 @@ impl NativeObsCtx {
         let j3_kin_carry = kin_carry
             && j3_carry_ok
             && s.j3_orb.as_ref().is_some_and(|o| {
-                o.aos.n_image == 1
-                    && o.pw.is_none()
-                    && o.bspline.is_none()
-                    && o.mo_coefficients.is_none()
-                    && !o.aos.shells.is_empty()
+                o.sole_gto().is_some_and(|aos| {
+                    aos.n_image == 1 && o.mo_coefficients.is_none() && !aos.shells.is_empty()
+                })
             });
         let mut kc_pos: Option<(Array2<f64>, Array2<f64>)> = None;
         let mut kin_cache: Option<crate::determinant::DetGradLapCache> = None;
@@ -15104,12 +14036,15 @@ impl NativeObsCtx {
             } else {
                 None
             };
-            let j3_state_for_el =
-                if native_rng && s.j3_orb.as_ref().is_some_and(|o| o.aos.n_image == 1) {
-                    last_j3.as_ref()
-                } else {
-                    None
-                };
+            let j3_state_for_el = if native_rng
+                && s.j3_orb
+                    .as_ref()
+                    .is_some_and(|o| o.sole_gto().is_some_and(|aos| aos.n_image == 1))
+            {
+                last_j3.as_ref()
+            } else {
+                None
+            };
 
             let grid_fast_owned: Option<Array2<f64>> = if !injected_inputs {
                 let base = base_grid.as_ref().unwrap();
@@ -15142,16 +14077,14 @@ impl NativeObsCtx {
                             kin_cache = Some(if kin_carry_periodic {
                                 crate::determinant::init_det_grad_lap_cache_folded(
                                     gem,
-                                    &crate::atomic_orbital::wrap_r(
-                                        &gem.orb_up.aos,
-                                        &r_up_cur.view(),
-                                    )
-                                    .view(),
-                                    &crate::atomic_orbital::wrap_r(
-                                        &gem.orb_dn.aos,
-                                        &r_dn_cur.view(),
-                                    )
-                                    .view(),
+                                    &gem.orb_up
+                                        .wrap_electrons(&r_up_cur.view())
+                                        .unwrap_or_else(|| r_up_cur.clone())
+                                        .view(),
+                                    &gem.orb_dn
+                                        .wrap_electrons(&r_dn_cur.view())
+                                        .unwrap_or_else(|| r_dn_cur.clone())
+                                        .view(),
                                 )
                             } else {
                                 crate::determinant::init_det_grad_lap_cache(
@@ -15183,7 +14116,12 @@ impl NativeObsCtx {
                                                     c,
                                                     is_up,
                                                     i,
-                                                    crate::atomic_orbital::wrap_pos(&orb.aos, pos),
+                                                    orb.gto_children()
+                                                        .map(|(_, aos)| aos)
+                                                        .find(|aos| aos.wrap_cell.is_some())
+                                                        .map_or(pos, |aos| {
+                                                            crate::atomic_orbital::wrap_pos(aos, pos)
+                                                        }),
                                                 );
                                             } else {
                                                 crate::determinant::update_det_grad_lap_cache_and_value(
@@ -15467,7 +14405,10 @@ impl NativeObsCtx {
         // columns are the sweep's own per-move `orb_single_complex` evaluations, so
         // the carried base differs from a per-step rebuild only at the SM-carry fp
         // floor (FAST chain). Test-only A/B hook: JQMC_RS_DET_COMPLEX_FRESH_BASE
-        // rebuilds the base every step (the pre-carry route).
+        // rebuilds the base every step (the pre-carry route). Both seeds take the
+        // guarded seed inverse (#1391): a Gauss-Jordan NaN at an exactly singular G
+        // would be carried through the whole chunk, since the refresh below fires
+        // only on `residual > threshold`, which a NaN residual never passes.
         let det_base_carry_ok = std::env::var_os("JQMC_RS_DET_COMPLEX_FRESH_BASE").is_none();
         let (mut g_cur_c, mut gi_cur_c) = if det_base_carry_ok {
             crate::timed!("chunk.base_c", {
@@ -15476,7 +14417,7 @@ impl NativeObsCtx {
                     &r_up_cur.view(),
                     &r_dn_cur.view(),
                 );
-                let gi = crate::complex_det::inverse_complex(&g);
+                let gi = crate::complex_det::geminal_inverse_guarded_complex(&g.view());
                 (g, gi)
             })
         } else {
@@ -15549,7 +14490,7 @@ impl NativeObsCtx {
                         &r_up_cur.view(),
                         &r_dn_cur.view(),
                     );
-                    gi_cur_c = crate::complex_det::inverse_complex(&g_cur_c);
+                    gi_cur_c = crate::complex_det::geminal_inverse_guarded_complex(&g_cur_c.view());
                 });
             }
             let res = crate::timed!(
@@ -15979,19 +14920,6 @@ fn complex_batch_to_pydict(
 
 #[pymethods]
 impl NativeObsCtx {
-    /// Exact immutable policy snapshot supplied when this context was built.
-    fn precision_policy(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        Ok(self.precision_policy.to_pydict(py)?.into_any().unbind())
-    }
-
-    /// Actual arithmetic dispatch selected for this immutable context.
-    fn precision_dispatch_support(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        Ok(native_precision_dispatch_policy(self.precision_policy)
-            .to_pydict(py)?
-            .into_any()
-            .unbind())
-    }
-
     /// Internal regression probe: all fixed-per-run complex observable families must
     /// point at one parsed geminal.  This intentionally reports UNIQUE backing objects,
     /// not Arc's reference count (temporary clones must not make the contract flaky).
@@ -17710,7 +16638,7 @@ impl NativeObsCtx {
             .j3m
             .as_ref()
             .ok_or_else(|| ctx_missing("param_deriv complex j3"))?;
-        let g = param_grad_twist::grad_t_j3_twist(
+        let g = param_grad_twist::grad_t_j3_twist_source(
             &a.gem,
             &a.jas,
             j3c,
@@ -17831,7 +16759,7 @@ impl NativeObsCtx {
             .as_ref()
             .ok_or_else(|| ctx_missing("param_deriv complex ecp"))?;
         let cell_v = e.cell.as_ref().map(|c| c.view());
-        let g = param_grad_twist::grad_ecp_j3_twist(
+        let g = param_grad_twist::grad_ecp_j3_twist_source(
             &a.gem,
             &a.jas,
             j3c,
@@ -18721,9 +17649,9 @@ impl NativeObsCtx {
             .as_ref()
             .ok_or_else(|| ctx_missing("param_deriv complex j3"))?;
         let out = batch_map(py, &r_up_b, &r_dn_b, |ru, rd| {
-            param_grad_twist::grad_t_j3_twist(&a.gem, &a.jas, j3c, &jm.view(), ru, rd)
+            param_grad_twist::grad_t_j3_twist_source(&a.gem, &a.jas, j3c, &jm.view(), ru, rd)
         });
-        Ok(stack_arr2(py, out))
+        Ok(stack_axis0_c64(&out).into_pyarray(py).into_any().unbind())
     }
 
     fn pd_el_ecp_j1_complex_batch(
@@ -18857,7 +17785,7 @@ impl NativeObsCtx {
             &weights,
             &grid_points_b,
             |ru, rd, w, gp| {
-                param_grad_twist::grad_ecp_j3_twist(
+                param_grad_twist::grad_ecp_j3_twist_source(
                     &a.gem,
                     &a.jas,
                     j3c,
@@ -18877,7 +17805,7 @@ impl NativeObsCtx {
                 )
             },
         )?;
-        Ok(stack_arr2(py, out))
+        Ok(stack_axis0_c64(&out).into_pyarray(py).into_any().unbind())
     }
 
     fn pd_ok_dtn_complex_batch(
@@ -19784,10 +18712,10 @@ impl NativeObsCtx {
     /// through the prescribed hops (`hop_is_up[k]`, `hop_electron[k]`,
     /// `hop_positions[k]`) and return, for every hop count in `checkpoints`
     /// (0 = seed), a dict with the carried determinant grad/lap (`carried`), a
-    /// from-scratch evaluation at the same configuration (`fresh`) and the
-    /// matrix-product contraction of the carried cache (`twin`), each a
-    /// `(grad_up, grad_dn, lap_up, lap_dn)` tuple. Dispatches on the ctx's
-    /// real or complex geminal; not used by any driver.
+    /// from-scratch evaluation at the same configuration (`fresh`) and, for a
+    /// real geminal, the matrix-product contraction of the carried cache
+    /// (`twin`), each a `(grad_up, grad_dn, lap_up, lap_dn)` tuple. Dispatches
+    /// on the ctx's real or complex geminal; not used by any driver.
     #[pyo3(signature = (r_up, r_dn, hop_is_up, hop_electron, hop_positions, checkpoints))]
     #[allow(clippy::too_many_arguments)]
     fn debug_det_grad_lap_chain(
@@ -19837,17 +18765,21 @@ impl NativeObsCtx {
                 &checkpoints,
             )
             .map_err(to_err)?;
-            for (hop, carried, fresh, twin) in rows {
+            for (hop, carried, fresh) in rows {
                 let d = pyo3::types::PyDict::new(py);
                 d.set_item("hop", hop)?;
-                for (name, v) in [("carried", carried), ("fresh", fresh), ("twin", twin)] {
+                for (name, v) in [("carried", carried), ("fresh", fresh)] {
+                    // The chain carries Laplacian ratios; the probe reports
+                    // grad^2 ln det (the XLA `compute_grads_and_laplacian_ln_Det_fast` contract).
+                    let lap_up = complex_det::ln_det_laplacian_from_ratio_complex(&v.0, &v.2);
+                    let lap_dn = complex_det::ln_det_laplacian_from_ratio_complex(&v.1, &v.3);
                     d.set_item(
                         name,
                         (
                             v.0.into_pyarray(py),
                             v.1.into_pyarray(py),
-                            v.2.into_pyarray(py),
-                            v.3.into_pyarray(py),
+                            lap_up.into_pyarray(py),
+                            lap_dn.into_pyarray(py),
                         ),
                     )?;
                 }
@@ -19879,13 +18811,17 @@ impl NativeObsCtx {
                 let d = pyo3::types::PyDict::new(py);
                 d.set_item("hop", hop)?;
                 for (name, v) in [("carried", carried), ("fresh", fresh), ("twin", twin)] {
+                    // The chain carries Laplacian ratios; the probe reports
+                    // grad^2 ln det (the XLA `compute_grads_and_laplacian_ln_Det_fast` contract).
+                    let lap_up = determinant::ln_det_laplacian_from_ratio(&v.0, &v.2);
+                    let lap_dn = determinant::ln_det_laplacian_from_ratio(&v.1, &v.3);
                     d.set_item(
                         name,
                         (
                             v.0.into_pyarray(py),
                             v.1.into_pyarray(py),
-                            v.2.into_pyarray(py),
-                            v.3.into_pyarray(py),
+                            lap_up.into_pyarray(py),
+                            lap_dn.into_pyarray(py),
                         ),
                     )?;
                 }
@@ -20082,7 +19018,7 @@ impl NativeObsCtx {
     ///    `final_key` is byte-equal.
     ///  * FAST: `injected_rts` empty (`(0, 3, 3)`) -> the rotation is built natively from
     ///    the SAME bit-exact threefry angles + native trig (statistically guarded).
-    #[pyo3(signature = (r_up, r_dn, alat, e_scf, num_per_meas, k0, k1, injected_rts, weights, base_grid_points, random_mesh=false, dltmove=false, nn=1, want_force=false, want_stress=false, debug_full_recompute=false, inverse_refresh_threshold=f64::INFINITY))]
+    #[pyo3(signature = (r_up, r_dn, alat, e_scf, num_per_meas, k0, k1, injected_rts, weights, base_grid_points, random_mesh=false, dltmove=false, nn=1, want_force=false, want_stress=false, inverse_refresh_threshold=f64::INFINITY))]
     #[allow(clippy::too_many_arguments)]
     fn run_gfmc_projection_n(
         &self,
@@ -20105,10 +19041,6 @@ impl NativeObsCtx {
         // stress in this one native call, analogous to `run_energy_chunk`.
         want_force: bool,
         want_stress: bool,
-        // The debug/oracle twin disables the
-        // carried interval potential state (full per-substep ee/ei/local-ECP
-        // recompute). The chain (hops, keys, sub-step count) is identical.
-        debug_full_recompute: bool,
         inverse_refresh_threshold: f64,
     ) -> PyResult<Py<PyAny>> {
         let g = self
@@ -20170,12 +19102,12 @@ impl NativeObsCtx {
             random_mesh,
             ecp_params.as_ref(),
             pbc.as_ref(),
-            debug_full_recompute,
         );
         let dict = pyo3::types::PyDict::new(py);
         dict.set_item("w_L", out.w_l)?;
         dict.set_item("e_L", out.e_l)?;
         dict.set_item("V_diag", out.v_diag)?;
+        dict.set_item("min_V_diag_minus_E_scf", out.min_v_diag_minus_e_scf)?;
         gfmc_force_block(
             self,
             py,
@@ -20197,6 +19129,8 @@ impl NativeObsCtx {
         dict.set_item("final_key", out.final_key.to_vec())?;
         dict.set_item("n_substeps", out.n_substeps)?;
         dict.set_item("n_pot_updates", out.n_pot_updates)?;
+        dict.set_item("v_pot_diag", out.v_pot_diag)?;
+        dict.set_item("ei_disc_rows", out.ei_disc_rows.clone())?;
         Ok(dict.into_any().unbind())
     }
 
@@ -20208,7 +19142,7 @@ impl NativeObsCtx {
     /// vs XLA cannot exist. Returns the last sub-step's e_L
     /// (jqmc `_projection_t` semantics) and the per-walker sub-step count
     /// (`n_substeps` -> `projection_counter`).
-    #[pyo3(signature = (r_up, r_dn, alat, tau, k0, k1, weights, base_grid_points, random_mesh=false, dltmove=false, nn=1, want_force=false, want_stress=false, debug_full_recompute=false, inverse_refresh_threshold=f64::INFINITY))]
+    #[pyo3(signature = (r_up, r_dn, alat, tau, k0, k1, weights, base_grid_points, random_mesh=false, dltmove=false, nn=1, want_force=false, want_stress=false, inverse_refresh_threshold=f64::INFINITY))]
     #[allow(clippy::too_many_arguments)]
     fn run_gfmc_projection_t(
         &self,
@@ -20226,10 +19160,6 @@ impl NativeObsCtx {
         nn: usize,
         want_force: bool,
         want_stress: bool,
-        // Debug/oracle twin route (IMPL-GFMC-INCREMENTAL-TWIN-001): disable the
-        // carried interval potential state (full per-substep ee/ei/local-ECP
-        // recompute). The chain (hops, keys, sub-step count) is identical.
-        debug_full_recompute: bool,
         inverse_refresh_threshold: f64,
     ) -> PyResult<Py<PyAny>> {
         let g = self
@@ -20280,7 +19210,6 @@ impl NativeObsCtx {
                 random_mesh,
                 ecp_params.as_ref(),
                 pbc.as_ref(),
-                debug_full_recompute,
             )
         );
         let dict = pyo3::types::PyDict::new(py);
@@ -20307,6 +19236,8 @@ impl NativeObsCtx {
         dict.set_item("final_key", out.final_key.to_vec())?;
         dict.set_item("n_substeps", out.n_substeps)?;
         dict.set_item("n_pot_updates", out.n_pot_updates)?;
+        dict.set_item("v_pot_diag", out.v_pot_diag)?;
+        dict.set_item("ei_disc_rows", out.ei_disc_rows.clone())?;
         Ok(dict.into_any().unbind())
     }
 
@@ -20325,7 +19256,7 @@ impl NativeObsCtx {
     /// trig off the same bit-exact threefry angles + the complex Sherman-Morrison mesh
     /// state). The driver's chain-mode gate decides which one production uses; the
     /// argument is not synthesised here.
-    #[pyo3(signature = (r_up, r_dn, alat, e_scf, num_per_meas, k0, k1, injected_rts, weights, base_grid_points, random_mesh=false, dltmove=false, nn=1, want_force=false, want_stress=false, debug_full_recompute=false, inverse_refresh_threshold=f64::INFINITY))]
+    #[pyo3(signature = (r_up, r_dn, alat, e_scf, num_per_meas, k0, k1, injected_rts, weights, base_grid_points, random_mesh=false, dltmove=false, nn=1, want_force=false, want_stress=false, inverse_refresh_threshold=f64::INFINITY))]
     #[allow(clippy::too_many_arguments)]
     fn run_gfmc_projection_n_complex(
         &self,
@@ -20345,10 +19276,6 @@ impl NativeObsCtx {
         nn: usize,
         want_force: bool,
         want_stress: bool,
-        // Debug/oracle twin route (IMPL-GFMC-INCREMENTAL-TWIN-001): disable the
-        // carried interval potential state (full per-substep ee/ei/local-ECP
-        // recompute). The chain (hops, keys, sub-step count) is identical.
-        debug_full_recompute: bool,
         inverse_refresh_threshold: f64,
     ) -> PyResult<Py<PyAny>> {
         let g = self
@@ -20408,7 +19335,6 @@ impl NativeObsCtx {
             random_mesh,
             ecp_params.as_ref(),
             &pbc_ref,
-            debug_full_recompute,
         );
         let dict = pyo3::types::PyDict::new(py);
         dict.set_item("w_L", out.w_l)?;
@@ -20417,6 +19343,7 @@ impl NativeObsCtx {
             pyo3::types::PyComplex::from_doubles(py, out.e_l.re, out.e_l.im),
         )?;
         dict.set_item("V_diag", out.v_diag)?;
+        dict.set_item("min_V_diag_minus_E_scf", out.min_v_diag_minus_e_scf)?;
         gfmc_force_block_complex(
             self,
             py,
@@ -20442,6 +19369,8 @@ impl NativeObsCtx {
         dict.set_item("final_key", out.final_key.to_vec())?;
         dict.set_item("n_substeps", out.n_substeps)?;
         dict.set_item("n_pot_updates", out.n_pot_updates)?;
+        dict.set_item("v_pot_diag", out.v_pot_diag)?;
+        dict.set_item("ei_disc_rows", out.ei_disc_rows.clone())?;
         Ok(dict.into_any().unbind())
     }
 
@@ -20451,7 +19380,7 @@ impl NativeObsCtx {
     /// path). Drives `gfmc_interval_t_complex`, and folds out the complex-twist HF/Pulay
     /// force + periodic stress on the measured final config when requested. Argument set
     /// and ORDER mirror the real `run_gfmc_projection_t` exactly.
-    #[pyo3(signature = (r_up, r_dn, alat, tau, k0, k1, weights, base_grid_points, random_mesh=false, dltmove=false, nn=1, want_force=false, want_stress=false, debug_full_recompute=false, inverse_refresh_threshold=f64::INFINITY))]
+    #[pyo3(signature = (r_up, r_dn, alat, tau, k0, k1, weights, base_grid_points, random_mesh=false, dltmove=false, nn=1, want_force=false, want_stress=false, inverse_refresh_threshold=f64::INFINITY))]
     #[allow(clippy::too_many_arguments)]
     fn run_gfmc_projection_t_complex(
         &self,
@@ -20469,10 +19398,6 @@ impl NativeObsCtx {
         nn: usize,
         want_force: bool,
         want_stress: bool,
-        // Debug/oracle twin route (IMPL-GFMC-INCREMENTAL-TWIN-001): disable the
-        // carried interval potential state (full per-substep ee/ei/local-ECP
-        // recompute). The chain (hops, keys, sub-step count) is identical.
-        debug_full_recompute: bool,
         inverse_refresh_threshold: f64,
     ) -> PyResult<Py<PyAny>> {
         let g = self
@@ -20521,7 +19446,6 @@ impl NativeObsCtx {
                 random_mesh,
                 ecp_params.as_ref(),
                 &pbc_ref,
-                debug_full_recompute,
             )
         );
         let dict = pyo3::types::PyDict::new(py);
@@ -20555,6 +19479,8 @@ impl NativeObsCtx {
         dict.set_item("final_key", out.final_key.to_vec())?;
         dict.set_item("n_substeps", out.n_substeps)?;
         dict.set_item("n_pot_updates", out.n_pot_updates)?;
+        dict.set_item("v_pot_diag", out.v_pot_diag)?;
+        dict.set_item("ei_disc_rows", out.ei_disc_rows.clone())?;
         Ok(dict.into_any().unbind())
     }
 
@@ -20569,7 +19495,7 @@ impl NativeObsCtx {
     /// returned dictionary has the same keys as the per-walker entry,
     /// each value gaining a leading walker axis. Completed walkers' final PRNG keys
     /// advance to the batch's maximum sub-step count, matching the XLA masked loop.
-    #[pyo3(signature = (r_up, r_dn, alat, tau, keys, weights, base_grid_points, random_mesh=false, dltmove=false, nn=1, want_force=false, want_stress=false, debug_full_recompute=false, inverse_refresh_threshold=f64::INFINITY))]
+    #[pyo3(signature = (r_up, r_dn, alat, tau, keys, weights, base_grid_points, random_mesh=false, dltmove=false, nn=1, want_force=false, want_stress=false, inverse_refresh_threshold=f64::INFINITY))]
     #[allow(clippy::too_many_arguments)]
     fn run_gfmc_projection_t_batch(
         &self,
@@ -20586,10 +19512,6 @@ impl NativeObsCtx {
         nn: usize,
         want_force: bool,
         want_stress: bool,
-        // Debug/oracle twin route (IMPL-GFMC-INCREMENTAL-TWIN-001): disable the
-        // carried interval potential state (full per-substep ee/ei/local-ECP
-        // recompute). The chain (hops, keys, sub-step count) is identical.
-        debug_full_recompute: bool,
         inverse_refresh_threshold: f64,
     ) -> PyResult<Py<PyAny>> {
         let g = self
@@ -20657,7 +19579,6 @@ impl NativeObsCtx {
                         random_mesh,
                         ecp_params.as_ref(),
                         pbc.as_ref(),
-                        debug_full_recompute,
                     )
                 );
                 let forces = gfmc_force_compute(
@@ -20748,7 +19669,7 @@ impl NativeObsCtx {
     /// chain (JAX-drawn mesh rotations, one stack per walker) or an empty `(0, 3, 3)` /
     /// `(0, ...)` array for FAST (native mesh). Returns the per-walker dict with a walker
     /// axis first (adds `V_diag`).
-    #[pyo3(signature = (r_up, r_dn, alat, e_scf, num_per_meas, keys, injected_rts, weights, base_grid_points, random_mesh=false, dltmove=false, nn=1, want_force=false, want_stress=false, debug_full_recompute=false, inverse_refresh_threshold=f64::INFINITY))]
+    #[pyo3(signature = (r_up, r_dn, alat, e_scf, num_per_meas, keys, injected_rts, weights, base_grid_points, random_mesh=false, dltmove=false, nn=1, want_force=false, want_stress=false, inverse_refresh_threshold=f64::INFINITY))]
     #[allow(clippy::too_many_arguments)]
     fn run_gfmc_projection_n_batch(
         &self,
@@ -20767,10 +19688,6 @@ impl NativeObsCtx {
         nn: usize,
         want_force: bool,
         want_stress: bool,
-        // Debug/oracle twin route (IMPL-GFMC-INCREMENTAL-TWIN-001): disable the
-        // carried interval potential state (full per-substep ee/ei/local-ECP
-        // recompute). The chain (hops, keys, sub-step count) is identical.
-        debug_full_recompute: bool,
         inverse_refresh_threshold: f64,
     ) -> PyResult<Py<PyAny>> {
         let g = self
@@ -20859,7 +19776,6 @@ impl NativeObsCtx {
                     random_mesh,
                     ecp_params.as_ref(),
                     pbc.as_ref(),
-                    debug_full_recompute,
                 );
                 let forces = gfmc_force_compute(
                     ctx,
@@ -20890,6 +19806,7 @@ impl NativeObsCtx {
         let mut w_l = Vec::with_capacity(nw);
         let mut e_l = Vec::with_capacity(nw);
         let mut v_diag = Vec::with_capacity(nw);
+        let mut min_gap = Vec::with_capacity(nw);
         let mut nsub = Vec::with_capacity(nw);
         let mut npot = Vec::with_capacity(nw);
         let mut ru_v = Vec::with_capacity(nw);
@@ -20900,6 +19817,7 @@ impl NativeObsCtx {
             w_l.push(out.w_l);
             e_l.push(out.e_l);
             v_diag.push(out.v_diag);
+            min_gap.push(out.min_v_diag_minus_e_scf);
             nsub.push(out.n_substeps as u64);
             npot.push(out.n_pot_updates);
             fk[[w, 0]] = out.final_key[0];
@@ -20921,6 +19839,10 @@ impl NativeObsCtx {
             numpy::ndarray::Array1::from_vec(v_diag).into_pyarray(py),
         )?;
         dict.set_item(
+            "min_V_diag_minus_E_scf",
+            numpy::ndarray::Array1::from_vec(min_gap).into_pyarray(py),
+        )?;
+        dict.set_item(
             "n_substeps",
             numpy::ndarray::Array1::from_vec(nsub).into_pyarray(py),
         )?;
@@ -20940,7 +19862,7 @@ impl NativeObsCtx {
     /// function of `Re(b_L)`; see `run_gfmc_projection_t_complex`). `e_L` comes back as a
     /// `(nw,)` complex128 array. As in the real batch, final PRNG keys advance through
     /// masked steps up to the batch maximum; physical interval outputs are unchanged.
-    #[pyo3(signature = (r_up, r_dn, alat, tau, keys, weights, base_grid_points, random_mesh=false, dltmove=false, nn=1, want_force=false, want_stress=false, debug_full_recompute=false, inverse_refresh_threshold=f64::INFINITY))]
+    #[pyo3(signature = (r_up, r_dn, alat, tau, keys, weights, base_grid_points, random_mesh=false, dltmove=false, nn=1, want_force=false, want_stress=false, inverse_refresh_threshold=f64::INFINITY))]
     #[allow(clippy::too_many_arguments)]
     fn run_gfmc_projection_t_complex_batch(
         &self,
@@ -20957,10 +19879,6 @@ impl NativeObsCtx {
         nn: usize,
         want_force: bool,
         want_stress: bool,
-        // Debug/oracle twin route (IMPL-GFMC-INCREMENTAL-TWIN-001): disable the
-        // carried interval potential state (full per-substep ee/ei/local-ECP
-        // recompute). The chain (hops, keys, sub-step count) is identical.
-        debug_full_recompute: bool,
         inverse_refresh_threshold: f64,
     ) -> PyResult<Py<PyAny>> {
         let g = self
@@ -21026,7 +19944,6 @@ impl NativeObsCtx {
                         random_mesh,
                         ecp_params.as_ref(),
                         &pbc_ref,
-                        debug_full_recompute,
                     )
                 );
                 let forces = gfmc_force_compute_complex(
@@ -21115,7 +20032,7 @@ impl NativeObsCtx {
     /// real `run_gfmc_projection_n_batch` (the complex GFMC_n interval has the same fixed
     /// sub-step count), though the driver currently drives complex FAST-only. `e_L` is a
     /// `(nw,)` complex128 array.
-    #[pyo3(signature = (r_up, r_dn, alat, e_scf, num_per_meas, keys, injected_rts, weights, base_grid_points, random_mesh=false, dltmove=false, nn=1, want_force=false, want_stress=false, debug_full_recompute=false, inverse_refresh_threshold=f64::INFINITY))]
+    #[pyo3(signature = (r_up, r_dn, alat, e_scf, num_per_meas, keys, injected_rts, weights, base_grid_points, random_mesh=false, dltmove=false, nn=1, want_force=false, want_stress=false, inverse_refresh_threshold=f64::INFINITY))]
     #[allow(clippy::too_many_arguments)]
     fn run_gfmc_projection_n_complex_batch(
         &self,
@@ -21134,10 +20051,6 @@ impl NativeObsCtx {
         nn: usize,
         want_force: bool,
         want_stress: bool,
-        // Debug/oracle twin route (IMPL-GFMC-INCREMENTAL-TWIN-001): disable the
-        // carried interval potential state (full per-substep ee/ei/local-ECP
-        // recompute). The chain (hops, keys, sub-step count) is identical.
-        debug_full_recompute: bool,
         inverse_refresh_threshold: f64,
     ) -> PyResult<Py<PyAny>> {
         let g = self
@@ -21222,7 +20135,6 @@ impl NativeObsCtx {
                     random_mesh,
                     ecp_params.as_ref(),
                     &pbc_ref,
-                    debug_full_recompute,
                 );
                 let forces = gfmc_force_compute_complex(
                     ctx,
@@ -21253,6 +20165,7 @@ impl NativeObsCtx {
         let mut w_l = Vec::with_capacity(nw);
         let mut e_l = Vec::with_capacity(nw);
         let mut v_diag = Vec::with_capacity(nw);
+        let mut min_gap = Vec::with_capacity(nw);
         let mut nsub = Vec::with_capacity(nw);
         let mut npot = Vec::with_capacity(nw);
         let mut ru_v = Vec::with_capacity(nw);
@@ -21263,6 +20176,7 @@ impl NativeObsCtx {
             w_l.push(out.w_l);
             e_l.push(out.e_l);
             v_diag.push(out.v_diag);
+            min_gap.push(out.min_v_diag_minus_e_scf);
             nsub.push(out.n_substeps as u64);
             npot.push(out.n_pot_updates);
             fk[[w, 0]] = out.final_key[0];
@@ -21284,6 +20198,10 @@ impl NativeObsCtx {
             numpy::ndarray::Array1::from_vec(v_diag).into_pyarray(py),
         )?;
         dict.set_item(
+            "min_V_diag_minus_E_scf",
+            numpy::ndarray::Array1::from_vec(min_gap).into_pyarray(py),
+        )?;
+        dict.set_item(
             "n_substeps",
             numpy::ndarray::Array1::from_vec(nsub).into_pyarray(py),
         )?;
@@ -21302,7 +20220,7 @@ impl NativeObsCtx {
 /// Owned GFMC force/stress fold-in buffers for ONE walker (the raw kernel outputs
 /// before any Python marshalling). `gfmc_force_compute[_complex]` produce these off the
 /// GIL inside the Rayon closure; `PyReadonlyArray` and `into_pyarray`
-/// must not appear under `py.allow_threads`); the batch entry stacks them into the
+/// must not appear under `py.detach`); the batch entry stacks them into the
 /// walker-axis dict afterwards, and the per-walker entry marshals one directly via
 /// [`set_gfmc_force_block_single`].
 struct GfmcForceOut {
@@ -21723,7 +20641,7 @@ fn marshal_gfmc_forces_batched(
 /// Pulay force/stress consumes the projection's carried determinant inverse.
 /// Stateless/debug entry points retain independent parity surfaces. Family (molecular ae/ecp vs
 /// periodic ecp) is picked from the once-parsed `GfmcArgs`; the excluded cases
-/// (periodic-AE force, MPC HF, complex-C MO-J3, non-pgto stress leaves) never build the
+/// (periodic-AE force, MPC HF, non-pgto stress leaves) never build the
 /// force args and stay on the per-step JAX path (driver gate).
 #[allow(clippy::too_many_arguments)]
 fn gfmc_force_block(
@@ -21856,6 +20774,13 @@ fn vec_pyarray(py: Python<'_>, v: Vec<f64>) -> Py<PyAny> {
         .unbind()
 }
 
+fn vec_pyarray_c64(py: Python<'_>, v: Vec<numpy::Complex64>) -> Py<PyAny> {
+    numpy::ndarray::Array1::from_vec(v)
+        .into_pyarray(py)
+        .into_any()
+        .unbind()
+}
+
 // ---------------------------------------------------------------------------
 // Batched `pd_*` helpers fan one parameter-derivative kernel
 // over the walker axis through the `for_each_walker` harness, then stack the
@@ -21871,7 +20796,7 @@ fn vec_pyarray(py: Python<'_>, v: Vec<f64>) -> Py<PyAny> {
 /// Fan `f(r_up[w], r_dn[w])` over the walker axis. `r_up_b`/`r_dn_b` are
 /// `(nw, N, 3)`; the owned copies are captured `Sync` by the closure (they are read
 /// only). Callers extract `&ParamDerivArgs` (fallible) BEFORE calling this so the
-/// closure itself is infallible (no `PyErr` under `allow_threads`).
+/// closure itself is infallible (no `PyErr` under `detach`).
 fn batch_map<T: Send>(
     py: Python<'_>,
     r_up_b: &numpy::PyReadonlyArray3<f64>,
@@ -22061,16 +20986,18 @@ fn py_prof_dump(tag: &str) {
 ///  3/4 candidate build/refresh molecular GTO,
 ///  5/6 build/refresh periodic pGTO, 7/8 build/refresh B-spline,
 ///  9/10 build/refresh pGTO+PW, 11 det candidate slow-path mesh evals,
-///  12 J3 slow fallbacks, 13 generic det derivative-cache builds,
-///  14-23 complex candidate-table counters, 24-40 complex derivative-cache
+///  12 generic det derivative-cache builds, 13 complex carried-state intervals,
+///  14-20 complex candidate-table counters, 21-37 complex derivative-cache
 ///  counters,
-///  41 det grad/lap slow, 42 J1/J2 grad/lap slow, 43 J3 grad/lap slow,
-///  44 DTN grad/lap slow -- the real-path derivative-cache miss counters.
-///  Supported fixtures require zero in both full and mixed precision. Index 44
-///  also reports DTN work repeated by an unexpected J1/J2 full rebuild
-///  45-47 kinetic DTN tabpip, 48-55 J1/J2 kinetic/ECP tabpip,
-///  56-60 determinant winv, 61-63 ECP DTN tabpip,
-///  and 64/65 force inverse handoff/fallback
+///  38 det grad/lap slow, 39 J1/J2 grad/lap slow, 40 J3 grad/lap slow,
+///  41 DTN grad/lap slow -- the real-path derivative-cache miss counters;
+///  supported fixtures require zero. Index 41 also reports DTN work repeated
+///  by an unexpected J1/J2 full rebuild.
+///  42-44 kinetic DTN tabpip, 45-52 J1/J2 kinetic/ECP tabpip,
+///  53-57 determinant winv, 58-60 ECP DTN tabpip,
+///  61/62 force inverse handoff/fallback, 63/64 candidate MO tiled/dense,
+///  65-68 ECP group and cut counters, 69 DTN far rows,
+///  70 complex grouped ECP-force Jastrow ratios
 ///  (full append-only index list at `gfmc::gfmc_route_counters`).
 #[pyfunction]
 #[pyo3(name = "gfmc_route_counters")]
@@ -22133,16 +21060,6 @@ fn py_geminal_equilibration_max_exponent() -> i32 {
 #[pyo3(name = "gfmc_route_counters_reset")]
 fn py_gfmc_route_counters_reset() {
     crate::gfmc::gfmc_route_counters_reset()
-}
-
-/// Whether any GFMC projection mesh took the full-value J3 slow fallback
-/// (no streaming J3 ratio state) since the last call; clears the witness. Unlike
-/// `gfmc_route_counters` this witness is always on, so production can log a
-/// once-per-run warning about the (O(10-100x) slower) route.
-#[pyfunction]
-#[pyo3(name = "gfmc_take_j3_slow_fallback_seen")]
-fn py_gfmc_take_j3_slow_fallback_seen() -> bool {
-    crate::gfmc::gfmc_take_j3_slow_fallback_seen()
 }
 
 // ---------------------------------------------------------------------------
@@ -22256,7 +21173,6 @@ fn jqmc_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     }
     m.add("__setting_consts__", compiled_settings)?;
     m.add_class::<NativeObsCtx>()?;
-    m.add_class::<NativeConstructionPrecision>()?;
     // Rayon thread control and walker-batch harness probe.
     m.add_function(wrap_pyfunction!(py_configure_threads, m)?)?;
     m.add_function(wrap_pyfunction!(py_current_num_threads, m)?)?;
@@ -22289,14 +21205,10 @@ fn jqmc_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m
     )?)?;
     m.add_function(wrap_pyfunction!(py_walker_batch_probe, m)?)?;
-    m.add_function(wrap_pyfunction!(py_native_precision_zones, m)?)?;
-    m.add_function(wrap_pyfunction!(py_native_precision_support, m)?)?;
-    m.add_function(wrap_pyfunction!(py_configure_native_precision, m)?)?;
     m.add_function(wrap_pyfunction!(py_prof_enable, m)?)?;
     m.add_function(wrap_pyfunction!(py_prof_dump, m)?)?;
     m.add_function(wrap_pyfunction!(py_gfmc_route_counters, m)?)?;
     m.add_function(wrap_pyfunction!(py_gfmc_route_counters_reset, m)?)?;
-    m.add_function(wrap_pyfunction!(py_gfmc_take_j3_slow_fallback_seen, m)?)?;
     m.add_function(wrap_pyfunction!(py_route_predicate_counters, m)?)?;
     m.add_function(wrap_pyfunction!(
         py_sm_inverse_refresh_residual_threshold,
@@ -22320,9 +21232,6 @@ fn jqmc_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?)?;
     m.add_function(wrap_pyfunction!(py_compute_bare_coulomb_potential, m)?)?;
     m.add_function(wrap_pyfunction!(py_compute_jastrow_one_body, m)?)?;
-    m.add_function(wrap_pyfunction!(py_jastrow_kstress_debug, m)?)?;
-    m.add_function(wrap_pyfunction!(py_smooth_dist_debug, m)?)?;
-    m.add_function(wrap_pyfunction!(py_smooth_dist_hess_debug, m)?)?;
     m.add_function(wrap_pyfunction!(py_compute_jastrow_two_body, m)?)?;
     m.add_function(wrap_pyfunction!(py_compute_jastrow_three_body_value, m)?)?;
     m.add_function(wrap_pyfunction!(py_jastrow_1b2b_ratio, m)?)?;
@@ -22345,7 +21254,6 @@ fn jqmc_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_compute_aos_exact, m)?)?;
     m.add_function(wrap_pyfunction!(py_compute_aos_grad_exact, m)?)?;
     m.add_function(wrap_pyfunction!(py_compute_aos_grad_lap_fast_cut, m)?)?;
-    m.add_function(wrap_pyfunction!(py_e_l_fast_screened, m)?)?;
     m.add_function(wrap_pyfunction!(py_compute_aos_value_fast_cut, m)?)?;
     m.add_function(wrap_pyfunction!(_tf_threefry, m)?)?;
     m.add_function(wrap_pyfunction!(_tf_split, m)?)?;
@@ -22369,6 +21277,11 @@ fn jqmc_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_compute_aos_vgl_complex, m)?)?;
     m.add_function(wrap_pyfunction!(py_compute_aos_hessian_complex, m)?)?;
     m.add_function(wrap_pyfunction!(py_compute_geminal_complex, m)?)?;
+    m.add_function(wrap_pyfunction!(py_det_moved_candidate_drift_numerator, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        py_det_moved_candidate_drift_numerator_complex,
+        m
+    )?)?;
     m.add_function(wrap_pyfunction!(py_verify_sm_ratio_complex, m)?)?;
     m.add_function(wrap_pyfunction!(py_compute_ln_det_complex, m)?)?;
     m.add_function(wrap_pyfunction!(py_grad_ln_det_mo_complex, m)?)?;
@@ -22483,7 +21396,6 @@ fn jqmc_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m
     )?)?;
     m.add_function(wrap_pyfunction!(py_fast_ecp_nonlocal_radial_cut, m)?)?;
-    m.add_function(wrap_pyfunction!(py_ecp_nonlocal_fast_radial_cut_probe, m)?)?;
     m.add_function(wrap_pyfunction!(py_compute_local_energy, m)?)?;
     m.add_function(wrap_pyfunction!(py_compute_local_energy_fast, m)?)?;
     m.add_function(wrap_pyfunction!(py_compute_local_energy_fast_complex, m)?)?;

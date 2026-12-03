@@ -1,4 +1,4 @@
-"""Native CPU selection, lossless input transport and live zone-policy wiring."""
+"""Native CPU route selection and lossless input transport."""
 
 # Copyright (C) 2024- Kosuke Nakano
 # All rights reserved.
@@ -40,8 +40,7 @@ import numpy as np
 import pytest
 import jqmc_rs
 
-from jqmc import jqmc_gfmc, jqmc_mcmc
-from jqmc._precision import is_mixed_precision_enabled, precision_policy_snapshot
+from jqmc import _driver_helpers, _setting, jqmc_gfmc, jqmc_mcmc
 from jqmc._setting import MCMC_MIN_STEPS
 from jqmc.hamiltonians import Hamiltonian_data
 from jqmc.jastrow_factor import Jastrow_data, Jastrow_two_body_data
@@ -65,21 +64,21 @@ pytestmark = [pytest.mark.light, pytest.mark.without_chdir]
         ("1", True, "gpu", False),
     ],
 )
-def test_native_cpu_predicate_does_not_exclude_mixed(monkeypatch, env_flag, default_flag, backend, expected):
-    """Both precision modes use the explicit flag/default and CPU-only truth table.
+def test_native_cpu_route_predicate_truth_table(monkeypatch, env_flag, default_flag, backend, expected):
+    """The Rust route follows the explicit flag/default and CPU-only truth table.
 
     Literal parameters cover default on/off, overriding each default, every
     disabled spelling and a non-CPU backend. No Hamiltonian or electron
-    coordinates are needed. This shared GFMC predicate is distinct from
+    coordinates are needed. This shared driver predicate is distinct from
     extension import success and per-observable eligibility.
     """
     if env_flag is None:
         monkeypatch.delenv("JQMC_FLAG_RUST_ON_CPU", raising=False)
     else:
         monkeypatch.setenv("JQMC_FLAG_RUST_ON_CPU", env_flag)
-    monkeypatch.setattr(jqmc_gfmc, "flag_rust_on_CPU", default_flag)
+    monkeypatch.setattr(_setting, "flag_rust_on_CPU", default_flag)
     monkeypatch.setattr(jax, "default_backend", lambda: backend)
-    assert jqmc_gfmc._rust_cpu_backend_active() is expected
+    assert _driver_helpers.rust_route_active() is expected
 
 
 @pytest.mark.parametrize("backend", ["numpy", "jax"])
@@ -116,15 +115,15 @@ def test_native_leaf_transport_preserves_values_and_backend(backend, dtype):
 
 @pytest.mark.parametrize("driver", ["MCMC", "GFMC_n", "GFMC_t"])
 @pytest.mark.gdd_electron_configuration(mode="required", position_source="production-driver-generated")
-def test_native_context_receives_current_policy_and_unchanged_input(monkeypatch, driver):
-    """Real native contexts receive the active policy and the same rounded Hamiltonian.
+def test_native_context_receives_unchanged_input(monkeypatch, driver):
+    """Real native contexts receive the same rounded Hamiltonian.
 
     Committed molecular H2 AE Cartesian/MO has one up/one down electron and
     a Pade J2 parameter of 1.1, built in the current precision mode. Use seed
     12345 and two walkers without cond(G) filtering. MCMC runs its minimum
     measurement count; each GFMC driver resolves its real native interval
     context. A thin wrapper records the inputs then calls the real Rust
-    builder. Exact leaf values and the complete live zone policy are checked.
+    builder. Exact leaf values are checked.
     Empty ECP leaves retain shape and dtype, without counting empty value
     comparisons as numerical evidence.
     This proves dispatch and transport, not an independent energy oracle.
@@ -140,13 +139,11 @@ def test_native_context_receives_current_policy_and_unchanged_input(monkeypatch,
         coulomb_potential_data=coulomb,
         wavefunction_data=Wavefunction_data(geminal_data=geminal, jastrow_data=jastrow),
     )
-    expected_policy = precision_policy_snapshot()
-    assert expected_policy["ao_eval"] == ("float32" if is_mixed_precision_enabled() else "float64")
     observed = []
     real_builder = jqmc_rs.build_obs_ctx
 
     def capture(*args, **kwargs):
-        observed.append((args[:3], dict(kwargs["precision_policy"])))
+        observed.append(args[:3])
         return real_builder(*args, **kwargs)
 
     monkeypatch.setenv("JQMC_FLAG_RUST_ON_CPU", "1")
@@ -163,8 +160,7 @@ def test_native_context_receives_current_policy_and_unchanged_input(monkeypatch,
             sampler = jqmc_gfmc.GFMC_t(**common, alat=0.3, tau=0.05)
         assert sampler._resolve_native_gfmc_chunk(driver[-1]) is not None
     assert len(observed) == 1
-    actual_parts, actual_policy = observed[0]
-    assert actual_policy == expected_policy
+    actual_parts = observed[0]
     for original, actual in zip((geminal, jastrow, coulomb), actual_parts, strict=True):
         original_leaves, original_tree = jax.tree_util.tree_flatten(original)
         actual_leaves, actual_tree = jax.tree_util.tree_flatten(actual)
@@ -189,38 +185,17 @@ def test_native_context_receives_current_policy_and_unchanged_input(monkeypatch,
                     assert packed.dtype == np.complex128
 
 
-@pytest.mark.parametrize("driver", ["MCMC", "GFMC_n", "GFMC_t"])
-@pytest.mark.gdd_electron_configuration(mode="required", position_source="production-driver-generated")
-def test_native_policy_verdict_rejects_wrong_driver_policy(monkeypatch, driver):
-    """After a passing real-context baseline, detect a different AO arithmetic policy.
-
-    Flip only the ao_eval zone supplied by the driver; both values are valid
-    native schema entries, so an unrelated schema exception cannot pass this
-    test. The actual context is still constructed and the exact policy verdict
-    must fail. No trajectory average or statistical acceptance is involved.
-    """
-    with monkeypatch.context() as baseline:
-        test_native_context_receives_current_policy_and_unchanged_input(baseline, driver)
-    policy = precision_policy_snapshot()
-    changed = dict(policy)
-    changed["ao_eval"] = "float64" if policy["ao_eval"] == "float32" else "float32"
-    module = jqmc_mcmc if driver == "MCMC" else jqmc_gfmc
-    monkeypatch.setattr(module, "precision_policy_snapshot", lambda: dict(changed))
-    with pytest.raises(AssertionError, match="ao_eval"):
-        test_native_context_receives_current_policy_and_unchanged_input(monkeypatch, driver)
-
-
 @pytest.mark.parametrize("env_flag", ["1"])
 def test_native_predicate_verdict_rejects_forced_off_cpu(monkeypatch, env_flag):
     """A passing enabled-CPU baseline rejects a predicate that incorrectly disables it.
 
-    This is a nonnumerical truth-table check in both precision modes, separate
-    from the exact numerical transport checks. No Hamiltonian is needed.
+    This is a nonnumerical truth-table check, separate from the exact numerical
+    transport checks. No Hamiltonian is needed.
     """
-    test_native_cpu_predicate_does_not_exclude_mixed(monkeypatch, env_flag, True, "cpu", True)
-    monkeypatch.setattr(jqmc_gfmc, "_rust_cpu_backend_active", lambda: False)
+    test_native_cpu_route_predicate_truth_table(monkeypatch, env_flag, True, "cpu", True)
+    monkeypatch.setattr(_driver_helpers, "rust_route_active", lambda: False)
     with pytest.raises(AssertionError):
-        test_native_cpu_predicate_does_not_exclude_mixed(monkeypatch, env_flag, True, "cpu", True)
+        test_native_cpu_route_predicate_truth_table(monkeypatch, env_flag, True, "cpu", True)
 
 
 @pytest.mark.parametrize("fault", ["value-change", "integer-cast"])

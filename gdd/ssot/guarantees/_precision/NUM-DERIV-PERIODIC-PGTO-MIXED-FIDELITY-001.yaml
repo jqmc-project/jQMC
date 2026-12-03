@@ -63,3 +63,19 @@ required_evidence:
           mixed:
             policy: CMP-MIXED-FULL-FIDELITY-001
             quantity_class: parameter_derivative
+  - pytest_node: tests/test_jqmc_kernel/test_jqmc_derivatives.py::test_pbc_real_pgto_contracted_basis_grads_vs_auto
+    required_precision_modes: [mixed]
+    required_parameter_cases:
+    - {quantity: ln_Psi}
+    - {quantity: e_L}
+    executable_checks:
+      mixed-production-vs-full-production:
+        site: tests/test_jqmc_kernel/test_jqmc_derivatives.py::test_pbc_real_pgto_contracted_basis_grads_vs_auto#helper-inequality-1
+        comparator: python.inequality
+        actual: {role: mixed-analytical-parameter-block, expression: 'analytic[name]'}
+        reference: {role: full-analytical-parameter-block, expression: 'reference[name]'}
+        iterations:
+          variable: name
+          required_values: [lambda_basis_exp, lambda_basis_coeff]
+        precision:
+          mixed: {policy: CMP-MIXED-FULL-FIDELITY-001, quantity_class: parameter_derivative}

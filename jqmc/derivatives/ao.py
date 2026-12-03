@@ -153,7 +153,7 @@ def pw_value_grad_lap_dcell(
 # R2 -- plane-wave AO ELECTRON-position derivative kernels (kinetic side)
 # ----------------------------------------------------------------------------
 # The kinetic drift / force / stress contract the per-AO grad, grad-of-laplacian
-# and Hessian (the pgto_deriv.pgto_{grad,gradlap,hessian} interface). For the real
+# and Hessian (the ao_deriv.ao_{grad,gradlap,hessian} interface). For the real
 # Gamma plane-wave leaf AO_k = cos(phi_k), phi_k = G_k.r - is_sin_k*pi/2, every
 # d/dr_d steps the phase (cos->-sin->-cos->sin) and pulls a G_d, so the whole
 # tower is closed form: with val=cos(phi), dval=-sin(phi) (= the forward's
@@ -363,7 +363,7 @@ def bspline_value_grad_lap_dcell(
 # CONSTANT here (cell fixed for the electron derivative -- no da_mat strain term). Reuses the exact
 # dH_ij(v) machinery of bspline_value_grad_lap_dcell with v = M[:,d] (the dt/dr column).
 def _bspline_kinetic_fields(aos: AOs_bspline_data, r_carts: jax.Array) -> _KineticFields:
-    """(grad, gradlap, hessian) for a B-spline leaf, matching pgto_deriv.pgto_* shapes:
+    """(grad, gradlap, hessian) for a B-spline leaf, matching ao_deriv.ao_* shapes:
     grad/gradlap (3, num_ao, N), hessian (3, 3, num_ao, N). EAGER (np at the boundary)."""
     order = aos.spline_order
     coeffs = aos._coeffs_cube_jnp
@@ -683,7 +683,8 @@ def sphe_basis_param_jvp(
     r_R_uq = (r_carts[None, :, :] - R_uniq[:, None, :]).astype(dtype)
     s2 = jnp.sum(r_R**2, axis=-1)  # (num_prim, N_e)
 
-    c = aos._coefficients_jnp.astype(dtype)  # (num_prim,)
+    chain = aos._contraction_normalization_chain_jnp()  # once per leaf and call
+    c = aos._expanded_contraction_jnp(chain[3]).astype(dtype)  # unit-norm, (num_prim,)
     Z = aos._exponents_jnp.astype(dtype)
     l = aos._angular_momentums_prim_jnp
     m = aos._magnetic_quantum_numbers_prim_jnp
@@ -715,10 +716,12 @@ def sphe_basis_param_jvp(
         - 4.0 * Z[:, None] * pref * grad_S_dot_r
     )
 
-    # tangents expanded to per-AO-prim
+    # The kernels evaluate the unit-norm contraction: carry the radial tangent
+    # through the normalization, then expand it to per-AO-prim.
+    d_exponents, d_coefficients = aos._normalized_radial_tangent(jnp.asarray(d_exponents), jnp.asarray(d_coefficients), chain)
     a2sp = jnp.asarray(aos.ao_prim_to_shell_prim, dtype=jnp.int32)
     dZ = jnp.asarray(d_exponents, dtype=dtype)[a2sp]  # (num_prim,)
-    dc = jnp.asarray(d_coefficients, dtype=dtype)[a2sp] * aos._coefficient_scales_prim_jnp
+    dc = jnp.asarray(d_coefficients, dtype=dtype)[a2sp]
     kappa = (2.0 * l_f[:, None] + 3.0) / (4.0 * Z[:, None]) - s2  # (num_prim, N_e)
     weighted_dZ = (c * dZ)[:, None]
     base = kappa * weighted_dZ + dc[:, None]  # (num_prim, N_e)

@@ -52,15 +52,34 @@ use pyo3::types::PyAnyMethods;
 /// An orbital basis used by a geminal spin block: either raw AOs, or MOs
 /// (`mo_coefficients @ AO`). Mirrors `compute_orb_api` dispatch.
 #[derive(Clone)]
+pub enum AoLeaf {
+    Gto(Box<AosGtoData>),
+    Pw(crate::atomic_orbital::AosPwData),
+    Bspline(crate::bspline::AosBsplineData),
+}
+
+impl AoLeaf {
+    #[inline]
+    pub(crate) fn num_ao(&self) -> usize {
+        match self {
+            Self::Gto(aos) => aos.num_ao,
+            Self::Pw(aos) => aos.num_ao,
+            Self::Bspline(aos) => aos.num_ao,
+        }
+    }
+}
+
+/// One child of an AO basis, at its first row on the composite AO axis.
+#[derive(Clone)]
+pub struct AoChild {
+    pub offset: usize,
+    pub leaf: AoLeaf,
+}
+
+#[derive(Clone)]
 pub struct OrbData {
-    pub(crate) precision_policy: crate::PrecisionPolicy,
-    pub aos: AosGtoData,
-    /// Plane-wave child of a pgto(+)pw composite basis (`None` for pure-pGTO). The
-    /// composite concatenates the children along the AO axis; `gto_first` records
-    /// whether the gto block precedes the pw block (so the MO-coefficient columns
-    /// line up).
-    pub pw: Option<crate::atomic_orbital::AosPwData>,
-    pub gto_first: bool,
+    /// AO children in Python order. Offsets ascend without gaps in the real view.
+    pub children: Vec<AoChild>,
     /// `(num_mo, num_ao)` if this is an MO basis; `None` for a raw AO basis.
     pub mo_coefficients: Option<Array2<f64>>,
     /// Transposed MO coefficients `(num_ao, num_mo)`, row-contiguous -- each AO's
@@ -68,10 +87,6 @@ pub struct OrbData {
     /// projection `out += ao[a]*C_T[a,:]` over only the AOs that survive the
     /// distance cutoff (the molecular analogue of the periodic image cutoff).
     pub mo_coefficients_t: Option<Array2<f64>>,
-    /// B-spline AO leaf (`AOs_bspline_data`, periodic real-Gamma). Mutually exclusive with
-    /// the GTO/PW leaves; when `Some`, value/grad/lap come from the spline (MO layer,
-    /// if any, is applied on top exactly as for GTO -- for the SD bspline it is identity).
-    pub bspline: Option<crate::bspline::AosBsplineData>,
 }
 
 /// MO projection `out = C[nmo,na] @ ao[na]` via faer (BLAS-class GEMV). C is
@@ -153,21 +168,6 @@ fn project5(
     project_8acc(c, a4, na, nmo, o4);
 }
 
-/// `NotImplementedError` for an `AOs_composite_data` whose children the native
-/// orbital layout cannot hold (issue #165). The native real and complex orbitals keep
-/// ONE GTO/pGTO block plus at most ONE plane-wave or B-spline block, so a composite
-/// with two children of the same family (gto + gto, pw + pw, bspline + bspline) or
-/// with a plane-wave AND a B-spline child would silently lose children. Such a
-/// composite is refused at parse time with a Python exception raised before any
-/// evaluation, instead of a Rust panic or a silently wrong value.
-pub(crate) fn unsupported_composite_err(orbital: &str, detail: &str) -> PyErr {
-    pyo3::exceptions::PyNotImplementedError::new_err(format!(
-        "native {orbital} orbital: unsupported AOs_composite_data ({detail}); the native \
-         backend supports one GTO/pGTO child plus at most one plane-wave or B-spline child. \
-         Use the XLA backend (JQMC_FLAG_RUST_ON_CPU=0) for this AO basis."
-    ))
-}
-
 /// Integer invariant checked after every native orbital parse (issue #165): the
 /// native AO rank plus the rows of children skipped on purpose (complex children the
 /// real orbital leaves to the complex path) must equal the Python `num_ao` of the AO
@@ -191,103 +191,40 @@ pub(crate) fn check_native_ao_rank(
     Ok(())
 }
 
-/// Extract a `(gto, pw, bspline, gto_first, skipped_rows)` tuple from an `aos_data`
-/// that is either a single pGTO / B-spline leaf or an `AOs_composite_data` (children
-/// concatenated by AO). At most one non-gto "extra" block is present in the
-/// composites jqmc builds (pgto+pw OR pgto+bspline), so `pw` and `bspline` are
-/// mutually exclusive; `gto_first` orders the gto block against that extra block.
-/// Any other composite is refused with [`unsupported_composite_err`]. `skipped_rows`
-/// counts the AO rows of complex children skipped on purpose (see below).
-#[allow(clippy::type_complexity)]
-fn extract_aos(
-    aos_obj: &Bound<'_, PyAny>,
-) -> PyResult<(
-    AosGtoData,
-    Option<crate::atomic_orbital::AosPwData>,
-    Option<crate::bspline::AosBsplineData>,
-    bool,
-    usize,
-)> {
-    if aos_obj.hasattr("children")? {
+/// Parse real AO children in Python order. Complex PW/B-spline children belong
+/// to the complex path and are skipped while the retained offsets stay compact.
+fn extract_children(aos_obj: &Bound<'_, PyAny>) -> PyResult<(Vec<AoChild>, usize)> {
+    let objects = if aos_obj.hasattr("children")? {
         let children = aos_obj.getattr("children")?;
-        let n: usize = children.len()?;
-        let mut gto: Option<AosGtoData> = None;
-        let mut pw: Option<crate::atomic_orbital::AosPwData> = None;
-        let mut bspline: Option<crate::bspline::AosBsplineData> = None;
-        let (mut gto_idx, mut extra_idx) = (0usize, 0usize);
-        let mut skipped_rows = 0usize;
-        for i in 0..n {
-            let child = children.get_item(i)?;
-            if child.hasattr("phase_is_sin")? {
-                if pw.is_some() || bspline.is_some() {
-                    return Err(unsupported_composite_err(
-                        "real",
-                        "more than one plane-wave/B-spline child",
-                    ));
-                }
-                pw = Some(crate::atomic_orbital::AosPwData::from_py(&child)?);
-                extra_idx = i;
-            } else if child.hasattr("spline_coefficients")? {
-                extra_idx = i;
-                if child.get_type().name()?.to_string().contains("complex") {
-                    // A COMPLEX twist B-spline child (`AOs_bspline_complex_data`) has no
-                    // real kernel. Like the complex plane-wave child below it is owned by
-                    // the complex observable path (`ComplexOrb`), so skip it -> the real
-                    // OrbData carries the gto child only (bspline = None) (issue #88).
-                    skipped_rows += child.getattr("num_ao")?.extract::<usize>()?;
-                    continue;
-                }
-                if pw.is_some() || bspline.is_some() {
-                    return Err(unsupported_composite_err(
-                        "real",
-                        "more than one plane-wave/B-spline child",
-                    ));
-                }
-                // Real-Gamma B-spline child of a pgto+bspline composite. The spline
-                // block concatenates after (or before) the gto block exactly like the
-                // pw child.
-                bspline = Some(crate::bspline::AosBsplineData::from_py(&child)?);
-            } else if child.get_type().name()?.to_string().contains("plane_wave") {
-                // A COMPLEX plane-wave child (`AOs_plane_wave_complex_data`, no real
-                // sin/cos `phase_is_sin`) has no real PW kernel. It reaches the real
-                // `OrbData` only as a J3 presence gate for the complex-twist path (whose
-                // kernels consume the parallel `ComplexOrb`, not this real leaf), so skip
-                // it -> the real OrbData carries the gto child only (pw = None).
-                extra_idx = i;
+        (0..children.len()?)
+            .map(|index| children.get_item(index))
+            .collect::<PyResult<Vec<_>>>()?
+    } else {
+        vec![aos_obj.clone()]
+    };
+    let mut children = Vec::with_capacity(objects.len());
+    let mut skipped_rows = 0usize;
+    let mut offset = 0usize;
+    for child in objects {
+        let leaf = if child.hasattr("phase_is_sin")? {
+            AoLeaf::Pw(crate::atomic_orbital::AosPwData::from_py(&child)?)
+        } else if child.hasattr("spline_coefficients")? {
+            if child.get_type().name()?.to_string().contains("complex") {
                 skipped_rows += child.getattr("num_ao")?.extract::<usize>()?;
                 continue;
-            } else {
-                if gto.is_some() {
-                    return Err(unsupported_composite_err(
-                        "real",
-                        "more than one GTO/pGTO child",
-                    ));
-                }
-                gto = Some(AosGtoData::from_py(&child)?);
-                gto_idx = i;
             }
-        }
-        let gto = gto.ok_or_else(|| {
-            pyo3::exceptions::PyValueError::new_err(
-                "composite AO without a gto child is unsupported",
-            )
-        })?;
-        let gto_first = (pw.is_none() && bspline.is_none()) || gto_idx < extra_idx;
-        Ok((gto, pw, bspline, gto_first, skipped_rows))
-    } else if aos_obj.hasattr("phase_is_sin")? {
-        // Pure plane-wave leaf (`AOs_plane_wave_data`): no GTO primitives. Use the
-        // zero-AO GTO placeholder + `Some(pw)`, so `eval_aos` / `orb_value_grad_lap`
-        // yield the plane-wave stack directly (concatenate with a 0-row GTO block).
-        Ok((
-            AosGtoData::empty(),
-            Some(crate::atomic_orbital::AosPwData::from_py(aos_obj)?),
-            None,
-            true,
-            0,
-        ))
-    } else {
-        Ok((AosGtoData::from_py(aos_obj)?, None, None, true, 0))
+            AoLeaf::Bspline(crate::bspline::AosBsplineData::from_py(&child)?)
+        } else if child.get_type().name()?.to_string().contains("plane_wave") {
+            skipped_rows += child.getattr("num_ao")?.extract::<usize>()?;
+            continue;
+        } else {
+            AoLeaf::Gto(Box::new(AosGtoData::from_py(&child)?))
+        };
+        let num_ao = leaf.num_ao();
+        children.push(AoChild { offset, leaf });
+        offset += num_ao;
     }
+    Ok((children, skipped_rows))
 }
 
 impl OrbData {
@@ -320,37 +257,17 @@ impl OrbData {
                 .and_then(|value| value.extract::<bool>())
                 .unwrap_or(false);
             if identity {
-                if aos_obj.hasattr("spline_coefficients")? {
-                    return Ok((
-                        OrbData {
-                            precision_policy: crate::construction_precision_policy(),
-                            aos: AosGtoData::empty(),
-                            pw: None,
-                            gto_first: true,
-                            mo_coefficients: None,
-                            mo_coefficients_t: None,
-                            bspline: Some(crate::bspline::AosBsplineData::from_py(&aos_obj)?),
-                        },
-                        0,
-                    ));
-                }
-                let (aos, pw, bspline, gto_first, skipped_rows) = extract_aos(&aos_obj)?;
+                let (children, skipped_rows) = extract_children(&aos_obj)?;
                 return Ok((
                     OrbData {
-                        precision_policy: crate::construction_precision_policy(),
-                        aos,
-                        pw,
-                        gto_first,
+                        children,
                         mo_coefficients: None,
                         mo_coefficients_t: None,
-                        bspline,
                     },
                     skipped_rows,
                 ));
             }
-            // Python may store coefficients in an fp32 forward zone in mixed
-            // mode.  The owned Rust representation is f64 and applies the
-            // selected arithmetic width inside its kernels, so widen once when
+            // The owned Rust representation is f64, so widen once when
             // constructing the context.
             let np = obj.py().import("numpy")?;
             let mut c_src = np.call_method1("asarray", (obj.getattr("mo_coefficients")?,))?;
@@ -372,57 +289,22 @@ impl OrbData {
             let c_arr: numpy::PyReadonlyArray2<f64> = c_obj.extract()?;
             let c = c_arr.as_array().to_owned();
             let c_t = c.t().as_standard_layout().to_owned(); // (num_ao, num_mo), C-contiguous
-            if aos_obj.hasattr("spline_coefficients")? {
-                return Ok((
-                    OrbData {
-                        precision_policy: crate::construction_precision_policy(),
-                        aos: AosGtoData::empty(),
-                        pw: None,
-                        gto_first: true,
-                        mo_coefficients: Some(c),
-                        mo_coefficients_t: Some(c_t),
-                        bspline: Some(crate::bspline::AosBsplineData::from_py(&aos_obj)?),
-                    },
-                    0,
-                ));
-            }
-            let (aos, pw, bspline, gto_first, skipped_rows) = extract_aos(&aos_obj)?;
+            let (children, skipped_rows) = extract_children(&aos_obj)?;
             Ok((
                 OrbData {
-                    precision_policy: crate::construction_precision_policy(),
-                    aos,
-                    pw,
-                    gto_first,
+                    children,
                     mo_coefficients: Some(c),
                     mo_coefficients_t: Some(c_t),
-                    bspline,
                 },
                 skipped_rows,
             ))
-        } else if obj.hasattr("spline_coefficients")? {
-            Ok((
-                OrbData {
-                    precision_policy: crate::construction_precision_policy(),
-                    aos: AosGtoData::empty(),
-                    pw: None,
-                    gto_first: true,
-                    mo_coefficients: None,
-                    mo_coefficients_t: None,
-                    bspline: Some(crate::bspline::AosBsplineData::from_py(obj)?),
-                },
-                0,
-            ))
         } else {
-            let (aos, pw, bspline, gto_first, skipped_rows) = extract_aos(obj)?;
+            let (children, skipped_rows) = extract_children(obj)?;
             Ok((
                 OrbData {
-                    precision_policy: crate::construction_precision_policy(),
-                    aos,
-                    pw,
-                    gto_first,
+                    children,
                     mo_coefficients: None,
                     mo_coefficients_t: None,
-                    bspline,
                 },
                 skipped_rows,
             ))
@@ -439,69 +321,109 @@ impl OrbData {
     /// the PW/B-spline child is wrap-invariant (real-Gamma phase / periodic grid), so wrapping
     /// the whole coordinate is safe.
     pub(crate) fn wrap_electrons(&self, r: &ArrayView2<f64>) -> Option<Array2<f64>> {
-        if self.aos.wrap_cell.is_some() {
-            Some(crate::atomic_orbital::wrap_r(&self.aos, r))
-        } else {
-            None
+        self.children.iter().find_map(|child| match &child.leaf {
+            AoLeaf::Gto(aos) if aos.wrap_cell.is_some() => {
+                Some(crate::atomic_orbital::wrap_r(aos, r))
+            }
+            _ => None,
+        })
+    }
+
+    /// Orbital-to-child coefficient block. A raw one-child GTO/B-spline orbital needs no
+    /// map; a raw PW keeps its identity map because the PW force/stress consumers project
+    /// their MO-rank cotangents through this block.
+    pub(crate) fn child_coeff_block(&self, child: &AoChild) -> Option<Array2<f64>> {
+        let num_ao = child.leaf.num_ao();
+        match &self.mo_coefficients {
+            Some(c) => Some(
+                c.slice(numpy::ndarray::s![.., child.offset..child.offset + num_ao])
+                    .to_owned(),
+            ),
+            None if self.children.len() == 1 && !matches!(&child.leaf, AoLeaf::Pw(_)) => None,
+            None => {
+                let mut block = Array2::<f64>::zeros((self.ao_count(), num_ao));
+                for j in 0..num_ao {
+                    block[[child.offset + j, j]] = 1.0;
+                }
+                Some(block)
+            }
         }
     }
 
-    /// The orbital->PW-AO coefficient block `(num_orb, pw.num_ao)` used to map an
-    /// orbital-rank determinant cotangent onto the plane-wave child rows. For an
-    /// `MOs_data` orbital this is the PW column slice of `mo_coefficients`; for a
-    /// RAW-AO orbital (dense AO-AGP composite) the orbital basis IS the concatenated AO
-    /// basis, so `C = I(num_ao_total)` and the block is the identity selector of the PW
-    /// rows -- exactly `bar[pw0..pw0+pw.num_ao, :]` after the `c_pw.t().dot(bar)`.
-    pub(crate) fn pw_coeff_block(&self) -> Array2<f64> {
-        let pw = self
-            .pw
-            .as_ref()
-            .expect("pw_coeff_block requires a PW child");
-        let pw0 = if self.gto_first { self.aos.num_ao } else { 0 };
-        match &self.mo_coefficients {
-            Some(c) => c
-                .slice(numpy::ndarray::s![.., pw0..pw0 + pw.num_ao])
-                .to_owned(),
-            None => {
-                // Raw-AO: num_orb == num_ao_total == aos.num_ao + pw.num_ao.
-                let n_tot = self.aos.num_ao + pw.num_ao;
-                let mut block = Array2::<f64>::zeros((n_tot, pw.num_ao));
-                for j in 0..pw.num_ao {
-                    block[[pw0 + j, j]] = 1.0;
-                }
-                block
-            }
+    #[inline]
+    pub(crate) fn sole_gto(&self) -> Option<&AosGtoData> {
+        match self.children.as_slice() {
+            [AoChild {
+                leaf: AoLeaf::Gto(aos),
+                ..
+            }] => Some(aos),
+            _ => None,
         }
+    }
+
+    #[inline]
+    pub(crate) fn has_pw(&self) -> bool {
+        self.children
+            .iter()
+            .any(|child| matches!(&child.leaf, AoLeaf::Pw(_)))
+    }
+
+    #[inline]
+    pub(crate) fn has_bspline(&self) -> bool {
+        self.children
+            .iter()
+            .any(|child| matches!(&child.leaf, AoLeaf::Bspline(_)))
+    }
+
+    pub(crate) fn gto_children(&self) -> impl Iterator<Item = (&AoChild, &AosGtoData)> {
+        self.children.iter().filter_map(|child| match &child.leaf {
+            AoLeaf::Gto(aos) => Some((child, aos.as_ref())),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn pw_children(
+        &self,
+    ) -> impl Iterator<Item = (&AoChild, &crate::atomic_orbital::AosPwData)> {
+        self.children.iter().filter_map(|child| match &child.leaf {
+            AoLeaf::Pw(aos) => Some((child, aos)),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn bspline_children(
+        &self,
+    ) -> impl Iterator<Item = (&AoChild, &crate::bspline::AosBsplineData)> {
+        self.children.iter().filter_map(|child| match &child.leaf {
+            AoLeaf::Bspline(aos) => Some((child, aos)),
+            _ => None,
+        })
     }
 
     /// AO values `(num_ao_total, N_e)`, concatenating the gto and (optional) pw
     /// children in the composite's child order.
     pub(crate) fn eval_aos(&self, r: &ArrayView2<f64>) -> Array2<f64> {
-        let ao_f32 = self.precision_policy.is_f32("ao_eval");
-        // The "extra" (non-gto) block is the pw child or the B-spline child --
-        // mutually exclusive in jqmc composites. A pure B-spline / pure PW leaf
-        // has a 0-row gto placeholder, so the extra block is returned verbatim.
-        let extra: Option<Array2<f64>> = match (&self.pw, &self.bspline) {
-            (Some(pw), _) => Some(crate::timed!(
-                "ao.pw",
-                crate::atomic_orbital::compute_pw_with_policy(pw, r, ao_f32)
-            )),
-            (None, Some(bs)) => Some(bs.value_with_policy(r, ao_f32)),
-            (None, None) => None,
-        };
-        match extra {
-            None => crate::atomic_orbital::compute_aos_with_policy(&self.aos, r, ao_f32),
-            Some(ex) => {
-                if self.aos.num_ao == 0 {
-                    return ex;
+        let blocks: Vec<Array2<f64>> = self
+            .children
+            .iter()
+            .map(|child| match &child.leaf {
+                AoLeaf::Gto(aos) => {
+                    crate::timed!("ao.gto", crate::atomic_orbital::compute_aos(aos, r))
                 }
-                let gto = crate::timed!(
-                    "ao.gto",
-                    crate::atomic_orbital::compute_aos_with_policy(&self.aos, r, ao_f32)
-                );
-                let (a, b) = if self.gto_first { (gto, ex) } else { (ex, gto) };
-                numpy::ndarray::concatenate(numpy::ndarray::Axis(0), &[a.view(), b.view()]).unwrap()
-            }
+                AoLeaf::Pw(aos) => crate::timed!(
+                    "ao.pw",
+                    crate::atomic_orbital::compute_pw_with_policy(aos, r)
+                ),
+                AoLeaf::Bspline(aos) => aos.value(r),
+            })
+            .collect();
+        match blocks.as_slice() {
+            [block] => block.clone(),
+            _ => numpy::ndarray::concatenate(
+                numpy::ndarray::Axis(0),
+                &blocks.iter().map(Array2::view).collect::<Vec<_>>(),
+            )
+            .expect("AO child columns agree"),
         }
     }
 
@@ -514,25 +436,22 @@ impl OrbData {
     /// exact 0.0 where XLA has a small non-zero.
     /// [`eval_aos`] keeps the screen for the MCMC per-move sweep.
     pub(crate) fn eval_aos_exact(&self, r: &ArrayView2<f64>) -> Array2<f64> {
-        let ao_f32 = self.precision_policy.is_f32("ao_eval");
-        let extra: Option<Array2<f64>> = match (&self.pw, &self.bspline) {
-            (Some(pw), _) => Some(crate::atomic_orbital::compute_pw_with_policy(pw, r, ao_f32)),
-            (None, Some(bs)) => Some(bs.value_with_policy(r, ao_f32)),
-            (None, None) => None,
-        };
-        let gto_exact = |r: &ArrayView2<f64>| {
-            crate::atomic_orbital::compute_aos_with_policy(&self.aos, r, ao_f32)
-        };
-        match extra {
-            None => gto_exact(r),
-            Some(ex) => {
-                if self.aos.num_ao == 0 {
-                    return ex;
-                }
-                let gto = gto_exact(r);
-                let (a, b) = if self.gto_first { (gto, ex) } else { (ex, gto) };
-                numpy::ndarray::concatenate(numpy::ndarray::Axis(0), &[a.view(), b.view()]).unwrap()
-            }
+        let blocks: Vec<Array2<f64>> = self
+            .children
+            .iter()
+            .map(|child| match &child.leaf {
+                AoLeaf::Gto(aos) => crate::atomic_orbital::compute_aos(aos, r),
+                AoLeaf::Pw(aos) => crate::atomic_orbital::compute_pw_with_policy(aos, r),
+                AoLeaf::Bspline(aos) => aos.value(r),
+            })
+            .collect();
+        match blocks.as_slice() {
+            [block] => block.clone(),
+            _ => numpy::ndarray::concatenate(
+                numpy::ndarray::Axis(0),
+                &blocks.iter().map(Array2::view).collect::<Vec<_>>(),
+            )
+            .expect("AO child columns agree"),
         }
     }
 
@@ -553,180 +472,30 @@ impl OrbData {
     /// placeholder reports 0, so the spline's `num_ao` must be used instead).
     #[inline]
     pub fn ao_count(&self) -> usize {
-        let extra = self
-            .pw
-            .as_ref()
-            .map(|p| p.num_ao)
-            .or_else(|| self.bspline.as_ref().map(|b| b.num_ao))
-            .unwrap_or(0);
-        self.aos.num_ao + extra
+        self.children
+            .last()
+            .map_or(0, |child| child.offset + child.leaf.num_ao())
     }
 
-    /// AO-axis offset of the GTO/pGTO child inside the composite AO buffer:
-    /// `0` if the gto block leads (or there is no extra child), else the extra
-    /// (pw / bspline) block's `num_ao`. The composite concatenates children in
-    /// child order (`compute_single` / `bspline_mo_block` use the same rule), so a
-    /// cotangent pulled to the full composite AO axis has this many non-GTO rows
-    /// ahead of the GTO home AOs. The basis-radial param-grad (which only the GTO
-    /// child carries) slices the GTO rows out with this offset.
-    #[inline]
-    pub(crate) fn gto_ao_offset(&self) -> usize {
-        if self.gto_first {
-            0
-        } else {
-            self.pw
-                .as_ref()
-                .map(|p| p.num_ao)
-                .or_else(|| self.bspline.as_ref().map(|b| b.num_ao))
-                .unwrap_or(0)
-        }
-    }
-
-    /// MO-coefficient sub-block for the B-spline child (composite-aware), shape
-    /// `(num_orb, bspline.num_ao)`. A raw composite uses the identity selector of
-    /// its B-spline rows. `None` for a pure raw B-spline or non-B-spline orbital. For a
-    /// PURE B-spline the whole map (offset 0, since the gto placeholder is 0-AO); for a
-    /// pgto(+)bspline composite the B-spline AO columns `[off .. off+bspline.num_ao]`
-    /// (`off = gto_first ? aos.num_ao : 0`, matching `eval_aos`' child concatenation).
-    /// The B-spline force kernels (`bspline_det_egrad_side`) must project through THIS
-    /// sub-block, not the full composite map (whose extra pgto columns overrun the
-    /// bspline AO fields -> index-out-of-bounds).
-    pub(crate) fn bspline_mo_block(&self) -> Option<Array2<f64>> {
-        let bs = self.bspline.as_ref()?;
-        let off = if self.gto_first { self.aos.num_ao } else { 0 };
-        let c = match &self.mo_coefficients {
-            Some(c) => c,
-            None if self.aos.num_ao == 0 => return None,
-            None => {
-                // Raw composite cotangents have the complete AO rank. Select
-                // only the B-spline rows, preserving the AO child order.
-                let mut block = Array2::<f64>::zeros((self.ao_count(), bs.num_ao));
-                for j in 0..bs.num_ao {
-                    block[[off + j, j]] = 1.0;
-                }
-                return Some(block);
-            }
-        };
-        Some(
-            c.slice(numpy::ndarray::s![.., off..off + bs.num_ao])
-                .to_owned(),
-        )
-    }
-
+    /// fp64 single-position AO stack (+ MO projection).
     pub fn compute_single(&self, pos: [f64; 3]) -> Vec<f64> {
-        let ao_f32 = self.precision_policy.is_f32("ao_eval");
-        if ao_f32 {
-            if self.pw.is_none() && self.bspline.is_none() {
-                let mut ao = vec![0.0_f64; self.aos.num_ao];
-                return match &self.mo_coefficients {
-                    None => {
-                        crate::atomic_orbital::compute_aos_single_f32_into(
-                            &self.aos, pos, false, &mut ao,
-                        );
-                        ao
-                    }
-                    Some(c) => {
-                        let mut out = vec![0.0_f64; c.nrows()];
-                        self.compute_single_gto_f32_into(pos, &mut ao, &mut out);
-                        out
-                    }
-                };
-            }
-            // Keep every leaf (GTO/PW/B-spline) in ao_eval fp32 until the
-            // explicit fp32 -> fp64 MO projection boundary.
-            let r = Array2::from_shape_vec((1, 3), pos.to_vec()).unwrap();
-            return self.compute(&r.view()).column(0).to_vec();
-        }
-        self.compute_single_f64_body(pos, false)
-    }
-
-    /// Orbital column in XLA's FUSED value convention.
-    ///
-    /// jqmc builds the geminal whose inverse meets the fp64 spatial-derivative
-    /// tables from `compute_AOs_value_grad_lap` (`determinant.py::
-    /// _orbital_value_grad_lap_tables`): the AO body is evaluated in the fp64
-    /// `ao_grad_lap` zone and only the completed AO value is cast to the
-    /// `ao_eval` dtype, before the (fp64 `mo_eval`) MO projection.  This is NOT
-    /// the zone-local fp32 arithmetic of [`compute_single`] (the `compute_AOs`
-    /// convention of the MCMC sweep and of the ratio-only kernels).  The GFMC
-    /// fast state seeds, hops and candidate rows of ONE carried geminal use
-    /// this convention so that the carried `G` never mixes the two families.
-    /// Full precision: identical to the fp64 [`compute_single`] (no rounding).
-    pub(crate) fn compute_single_fused(&self, pos: [f64; 3]) -> Vec<f64> {
-        self.compute_single_f64_body(pos, self.precision_policy.is_f32("ao_eval"))
-    }
-
-    /// fp64 single-position AO stack (+ MO projection).  `round_ao_eval`
-    /// rounds every completed AO value to fp32 before the projection.
-    fn compute_single_f64_body(&self, pos: [f64; 3], round_ao_eval: bool) -> Vec<f64> {
-        if round_ao_eval
-            && self.pw.is_none()
-            && self.bspline.is_none()
-            && self.aos.n_image == 1
-            && !self.aos.shells.is_empty()
-        {
-            // Mixed-only fast path (full keeps the generic kernel below, bitwise):
-            // the shell-reuse fp64 single-position kernel of the full-precision
-            // MCMC sweep. Its fp64 values differ from the generic kernel only in
-            // the last bits, which the fp32 rounding removes.
-            let mut ao = vec![0.0_f64; self.aos.num_ao_kernel];
-            crate::atomic_orbital::compute_aos_single_into(&self.aos, pos, &mut ao);
-            round_to_ao_eval(&mut ao);
-            return match &self.mo_coefficients {
-                None => ao,
-                Some(c) => {
-                    let mut out = vec![0.0_f64; c.nrows()];
-                    project_8acc(
-                        c.as_slice().expect("C contiguous (C-order)"),
-                        &ao,
-                        c.ncols(),
-                        c.nrows(),
-                        &mut out,
-                    );
-                    out
-                }
-            };
-        }
-        // "extra" (non-gto) AO block: the pw child or the B-spline child (mutually
-        // exclusive). A pure PW / B-spline leaf carries a 0-AO gto placeholder.
-        let extra: Option<Vec<f64>> = match (&self.pw, &self.bspline) {
-            (Some(pw), _) => Some(crate::timed!(
-                "sw.pw",
-                crate::atomic_orbital::compute_pw_single(pw, pos)
-            )),
-            (None, Some(bs)) => {
-                let mut v = vec![0.0_f64; bs.num_ao];
-                bs.value_single(pos, &mut v);
-                Some(v)
-            }
-            (None, None) => None,
-        };
-        let mut ao = match extra {
-            None => crate::atomic_orbital::compute_aos_single_with_policy(&self.aos, pos, false),
-            Some(ex) => {
-                if self.aos.num_ao == 0 {
-                    ex
-                } else {
-                    let gto = crate::timed!(
-                        "sw.gto",
-                        crate::atomic_orbital::compute_aos_single_with_policy(
-                            &self.aos, pos, false
-                        )
-                    );
-                    if self.gto_first {
-                        let mut v = gto;
-                        v.extend(ex);
-                        v
-                    } else {
-                        let mut v = ex;
-                        v.extend(gto);
-                        v
-                    }
+        let mut ao = Vec::with_capacity(self.ao_count());
+        for child in &self.children {
+            match &child.leaf {
+                AoLeaf::Gto(aos) => ao.extend(crate::timed!(
+                    "sw.gto",
+                    crate::atomic_orbital::compute_aos_single_with_policy(aos, pos)
+                )),
+                AoLeaf::Pw(aos) => ao.extend(crate::timed!(
+                    "sw.pw",
+                    crate::atomic_orbital::compute_pw_single(aos, pos)
+                )),
+                AoLeaf::Bspline(aos) => {
+                    let start = ao.len();
+                    ao.resize(start + aos.num_ao, 0.0);
+                    aos.value_single(pos, &mut ao[start..]);
                 }
             }
-        };
-        if round_ao_eval {
-            round_to_ao_eval(&mut ao);
         }
         match &self.mo_coefficients {
             None => ao,
@@ -754,70 +523,18 @@ impl OrbData {
     /// per-move allocator churn evicting it to DRAM).
     #[inline]
     pub fn compute_single_into(&self, pos: [f64; 3], ao_buf: &mut [f64], out: &mut [f64]) {
-        if self.precision_policy.is_f32("ao_eval") && self.pw.is_none() && self.bspline.is_none() {
-            self.compute_single_gto_f32_into(pos, ao_buf, out);
-            return;
-        }
-        if self.precision_policy.is_f32("ao_eval") {
-            // The f32 implementation keeps the AO materialized until the
-            // explicit f32->f64 mo_eval boundary.
-            let r = Array2::from_shape_vec((1, 3), pos.to_vec()).unwrap();
-            let values = self.compute(&r.view());
-            for (dst, src) in out.iter_mut().zip(values.column(0)) {
-                *dst = *src;
-            }
-            return;
-        }
-        if let Some(bs) = &self.bspline {
-            bs.value_single(pos, &mut ao_buf[..bs.num_ao]);
-            match &self.mo_coefficients {
-                None => out.copy_from_slice(&ao_buf[..bs.num_ao]),
-                Some(c) => project_faer(
-                    c.as_slice().expect("C contiguous"),
-                    &ao_buf[..bs.num_ao],
-                    c.ncols(),
-                    c.nrows(),
-                    out,
+        for child in &self.children {
+            let rows = &mut ao_buf[child.offset..child.offset + child.leaf.num_ao()];
+            match &child.leaf {
+                AoLeaf::Gto(aos) => crate::timed!(
+                    "sw.gto",
+                    crate::atomic_orbital::compute_aos_single_into(aos, pos, rows)
                 ),
-            }
-            return;
-        }
-        match &self.pw {
-            None => crate::atomic_orbital::compute_aos_single_into(&self.aos, pos, ao_buf),
-            Some(pw) => {
-                let n_gto = self.aos.num_ao;
-                let n_pw = pw.num_ao;
-                if self.gto_first {
-                    crate::timed!(
-                        "sw.gto",
-                        crate::atomic_orbital::compute_aos_single_into(
-                            &self.aos,
-                            pos,
-                            &mut ao_buf[..n_gto]
-                        )
-                    );
-                    crate::timed!(
-                        "sw.pw",
-                        crate::atomic_orbital::compute_pw_single_into(
-                            pw,
-                            pos,
-                            &mut ao_buf[n_gto..n_gto + n_pw]
-                        )
-                    );
-                } else {
-                    crate::timed!(
-                        "sw.pw",
-                        crate::atomic_orbital::compute_pw_single_into(pw, pos, &mut ao_buf[..n_pw])
-                    );
-                    crate::timed!(
-                        "sw.gto",
-                        crate::atomic_orbital::compute_aos_single_into(
-                            &self.aos,
-                            pos,
-                            &mut ao_buf[n_pw..n_pw + n_gto]
-                        )
-                    );
-                }
+                AoLeaf::Pw(aos) => crate::timed!(
+                    "sw.pw",
+                    crate::atomic_orbital::compute_pw_single_into(aos, pos, rows)
+                ),
+                AoLeaf::Bspline(aos) => aos.value_single(pos, rows),
             }
         }
         match &self.mo_coefficients {
@@ -832,43 +549,14 @@ impl OrbData {
         }
     }
 
-    /// Pure-GTO leaf under an fp32 `ao_eval` zone: the single-position fp32 AO
-    /// kernel (bit-identical to the one-point batch value of [`Self::eval_aos`])
-    /// into `ao_buf[..num_ao]`, then the fp64 (`mo_eval`) projection
-    /// [`project_8acc`] of the full-precision single-position path
-    /// ([`Self::compute_single_f64_body`]). `out` takes one entry per orbital.
-    fn compute_single_gto_f32_into(&self, pos: [f64; 3], ao_buf: &mut [f64], out: &mut [f64]) {
-        let na = self.aos.num_ao;
-        crate::atomic_orbital::compute_aos_single_f32_into(
-            &self.aos,
-            pos,
-            false,
-            &mut ao_buf[..na],
-        );
-        match &self.mo_coefficients {
-            None => out[..na].copy_from_slice(&ao_buf[..na]),
-            Some(c) => project_8acc(
-                c.as_slice().expect("C contiguous (C-order)"),
-                &ao_buf[..na],
-                c.ncols(),
-                c.nrows(),
-                &mut out[..c.nrows()],
-            ),
-        }
-    }
-
     /// A raw-AO copy of this orbital (drops the MO layer). Cheap clone of the AO
     /// leaves, `mo_coefficients = None`. Used by [`j3_lower_to_ao`].
     #[allow(dead_code)]
     pub(crate) fn as_raw_ao(&self) -> OrbData {
         OrbData {
-            precision_policy: self.precision_policy,
-            aos: self.aos.clone(),
-            pw: self.pw.clone(),
-            gto_first: self.gto_first,
+            children: self.children.clone(),
             mo_coefficients: None,
             mo_coefficients_t: None,
-            bspline: self.bspline.clone(),
         }
     }
 
@@ -898,14 +586,13 @@ impl OrbData {
         // home rank; it applies NO runtime distance screen (static image tiling,
         // the XLA convention). This is the periodic ECP-mesh hot path (silicon:
         // 96% of orb.compute).
-        let pbc_sphe = self.aos.n_image > 1
-            && self.pw.is_none()
-            && self.bspline.is_none()
-            && self.aos.kind == AoKind::Sphe
-            && !self.aos.shells.is_empty();
-        if pbc_sphe {
+        let sole_gto = self.sole_gto();
+        let pbc_sphe = sole_gto.is_some_and(|aos| {
+            aos.n_image > 1 && aos.kind == AoKind::Sphe && !aos.shells.is_empty()
+        });
+        if let (true, Some(aos)) = (pbc_sphe, sole_gto) {
             if let Some(c) = &self.mo_coefficients {
-                let (num_ao, num_mo) = (self.aos.num_ao, c.nrows());
+                let (num_ao, num_mo) = (aos.num_ao, c.nrows());
                 let cs = c.as_slice().expect("C contiguous");
                 let n = r_carts.nrows();
                 let mut out = Array2::<f64>::zeros((num_mo, n));
@@ -913,7 +600,7 @@ impl OrbData {
                 let mut mo = vec![0.0_f64; num_mo];
                 for e in 0..n {
                     let pos = [r_carts[[e, 0]], r_carts[[e, 1]], r_carts[[e, 2]]];
-                    crate::atomic_orbital::compute_aos_single_fold_into(&self.aos, pos, &mut ao);
+                    crate::atomic_orbital::compute_aos_single_fold_into(aos, pos, &mut ao);
                     project_8acc(cs, &ao, num_ao, num_mo, &mut mo);
                     for m in 0..num_mo {
                         out[[m, e]] = mo[m];
@@ -922,10 +609,7 @@ impl OrbData {
                 return out;
             }
         }
-        let molecular_gto = self.aos.n_image == 1
-            && self.pw.is_none()
-            && self.bspline.is_none()
-            && !self.aos.shells.is_empty();
+        let molecular_gto = sole_gto.is_some_and(|aos| aos.n_image == 1 && !aos.shells.is_empty());
         let c_t = match (&self.mo_coefficients_t, molecular_gto) {
             (Some(ct), true) => ct,
             _ => return self.compute(r_carts), // exact fallback
@@ -939,17 +623,16 @@ impl OrbData {
         let n = r_carts.nrows();
         let mut out = Array2::<f64>::zeros((num_mo, n));
         let mut mo = vec![0.0_f64; num_mo];
-        let is_cart = self.aos.kind == AoKind::Cart;
+        let aos = sole_gto.expect("molecular_gto requires one GTO child");
+        let is_cart = aos.kind == AoKind::Cart;
         for e in 0..n {
             let pos = [r_carts[[e, 0]], r_carts[[e, 1]], r_carts[[e, 2]]];
             if is_cart {
                 crate::atomic_orbital::compute_mo_single_cutoff_cart_into(
-                    &self.aos, ct, num_mo, pos, &mut mo,
+                    aos, ct, num_mo, pos, &mut mo,
                 );
             } else {
-                crate::atomic_orbital::compute_mo_single_cutoff_into(
-                    &self.aos, ct, num_mo, pos, &mut mo,
-                );
+                crate::atomic_orbital::compute_mo_single_cutoff_into(aos, ct, num_mo, pos, &mut mo);
             }
             for m in 0..num_mo {
                 out[[m, e]] = mo[m];
@@ -979,13 +662,12 @@ impl OrbData {
     pub fn new_mo(aos: AosGtoData, mo: Array2<f64>) -> Self {
         let mo_t = mo.t().to_owned();
         OrbData {
-            precision_policy: crate::construction_precision_policy(),
-            aos,
-            pw: None,
-            gto_first: true,
+            children: vec![AoChild {
+                offset: 0,
+                leaf: AoLeaf::Gto(Box::new(aos)),
+            }],
             mo_coefficients: Some(mo),
             mo_coefficients_t: Some(mo_t),
-            bspline: None,
         }
     }
 }
@@ -1307,38 +989,6 @@ pub fn init_det_ratio_state(
 /// per-move `compute_single` ratio stream and (b) the JAX-built `geminal_inv0` it
 /// is handed; the batch-seeded state instead drifted the SM-streamed inverse over
 /// the sweep and failed the composite pGTO+B-spline force check.
-/// Round completed AO values to the `ao_eval` fp32 dtype in place (the cast
-/// jqmc's fused `compute_AOs_value_grad_lap` applies to its value output).
-#[inline]
-pub(crate) fn round_to_ao_eval(values: &mut [f64]) {
-    for v in values.iter_mut() {
-        *v = f64::from(*v as f32);
-    }
-}
-
-/// [`orb_matrix_via_single`] in the fused value convention
-/// ([`OrbData::compute_single_fused`]): the GFMC fast-state seed.  Identical
-/// to [`orb_matrix_via_single`] in full precision.
-pub(crate) fn orb_matrix_via_single_fused(orb: &OrbData, r: &ArrayView2<f64>) -> Array2<f64> {
-    if !orb.precision_policy.is_f32("ao_eval") {
-        return orb_matrix_via_single(orb, r);
-    }
-    let n = r.nrows();
-    let m = orb
-        .mo_coefficients
-        .as_ref()
-        .map(|c| c.nrows())
-        .unwrap_or_else(|| orb.ao_count());
-    let mut out = Array2::<f64>::zeros((m, n));
-    for e in 0..n {
-        let col = orb.compute_single_fused([r[[e, 0]], r[[e, 1]], r[[e, 2]]]);
-        for a in 0..m {
-            out[[a, e]] = col[a];
-        }
-    }
-    out
-}
-
 pub fn orb_matrix_via_single(orb: &OrbData, r: &ArrayView2<f64>) -> Array2<f64> {
     let n = r.nrows();
     let m = orb
@@ -1719,6 +1369,116 @@ pub fn sm_ratio_into(
     ratio
 }
 
+/// Ratio-weighted inverse of a single-electron move: the determinant ratio
+/// ``R = det G' / det G`` and ``N' = R G'^{-1} = adj(G') / det G`` of the moved geminal,
+/// from the base inverse ``X = G^{-1}`` and the change ``w`` of row ``k`` (up move,
+/// ``G' = G + e_k w^T``) or column ``k`` (dn move, ``G' = G + w e_k^T``):
+/// ``N' = R X - (X u)(v^T X)`` (Sherman-Morrison times ``R``), with the moved slice written
+/// exactly (column ``k`` of ``N'`` is ``X e_k`` for an up move, row ``k`` is ``e_k^T X`` for a dn
+/// move). ``N'`` is a polynomial in ``X`` and ``w``: it is exact through ``R = 0`` (a candidate on
+/// a node of ``G'``), where ``G'^{-1}`` does not exist, it costs O(N^2), and no inverse of the
+/// possibly near-singular ``G'`` is formed (a fresh inverse of ``G'`` loses
+/// ``eps kappa(G') / |R|`` there). A determinant field linear in the inverse, evaluated with
+/// ``N'`` as its supplied inverse, is ``R`` times its value at the moved configuration
+/// (its numerator). Generic over the real and the complex-twist scalar (plain transposes, no
+/// conjugation). Issue #1332 (D3).
+pub fn ratio_weighted_inverse<T>(x: &ArrayView2<T>, k: usize, w: &[T], up: bool) -> (T, Array2<T>)
+where
+    T: numpy::ndarray::LinalgScalar + PartialEq + std::ops::AddAssign,
+{
+    let n = x.nrows();
+    let zero = T::zero();
+    // a = X u, b = v^T X.
+    let (a, b): (Vec<T>, Vec<T>) = if up {
+        let a: Vec<T> = (0..n).map(|i| x[[i, k]]).collect();
+        let mut b = vec![zero; n];
+        for (i, &wi) in w.iter().enumerate() {
+            if wi != zero {
+                for j in 0..n {
+                    b[j] += wi * x[[i, j]];
+                }
+            }
+        }
+        (a, b)
+    } else {
+        let mut a = vec![zero; n];
+        for (i, ai) in a.iter_mut().enumerate() {
+            let mut s = zero;
+            for j in 0..n {
+                s += x[[i, j]] * w[j];
+            }
+            *ai = s;
+        }
+        let b: Vec<T> = (0..n).map(|j| x[[k, j]]).collect();
+        (a, b)
+    };
+    // R = 1 + v^T X u: `1 + sum_i w_i X[i, k]` (up), `1 + (X w)_k` (dn).
+    let ratio = if up {
+        let mut r = T::one();
+        for (i, &wi) in w.iter().enumerate() {
+            r += wi * x[[i, k]];
+        }
+        r
+    } else {
+        T::one() + a[k]
+    };
+    let mut num = Array2::<T>::from_shape_fn((n, n), |(i, j)| ratio * x[[i, j]] - a[i] * b[j]);
+    if up {
+        for i in 0..n {
+            num[[i, k]] = x[[i, k]];
+        }
+    } else {
+        for j in 0..n {
+            num[[k, j]] = x[[k, j]];
+        }
+    }
+    (ratio, num)
+}
+
+/// Base geminal `G` and inverse `X` of the per-candidate ratio-weighted inverses
+/// ([`moved_ratio_weighted_inverse`]): the supplied base inverse, or the inverse of `G` when
+/// none is supplied (the inverse the base fields of the same call form).
+pub(crate) fn moved_numerator_base(
+    gem: &GeminalData,
+    r_up: &ArrayView2<f64>,
+    r_dn: &ArrayView2<f64>,
+    g_inv: Option<&ArrayView2<f64>>,
+) -> (Array2<f64>, Array2<f64>) {
+    let g = compute_geminal_all_elements(gem, r_up, r_dn);
+    let x = match g_inv {
+        Some(gi) => gi.to_owned(),
+        None => inverse(&g.view()),
+    };
+    (g, x)
+}
+
+/// Determinant ratio `R` and ratio-weighted inverse `N' = R G'^{-1}` of the configuration
+/// `(mu, md)` in which electron `li` of one spin moved, off the base `(G, X)` of
+/// [`moved_numerator_base`] ([`ratio_weighted_inverse`]). A recomputed mesh candidate passes
+/// `N'` as the supplied inverse of its determinant field kernels, which are linear in it, and
+/// weights the resulting numerators by the ratio-free mesh weight (issue #1332, D3).
+pub(crate) fn moved_ratio_weighted_inverse(
+    gem: &GeminalData,
+    base: &(Array2<f64>, Array2<f64>),
+    mu: &ArrayView2<f64>,
+    md: &ArrayView2<f64>,
+    is_up: bool,
+    li: usize,
+) -> (f64, Array2<f64>) {
+    let (g, x) = base;
+    let g_new = compute_geminal_all_elements(gem, mu, md);
+    let change: Vec<f64> = if is_up {
+        (0..g.ncols())
+            .map(|j| g_new[[li, j]] - g[[li, j]])
+            .collect()
+    } else {
+        (0..g.nrows())
+            .map(|i| g_new[[i, li]] - g[[i, li]])
+            .collect()
+    };
+    ratio_weighted_inverse(&x.view(), li, &change, is_up)
+}
+
 /// Issue #127: determinant-ratio magnitude above which the accepted rank-1
 /// inverse update writes the moved electron's inverse column (up move) or row
 /// (dn move) exactly. ``1 / sqrt(f64::EPSILON) = 2**26``, the float64 value of
@@ -1939,9 +1699,77 @@ pub fn sm_update(
     (ratio, inv_new, gem_new)
 }
 
+/// Concatenate each component of child value/gradient/Laplacian tables.
+fn concatenate_child_vgl(
+    blocks: Vec<crate::atomic_orbital::ValueGradLap>,
+    n_columns: usize,
+) -> crate::atomic_orbital::ValueGradLap {
+    if blocks.is_empty() {
+        let empty = || Array2::<f64>::zeros((0, n_columns));
+        return (empty(), empty(), empty(), empty(), empty());
+    }
+    if blocks.len() == 1 {
+        return blocks.into_iter().next().expect("one child block");
+    }
+    let concatenate = |component: usize| {
+        let views = blocks
+            .iter()
+            .map(|block| match component {
+                0 => block.0.view(),
+                1 => block.1.view(),
+                2 => block.2.view(),
+                3 => block.3.view(),
+                _ => block.4.view(),
+            })
+            .collect::<Vec<_>>();
+        numpy::ndarray::concatenate(numpy::ndarray::Axis(0), &views)
+            .expect("AO child columns agree")
+    };
+    (
+        concatenate(0),
+        concatenate(1),
+        concatenate(2),
+        concatenate(3),
+        concatenate(4),
+    )
+}
+
+fn project_vgl(
+    coefficients: Option<&Array2<f64>>,
+    tables: crate::atomic_orbital::ValueGradLap,
+) -> crate::atomic_orbital::ValueGradLap {
+    let Some(c) = coefficients else {
+        return tables;
+    };
+    let (av, gx, gy, gz, lap) = tables;
+    let na = av.nrows();
+    let ne = av.ncols();
+    let mut stacked = Array2::<f64>::zeros((na, 5 * ne));
+    for a in 0..na {
+        for e in 0..ne {
+            stacked[[a, e]] = av[[a, e]];
+            stacked[[a, ne + e]] = gx[[a, e]];
+            stacked[[a, 2 * ne + e]] = gy[[a, e]];
+            stacked[[a, 3 * ne + e]] = gz[[a, e]];
+            stacked[[a, 4 * ne + e]] = lap[[a, e]];
+        }
+    }
+    let y = crate::timed!("kdet.mo_gemm", matmul(&c.view(), &stacked.view()));
+    let component = |index: usize| {
+        y.slice(numpy::ndarray::s![.., index * ne..(index + 1) * ne])
+            .to_owned()
+    };
+    (
+        component(0),
+        component(1),
+        component(2),
+        component(3),
+        component(4),
+    )
+}
+
 /// Orbital value + gradient (x,y,z) + Laplacian at `r_carts`, each shape
-/// `(orb_num, N_e)`. AO arrays are projected by the MO coefficients (linear,
-/// so grad/lap project the same way) when this block is an MO basis.
+/// `(orb_num, N_e)`. AO arrays are projected by the MO coefficients.
 pub(crate) fn orb_value_grad_lap(
     orb: &OrbData,
     r: &ArrayView2<f64>,
@@ -1949,257 +1777,174 @@ pub(crate) fn orb_value_grad_lap(
     orb_value_grad_lap_cut(orb, r, false)
 }
 
-/// [`orb_value_grad_lap`] whose molecular GTO grad/Laplacian (no PW / B-spline
-/// child) is the FAST derivative-screened `compute_aos_grad_lap_fast_cut` when
-/// `fast_cut` -- the tables the FAST e_L kinetic contracts
-/// ([`init_det_grad_lap_cache`]). Values are unchanged.
 pub(crate) fn orb_value_grad_lap_cut(
     orb: &OrbData,
     r: &ArrayView2<f64>,
     fast_cut: bool,
 ) -> crate::atomic_orbital::ValueGradLap {
-    if let Some(bs) = &orb.bspline {
-        let (bv, bgx, bgy, bgz, blap) = bs.value_grad_lap(r);
-        // Pure B-spline leaf (0-AO gto placeholder): the spline block IS the whole
-        // AO stack. Composite pgto+bspline (`orb.aos.num_ao > 0`): concatenate the
-        // gto grad/laplacian in the child (`gto_first`) order -- the VALUE path
-        // `eval_aos` / `compute_single` concatenate the same way. The GTO block
-        // must be kept: the MO-projection matmul indexes the full
-        // `(num_ao_total, N)` stack of a periodic pGTO+B-spline orbital.
-        let (av, gx, gy, gz, lap) = if orb.aos.num_ao == 0 {
-            (bv, bgx, bgy, bgz, blap)
-        } else {
-            // EXACT (un-screened) value, matching the un-screened grad/lap below --
-            // value and grad/lap must share one AO convention or dT/dC picks up a
-            // term on only one of them.
-            let gv = crate::atomic_orbital::compute_aos_fused_value(&orb.aos, r);
-            let (ggx, ggy, ggz, glap) = crate::atomic_orbital::compute_aos_grad_lap(&orb.aos, r);
-            let cat = |a: &Array2<f64>, b: &Array2<f64>| -> Array2<f64> {
-                let (x, y) = if orb.gto_first { (a, b) } else { (b, a) };
-                numpy::ndarray::concatenate(numpy::ndarray::Axis(0), &[x.view(), y.view()]).unwrap()
-            };
-            (
-                cat(&gv, &bv),
-                cat(&ggx, &bgx),
-                cat(&ggy, &bgy),
-                cat(&ggz, &bgz),
-                cat(&glap, &blap),
-            )
-        };
-        return match &orb.mo_coefficients {
-            None => (av, gx, gy, gz, lap),
-            Some(c) => (
-                matmul(&c.view(), &av.view()),
-                matmul(&c.view(), &gx.view()),
-                matmul(&c.view(), &gy.view()),
-                matmul(&c.view(), &gz.view()),
-                matmul(&c.view(), &lap.view()),
-            ),
-        };
-    }
-    let av = crate::timed!(
-        "kdet.ao_val",
-        crate::atomic_orbital::compute_aos_fused_value(&orb.aos, r)
-    );
-    // Fused grad+lap in one AO sweep (not two -- compute_aos_grad + _laplacian, each
-    // re-doing the radial exp). Value keeps the SIMD `compute_aos` path (bit-identical).
-    let (gx, gy, gz, lap) = crate::timed!(
-        "kdet.ao_gradlap",
-        if fast_cut && orb.pw.is_none() && orb.aos.n_image == 1 {
-            crate::atomic_orbital::compute_aos_grad_lap_fast_cut(&orb.aos, r)
-        } else {
-            crate::atomic_orbital::compute_aos_grad_lap(&orb.aos, r)
-        }
-    );
-    // Concatenate the plane-wave child (value/grad/lap) for a pgto(+)pw composite.
-    let (av, gx, gy, gz, lap) = match &orb.pw {
-        None => (av, gx, gy, gz, lap),
-        Some(pw) => {
-            let (pv, pgx, pgy, pgz, plap) = crate::atomic_orbital::compute_pw_value_grad_lap(pw, r);
-            let cat = |a: &Array2<f64>, b: &Array2<f64>| -> Array2<f64> {
-                let (x, y) = if orb.gto_first { (a, b) } else { (b, a) };
-                numpy::ndarray::concatenate(numpy::ndarray::Axis(0), &[x.view(), y.view()]).unwrap()
-            };
-            (
-                cat(&av, &pv),
-                cat(&gx, &pgx),
-                cat(&gy, &pgy),
-                cat(&gz, &pgz),
-                cat(&lap, &plap),
-            )
-        }
-    };
-    match &orb.mo_coefficients {
-        None => (av, gx, gy, gz, lap),
-        Some(c) => {
-            // Five projections share the SAME coefficient matrix C (orb_num x
-            // num_ao, ~1.5MB, doesn't fit L2). Five separate GEMMs re-stream C
-            // from DRAM 5x, which bounds the e_L by memory bandwidth when many
-            // MPI ranks share a node. Stack the AO
-            // components into one (num_ao, 5*Ne) matrix so a single wide GEMM
-            // reads C once (faer's column panel >= 5*Ne here). Stack/slice copies
-            // are sequential and cheap next to the 160x1140x400 GEMM.
-            let na = av.nrows();
-            let ne = av.ncols();
-            let mut stacked = Array2::<f64>::zeros((na, 5 * ne));
-            for a in 0..na {
-                for e in 0..ne {
-                    stacked[[a, e]] = av[[a, e]];
-                    stacked[[a, ne + e]] = gx[[a, e]];
-                    stacked[[a, 2 * ne + e]] = gy[[a, e]];
-                    stacked[[a, 3 * ne + e]] = gz[[a, e]];
-                    stacked[[a, 4 * ne + e]] = lap[[a, e]];
-                }
+    let blocks = orb
+        .children
+        .iter()
+        .map(|child| match &child.leaf {
+            AoLeaf::Gto(aos) => {
+                let value = crate::timed!(
+                    "kdet.ao_val",
+                    crate::atomic_orbital::compute_aos_fused_value(aos, r)
+                );
+                let (gx, gy, gz, lap) = crate::timed!(
+                    "kdet.ao_gradlap",
+                    if fast_cut && orb.children.len() == 1 && aos.n_image == 1 {
+                        crate::atomic_orbital::compute_aos_grad_lap_fast_cut(aos, r)
+                    } else {
+                        crate::atomic_orbital::compute_aos_grad_lap(aos, r)
+                    }
+                );
+                (value, gx, gy, gz, lap)
             }
-            let y = crate::timed!("kdet.mo_gemm", matmul(&c.view(), &stacked.view())); // (orb_num, 5*ne)
-            let sl = |k: usize| {
-                y.slice(numpy::ndarray::s![.., k * ne..(k + 1) * ne])
-                    .to_owned()
-            };
-            (sl(0), sl(1), sl(2), sl(3), sl(4))
-        }
+            AoLeaf::Pw(aos) => crate::atomic_orbital::compute_pw_value_grad_lap(aos, r),
+            AoLeaf::Bspline(aos) => aos.value_grad_lap(r),
+        })
+        .collect();
+    let tables = concatenate_child_vgl(blocks, r.nrows());
+    if orb.has_bspline() {
+        let Some(c) = orb.mo_coefficients.as_ref() else {
+            return tables;
+        };
+        let (value, gx, gy, gz, lap) = tables;
+        return (
+            matmul(&c.view(), &value.view()),
+            matmul(&c.view(), &gx.view()),
+            matmul(&c.view(), &gy.view()),
+            matmul(&c.view(), &gz.view()),
+            matmul(&c.view(), &lap.view()),
+        );
     }
+    project_vgl(orb.mo_coefficients.as_ref(), tables)
 }
 
-/// Orbital value + grad + laplacian, `(orb_num, N)` each, built with the per-move
-/// single full-image AO convention on the periodic GTO block. This is the
-/// grad/laplacian sibling of [`orb_matrix_via_single`] and is used by the
-/// OBSERVABLE reused-inverse kinetic (`compute_grads_and_laplacian_ln_det_with_inv`
-/// -> `compute_kinetic_energy_with_inv` -> `compute_local_energy_fast`), so its
-/// value matrix AND grad^2 G are convention-consistent with the sweep's reused SM
-/// inverse (`inv(G_single)`), which the batch [`orb_value_grad_lap`] is NOT (the
-/// ~1e-9 single-vs-batch periodic-image gap, amplified by the Gaussian curvature
-/// into ~0.06 Ha). Molecular GTO / pure PW / B-spline are already
-/// convention-consistent, so they DELEGATE to the batch path -- keeping the
-/// molecular kinetic BIT-IDENTICAL.
+/// Orbital value + grad + laplacian using the single-position convention for
+/// every periodic Gaussian child. Other children retain their batch kernel.
 pub(crate) fn orb_value_grad_lap_via_single(
     orb: &OrbData,
     r: &ArrayView2<f64>,
 ) -> crate::atomic_orbital::ValueGradLap {
-    // Only a PERIODIC GTO block (n_image > 1) differs between the batch and single
-    // AO conventions. B-spline (exact eval), pure PW (cos/sin, wrap-invariant) and
-    // the molecular GTO leaf are already consistent -> reuse the batch path (this
-    // also guarantees molecular bit-identity).
-    if orb.bspline.is_some() || orb.aos.n_image <= 1 {
+    if orb.has_bspline() || !orb.gto_children().any(|(_, aos)| aos.n_image > 1) {
         return orb_value_grad_lap(orb, r);
     }
-    let n = r.nrows();
-    let num_gto = orb.aos.num_ao;
-    let mut av = Array2::<f64>::zeros((num_gto, n));
-    let mut gx = Array2::<f64>::zeros((num_gto, n));
-    let mut gy = Array2::<f64>::zeros((num_gto, n));
-    let mut gz = Array2::<f64>::zeros((num_gto, n));
-    let mut lap = Array2::<f64>::zeros((num_gto, n));
-    crate::timed!(
-        "kd.gto_gl",
-        for e in 0..n {
-            let pos = [r[[e, 0]], r[[e, 1]], r[[e, 2]]];
-            // Value AND grad/laplacian from the SAME single-position `ao_value_grad_lap`
-            // sweep (num_ao_kernel iteration), so they are mutually self-consistent and
-            // in the single (full-image) AO convention the reused SM inverse uses.
-            // Value in the fused `ao_eval` convention (per-image round + fp32
-            // fold, as `compute_AOs_value_grad_lap`), derivatives fp64.
-            let (vcol, gxc, gyc, gzc, lc) =
-                crate::atomic_orbital::compute_aos_single_value_grad_lap_with_policy(
-                    &orb.aos,
-                    pos,
-                    orb.aos.precision_policy.is_f32("ao_eval"),
-                );
-            for a in 0..num_gto {
-                av[[a, e]] = vcol[a];
-                gx[[a, e]] = gxc[a];
-                gy[[a, e]] = gyc[a];
-                gz[[a, e]] = gzc[a];
-                lap[[a, e]] = lc[a];
-            }
-        }
-    );
-    // Plane-wave child (batch value+grad+lap is convention-consistent).
-    let (av, gx, gy, gz, lap) = match &orb.pw {
-        None => (av, gx, gy, gz, lap),
-        Some(pw) => {
-            let (pv, pgx, pgy, pgz, plap) = crate::timed!(
-                "kd.pw_gl",
-                crate::atomic_orbital::compute_pw_value_grad_lap(pw, r)
-            );
-            let cat = |a: &Array2<f64>, b: &Array2<f64>| -> Array2<f64> {
-                let (x, y) = if orb.gto_first { (a, b) } else { (b, a) };
-                numpy::ndarray::concatenate(numpy::ndarray::Axis(0), &[x.view(), y.view()]).unwrap()
-            };
-            (
-                cat(&av, &pv),
-                cat(&gx, &pgx),
-                cat(&gy, &pgy),
-                cat(&gz, &pgz),
-                cat(&lap, &plap),
-            )
-        }
-    };
-    // MO projection (same fused wide-GEMM as `orb_value_grad_lap`).
-    match &orb.mo_coefficients {
-        None => (av, gx, gy, gz, lap),
-        Some(c) => {
-            let na = av.nrows();
-            let ne = av.ncols();
-            let mut stacked = Array2::<f64>::zeros((na, 5 * ne));
-            for a in 0..na {
-                for e in 0..ne {
-                    stacked[[a, e]] = av[[a, e]];
-                    stacked[[a, ne + e]] = gx[[a, e]];
-                    stacked[[a, 2 * ne + e]] = gy[[a, e]];
-                    stacked[[a, 3 * ne + e]] = gz[[a, e]];
-                    stacked[[a, 4 * ne + e]] = lap[[a, e]];
+    let blocks = orb
+        .children
+        .iter()
+        .map(|child| match &child.leaf {
+            AoLeaf::Gto(aos) if aos.n_image > 1 => {
+                let n = r.nrows();
+                let mut value = Array2::<f64>::zeros((aos.num_ao, n));
+                let mut gx = Array2::<f64>::zeros((aos.num_ao, n));
+                let mut gy = Array2::<f64>::zeros((aos.num_ao, n));
+                let mut gz = Array2::<f64>::zeros((aos.num_ao, n));
+                let mut lap = Array2::<f64>::zeros((aos.num_ao, n));
+                for e in 0..n {
+                    let pos = [r[[e, 0]], r[[e, 1]], r[[e, 2]]];
+                    let (v, x, y, z, l) =
+                        crate::atomic_orbital::compute_aos_single_value_grad_lap(aos, pos);
+                    for a in 0..aos.num_ao {
+                        value[[a, e]] = v[a];
+                        gx[[a, e]] = x[a];
+                        gy[[a, e]] = y[a];
+                        gz[[a, e]] = z[a];
+                        lap[[a, e]] = l[a];
+                    }
                 }
+                (value, gx, gy, gz, lap)
             }
-            let y = matmul(&c.view(), &stacked.view());
-            let sl = |k: usize| {
-                y.slice(numpy::ndarray::s![.., k * ne..(k + 1) * ne])
-                    .to_owned()
-            };
-            (sl(0), sl(1), sl(2), sl(3), sl(4))
-        }
-    }
+            AoLeaf::Gto(aos) => {
+                let value = crate::atomic_orbital::compute_aos_fused_value(aos, r);
+                let (gx, gy, gz, lap) = crate::atomic_orbital::compute_aos_grad_lap(aos, r);
+                (value, gx, gy, gz, lap)
+            }
+            AoLeaf::Pw(aos) => crate::atomic_orbital::compute_pw_value_grad_lap(aos, r),
+            AoLeaf::Bspline(aos) => aos.value_grad_lap(r),
+        })
+        .collect();
+    project_vgl(
+        orb.mo_coefficients.as_ref(),
+        concatenate_child_vgl(blocks, r.nrows()),
+    )
 }
 
-/// AO-layer value + grad(x,y,z) + laplacian, each `(num_ao_total, N)`, BEFORE any
-/// MO projection -- the raw gto(+pw) or B-spline AO stack in `mo_coefficients`
-/// column order. `grad_t_mo`'s `dT/dC` contracts this AO layer directly, so the
-/// composite plane-wave child and pure-PW leaves are included, not only the GTO
-/// block `compute_aos(orb.aos)`.
+/// AO-layer value + grad(x,y,z) + laplacian before MO projection.
 pub(crate) fn aos_stack_value_grad_lap(
     orb: &OrbData,
     r: &ArrayView2<f64>,
 ) -> crate::atomic_orbital::ValueGradLap {
-    if let Some(bs) = &orb.bspline {
-        return bs.value_grad_lap(r);
+    let blocks = orb
+        .children
+        .iter()
+        .map(|child| match &child.leaf {
+            AoLeaf::Gto(aos) => {
+                let value = crate::atomic_orbital::compute_aos_exact(aos, r);
+                let (gx, gy, gz, lap) = crate::atomic_orbital::compute_aos_grad_lap(aos, r);
+                (value, gx, gy, gz, lap)
+            }
+            AoLeaf::Pw(aos) => crate::atomic_orbital::compute_pw_value_grad_lap(aos, r),
+            AoLeaf::Bspline(aos) => aos.value_grad_lap(r),
+        })
+        .collect();
+    let stack = concatenate_child_vgl(blocks, r.nrows());
+    let n_ao = orb.ao_count();
+    for (name, block) in [
+        ("value", &stack.0),
+        ("grad_x", &stack.1),
+        ("grad_y", &stack.2),
+        ("grad_z", &stack.3),
+        ("laplacian", &stack.4),
+    ] {
+        assert_eq!(
+            block.dim(),
+            (n_ao, r.nrows()),
+            "AO {name} stack must span every composite child ({n_ao} AOs x {} electrons)",
+            r.nrows()
+        );
     }
-    let av = crate::atomic_orbital::compute_aos_exact(&orb.aos, r);
-    let (gx, gy, gz, lap) = crate::atomic_orbital::compute_aos_grad_lap(&orb.aos, r);
-    match &orb.pw {
-        None => (av, gx, gy, gz, lap),
-        Some(pw) => {
-            let (pv, pgx, pgy, pgz, plap) = crate::atomic_orbital::compute_pw_value_grad_lap(pw, r);
-            let cat = |a: &Array2<f64>, b: &Array2<f64>| -> Array2<f64> {
-                let (x, y) = if orb.gto_first { (a, b) } else { (b, a) };
-                numpy::ndarray::concatenate(numpy::ndarray::Axis(0), &[x.view(), y.view()]).unwrap()
-            };
-            (
-                cat(&av, &pv),
-                cat(&gx, &pgx),
-                cat(&gy, &pgy),
-                cat(&gz, &pgz),
-                cat(&lap, &plap),
-            )
-        }
-    }
+    stack
 }
 
-/// `compute_grads_and_laplacian_ln_Det` (determinant.py): per-electron
-/// `grad_i ln|det G|` (shape `(N,3)`) and `grad^2_i ln|det G|` (shape `(N,)`).
-/// Uses `grad_i ln|det G| = tr(G^-^1 grad_i G)` and `grad^2_i ln|det G| = tr(G^-^1 grad^2_i G) -
-/// |grad_i ln|det G||^2`. Contractions reduced to two GEMMs (MG = M*G^-^1,
-/// GU = O_up*G^-T) plus column-wise dots (1:1 with the jqmc einsums).
+/// `grad^2_i ln|det G| = grad^2_i det G / det G - grad_i ln|det G| . grad_i ln|det G|`
+/// per electron, from the gradients and Laplacian ratios returned by
+/// [`compute_grads_and_laplacian_ratio_det`] and its siblings (the
+/// `compute_grads_and_laplacian_ln_Det` contract of determinant.py, for the
+/// callers that return that quantity). Near a node the result is of order
+/// `1/sigma^2` with an `eps/sigma^2` rounding error; the kinetic energy (order
+/// `1/sigma`) is never assembled from it (issue #1384).
+pub fn ln_det_laplacian_from_ratio(grad: &Array2<f64>, lap_ratio: &Array1<f64>) -> Array1<f64> {
+    Array1::from_shape_fn(lap_ratio.len(), |i| {
+        let (gx, gy, gz) = (grad[[i, 0]], grad[[i, 1]], grad[[i, 2]]);
+        -(gx * gx + gy * gy + gz * gz) + lap_ratio[i]
+    })
+}
+
+/// Fresh-inverse `(grad_i ln|det G|, grad^2_i ln|det G|)` per electron, the
+/// `compute_grads_and_laplacian_ln_Det` contract of determinant.py (exposed to
+/// Python for the parity tests): [`compute_grads_and_laplacian_ratio_det`]
+/// followed by [`ln_det_laplacian_from_ratio`].
 pub fn compute_grads_and_laplacian_ln_det(
+    data: &GeminalData,
+    r_up: &ArrayView2<f64>,
+    r_dn: &ArrayView2<f64>,
+) -> (Array2<f64>, Array2<f64>, Array1<f64>, Array1<f64>) {
+    let (gu, gd, tu, td) = compute_grads_and_laplacian_ratio_det(data, r_up, r_dn);
+    let lu = ln_det_laplacian_from_ratio(&gu, &tu);
+    let ld = ln_det_laplacian_from_ratio(&gd, &td);
+    (gu, gd, lu, ld)
+}
+
+/// Fresh-inverse determinant derivatives for the kinetic energy
+/// (`_compute_grads_and_laplacian_ratio_Det`, determinant.py): per-electron
+/// `grad_i ln|det G| = tr(G^-1 grad_i G)` (shape `(N,3)`) and the Laplacian
+/// ratio `grad^2_i det G / det G = tr(G^-1 grad^2_i G)` (shape `(N,)`).
+/// Contractions reduced to two GEMMs (MG = M*G^-1, GU = O_up*G^-T) plus
+/// column-wise dots (1:1 with the jqmc einsums). [`ln_det_laplacian_from_ratio`]
+/// turns the ratio into `grad^2_i ln|det G|`.
+pub fn compute_grads_and_laplacian_ratio_det(
     data: &GeminalData,
     r_up: &ArrayView2<f64>,
     r_dn: &ArrayView2<f64>,
@@ -2216,26 +1961,26 @@ pub fn compute_grads_and_laplacian_ln_det(
     // (`compute_aos` via `OrbData::eval_aos`) identical to JAX's accept/reject
     // calculation; grad/lap is never on the sweep's Metropolis path. No-op for molecular
     // (wrap_cell == None) and for PW (e^{iG.(r+T)} = e^{iG.r}, translation-invariant).
-    let rwu = crate::atomic_orbital::wrap_r(&data.orb_up.aos, r_up);
-    let rwd = crate::atomic_orbital::wrap_r(&data.orb_dn.aos, r_dn);
+    let rwu = data
+        .orb_up
+        .wrap_electrons(r_up)
+        .unwrap_or_else(|| r_up.to_owned());
+    let rwd = data
+        .orb_dn
+        .wrap_electrons(r_dn)
+        .unwrap_or_else(|| r_dn.to_owned());
     let (vu, vd) = (rwu.view(), rwd.view());
     let (r_up, r_dn) = (&vu, &vd);
-    // Fresh-inverse entry (1:1 jqmc `compute_grads_and_laplacian_ln_Det`): build G
+    // Fresh-inverse entry (1:1 jqmc `_compute_grads_and_laplacian_ratio_Det`): build G
     // and invert it here, then delegate to the shared body.
     //
     // G comes from the FUSED-VALUE orbital tables -- the same value convention
     // `orb_value_grad_lap` feeds the contractions below -- and NOT from
-    // `compute_geminal_all_elements`, whose standalone `eval_aos` kernel performs
-    // its zone-local arithmetic in fp32 under a mixed `ao_eval` policy. jqmc's
-    // kinetic (determinant.py `compute_grads_and_laplacian_ln_Det`) builds G from
-    // its `_orbital_value_grad_lap_tables`, whose shared analytic body runs in the
-    // fp64 `ao_grad_lap` zone with only the completed value rounded; feeding a
-    // full-f32-arithmetic G into `inverse` here makes the mixed-precision Rust kinetic
-    // deviate from the fp64 answer 136x more than XLA on the water-ccECP/ccpVQZ
-    // fixture (+3.0e-5 vs -2.2e-7 on e_L; the deviation bisects to the ao_eval zone).
-    // In full precision both kernels reduce to the identical
+    // `compute_geminal_all_elements`; jqmc's kinetic (determinant.py
+    // `compute_grads_and_laplacian_ln_Det`) builds G from its
+    // `_orbital_value_grad_lap_tables`. Both kernels reduce to the identical
     // `fold_image_axis(compute_aos_kernel_screened(.., false))` body, so this
-    // choice is bit-for-bit neutral there. The tables are recomputed by the
+    // choice is bit-for-bit neutral. The tables are recomputed by the
     // shared body below; this entry is not on the per-move MCMC sweep (which
     // reuses the SM inverse via `..._with_inv`), so the extra pass stays off the
     // hot path.
@@ -2250,12 +1995,12 @@ pub fn compute_grads_and_laplacian_ln_det(
     // BATCH AO convention: `g_inv` here is inv(G) with G from the BATCH fused
     // tables above, so the grad/lap must use the batch path too
     // (self-consistent). `via_single = false`.
-    compute_grads_and_laplacian_ln_det_with_inv(data, r_up, r_dn, &g_inv.view(), false)
+    compute_grads_and_laplacian_ratio_det_with_inv(data, r_up, r_dn, &g_inv.view(), false)
 }
 
-/// Determinant grad/laplacian reusing a caller-supplied geminal inverse
-/// `g_inv == G(r_up, r_dn)^-1`. Identical body to
-/// `compute_grads_and_laplacian_ln_det` but skips the fresh LU so the MCMC
+/// Determinant gradients and Laplacian ratios reusing a caller-supplied geminal
+/// inverse `g_inv == G(r_up, r_dn)^-1`. Identical body to
+/// `compute_grads_and_laplacian_ratio_det` but skips the fresh LU so the MCMC
 /// observable path reuses the Sherman-Morrison running inverse the sweep
 /// emits -- matching jqmc's `compute_kinetic_energy_all_elements_fast_update`.
 /// The fresh LU can NaN at a near-singular geminal whereas the AS-regularized
@@ -2269,7 +2014,7 @@ pub fn compute_grads_and_laplacian_ln_det(
 /// `g_inv` is seeded/streamed via the per-move single AO path). Molecular / pure
 /// PW / B-spline are convention-consistent, so `true` delegates to the batch path
 /// there -> molecular kinetic stays BIT-IDENTICAL.
-pub fn compute_grads_and_laplacian_ln_det_with_inv(
+pub fn compute_grads_and_laplacian_ratio_det_with_inv(
     data: &GeminalData,
     r_up: &ArrayView2<f64>,
     r_dn: &ArrayView2<f64>,
@@ -2289,12 +2034,16 @@ pub fn compute_grads_and_laplacian_ln_det_with_inv(
     // No-op for molecular / PW. The fresh-LU (`via_single == false`) entry already
     // wrapped at its call site, so it stays raw here.
     let ru_owned = if via_single {
-        crate::atomic_orbital::wrap_r(&data.orb_up.aos, r_up)
+        data.orb_up
+            .wrap_electrons(r_up)
+            .unwrap_or_else(|| r_up.to_owned())
     } else {
         r_up.to_owned()
     };
     let rd_owned = if via_single {
-        crate::atomic_orbital::wrap_r(&data.orb_dn.aos, r_dn)
+        data.orb_dn
+            .wrap_electrons(r_dn)
+            .unwrap_or_else(|| r_dn.to_owned())
     } else {
         r_dn.to_owned()
     };
@@ -2337,7 +2086,7 @@ pub fn compute_grads_and_laplacian_ln_det_with_inv(
         grad_up[[i, 0]] = gxs;
         grad_up[[i, 1]] = gys;
         grad_up[[i, 2]] = gzs;
-        lap_up[i] = -(gxs * gxs + gys * gys + gzs * gzs) + tr;
+        lap_up[i] = tr;
     }
 
     // dn electrons (paired only)
@@ -2355,7 +2104,7 @@ pub fn compute_grads_and_laplacian_ln_det_with_inv(
         grad_dn[[i, 0]] = gxs;
         grad_dn[[i, 1]] = gys;
         grad_dn[[i, 2]] = gzs;
-        lap_dn[i] = -(gxs * gxs + gys * gys + gzs * gzs) + tr;
+        lap_dn[i] = tr;
     }
 
     (grad_up, grad_dn, lap_up, lap_dn)
@@ -2369,7 +2118,7 @@ pub fn compute_grads_and_laplacian_ln_det_with_inv(
 /// every dropped AO gradient component / Laplacian is `< FAST_SCREEN_ABS_BOUND = 1e-12`
 /// in absolute AO units, see `Shell::pz_deriv`).
 /// MOLECULAR MO-projected GTO only (caller-gated); the exact
-/// [`compute_grads_and_laplacian_ln_det_with_inv`] stays the bit-parity path.
+/// [`compute_grads_and_laplacian_ratio_det_with_inv`] stays the bit-parity path.
 pub struct DetGradLapCache {
     up_x: Array2<f64>,
     up_y: Array2<f64>,
@@ -2404,9 +2153,10 @@ pub fn init_det_grad_lap_cache(
 ) -> DetGradLapCache {
     // MO-projected AO grad/lap, 4-wide stacked GEMM (value comes from `st`).
     let mo_grad_lap = |orb: &OrbData, r: &ArrayView2<f64>| {
+        let aos = orb.sole_gto().expect("fast kinetic requires one GTO child");
         let (gx, gy, gz, lap) = crate::timed!(
             "kdet.ao_gradlap",
-            crate::atomic_orbital::compute_aos_grad_lap_fast_cut(&orb.aos, r)
+            crate::atomic_orbital::compute_aos_grad_lap_fast_cut(aos, r)
         );
         let c = orb
             .mo_coefficients
@@ -2454,7 +2204,10 @@ pub fn update_det_grad_lap_cache_and_value(
     pos: [f64; 3],
 ) -> Vec<f64> {
     let orb = if is_up { &data.orb_up } else { &data.orb_dn };
-    let na = orb.aos.num_ao_kernel;
+    let aos = orb
+        .sole_gto()
+        .expect("fast kinetic derivative cache requires one GTO child");
+    let na = aos.num_ao_kernel;
     let mut value = vec![0.0; na];
     let mut gx = vec![0.0; na];
     let mut gy = vec![0.0; na];
@@ -2463,14 +2216,9 @@ pub fn update_det_grad_lap_cache_and_value(
     crate::timed!(
         "gfmc.adv_det_vgl_ao",
         crate::atomic_orbital::compute_aos_single_value_grad_lap_fast_cut_into(
-            &orb.aos, pos, &mut value, &mut gx, &mut gy, &mut gz, &mut lap,
+            aos, pos, &mut value, &mut gx, &mut gy, &mut gz, &mut lap,
         )
     );
-    // The returned VALUE column joins the carried geminal: give it the fused
-    // `ao_eval` convention of the seed. Derivatives stay fp64.
-    if orb.precision_policy.is_f32("ao_eval") {
-        round_to_ao_eval(&mut value);
-    }
     let c = orb
         .mo_coefficients
         .as_ref()
@@ -2528,15 +2276,14 @@ pub fn update_det_grad_lap_cache_and_value(
 /// Coordinate contract: `r_up` and `r_dn` must be pre-wrapped into
 /// the home cell by the caller under PBC (`MeshFastState` wraps with the same
 /// `wrap_rows` its value chain was seeded with), mirroring how the reference
-/// `compute_grads_and_laplacian_ln_det` wraps before its AO sweep. The
+/// `compute_grads_and_laplacian_ratio_det` wraps before its AO sweep. The
 /// molecular chain keeps [`init_det_grad_lap_cache`] untouched
 /// (bit-identical).
 ///
-/// AO convention: the SCREENED fast-cut family (LEPSBAS image screen on the
-/// periodic value, `derivative_alive` zeroing on the derivatives), pairing
-/// with the screened candidate VALUE batches -- fast-mode ~1e-9 class under
-/// the fast-chain tolerance contract (see
-/// [`composite_single_value_grad_lap_into`] for the one-convention rationale).
+/// AO convention: the fast-cut derivative family (`derivative_alive` zeroing on
+/// the derivatives, the FAST kinetic's derivative screen; see
+/// [`composite_single_value_grad_lap_into`]). The values the cache pairs with
+/// (seed, hop and candidate rows) are the unscreened value kernel.
 pub fn init_det_grad_lap_cache_folded(
     data: &GeminalData,
     r_up: &ArrayView2<f64>,
@@ -2654,10 +2401,8 @@ pub fn update_det_grad_lap_cache_and_value_folded(
         &mut gz,
         &mut lap,
     );
-    // Fused `ao_eval` convention for the carried value column.
-    if orb.precision_policy.is_f32("ao_eval") {
-        round_to_ao_eval(&mut value);
-    }
+    // The carried value column: the kernel's unscreened value (the value definition
+    // of the seed and candidate rows).
     let (col_x, col_y, col_z, col_l, col_v) = match &orb.mo_coefficients {
         Some(c) => {
             assert_eq!(
@@ -2703,13 +2448,10 @@ pub fn update_det_grad_lap_cache_and_value_folded(
 /// Candidate AO VALUE rows for ANY real orbital basis, written row-major into
 /// `out` (`(npoint, orb.ao_count())`) -- the composite/non-molecular
 /// counterpart of GFMC's `molecular_aos_candidate_batch`. Children are concatenated along the
-/// AO axis in the composite's `gto_first` child order, exactly like
-/// [`OrbData::eval_aos`] / `compute_single` (`gto_ao_offset` gives the GTO
-/// column offset). Blocks:
-/// - GTO/pGTO: the image-folded FAST candidate kernel
-///   [`crate::atomic_orbital::compute_aos_single_value_fast_cut_folded_into`]
-///   (LEPSBAS image screen when `n_image > 1`; identity fold and NO screen for
-///   a molecular child, bit-matching the molecular candidate convention).
+/// AO axis in Python child order, exactly like [`OrbData::eval_aos`]. Blocks:
+/// - GTO/pGTO: the unscreened fp64 value kernel of the carried seed and hop
+///   rows ([`crate::atomic_orbital::compute_aos_candidate_rows_f64`], the GTO
+///   block of [`OrbData::compute_single`]), folded over every image.
 /// - PW: [`crate::atomic_orbital::compute_pw_single_into`] (per-move libm-cos
 ///   convention; no internal wrap).
 /// - B-spline: [`crate::bspline::AosBsplineData::value_single`] (sweep
@@ -2726,50 +2468,56 @@ pub(crate) fn composite_candidate_batch_into(
 ) {
     let n_tot = orb.ao_count();
     debug_assert_eq!(out.len(), positions.len() * n_tot);
-    let num_gto = orb.aos.num_ao;
-    let gto_off = orb.gto_ao_offset();
-    let extra_off = if orb.gto_first { num_gto } else { 0 };
-    let mut kernel_scratch: Vec<f64> = Vec::new();
+    let gto_rows = orb
+        .gto_children()
+        .map(|(child, aos)| {
+            (
+                child.offset,
+                aos.num_ao,
+                crate::atomic_orbital::compute_aos_candidate_rows_f64(aos, positions),
+            )
+        })
+        .collect::<Vec<_>>();
     for (v, &pos) in positions.iter().enumerate() {
         let row = &mut out[v * n_tot..(v + 1) * n_tot];
-        if num_gto > 0 {
-            crate::atomic_orbital::compute_aos_single_value_fast_cut_folded_into(
-                &orb.aos,
-                pos,
-                &mut kernel_scratch,
-                &mut row[gto_off..gto_off + num_gto],
+        for (offset, num_ao, values) in &gto_rows {
+            row[*offset..*offset + *num_ao].copy_from_slice(
+                values
+                    .row(v)
+                    .as_slice()
+                    .expect("candidate AO rows contiguous"),
             );
         }
-        match (&orb.pw, &orb.bspline) {
-            (Some(pw), _) => crate::atomic_orbital::compute_pw_single_into(
-                pw,
-                pos,
-                &mut row[extra_off..extra_off + pw.num_ao],
-            ),
-            (None, Some(bs)) => bs.value_single(pos, &mut row[extra_off..extra_off + bs.num_ao]),
-            (None, None) => {}
+        for child in &orb.children {
+            match &child.leaf {
+                AoLeaf::Pw(aos) => crate::atomic_orbital::compute_pw_single_into(
+                    aos,
+                    pos,
+                    &mut row[child.offset..child.offset + aos.num_ao],
+                ),
+                AoLeaf::Bspline(aos) => {
+                    aos.value_single(pos, &mut row[child.offset..child.offset + aos.num_ao])
+                }
+                AoLeaf::Gto(_) => {}
+            }
         }
     }
 }
 
 /// Composite AO-layer value + grad(x,y,z) + laplacian at ONE position into
 /// caller buffers (each `orb.ao_count()`), concatenated in the same
-/// `gto_first` child order as [`composite_candidate_batch_into`] /
+/// Python child order as [`composite_candidate_batch_into`] /
 /// `orb_value_grad_lap` -- the AO half of a non-molecular
 /// `update_det_grad_lap_cache_and_value` (MO projection stays a separate step,
 /// e.g. [`project_candidates_to_mos`] / `project5`).
 ///
-/// AO-convention choice (the converse of the [`orb_value_grad_lap`] choice):
-/// the GTO block uses the SCREENED fast-cut kernels
-/// ([`crate::atomic_orbital::compute_aos_single_value_grad_lap_fast_cut_folded_into`]:
-/// LEPSBAS image screen on the value when periodic, `derivative_alive` zeroing
-/// on the derivatives always), because this kernel pairs with the SCREENED
-/// candidate value batch above -- value and grad/lap feeding one fast-chain
-/// table must share one AO convention. [`orb_value_grad_lap`] deliberately
-/// pairs UN-screened grad/lap with the un-screened exact value on the
-/// observable dT/dC path for the same one-convention reason; mixing this
-/// kernel with an exact-convention value table would re-introduce exactly the
-/// one-sided-term defect documented there.
+/// AO-convention choice: the GTO block uses the fast-cut kernel
+/// ([`crate::atomic_orbital::compute_aos_single_value_grad_lap_fast_cut_folded_into`]):
+/// the value is unscreened (every image of the static tiling, the value
+/// definition of the carried seed rows and of [`composite_candidate_batch_into`]),
+/// and the derivatives take the FAST derivative screen (`derivative_alive`
+/// zeroing, every dropped gradient component and Laplacian below
+/// `FAST_SCREEN_ABS_BOUND`).
 ///
 /// Contract: under PBC pass a pre-wrapped position (see
 /// [`composite_candidate_batch_into`]). `scratch` is reused by the GTO phase
@@ -2796,38 +2544,32 @@ pub(crate) fn composite_single_value_grad_lap_into(
     debug_assert_eq!(gy.len(), n_tot);
     debug_assert_eq!(gz.len(), n_tot);
     debug_assert_eq!(lap.len(), n_tot);
-    let num_gto = orb.aos.num_ao;
-    let gto_off = orb.gto_ao_offset();
-    let extra_off = if orb.gto_first { num_gto } else { 0 };
-    if num_gto > 0 {
-        let (a, b) = (gto_off, gto_off + num_gto);
-        crate::atomic_orbital::compute_aos_single_value_grad_lap_fast_cut_folded_into(
-            &orb.aos,
-            pos,
-            scratch,
-            &mut value[a..b],
-            &mut gx[a..b],
-            &mut gy[a..b],
-            &mut gz[a..b],
-            &mut lap[a..b],
-        );
-    }
-    match (&orb.pw, &orb.bspline) {
-        (Some(pw), _) => {
-            let (a, b) = (extra_off, extra_off + pw.num_ao);
-            crate::atomic_orbital::compute_pw_single_value_grad_lap_into(
-                pw,
+    for child in &orb.children {
+        let a = child.offset;
+        let b = a + child.leaf.num_ao();
+        match &child.leaf {
+            AoLeaf::Gto(aos) => {
+                crate::atomic_orbital::compute_aos_single_value_grad_lap_fast_cut_folded_into(
+                    aos,
+                    pos,
+                    scratch,
+                    &mut value[a..b],
+                    &mut gx[a..b],
+                    &mut gy[a..b],
+                    &mut gz[a..b],
+                    &mut lap[a..b],
+                );
+            }
+            AoLeaf::Pw(aos) => crate::atomic_orbital::compute_pw_single_value_grad_lap_into(
+                aos,
                 pos,
                 &mut value[a..b],
                 &mut gx[a..b],
                 &mut gy[a..b],
                 &mut gz[a..b],
                 &mut lap[a..b],
-            );
-        }
-        (None, Some(bs)) => {
-            let (a, b) = (extra_off, extra_off + bs.num_ao);
-            bs.value_grad_lap_single_into(
+            ),
+            AoLeaf::Bspline(aos) => aos.value_grad_lap_single_into(
                 pos,
                 scratch,
                 &mut value[a..b],
@@ -2835,9 +2577,8 @@ pub(crate) fn composite_single_value_grad_lap_into(
                 &mut gy[a..b],
                 &mut gz[a..b],
                 &mut lap[a..b],
-            );
+            ),
         }
-        (None, None) => {}
     }
 }
 
@@ -2871,6 +2612,9 @@ pub(crate) fn project_candidates_to_mos(
     out
 }
 
+/// Contract the carried derivative tables with `g_inv` and the value state:
+/// per-electron `grad_i ln|det G|` and Laplacian ratio `tr(G^-1 grad^2_i G)`
+/// (as [`compute_grads_and_laplacian_ratio_det_with_inv`]).
 pub fn contract_det_grad_lap_cache(
     data: &GeminalData,
     g_inv: &ArrayView2<f64>,
@@ -2916,7 +2660,7 @@ pub fn contract_det_grad_lap_cache(
         grad_up[[i, 0]] = gxs;
         grad_up[[i, 1]] = gys;
         grad_up[[i, 2]] = gzs;
-        lap_up[i] = -(gxs * gxs + gys * gys + gzs * gzs) + tr;
+        lap_up[i] = tr;
     }
     let mut grad_dn = Array2::<f64>::zeros((n_dn, 3));
     let mut lap_dn = Array1::<f64>::zeros(n_dn);
@@ -2932,7 +2676,7 @@ pub fn contract_det_grad_lap_cache(
         grad_dn[[i, 0]] = gxs;
         grad_dn[[i, 1]] = gys;
         grad_dn[[i, 2]] = gzs;
-        lap_dn[i] = -(gxs * gxs + gys * gys + gzs * gzs) + tr;
+        lap_dn[i] = tr;
     }
     (grad_up, grad_dn, lap_up, lap_dn)
 }
@@ -2941,7 +2685,8 @@ pub fn contract_det_grad_lap_cache(
 /// the fixed-mesh candidate kernel.  `up_rows[i]` is column `i` of
 /// `[lambda O_dn | lambda_unpaired] G^-1`; `dn_rows[i]` is row `i` of
 /// `G^-1 O_up^T lambda`.  These are exactly the two weights needed here, so the
-/// local-energy path need not repeat either GEMM on every LRDMC hop.
+/// local-energy path need not repeat either GEMM on every LRDMC hop. Returns
+/// `grad_i ln|det G|` and the Laplacian ratio `tr(G^-1 grad^2_i G)`.
 pub fn contract_det_grad_lap_cache_with_wdot(
     cache: &DetGradLapCache,
     up_rows: &ArrayView2<f64>,
@@ -2968,7 +2713,7 @@ pub fn contract_det_grad_lap_cache_with_wdot(
         grad_up[[i, 0]] = gx;
         grad_up[[i, 1]] = gy;
         grad_up[[i, 2]] = gz;
-        lap_up[i] = -(gx * gx + gy * gy + gz * gz) + tr;
+        lap_up[i] = tr;
     }
 
     let mut grad_dn = Array2::<f64>::zeros((n_dn, 3));
@@ -2985,12 +2730,14 @@ pub fn contract_det_grad_lap_cache_with_wdot(
         grad_dn[[i, 0]] = gx;
         grad_dn[[i, 1]] = gy;
         grad_dn[[i, 2]] = gz;
-        lap_dn[i] = -(gx * gx + gy * gy + gz * gz) + tr;
+        lap_dn[i] = tr;
     }
     (grad_up, grad_dn, lap_up, lap_dn)
 }
 
-pub fn compute_grads_and_laplacian_ln_det_fast(
+/// FAST molecular gradients and Laplacian ratios reusing the sweep's streaming
+/// state (see [`DetGradLapCache`]).
+pub fn compute_grads_and_laplacian_ratio_det_fast(
     data: &GeminalData,
     r_up: &ArrayView2<f64>,
     r_dn: &ArrayView2<f64>,
@@ -3001,9 +2748,20 @@ pub fn compute_grads_and_laplacian_ln_det_fast(
     // home-cell-wrapped coordinate (the image fold is home-cell centered), so the
     // derivative tables must use the same wrapped coordinate. Molecular: no copy,
     // raw coordinates exactly as before.
-    if data.orb_up.aos.n_image > 1 || data.orb_dn.aos.n_image > 1 {
-        let ru = crate::atomic_orbital::wrap_r(&data.orb_up.aos, r_up);
-        let rd = crate::atomic_orbital::wrap_r(&data.orb_dn.aos, r_dn);
+    if data
+        .orb_up
+        .gto_children()
+        .chain(data.orb_dn.gto_children())
+        .any(|(_, aos)| aos.n_image > 1)
+    {
+        let ru = data
+            .orb_up
+            .wrap_electrons(r_up)
+            .unwrap_or_else(|| r_up.to_owned());
+        let rd = data
+            .orb_dn
+            .wrap_electrons(r_dn)
+            .unwrap_or_else(|| r_dn.to_owned());
         let cache = init_det_grad_lap_cache(data, &ru.view(), &rd.view());
         return contract_det_grad_lap_cache(data, g_inv, st, &cache);
     }

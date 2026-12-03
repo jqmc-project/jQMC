@@ -1,0 +1,18 @@
+id: MATH-DET-RATIO-LAMBDA-SCALE-001
+kind: mathematical
+name: Whole-determinant ratios do not depend on the overall geminal scale
+plain_language: >-
+  Every whole-determinant ratio det G(r') / det G(r) is computed as det(G(r')/c) / det(G(r)/c) with
+  c = |det G(r)|^(1/n) through one helper (compute_det_ratio_geminal_all_elements), so it stays finite and unchanged
+  when lambda is scaled by s, although each separate fp64 determinant then underflows or overflows. Evidence: N2 ccECP
+  cc-pVTZ converted to AGP, PCG64(0) electrons near the nuclei, lambda scaled by s in {1e-80, 1e80} (det ~ s^5 is below
+  the fp64 normal range or above its maximum); the production nearest-neighbour ECP non-local V_nonlocal, the
+  discretized kinetic mesh elements and the ECP force whole-determinant ratio equal their s = 1 values at the det_ratio
+  strict pair. Full and mixed are judged separately.
+verdict_methods: [VM-MATH-REFERENCE-001]
+required_evidence:
+- verdict_method: VM-MATH-REFERENCE-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_det_ratio_lambda_scale.py::test_det_ratios_are_invariant_under_lambda_scale
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{scale: 1.0e-80}, {scale: 1.0e+80}]

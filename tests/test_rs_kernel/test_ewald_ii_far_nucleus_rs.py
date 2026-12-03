@@ -57,7 +57,7 @@ jax.config.update("jax_enable_x64", True)
 
 import jqmc_rs  # noqa: E402
 from jqmc._precision import get_tolerance  # noqa: E402
-from jqmc.coulomb_potential import _ewald_tables_from_cell  # noqa: E402
+from jqmc.coulomb_potential import _ewald_cartesian_tables, _ewald_tables_from_cell  # noqa: E402
 from tests.test_jqmc_kernel.test_ewald_ii_far_nucleus import (  # noqa: E402
     ALPHA_M_NACL,
     DISPLACEMENT_PATTERN,
@@ -81,9 +81,7 @@ pytestmark = pytest.mark.without_chdir
 def _rust_inputs(coulomb, ewald_data):
     return (
         float(ewald_data.eta),
-        np.asarray(ewald_data.real_image_list, dtype=np.float64),
-        np.asarray(ewald_data.g_vectors, dtype=np.float64),
-        np.asarray(ewald_data.g_factors, dtype=np.float64),
+        *_ewald_cartesian_tables(ewald_data),
         np.asarray(coulomb._effective_charges, dtype=np.float64),
         np.asarray(ewald_data.structure_data.positions, dtype=np.float64),
         np.asarray(ewald_data.structure_data.cell, dtype=np.float64),

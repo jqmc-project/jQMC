@@ -43,16 +43,15 @@ import numpy as np
 
 from .atomic_orbital import AOs_bspline_complex_data, compute_overlap_matrix
 from .determinant import SD_data
-from .orbital_tiling import OrbitalKBlock_data, TiledOrbitalSet_data
+from .orbital_tiling import OrbitalKBlock_data, TiledOrbitalSet_data, orthonormalized_block
 from .orbital_tiling_sources import _prepare_tiled_pgto_backend
 from .pw_pgto_projection import ProjectionResult
 from .qe_to_jqmc import (
     _build_pgto_leaf_and_mo,
     _build_pw_leaf_and_mo,
     _build_structure_data,
-    _orthonormalize_mo_coefficients_band_order,
     _require_nonsingular_occupied_pgto_mos,
-    check_binary_occupations,
+    occupied_band_mask,
 )
 from .qe_wrapper import QEReference
 
@@ -66,7 +65,6 @@ def build_tiled_wavefunction(
     supertwist=(0.0, 0.0, 0.0),
     references_down: Sequence[QEReference] | None = None,
     projections_down: Sequence[ProjectionResult] | None = None,
-    orthonormalize=True,
 ):
     """Assemble a frozen SD from positive-sector QE sources for both spins.
 
@@ -77,7 +75,7 @@ def build_tiled_wavefunction(
     """
     if (references_down is None) != (projections_down is None):
         raise ValueError("tiled LSDA requires both down-spin references and projections")
-    options = dict(kind=kind, tiling_matrix=tiling_matrix, supertwist=supertwist, orthonormalize=orthonormalize)
+    options = dict(kind=kind, tiling_matrix=tiling_matrix, supertwist=supertwist)
     up = build_tiled_orbitals_from_projections(references, projections, **options)
     down = None
     if references_down is not None:
@@ -94,18 +92,20 @@ def build_tiled_orbitals_from_projections(
     tiling_matrix,
     supertwist=(0.0, 0.0, 0.0),
     spin="up",
-    orthonormalize=True,
 ) -> TiledOrbitalSet_data:
     """Convert a complete single-spin source sector, retaining occupied band IDs.
 
-    All three kinds use complex primitive leaves, including Gamma. PW basis
-    sizes and spline grids may differ across k. pGTO orthonormalization acts on
-    occupied rows only, preserving non-Aufbau occupied subspaces. Mixed pGTO+PW
-    retains the joint projection coefficients without separate normalization. Fractional/nonfinite occupations and omitted
+    All kinds use complex primitive leaves, including Gamma. PW basis
+    sizes and spline grids may differ across k. Every k block is orthonormalized
+    on its occupied rows only (:func:`jqmc.orbital_tiling.orthonormalized_block`),
+    preserving non-Aufbau occupied subspaces. Mixed pGTO+PW
+    and pGTO+B-spline retain the joint projection coefficients without separate
+    normalization; the spline child is the per-k residual after the pGTO part,
+    with one spline AO per projected band. Fractional/nonfinite occupations and omitted
     occupied bands fail before building a provider.
     """
-    if kind not in ("pw", "bspline", "pgto", "pgto+pw"):
-        raise ValueError("tiled projections support pw, bspline, pgto and pgto+pw.")
+    if kind not in ("pw", "bspline", "pgto", "pgto+pw", "pgto+bspline"):
+        raise ValueError("tiled projections support pw, bspline, pgto, pgto+pw and pgto+bspline.")
     if len(references) != len(projections) or not references:
         raise ValueError("one projection per primitive k reference is required.")
     blocks = []
@@ -119,8 +119,8 @@ def build_tiled_orbitals_from_projections(
             raise ValueError(f"k[{index}]: source occupations must be a finite vector.")
         if occupations.ndim != 1 or not np.all(np.isfinite(occupations)):
             raise ValueError(f"k[{index}]: projected occupations must be a finite vector.")
-        check_binary_occupations(source_occupations, channel=f"{spin} k[{index}]")
-        check_binary_occupations(occupations, channel=f"{spin} k[{index}]")
+        source_occupied = occupied_band_mask(source_occupations, channel=f"{spin} k[{index}]")
+        occupied = occupied_band_mask(occupations, channel=f"{spin} k[{index}]")
         if (
             ids.shape != occupations.shape
             or not np.issubdtype(ids.dtype, np.integer)
@@ -129,12 +129,12 @@ def build_tiled_orbitals_from_projections(
             or len(set(ids.tolist())) != len(ids)
         ):
             raise ValueError(f"k[{index}]: invalid projected source-band indices.")
-        if not np.array_equal(occupations > 0.5, source_occupations[ids] > 0.5):
+        if not np.array_equal(occupied, source_occupied[ids]):
             raise ValueError(f"k[{index}]: projection occupations disagree with the source bands.")
-        selected = np.flatnonzero(occupations > 0.5)
+        selected = np.flatnonzero(occupied)
         selected = selected[np.argsort(ids[selected])]
         occupied_ids = ids[selected]
-        if not np.array_equal(occupied_ids, np.flatnonzero(source_occupations > 0.5)):
+        if not np.array_equal(occupied_ids, np.flatnonzero(source_occupied)):
             raise ValueError(f"k[{index}]: projection omitted occupied source bands.")
         if kind == "bspline":
             table = np.asarray(projection.spline_coefficients)
@@ -156,6 +156,13 @@ def build_tiled_orbitals_from_projections(
 
                 backend, coefficients = _build_pgto_pw_composite(reference, projection, structure, k_point)
                 backend = _prepare_tiled_pgto_backend(backend)
+            elif kind == "pgto+bspline":
+                # The spline child holds the per-k residual after the pGTO
+                # part, one AO per projected band; C rows are [pGTO, e_b].
+                from .qe_to_jqmc import _build_pgto_bspline_composite
+
+                backend, coefficients = _build_pgto_bspline_composite(projection, structure, reference.atom_positions, k_point)
+                backend = _prepare_tiled_pgto_backend(backend)
             else:
                 backend, coefficients = _build_pgto_leaf_and_mo(projection, structure, reference.atom_positions, k_point)
                 backend = _prepare_tiled_pgto_backend(backend)
@@ -164,14 +171,11 @@ def build_tiled_orbitals_from_projections(
             local = np.ascontiguousarray(coefficients[selected])
             if kind == "pgto" and len(selected):
                 # Issue #580: reject a zero / rank-deficient occupied block
-                # (vanishing determinant) with or without orthonormalization.
+                # (vanishing determinant) with the converter's own floor.
                 overlap = np.asarray(compute_overlap_matrix(backend))
                 _require_nonsingular_occupied_pgto_mos(
                     local, overlap, label=f"tiled {spin} k[{index}] occupied", projection_result=projection
                 )
-                if orthonormalize:
-                    local, _ = _orthonormalize_mo_coefficients_band_order(
-                        local, overlap, label=f"tiled {spin} k[{index}] occupied"
-                    )
-        blocks.append(OrbitalKBlock_data.build(backend=backend, coefficients=local, source_band_indices=tuple(occupied_ids)))
+        block = OrbitalKBlock_data.build(backend=backend, coefficients=local, source_band_indices=tuple(occupied_ids))
+        blocks.append(orthonormalized_block(block))
     return TiledOrbitalSet_data.build(blocks=blocks, tiling_matrix=tiling_matrix, supertwist=supertwist, spin=spin)

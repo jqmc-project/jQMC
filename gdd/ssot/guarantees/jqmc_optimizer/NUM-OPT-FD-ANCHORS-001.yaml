@@ -11,7 +11,7 @@ required_evidence:
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_derivative_sources.py::test_two_component_source_matches_xy_directional_fd_and_conjugate_fold_does_not
     executable_checks:
-      d8-n-322:
+      pair-n-322:
         site: tests/test_jqmc_kernel/test_optimizer_derivative_sources.py::test_two_component_source_matches_xy_directional_fd_and_conjugate_fold_does_not#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -23,11 +23,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-AGGREGATOR-LOOSE-R-PYTHON-FP64-AGGREGATOR-LOOSE-001
+            pair: TOL-PAIR-PYTHON-FP64-AGGREGATOR-LOOSE-R-PYTHON-FP64-AGGREGATOR-LOOSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-AGGREGATOR-LOOSE-R-PYTHON-FP64-AGGREGATOR-LOOSE-001
-      d8-n-323:
+            pair: TOL-PAIR-PYTHON-FP64-AGGREGATOR-LOOSE-R-PYTHON-FP64-AGGREGATOR-LOOSE-001
+      pair-n-323:
         site: tests/test_jqmc_kernel/test_optimizer_derivative_sources.py::test_two_component_source_matches_xy_directional_fd_and_conjugate_fold_does_not#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -39,10 +39,10 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-AGGREGATOR-LOOSE-R-PYTHON-FP64-AGGREGATOR-LOOSE-001
+            pair: TOL-PAIR-PYTHON-FP64-AGGREGATOR-LOOSE-R-PYTHON-FP64-AGGREGATOR-LOOSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-AGGREGATOR-LOOSE-R-PYTHON-FP64-AGGREGATOR-LOOSE-001
+            pair: TOL-PAIR-PYTHON-FP64-AGGREGATOR-LOOSE-R-PYTHON-FP64-AGGREGATOR-LOOSE-001
   - pytest_node: tests/test_jqmc_kernel/test_ao_basis_optimization.py::TestAOBasisOptimizationMisc::test_j3_exponent_gradient_finite_diff
   - pytest_node: tests/test_jqmc_kernel/test_ao_basis_optimization.py::TestAOBasisOptimizationMisc::test_j3_coefficient_gradient_finite_diff
   - pytest_node: tests/test_jqmc_kernel/test_ao_basis_optimization.py::TestAOBasisOptimizationMisc::test_geminal_exponent_gradient_finite_diff

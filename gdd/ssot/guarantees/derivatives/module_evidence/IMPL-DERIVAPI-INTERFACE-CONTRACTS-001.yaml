@@ -4,7 +4,7 @@ name: Flags-interface contracts
 plain_language: The opt_flags vocabulary splits into exactly the declared whitelist mask and axes with stable bundling order,
   the bundled autodiff path equals the live per-axis _auto path bit for bit, the ragged-permuted layout equals the reference,
   masks are honored, defaults are single source, and unknown keys, unsupported analytic requests, missing flags, and the
-  removed wrt form are hard errors.
+  removed wrt form are hard errors. An error of the jit-capability probe raises instead of selecting the eager route.
 verdict_methods:
 - VM-IMPL-REVIEWED-CONTRACT-001
 - VM-IMPL-ROUTE-PARITY-001
@@ -56,3 +56,4 @@ required_evidence:
   - pytest_node: tests/test_jqmc_kernel/test_derivatives_interface.py::test_missing_flags_and_wrt_raises
   - pytest_node: tests/test_jqmc_kernel/test_derivatives_interface.py::test_legacy_wrt_form_removed
   - pytest_node: tests/test_jqmc_kernel/test_derivatives_fast.py::test_resolve_requires_an_argument
+  - pytest_node: tests/test_jqmc_kernel/test_derivatives_interface.py::test_jit_capability_probe_error_raises

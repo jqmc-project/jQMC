@@ -2,7 +2,7 @@
 
 ``num_complex``'s ``a / b`` forms ``|b|^2`` unscaled, so the native complex
 Gauss-Jordan inverse (``complex_det::inverse_complex``), the in-LU
-eliminations and the reference complex ECP / GFMC mesh ratios
+eliminations and the complex ECP / GFMC mesh ratios
 ``det(G_mesh) / det(G_base)`` returned ``NaN`` / ``inf`` once a pivot or a
 determinant fell below ``sqrt(f64::MIN_POSITIVE) ~ 1.5e-154`` although the
 inverse and the ratios are finite. Every native complex local energy seeded
@@ -21,13 +21,7 @@ Expected property (independent references): e_L, every determinant ratio and
 native values with the unscaled native values at the same configuration (and
 chain keys), with the XLA ``compute_local_energy`` at the scaled
 configuration and with numpy (``inv`` / ``slogdet``) for the inverse and the
-ln-det. Mixed precision follows the mixed-vs-full rule
-(``tests/_precision_fidelity.py``): the scaled case is rebuilt under each
-policy, every mixed output must be finite, and the mixed chunk's acceptance
-decisions must equal the full ones. The free LRDMC / ECP force / strain /
-GFMC HF routes (non-AD outputs) additionally compare, within mixed precision,
-the scaled outputs with the unscaled mixed outputs at the same configuration
-(same-precision scale invariance under the ``det_ratio`` zone tolerance).
+ln-det.
 
 Not covered here (separate issues): the AS factor underflow of #131 / #134
 (``w_L`` of the chunk and the frozen chain at ``epsilon_AS > 0``) -- the chunk
@@ -69,25 +63,17 @@ compare ``w_L``; the default ``epsilon_AS`` MCMC run is checked for finite
 # POSSIBILITY OF SUCH DAMAGE.
 
 import math
-import os
-
 import numpy as np
 import pytest
 import jqmc_rs
 
-from jqmc._precision import (
-    get_tolerance,
-    get_tolerance_min,
-    get_tolerance_xla_rust_consistency,
-    is_mixed_precision_enabled,
-    precision_policy_snapshot,
-)
+from jqmc._precision import get_tolerance_min, get_tolerance_xla_rust_consistency
+from jqmc.coulomb_potential import _compute_ecp_non_local_parts_nearest_neighbors_debug
 from jqmc.determinant import compute_geminal_all_elements
 from jqmc.hamiltonians import compute_local_energy
 from jqmc.jqmc_gfmc import GFMC_n
 from jqmc.jqmc_mcmc import MCMC, _NV_BASE_MESH
 from jqmc._setting import Nv_default
-from tests._precision_fidelity import mixed_vs_full
 from tests.test_jqmc_kernel._generated_matrix_base import _build_ham_for_cell
 from tests.test_rs_kernel._rs_fixtures import rs_ham
 
@@ -110,7 +96,6 @@ _ZONES = (
     "ewald",
     "local_energy",
 )
-_REFERENCE_ENV = "JQMC_RS_ECP_COMPLEX_REFERENCE"
 
 
 def _base_ham(witness):
@@ -158,16 +143,7 @@ def _native_parts(ham, up, dn):
         "e_L_fast": complex(*jqmc_rs.compute_local_energy_fast_complex(ham, up, dn, w, gp, inv)),
     }
     if ham.coulomb_potential_data.ecp_flag:
-        out["ecp_reference"] = complex(*jqmc_rs.compute_ecp_nonlocal_complex(gem, ham.coulomb_potential_data, up, dn, w, gp))
-        previous = os.environ.get(_REFERENCE_ENV)
-        os.environ[_REFERENCE_ENV] = "1"
-        try:
-            out["e_L_reference_ecp"] = complex(*jqmc_rs.compute_local_energy_fast_complex(ham, up, dn, w, gp, inv))
-        finally:
-            if previous is None:
-                del os.environ[_REFERENCE_ENV]
-            else:
-                os.environ[_REFERENCE_ENV] = previous
+        out["ecp_production"] = complex(*jqmc_rs.compute_ecp_nonlocal_complex(gem, ham.coulomb_potential_data, up, dn, w, gp))
     return out
 
 
@@ -189,22 +165,10 @@ def _assert_tiny_valid(ham, up, dn):
 @pytest.mark.light
 @pytest.mark.parametrize("witness", ["li_k025_ccecp", "h4_k025_ae"])
 def test_native_complex_local_energy_parts_are_finite_and_scale_invariant_for_a_tiny_geminal(witness):
-    """Native kinetic, ln-det, fast and reference-ECP e_L of a geminal below sqrt(tiny) equal the unscaled values."""
+    """Native kinetic, ln-det, fast e_L and production ECP below sqrt(tiny) equal the unscaled values."""
     base = _base_ham(witness)
     up, dn = _start(base)
     n = base.wavefunction_data.geminal_data.num_electron_up
-
-    if is_mixed_precision_enabled():
-        mixed, full = mixed_vs_full(
-            lambda: _scaled(_base_ham(witness), _SCALE),
-            lambda ham: _native_parts(ham, up, dn),
-            configure_native=jqmc_rs.configure_native_precision,
-            native_policy_snapshot=jqmc_rs.native_precision_support,
-        )
-        assert set(mixed) == set(full)
-        _assert_finite(mixed, "mixed")
-        _assert_finite(full, "full")
-        return
 
     scaled = _scaled(base, _SCALE)
     _assert_tiny_valid(scaled, up, dn)
@@ -217,13 +181,27 @@ def test_native_complex_local_energy_parts_are_finite_and_scale_invariant_for_a_
     for key in got:
         expected = ref[key] + (2 * n * math.log(_SCALE) if key == "ln_det" else 0.0)
         np.testing.assert_allclose(got[key], expected, atol=atol, rtol=rtol, err_msg=key)
-    # Independent references at the scaled configuration: numpy slogdet and the XLA local energy.
+    # Independent references at the scaled configuration: numpy slogdet, the XLA
+    # local energy and the straightforward Python ECP oracle.
     np.testing.assert_allclose(got["ln_det"], np.linalg.slogdet(_geminal(scaled, up, dn))[1], atol=atol, rtol=rtol)
     xla = complex(compute_local_energy(scaled, up, dn, np.eye(3)))
     xatol, xrtol = get_tolerance_xla_rust_consistency(_ZONES)
-    for key in ("e_L_fast", "e_L_reference_ecp"):
-        if key in got:
-            np.testing.assert_allclose(got[key], xla, atol=xatol, rtol=xrtol, err_msg=key)
+    np.testing.assert_allclose(got["e_L_fast"], xla, atol=xatol, rtol=xrtol, err_msg="e_L_fast")
+    if scaled.coulomb_potential_data.ecp_flag:
+        natom = np.asarray(scaled.structure_data.positions).shape[0]
+        ecp_debug = complex(
+            _compute_ecp_non_local_parts_nearest_neighbors_debug(
+                scaled.coulomb_potential_data,
+                scaled.wavefunction_data,
+                up,
+                dn,
+                np.eye(3),
+                NN=natom,
+                Nv=Nv_default,
+                flag_determinant_only=True,
+            )[3]
+        )
+        np.testing.assert_allclose(got["ecp_production"], ecp_debug, atol=xatol, rtol=xrtol, err_msg="ecp_production")
 
 
 def _chunk(ham, up, dn, n_steps=5):
@@ -244,7 +222,6 @@ def _chunk(ham, up, dn, n_steps=5):
         False,
         False,
         False,
-        precision_policy=precision_policy_snapshot(),
     )
     mesh = _NV_BASE_MESH[Nv_default]
     nw = 3
@@ -286,19 +263,6 @@ def test_native_complex_energy_chunk_is_finite_and_scale_invariant_for_a_tiny_ge
     base = _base_ham(witness)
     up, dn = _start(base)
 
-    if is_mixed_precision_enabled():
-        mixed, full = mixed_vs_full(
-            lambda: _scaled(_base_ham(witness), _SCALE),
-            lambda ham: _chunk(ham, up, dn),
-            configure_native=jqmc_rs.configure_native_precision,
-            native_policy_snapshot=jqmc_rs.native_precision_support,
-        )
-        _assert_finite(mixed, "mixed")
-        _assert_finite(full, "full")
-        assert int(full["accepted"].sum()) > 0
-        np.testing.assert_array_equal(mixed["accepted"], full["accepted"])
-        return
-
     scaled = _scaled(base, _SCALE)
     _assert_tiny_valid(scaled, up, dn)
     got = _chunk(scaled, up, dn)
@@ -339,43 +303,21 @@ def _drive(ham, driver):
 
 @pytest.mark.light
 @pytest.mark.parametrize("driver", ["mcmc_default", "mcmc_eps0", "gfmc_n"])
-def test_native_complex_public_drivers_have_finite_scale_invariant_e_L_for_a_tiny_geminal(driver, monkeypatch):
-    """MCMC.run and GFMC_n (Rust) on the Li twist witness below sqrt(tiny) give finite, unscaled-equal e_L.
+def test_native_complex_public_drivers_refuse_a_scaled_tiny_geminal(driver, monkeypatch):
+    """MCMC and GFMC_n (Rust) refuse the 1e-85-scaled Li twist witness before sampling, and run the unscaled one.
 
-    ``mcmc_default``: default epsilon_AS (the chain itself is frozen by the
-    AS-factor underflow, a separate defect), so only finite e_L is required.
-    ``mcmc_eps0``: e_L and the acceptance ratio equal the unscaled run.
-    ``gfmc_n``: e_L and the bare weights equal the unscaled run.
+    A geminal below sqrt(tiny) is reached here by scaling the MO coefficients,
+    so its MOs are not orthonormal: every stored or driven wave function must
+    have orthonormal MOs, so both public drivers refuse it at construction. The
+    native kernels' range safety below sqrt(tiny) is checked on the same scaled
+    input by the free-route tests of this module. The unscaled witness gives a
+    finite e_L (and bare weights for GFMC_n) in both precision modes.
     """
     monkeypatch.setenv("JQMC_FLAG_RUST_ON_CPU", "1")
     base = _base_ham("li_k025_ccecp")
-
-    if is_mixed_precision_enabled():
-        mixed, full = mixed_vs_full(
-            lambda: _scaled(_base_ham("li_k025_ccecp"), _SCALE),
-            lambda ham: _drive(ham, driver),
-            configure_native=jqmc_rs.configure_native_precision,
-            native_policy_snapshot=jqmc_rs.native_precision_support,
-        )
-        _assert_finite(mixed, "mixed")
-        _assert_finite(full, "full")
-        if driver == "mcmc_eps0":
-            # Decision check: the mixed chain accepts exactly the moves of the full chain.
-            assert float(full["acceptance_ratio"]) > 0.0
-            np.testing.assert_array_equal(mixed["acceptance_ratio"], full["acceptance_ratio"])
-        return
-
-    got = _drive(_scaled(base, _SCALE), driver)
-    _assert_finite(got, "scaled")
-    if driver == "mcmc_default":
-        return
-    ref = _drive(base, driver)
-    _assert_finite(ref, "unscaled")
-    atol, rtol = get_tolerance_min(_ZONES, "strict")
-    for key in ref:
-        np.testing.assert_allclose(got[key], ref[key], atol=atol, rtol=rtol, err_msg=key)
-    if driver == "mcmc_eps0":
-        assert float(ref["acceptance_ratio"]) > 0.0
+    with pytest.raises(ValueError, match="MOs are not orthonormal in the AO overlap"):
+        _drive(_scaled(base, _SCALE), driver)
+    _assert_finite(_drive(base, driver), "unscaled")
 
 
 def _free_route(ham, up, dn, route):
@@ -422,33 +364,9 @@ def test_native_complex_gfmc_force_stress_routes_are_finite_and_scale_invariant_
     ``det(G_mesh) / det(G_base)``, the fast ones seed from the native
     inverse; the ECP force / strain and the GFMC HF force use the same mesh
     determinant ratios. All are invariant under a common MO scale.
-
-    Mixed precision: besides the finite mixed / full outputs, the scaled mixed
-    outputs must equal the unscaled outputs evaluated under the same mixed policy
-    at the same configuration (a non-AD same-precision invariant; the common MO
-    scale acts on the policy-independent MO coefficients, so the ratios agree to
-    the ``det_ratio`` zone tolerance of the active policy).
     """
     base = _base_ham("li_k025_ccecp")
     up, dn = _start(base)
-
-    if is_mixed_precision_enabled():
-        mixed, full = mixed_vs_full(
-            lambda: _scaled(_base_ham("li_k025_ccecp"), _SCALE),
-            lambda ham: _free_route(ham, up, dn, route),
-            configure_native=jqmc_rs.configure_native_precision,
-            native_policy_snapshot=jqmc_rs.native_precision_support,
-        )
-        _assert_finite(mixed, "mixed")
-        _assert_finite(full, "full")
-        # Same-precision scale invariance (issue #164): the unscaled case
-        # evaluated under the restored mixed policy at the same configuration.
-        mixed_ref = _free_route(_base_ham("li_k025_ccecp"), up, dn, route)
-        _assert_finite(mixed_ref, "mixed unscaled")
-        assert np.abs(mixed_ref["values"]).max() > 0.0
-        atol, rtol = get_tolerance("det_ratio", "strict")
-        np.testing.assert_allclose(mixed["values"], mixed_ref["values"], atol=atol, rtol=rtol, err_msg=f"mixed {route}")
-        return
 
     scaled = _scaled(base, _SCALE)
     _assert_tiny_valid(scaled, up, dn)

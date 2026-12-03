@@ -1,0 +1,71 @@
+id: MATH-QE-MO-ORTHONORMALIZATION-001
+kind: mathematical
+name: Every QE conversion kind stores occupied rows orthonormal in the full AO metric without changing the state
+plain_language: >-
+  After the occupation selection, the converter Loewdin-orthonormalizes the stored occupied rows of every kind
+  (pw with and without g_cut, bspline, pgto, pgto+pw, pgto+bspline) in the AO metric of their own leaf, the
+  composite metric including the plane-wave / spline blocks and the cross blocks; for bspline the transform is
+  folded into the per-band spline tables and the MO matrix stays the identity. The pGTO metric has the projection's
+  phase and normalization convention: for a two-centre triclinic s/p/d leaf the converter builds, at Gamma and at
+  k_frac = (0.27, -0.1, 0.13), the overlap equals N G^H G N from the projection's analytic design matrix on every
+  reciprocal vector with |G + k| <= sqrt(160 alpha_max) and an independent Gamma-function normalization N, within
+  the fp64 projection pair tolerance, and the conjugated overlap is rejected at the twist. On the committed Li
+  (Gamma and k = 1/4) and O LSDA (Gamma and k = 1/4) saves, for every kind and both spin channels, max|conj(C) S C^T
+  - I| with the dense production overlap is within mo_orthonormality_atol(), the stored rows (or spline tables)
+  equal the independent NumPy Loewdin transform conj(M^(-1/2)) C of the selected rows within the fp64 projection
+  pair tolerance, Gamma MOs stay real, and the determinant ratio against the selected SD is one constant (modulus
+  and phase) at seeded ion-centred configurations within the active-mode strict ao/mo/det tolerance. For an
+  excited configuration of Li k = 1/4 (bands 1 and 2 occupied, band 0 empty) the projector onto the stored rows
+  equals that of source bands 1 and 2 for pw, bspline, pgto and pgto+pw, and the determinant ratio is constant. On
+  the O LSDA triplet at 24 configurations the ratio equals det(conj(M_up^(-1/2))) det(conj(M_dn^(-1/2))) from
+  independent NumPy factors. Replacing conj(M^(-1/2)) by M^(-1/2) fails the postcondition at k = 1/4 but not at
+  Gamma. Full and mixed are judged separately; the conversion is an fp64 preprocessing step and no mixed result is
+  compared with fp64. The wiring (LSDA, packaging, twist writer, CLI) is IMPL-QE-MO-ORTHONORMALIZATION-WIRING-001.
+verdict_methods: [VM-MATH-REFERENCE-001, VM-MATH-REVIEWED-IDENTITY-001]
+required_evidence:
+- verdict_method: VM-MATH-REFERENCE-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_qe_mo_orthonormalization.py::test_periodic_pgto_overlap_equals_converged_fourier_gram
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {twist: gamma}
+    - {twist: general-k}
+  - pytest_node: tests/test_jqmc_kernel/test_qe_mo_orthonormalization.py::test_orthonormalization_changes_the_determinant_by_a_constant
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {fixture: o-lsda-gamma}
+    - {fixture: o-lsda-k025}
+- verdict_method: VM-MATH-REVIEWED-IDENTITY-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_qe_mo_orthonormalization.py::test_every_kind_stores_orthonormal_occupied_rows_and_keeps_the_state
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {fixture: li-gamma, kind: pw}
+    - {fixture: li-gamma, kind: pw-gcut}
+    - {fixture: li-gamma, kind: bspline}
+    - {fixture: li-gamma, kind: pgto}
+    - {fixture: li-gamma, kind: pgto+pw}
+    - {fixture: li-gamma, kind: pgto+bspline}
+    - {fixture: li-k025, kind: pw}
+    - {fixture: li-k025, kind: pw-gcut}
+    - {fixture: li-k025, kind: bspline}
+    - {fixture: li-k025, kind: pgto}
+    - {fixture: li-k025, kind: pgto+pw}
+    - {fixture: li-k025, kind: pgto+bspline}
+    - {fixture: o-lsda-gamma, kind: pw-gcut}
+    - {fixture: o-lsda-k025, kind: bspline}
+    - {fixture: o-lsda-k025, kind: pgto}
+    - {fixture: o-lsda-k025, kind: pgto+pw}
+    - {fixture: o-lsda-k025, kind: pgto+bspline}
+  - pytest_node: tests/test_jqmc_kernel/test_qe_mo_orthonormalization.py::test_occupied_rows_that_are_not_the_lowest_bands_keep_their_span
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {kind: pw}
+    - {kind: bspline}
+    - {kind: pgto}
+    - {kind: pgto+pw}
+  - pytest_node: tests/test_jqmc_kernel/test_qe_mo_orthonormalization.py::test_loewdin_without_conjugate_breaks_orthonormality_only_at_general_k
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {fixture: li-gamma}
+    - {fixture: li-k025}

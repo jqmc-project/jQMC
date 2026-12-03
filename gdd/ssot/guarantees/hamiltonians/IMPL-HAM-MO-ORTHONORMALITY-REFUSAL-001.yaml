@@ -1,0 +1,45 @@
+id: IMPL-HAM-MO-ORTHONORMALITY-REFUSAL-001
+kind: implementation
+name: Hamiltonian sanity check and every HDF5 load route refuse geminal MO sets that are not orthonormal in their AO overlap
+plain_language: >-
+  Hamiltonian_data.sanity_check, which build, load_from_hdf5 and the MCMC and GFMC constructors run, and the
+  combined-file loader load_twist and the driver checkpoint loader load_hamiltonian_from_checkpoint, form
+  M = conj(C) S C^T for every MO set used by the geminal (dense or implicit-identity MOs of an SD, AGPn or MO-basis
+  AGP, and tiled orbital sets) and raise when max|M - I| over every entry exceeds the strict det_eval atol (no
+  relative slack on the diagonal) or is not finite, naming the channel and reporting max|M_ii - 1| and the normalized
+  non-orthogonality. A case whose overlap cannot be evaluated is refused as well; there is no skip. The committed
+  molecular Cartesian and spherical, periodic Gamma and periodic twist TREXIO fixtures are accepted; sqrt(Omega)-scaled
+  MOs (old-convention files) are refused with normalization deviation s^2 - 1 and unchanged normalized
+  non-orthogonality; a unit-norm mixed MO is refused with non-orthogonality 1/sqrt(2); a norm error of twice the atol
+  is refused while half of it is accepted; null and NaN rows are refused; an AO-basis AGP carries no MO set; a
+  molecular AO composite is measured with its analytic molecular overlap (zero-padded orthonormal MOs accepted, the
+  same MOs scaled by 2 refused); a standalone complex B-spline band scaled by 5 is refused with
+  max|M - I| = |25 S_00 - 1|. The same sqrt(Omega)-scaled H4 k = 1/4 file is refused by load_from_hdf5, load_twist and
+  the checkpoint loader, and the unit-scale file is loaded by each. Full and mixed are judged separately.
+verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001]
+required_evidence:
+- verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_mo_orthonormality_check.py::test_orthonormal_fixture_mos_are_accepted
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {trexio_file: H2_ae_ccpvdz_sphe.h5}
+    - {trexio_file: N2_ecp_ccpvtz_cart.h5}
+    - {trexio_file: H4_pbc_ae_cart.h5}
+    - {trexio_file: H4_pbc_ae_k025_cart.h5}
+    - {trexio_file: lithium_k025.h5}
+  - pytest_node: tests/test_jqmc_kernel/test_mo_orthonormality_check.py::test_norm_error_at_the_bound_is_refused
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]
+  - pytest_node: tests/test_jqmc_kernel/test_mo_orthonormality_check.py::test_non_orthonormal_files_are_refused_on_every_load_route
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {route: load_from_hdf5}
+    - {route: load_twist}
+    - {route: checkpoint}
+  - pytest_node: tests/test_jqmc_kernel/test_mo_orthonormality_check.py::test_degenerate_rows_and_every_orbital_kind_are_evaluated
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]
+  - pytest_node: tests/test_jqmc_kernel/test_bspline_complex_overlap.py::test_mo_check_measures_complex_bspline_mos_with_the_cell_overlap
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]

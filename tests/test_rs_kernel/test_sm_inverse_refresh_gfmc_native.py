@@ -6,7 +6,7 @@ the near-singular H4 inputs (first same-spin pair 1e-3 Bohr apart) the productio
 per-hop in-interval refresh (route-predicate counter 11), and at the interval
 boundary the handoff screen must find the carried inverse's probe residual at
 most ``SM_INVERSE_REFRESH_RESIDUAL_THRESHOLD`` for every walker (every force
-block takes the handoff, counter 64; none is screened out, counter 65). The
+block takes the handoff, counter 61; none is screened out, counter 62). The
 local energies and weights the projection hands over must equal those of the
 fresh-factorization route (threshold 0 at the boundary) within the active
 precision mode's central strict tolerances; both arms run the identical chain.
@@ -110,9 +110,9 @@ def test_native_gfmc_projection_inverse_handoff_matches_fresh_route(algorithm, m
     assert predicate[11] > 0, (
         f"the near-singular start must trigger the in-interval refresh (carries/refreshes {predicate[10]}/{predicate[11]})"
     )
-    assert routes[64] > 0, "the force fold-in must take the projection inverse handoff"
-    assert routes[65] == 0, (
-        f"{routes[65]} force block(s) screened the handed-over inverse out: its residual exceeded the refresh "
+    assert routes[61] > 0, "the force fold-in must take the projection inverse handoff"
+    assert routes[62] == 0, (
+        f"{routes[62]} force block(s) screened the handed-over inverse out: its residual exceeded the refresh "
         "threshold at the interval boundary"
     )
     monkeypatch.setattr(_setting, "SM_INVERSE_REFRESH_RESIDUAL_THRESHOLD", 0.0)

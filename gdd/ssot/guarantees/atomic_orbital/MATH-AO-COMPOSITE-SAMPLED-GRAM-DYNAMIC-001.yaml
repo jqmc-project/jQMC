@@ -4,8 +4,9 @@ name: Stable sampled complex Gram with live composite AO parameters
 plain_language: The numerical composite overlap quadrature (the independent reference of the exact block-assembled
   overlap) of the complex H2 non-Gamma pGTO plus plane-wave composite matches an independent contraction of
   the same rounded AO samples for host chunk lengths 1, 7, 31, and 73. The private overlap evaluator
-  keeps radial coefficients and cell strain differentiable, matching independent coefficient-scaling
-  and nonzero plane-wave strain identities. Both full and mixed precision retain their existing zone
+  keeps the radial parameters and cell strain dynamic. The unit-norm AOs are invariant to a coefficient
+  scale (zero JVP, unchanged values), an exponent change moves only the pGTO rows without a retrace, and
+  the nonzero plane-wave strain identity holds. Both full and mixed precision retain their existing zone
   tolerances; the mixed reference uses float32 compensated products and summation, not full-precision AO reevaluation.
 verdict_methods:
 - VM-MATH-REFERENCE-001
@@ -39,15 +40,15 @@ required_evidence:
         site: tests/test_jqmc_kernel/test_composite_overlap_contract.py::test_composite_overlap_evaluator_keeps_radial_parameters_dynamic#comparison-1
         comparator: numpy.testing.assert_allclose
         actual: {role: compiled-composite-coefficient-autodiff-jvp, expression: tangent}
-        reference: {role: independent-coefficient-scaling-identity, expression: expected}
+        reference: {role: independent-coefficient-scale-invariance-identity, expression: jnp.zeros_like(base)}
         precision:
           full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap]}
           mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap]}
       changed-coefficient-values:
         site: tests/test_jqmc_kernel/test_composite_overlap_contract.py::test_composite_overlap_evaluator_keeps_radial_parameters_dynamic#comparison-2
         comparator: numpy.testing.assert_allclose
-        actual: {role: changed-pgto-values, expression: 'changed[:pgto.num_ao]'}
-        reference: {role: independent-linearly-scaled-pgto-values, expression: 'base[:pgto.num_ao] * 1.125'}
+        actual: {role: coefficient-scaled-composite-values, expression: same}
+        reference: {role: original-composite-values, expression: base}
         precision:
           full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap]}
           mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap]}

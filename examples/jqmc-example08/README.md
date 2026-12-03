@@ -258,10 +258,10 @@ Optimization batch: route=host, local samples=270, sampler ranks=128, real coord
 
 Each step took about 24 s, almost all of it sampling (which includes the
 parameter derivatives of `ln Psi` and `e_L` needed by the optimizer). Analyse the
-optimization:
+optimization steps recorded in `jqmc_output.jsonl`:
 
 ```bash
-jqmc-tool vmc analyze-output out_vmc -s vmc.jpg
+jqmc-tool vmc analyze-output jqmc_output.jsonl -s vmc.jpg
 ```
 
 ```text

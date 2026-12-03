@@ -1,0 +1,17 @@
+id: IMPL-GFMC-SETTING-CHANGE-CONTINUATION-001
+kind: implementation
+name: A GFMC continuation after a setting change equals a fresh continuation
+plain_language: >-
+  After a GFMC driver has run, a run setting changed on the same instance takes effect in the next run exactly as in a
+  fresh instance restored from the checkpoint with the same setting: stored local energies, weights, walker positions
+  and forces are bit-identical. On the H2 all-electron cc-pVDZ fixture with a Pade J2, two walkers, seed 3446 and one
+  branching step before and after the checkpoint, this holds for GFMC_t after changing alat from 0.30 to 0.20 and for
+  GFMC_n with forces after switching use_swct on; a continuation with the old setting differs (non-vacuity). Full and
+  mixed precision are each required. This does not certify other settings, fixtures or the native route.
+verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001]
+required_evidence:
+- verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_gfmc_setting_change_continuation.py::test_warm_continuation_after_setting_change_equals_fresh_continuation
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{case: gfmc_t-alat}, {case: gfmc_n-use_swct}]

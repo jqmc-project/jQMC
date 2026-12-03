@@ -11,6 +11,8 @@ symbol_contract:
   default_guarantee_refs:
   - IMPL-DRVH-ELECTRON-INIT-001
   overrides:
+    jqmc._driver_helpers.rust_route_active:
+    - IMPL-DRVH-RUST-ROUTE-MIXED-REFUSAL-001
     jqmc._driver_helpers._os_assigned_free_tcp_port:
     - IMPL-DRVH-JAX-COORDINATOR-001
     jqmc._driver_helpers._pick_jax_coordinator_address:

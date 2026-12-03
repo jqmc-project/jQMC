@@ -16,7 +16,7 @@ plain_language: >-
   Laplacian, and the Rust compute_AOs, compute_AOs_grad and compute_AOs_laplacian equal the closed-form value,
   gradient and Laplacian evaluated with math.lgamma (no jqmc code) within the strict ao_eval (values) and
   ao_grad_lap (gradients, Laplacians, ao_deriv) tolerances; and the diagonal of the analytic compute_overlap_matrix
-  of each one-primitive AO equals c^2 within the strict det_eval tolerance and agrees with a tensor Gauss-Hermite
+  of each one-primitive AO equals 1 (every AO has unit norm) within the strict det_eval tolerance and agrees with a tensor Gauss-Hermite
   quadrature of the squared Rust compute_AOs values within the strict ao_eval tolerance. Full and mixed are judged
   separately.
 verdict_methods: [VM-MATH-REFERENCE-001]
@@ -24,6 +24,21 @@ required_evidence:
 - verdict_method: VM-MATH-REFERENCE-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_cart_norm_factorial_overflow.py::test_cartesian_normalization_factorial_ratio_has_no_int64_overflow
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {case: lone_7_6_0}
+    - {case: lone_7_7_0}
+    - {case: lone_5_5_5}
+    - {case: lone_8_7_0}
+    - {case: lone_10_2_0}
+    - {case: lone_10_1_1}
+    - {case: lone_20_3_0}
+    - {case: lone_13_13_0}
+    - {case: pair_7_6_0_with_0_0_13}
+    - {case: control_lone_6_6_0}
+    - {case: control_lone_13_1_0}
+    - {case: control_pair_7_6_0_with_13_0_0}
+  - pytest_node: tests/test_jqmc_kernel/test_cart_norm_factorial_overflow_xla.py::test_cartesian_normalization_factorial_ratio_has_no_int64_overflow
     required_precision_modes: [full, mixed]
     required_parameter_cases:
     - {case: lone_7_6_0}

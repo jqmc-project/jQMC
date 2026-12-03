@@ -44,6 +44,7 @@ the same call site; otherwise prefer the standalone APIs.
 # POSSIBILITY OF SUCH DAMAGE.
 
 # python modules
+from collections.abc import Callable
 from logging import getLogger
 
 # jax modules
@@ -55,17 +56,26 @@ from flax import struct
 from jax import jit
 
 
+from . import _output_json as jsonl
+from . import _setting
 from ._precision import cast_to_zone, get_dtype_jnp
+from ._setting import measured_closure_stream_batch
 from .atomic_orbital import (
     AOs_base_data,
     AOs_cart_gto_data,
+    AOs_composite_data,
+    AOs_plane_wave_complex_data,
+    AOs_plane_wave_data,
     AOs_sphe_gto_data,
     _aos_cart_to_sphe,
     _aos_cart_to_sphe_with_metric,
     _aos_sphe_to_cart,
+    _merged_cartesian_leaf,
     _compute_AOs_debug,
     _compute_AOs_grad_autodiff,
     _compute_AOs_laplacian_autodiff,
+    _plane_wave_row_chunk,
+    _plane_wave_rows,
     check_ao_eval_value_range,
     compute_AOs,
     compute_AOs_grad,
@@ -258,9 +268,11 @@ class MOs_data:
         """Return a list of strings representing the logged information."""
         info_lines = []
         info_lines.append("**" + self.__class__.__name__)
-        info_lines.append(f"  Number of MOs = {self.num_mo}")
+        info_lines.append(jsonl.NUM_MOS(num_mos=self.num_mo))
         info_lines.append(
-            "  MO coefficients = implicit identity" if self.identity else f"  dim. of MOs coeff = {self.mo_coefficients.shape}"
+            "  MO coefficients = implicit identity"
+            if self.identity
+            else jsonl.MO_COEFFICIENTS_SHAPE(mo_coefficients_shape=self.mo_coefficients.shape)
         )
         # Replace aos_data.logger_info() with aos_data.get_info() output.
         info_lines.extend(self.aos_data._get_info())
@@ -311,6 +323,42 @@ class MOs_data:
         """
         if isinstance(self.aos_data, AOs_cart_gto_data):
             return self
+        if isinstance(self.aos_data, AOs_composite_data):
+            source = np.asarray(self._mo_coefficients_jnp)
+            converted_children = []
+            converted_blocks = []
+            offset = 0
+            for child in self.aos_data.children:
+                stop = offset + int(child.num_ao)
+                block = source[:, offset:stop]
+                if isinstance(child, AOs_sphe_gto_data):
+                    converted, transform_matrix = _aos_sphe_to_cart(child)
+                    transform = np.asarray(
+                        transform_matrix,
+                        dtype=np.result_type(source.dtype, get_dtype_jnp("mo_eval")),
+                    )
+                    block = block.astype(transform.dtype) @ transform
+                    block = block.astype(source.dtype, copy=False)
+                else:
+                    converted = child
+                converted_children.append(converted)
+                converted_blocks.append(block)
+                offset = stop
+            # Molecular composites contain only GTO children (enforced by
+            # ``AOs_composite_data.sanity_check``).  Merge their Cartesian
+            # leaves so the molecular force kernels can use their established
+            # single-GTO derivative sweep while preserving the concatenated AO
+            # order.  Periodic composites keep their heterogeneous children.
+            if not self.aos_data.structure_data.pbc_flag:
+                aos_cart = _merged_cartesian_leaf(converted_children)
+            else:
+                aos_cart = AOs_composite_data.build(tuple(converted_children))
+            cart_coefficients = np.ascontiguousarray(np.concatenate(converted_blocks, axis=1))
+            return MOs_data(
+                num_mo=self.num_mo,
+                aos_data=aos_cart,
+                mo_coefficients=cart_coefficients,
+            )
         if not isinstance(self.aos_data, AOs_sphe_gto_data):
             raise ValueError("Cartesian conversion is only available from spherical AOs.")
         aos_cart, transform_matrix = _aos_sphe_to_cart(self.aos_data)
@@ -388,6 +436,138 @@ class MOs_data:
         return np.sqrt(np.maximum(residual_norm_sq, 0.0) / norm_sq)
 
 
+_PLANE_WAVE_AO_LEAVES = (AOs_plane_wave_data, AOs_plane_wave_complex_data)
+
+
+# route -> (AO evaluator returning a tuple of AO outputs, MO zone per output).
+# Every evaluator looks up the module-level ``compute_AOs*`` name at call time,
+# so the table always runs the function the module currently binds (a test that
+# replaces ``molecular_orbital.compute_AOs_grad`` reaches every MO route).
+_MO_ROUTES = {
+    "value": (lambda aos, r: (compute_AOs(aos, r),), ("mo_eval",)),
+    "grad": (lambda aos, r: compute_AOs_grad(aos, r), ("mo_grad", "mo_grad", "mo_grad")),
+    "lap": (lambda aos, r: (compute_AOs_laplacian(aos, r),), ("mo_lap",)),
+    "vgl": (
+        lambda aos, r: compute_AOs_value_grad_lap(aos_data=aos, r_carts=r),
+        ("mo_eval", "mo_grad", "mo_grad", "mo_grad", "mo_lap"),
+    ),
+}
+
+
+def _contract_block(
+    coefficients: jax.Array, ao_outputs: tuple[jax.Array, ...], zones: tuple[str, ...]
+) -> tuple[jax.Array, ...]:
+    """``coefficients @ ao`` for each AO output, both operands cast into that output's MO zone."""
+    return tuple(
+        jnp.dot(cast_to_zone(coefficients, zone, ao.dtype), cast_to_zone(ao, zone, coefficients.dtype))
+        for ao, zone in zip(ao_outputs, zones, strict=True)
+    )
+
+
+def _contract_plane_wave_rows(
+    leaf: AOs_plane_wave_data | AOs_plane_wave_complex_data,
+    coefficients: jax.Array,
+    r_carts: jax.Array,
+    route: str,
+    contract: Callable[[jax.Array, tuple[jax.Array, ...]], tuple[jax.Array, ...]],
+) -> tuple[jax.Array, ...]:
+    r"""``contract(coefficients, AO(r))`` for a plane-wave leaf, accumulated over chunks of basis rows.
+
+    ``route`` selects the AO outputs (see ``_MO_ROUTES``); ``contract`` maps a
+    coefficient block and the matching AO outputs to the contracted outputs and
+    must be linear in the AO rows (a zone-cast matrix product).
+
+    The plane-wave basis has far more functions than there are MOs, so the AO
+    matrix ``(N_PW, N)`` is much larger than the result ``(num_mo, N)``. The sum
+    :math:`\sum_G c_{mG}\,\phi_G(r)` is therefore accumulated over chunks of rows
+    ``G`` whose width is the measured-budget width of one row's AO workspace
+    against ``MO_PLANE_WAVE_ROW_BUDGET_BYTES`` (per-walker semantics, see
+    ``jqmc._setting``): peak memory is ``num_mo x N`` plus one chunk. A width that
+    holds every row is the single all-rows chunk (the leaf's own ``compute_AOs*``
+    evaluation and one contraction). Otherwise every chunk is evaluated by the
+    same ``compute_AOs*`` on a view of the leaf restricted to the chunk's rows
+    (``atomic_orbital._plane_wave_row_chunk``); the rows are padded to whole
+    chunks with zero coefficients (the padded rows repeat row 0, so their AO
+    values are finite and contribute exactly zero) and reduced by a
+    ``lax.scan``; each chunk is rematerialised under reverse-mode AD, so the
+    backward pass also holds one chunk. Chunking changes only the order of the
+    row sum.
+    """
+    ao_eval = _MO_ROUTES[route][0]
+    n_rows = int(leaf.num_ao)
+    rows = _plane_wave_rows(leaf)
+
+    def rows_eval(rows_c: tuple[jax.Array, ...]) -> tuple[jax.Array, ...]:
+        return ao_eval(_plane_wave_row_chunk(leaf, rows_c), r_carts)
+
+    def one_row(row: tuple[jax.Array, ...]) -> tuple[jax.Array, ...]:
+        return rows_eval(tuple(a[None] for a in row))
+
+    width = (
+        measured_closure_stream_batch(one_row, (tuple(a[0] for a in rows),), n_rows, _setting.MO_PLANE_WAVE_ROW_BUDGET_BYTES)
+        if n_rows > 0
+        else 1
+    )
+    if width >= n_rows:
+        return contract(coefficients, ao_eval(leaf, r_carts))
+
+    n_chunk = -(-n_rows // width)
+    pad = n_chunk * width - n_rows
+
+    def _chunked(a: jax.Array) -> jax.Array:
+        if pad:
+            a = jnp.concatenate([a, jnp.broadcast_to(a[:1], (pad,) + a.shape[1:])], axis=0)
+        return a.reshape((n_chunk, width) + a.shape[1:])
+
+    row_chunks = tuple(_chunked(a) for a in rows)
+    coefficient_chunks = jnp.moveaxis(
+        jnp.pad(coefficients, ((0, 0), (0, pad))).reshape(coefficients.shape[0], n_chunk, width), 1, 0
+    )
+
+    @jax.checkpoint
+    def _chunk(rows_c: tuple[jax.Array, ...], coefficients_c: jax.Array) -> tuple[jax.Array, ...]:
+        return contract(coefficients_c, rows_eval(rows_c))
+
+    def _accumulate(acc: tuple[jax.Array, ...], chunk: tuple) -> tuple[tuple[jax.Array, ...], None]:
+        return tuple(a + p for a, p in zip(acc, _chunk(*chunk), strict=True)), None
+
+    first = _chunk(tuple(a[0] for a in row_chunks), coefficient_chunks[0])
+    acc, _ = jax.lax.scan(_accumulate, first, (tuple(a[1:] for a in row_chunks), coefficient_chunks[1:]))
+    return acc
+
+
+def _contract_MOs(mos_data: MOs_data, r_carts: jax.Array, route: str) -> tuple[jax.Array, ...]:
+    """MO outputs of ``route`` (``value`` / ``grad`` / ``lap`` / ``vgl``) for a non-identity ``mos_data``.
+
+    A plane-wave leaf, and every plane-wave child of a composite, is contracted
+    by :func:`_contract_plane_wave_rows`; the other children of such a composite
+    are contracted with their coefficient columns and the blocks are summed. AO
+    data without a plane-wave block is one contraction of the whole AO matrix.
+    """
+    dense_eval, zones = _MO_ROUTES[route]
+    aos_data = mos_data.aos_data
+    coefficients = mos_data._mo_coefficients_jnp
+
+    def contract(block: jax.Array, ao_outputs: tuple[jax.Array, ...]) -> tuple[jax.Array, ...]:
+        return _contract_block(block, ao_outputs, zones)
+
+    if isinstance(aos_data, _PLANE_WAVE_AO_LEAVES):
+        return _contract_plane_wave_rows(aos_data, coefficients, r_carts, route, contract)
+    if not (isinstance(aos_data, AOs_composite_data) and any(isinstance(c, _PLANE_WAVE_AO_LEAVES) for c in aos_data.children)):
+        return contract(coefficients, dense_eval(aos_data, r_carts))
+    total = None
+    offset = 0
+    for child in aos_data.children:
+        block = coefficients[:, offset : offset + int(child.num_ao)]
+        offset += int(child.num_ao)
+        if isinstance(child, _PLANE_WAVE_AO_LEAVES):
+            part = _contract_plane_wave_rows(child, block, r_carts, route, contract)
+        else:
+            part = contract(block, dense_eval(child, r_carts))
+        total = part if total is None else tuple(t + p for t, p in zip(total, part, strict=True))
+    return total
+
+
 @jit
 def compute_MOs(mos_data: MOs_data, r_carts: jax.Array) -> jax.Array:
     """Evaluate molecular orbitals at electron coordinates.
@@ -408,15 +588,11 @@ def compute_MOs(mos_data: MOs_data, r_carts: jax.Array) -> jax.Array:
     # complex (non-Gamma twist), ``jnp.result_type`` lifts ``out_dtype``
     # to ``complex128`` automatically, so the matmul is dtype-correct without
     # adding a new ``mo_eval_complex`` precision zone.
-    ao_values = compute_AOs(aos_data=mos_data.aos_data, r_carts=r_carts)
+    # Plane-wave AO blocks are contracted in chunks of basis rows
+    # (:func:`_contract_MOs`), so their N_PW x N_e AO matrix is never held at once.
     if mos_data.identity:
-        return cast_to_zone(ao_values, "mo_eval")
-    mo_coefficients = mos_data._mo_coefficients_jnp
-    mo_values = jnp.dot(
-        cast_to_zone(mo_coefficients, "mo_eval", ao_values.dtype),
-        cast_to_zone(ao_values, "mo_eval", mo_coefficients.dtype),
-    )
-
+        return cast_to_zone(compute_AOs(aos_data=mos_data.aos_data, r_carts=r_carts), "mo_eval")
+    (mo_values,) = _contract_MOs(mos_data, r_carts, "value")
     return mo_values
 
 
@@ -471,14 +647,10 @@ def compute_MOs_laplacian(mos_data: MOs_data, r_carts: jax.Array) -> jax.Array:
     """
     # Dtype promotion: consumer casts to ``mo_lap`` zone, then
     # ``jnp.result_type`` lifts to ``complex128`` if either input is complex.
-    ao_lap = compute_AOs_laplacian(mos_data.aos_data, r_carts)
     if mos_data.identity:
-        return cast_to_zone(ao_lap, "mo_lap")
-    mo_coefficients = mos_data._mo_coefficients_jnp
-    return jnp.dot(
-        cast_to_zone(mo_coefficients, "mo_lap", ao_lap.dtype),
-        cast_to_zone(ao_lap, "mo_lap", mo_coefficients.dtype),
-    )
+        return cast_to_zone(compute_AOs_laplacian(mos_data.aos_data, r_carts), "mo_lap")
+    (mo_lap,) = _contract_MOs(mos_data, r_carts, "lap")
+    return mo_lap
 
 
 def _compute_MOs_laplacian_debug(
@@ -487,45 +659,46 @@ def _compute_MOs_laplacian_debug(
 ) -> jax.Array:
     """Approximate MO Laplacians with a fourth-order central stencil.
 
+    Samples the ``compute_MOs`` value evaluator independently of
+    the analytical and autodiff derivative assembly. The shared value
+    evaluator must be verified separately. The step is fixed at
+    1e-3 Bohr. Use full precision for accuracy comparisons: float32 value
+    roundoff is amplified by the inverse squared step. Smooth evaluation
+    points are required; underflow and cusps limit finite-difference accuracy.
+
     Args:
         mos_data: MO coefficients and the underlying AO definition.
-        r_carts: Electron Cartesian coordinates with shape ``(N_e, 3)``.
+        r_carts: Electron Cartesian coordinates with shape ``(N_e, 3)`` in
+            Bohr. Shifted evaluations use copies, leaving this array unchanged.
 
     Returns:
-        Finite-difference MO Laplacians with shape ``(num_mo, N_e)``.
+        Real or complex finite-difference MO Laplacians with shape
+        ``(num_mo, N_e)``, retaining the value evaluator's dtype.
     """
-    # Laplacians of MOs (numerical, 4th-order central FD)
     # f''(x) ~= (-f(x+2h) + 16f(x+h) - 30f(x) + 16f(x-h) - f(x-2h)) / (12h^2)
     # Larger h is viable with the 4th-order stencil (O(h^4) truncation).
     diff_h = 1.0e-3
+    mo_values = compute_MOs(mos_data, r_carts)
 
-    mo_matrix = compute_MOs(mos_data, r_carts)
+    mo_second_derivatives: list[jax.Array] = []
+    for cartesian_axis in range(3):
+        # Keys are displacements in units of diff_h along this Cartesian axis.
+        shifted_mo_values: dict[int, jax.Array] = {}
+        for step_multiplier in (+1, +2, -1, -2):
+            shifted_r_carts = r_carts.copy()
+            shifted_r_carts[:, cartesian_axis] += step_multiplier * diff_h
+            shifted_mo_values[step_multiplier] = compute_MOs(mos_data, shifted_r_carts)
 
-    def _compute_shifted_mos(cartesian_axis: int, step_multiplier: int) -> jax.Array:
-        shifted_r_carts = r_carts.copy()
-        shifted_r_carts[:, cartesian_axis] += step_multiplier * diff_h
-        return compute_MOs(mos_data, shifted_r_carts)
-
-    def _compute_second_derivative(cartesian_axis: int) -> jax.Array:
-        mo_values_plus_one_step = _compute_shifted_mos(cartesian_axis, +1)
-        mo_values_plus_two_steps = _compute_shifted_mos(cartesian_axis, +2)
-        mo_values_minus_one_step = _compute_shifted_mos(cartesian_axis, -1)
-        mo_values_minus_two_steps = _compute_shifted_mos(cartesian_axis, -2)
-        return (
-            -mo_values_plus_two_steps
-            + 16 * mo_values_plus_one_step
-            - 30 * mo_matrix
-            + 16 * mo_values_minus_one_step
-            - mo_values_minus_two_steps
+        mo_second_derivative = (
+            -shifted_mo_values[+2]
+            + 16 * shifted_mo_values[+1]
+            - 30 * mo_values
+            + 16 * shifted_mo_values[-1]
+            - shifted_mo_values[-2]
         ) / (12 * diff_h**2)
+        mo_second_derivatives.append(mo_second_derivative)
 
-    mo_matrix_grad2_x = _compute_second_derivative(0)
-    mo_matrix_grad2_y = _compute_second_derivative(1)
-    mo_matrix_grad2_z = _compute_second_derivative(2)
-
-    mo_matrix_laplacian = mo_matrix_grad2_x + mo_matrix_grad2_y + mo_matrix_grad2_z
-
-    return mo_matrix_laplacian
+    return mo_second_derivatives[0] + mo_second_derivatives[1] + mo_second_derivatives[2]
 
 
 @jit
@@ -548,19 +721,14 @@ def compute_MOs_grad(
     """
     # Dtype promotion: see :func:`compute_MOs_laplacian` for the
     # rationale. All three components share the same dtype.
-    ao_grad_x, ao_grad_y, ao_grad_z = compute_AOs_grad(mos_data.aos_data, r_carts)
     if mos_data.identity:
+        ao_grad_x, ao_grad_y, ao_grad_z = compute_AOs_grad(mos_data.aos_data, r_carts)
         return (
             cast_to_zone(ao_grad_x, "mo_grad"),
             cast_to_zone(ao_grad_y, "mo_grad"),
             cast_to_zone(ao_grad_z, "mo_grad"),
         )
-    mo_coefficients = mos_data._mo_coefficients_jnp
-    coefficients_for_gradient = cast_to_zone(mo_coefficients, "mo_grad", ao_grad_x.dtype)
-    mo_grad_x = jnp.dot(coefficients_for_gradient, cast_to_zone(ao_grad_x, "mo_grad", mo_coefficients.dtype))
-    mo_grad_y = jnp.dot(coefficients_for_gradient, cast_to_zone(ao_grad_y, "mo_grad", mo_coefficients.dtype))
-    mo_grad_z = jnp.dot(coefficients_for_gradient, cast_to_zone(ao_grad_z, "mo_grad", mo_coefficients.dtype))
-
+    mo_grad_x, mo_grad_y, mo_grad_z = _contract_MOs(mos_data, r_carts, "grad")
     return mo_grad_x, mo_grad_y, mo_grad_z
 
 
@@ -586,8 +754,8 @@ def compute_MOs_value_grad_lap(
     Returns:
         tuple: ``(val, gx, gy, gz, lap)``, each of shape ``(num_mo, N_e)``.
     """
-    ao_val, ao_gx, ao_gy, ao_gz, ao_lap = compute_AOs_value_grad_lap(aos_data=mos_data.aos_data, r_carts=r_carts)
     if mos_data.identity:
+        ao_val, ao_gx, ao_gy, ao_gz, ao_lap = compute_AOs_value_grad_lap(aos_data=mos_data.aos_data, r_carts=r_carts)
         return (
             cast_to_zone(ao_val, "mo_eval"),
             cast_to_zone(ao_gx, "mo_grad"),
@@ -598,21 +766,7 @@ def compute_MOs_value_grad_lap(
     # AO outputs live in their own zones (ao_val: ao_eval; ao_g*/ao_lap:
     # ao_grad_lap). Dtype promotion: cast each into the matching MO zone, with
     # ``jnp.result_type`` lifting to ``complex128`` if either operand is complex.
-    mo_coefficients = mos_data._mo_coefficients_jnp
-
-    mo_val = jnp.dot(
-        cast_to_zone(mo_coefficients, "mo_eval", ao_val.dtype),
-        cast_to_zone(ao_val, "mo_eval", mo_coefficients.dtype),
-    )
-    coefficients_for_gradient = cast_to_zone(mo_coefficients, "mo_grad", ao_gx.dtype)
-    mo_gx = jnp.dot(coefficients_for_gradient, cast_to_zone(ao_gx, "mo_grad", mo_coefficients.dtype))
-    mo_gy = jnp.dot(coefficients_for_gradient, cast_to_zone(ao_gy, "mo_grad", mo_coefficients.dtype))
-    mo_gz = jnp.dot(coefficients_for_gradient, cast_to_zone(ao_gz, "mo_grad", mo_coefficients.dtype))
-    mo_lap = jnp.dot(
-        cast_to_zone(mo_coefficients, "mo_lap", ao_lap.dtype),
-        cast_to_zone(ao_lap, "mo_lap", mo_coefficients.dtype),
-    )
-
+    mo_val, mo_gx, mo_gy, mo_gz, mo_lap = _contract_MOs(mos_data, r_carts, "vgl")
     return mo_val, mo_gx, mo_gy, mo_gz, mo_lap
 
 
@@ -670,32 +824,18 @@ def _compute_MOs_grad_debug(
     # Gradients of MOs (numerical)
     diff_h = 1.0e-5
 
-    # grad x
-    plus_x_r_carts = r_carts.copy()
-    plus_x_r_carts[:, 0] += diff_h
-    mo_values_plus_x = compute_MOs(mos_data, plus_x_r_carts)
-    minus_x_r_carts = r_carts.copy()
-    minus_x_r_carts[:, 0] -= diff_h
-    mo_values_minus_x = compute_MOs(mos_data, minus_x_r_carts)
+    shifted_mo_values: list[tuple[jax.Array, jax.Array]] = []
+    for cartesian_axis in range(3):
+        plus_r_carts = r_carts.copy()
+        plus_r_carts[:, cartesian_axis] += diff_h
+        mo_values_plus = compute_MOs(mos_data, plus_r_carts)
+        minus_r_carts = r_carts.copy()
+        minus_r_carts[:, cartesian_axis] -= diff_h
+        mo_values_minus = compute_MOs(mos_data, minus_r_carts)
+        shifted_mo_values.append((mo_values_plus, mo_values_minus))
 
-    # grad y
-    plus_y_r_carts = r_carts.copy()
-    plus_y_r_carts[:, 1] += diff_h
-    mo_values_plus_y = compute_MOs(mos_data, plus_y_r_carts)
-    minus_y_r_carts = r_carts.copy()
-    minus_y_r_carts[:, 1] -= diff_h
-    mo_values_minus_y = compute_MOs(mos_data, minus_y_r_carts)
+    mo_gradients: list[jax.Array] = []
+    for mo_values_plus, mo_values_minus in shifted_mo_values:
+        mo_gradients.append((mo_values_plus - mo_values_minus) / (2.0 * diff_h))
 
-    # grad z
-    plus_z_r_carts = r_carts.copy()
-    plus_z_r_carts[:, 2] += diff_h
-    mo_values_plus_z = compute_MOs(mos_data, plus_z_r_carts)
-    minus_z_r_carts = r_carts.copy()
-    minus_z_r_carts[:, 2] -= diff_h
-    mo_values_minus_z = compute_MOs(mos_data, minus_z_r_carts)
-
-    mo_matrix_grad_x = (mo_values_plus_x - mo_values_minus_x) / (2.0 * diff_h)
-    mo_matrix_grad_y = (mo_values_plus_y - mo_values_minus_y) / (2.0 * diff_h)
-    mo_matrix_grad_z = (mo_values_plus_z - mo_values_minus_z) / (2.0 * diff_h)
-
-    return mo_matrix_grad_x, mo_matrix_grad_y, mo_matrix_grad_z
+    return mo_gradients[0], mo_gradients[1], mo_gradients[2]

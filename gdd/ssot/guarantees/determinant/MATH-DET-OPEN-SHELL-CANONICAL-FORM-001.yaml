@@ -1,0 +1,62 @@
+id: MATH-DET-OPEN-SHELL-CANONICAL-FORM-001
+kind: mathematical
+name: canonicalized() brings the unpaired orbitals of an open-shell SD, AGP or AGPn to one canonical form and keeps the state
+plain_language: >-
+  In AO coordinates, with the paired block L and the unpaired columns U of the AO geminal [Phi_up^T L Phi_dn |
+  Phi_up^T U] and S the dense overlap of the up AO leaf, Wavefunction_data.canonicalized() returns an open-shell
+  geminal with U^H S U = 1 and U^H S L Q^H = 0, where Q = 1 without time reversal and Q = U (U^H S U)^{-1} U^H S with
+  it. This holds for an SD, an AO-basis AGP, an MO-basis AGP and an AGPn (4 up / 2 dn electrons), each with real
+  molecular and complex Bloch AOs, with and without time reversal, starting off the form; a time-reversal AGP keeps a
+  Hermitian paired block. The ratio of the determinants after and before is the same at every electron configuration.
+  UHF and ROHF determinants converted to an AGP or an AGPn are already in the form, and canonicalized() leaves every
+  pairing parameter and MO coefficient unchanged. The residuals and the ratio are judged in the strict det_eval zone,
+  full and mixed separately.
+verdict_methods: [VM-MATH-REVIEWED-IDENTITY-001]
+required_evidence:
+- verdict_method: VM-MATH-REVIEWED-IDENTITY-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_open_shell_canonical_form.py::test_canonicalized_open_shell_is_in_the_canonical_form
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {geminal_kind: sd, basis: real, spin: independent-spin}
+    - {geminal_kind: sd, basis: real, spin: time-reversal}
+    - {geminal_kind: sd, basis: complex, spin: independent-spin}
+    - {geminal_kind: sd, basis: complex, spin: time-reversal}
+    - {geminal_kind: agp-ao, basis: real, spin: independent-spin}
+    - {geminal_kind: agp-ao, basis: real, spin: time-reversal}
+    - {geminal_kind: agp-ao, basis: complex, spin: independent-spin}
+    - {geminal_kind: agp-ao, basis: complex, spin: time-reversal}
+    - {geminal_kind: agp-mo, basis: real, spin: independent-spin}
+    - {geminal_kind: agp-mo, basis: real, spin: time-reversal}
+    - {geminal_kind: agp-mo, basis: complex, spin: independent-spin}
+    - {geminal_kind: agp-mo, basis: complex, spin: time-reversal}
+    - {geminal_kind: agpn, basis: real, spin: independent-spin}
+    - {geminal_kind: agpn, basis: real, spin: time-reversal}
+    - {geminal_kind: agpn, basis: complex, spin: independent-spin}
+    - {geminal_kind: agpn, basis: complex, spin: time-reversal}
+  - pytest_node: tests/test_jqmc_kernel/test_open_shell_canonical_form.py::test_canonicalized_open_shell_keeps_the_state_up_to_a_constant
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {geminal_kind: sd, basis: real, spin: independent-spin}
+    - {geminal_kind: sd, basis: real, spin: time-reversal}
+    - {geminal_kind: sd, basis: complex, spin: independent-spin}
+    - {geminal_kind: sd, basis: complex, spin: time-reversal}
+    - {geminal_kind: agp-ao, basis: real, spin: independent-spin}
+    - {geminal_kind: agp-ao, basis: real, spin: time-reversal}
+    - {geminal_kind: agp-ao, basis: complex, spin: independent-spin}
+    - {geminal_kind: agp-ao, basis: complex, spin: time-reversal}
+    - {geminal_kind: agp-mo, basis: real, spin: independent-spin}
+    - {geminal_kind: agp-mo, basis: real, spin: time-reversal}
+    - {geminal_kind: agp-mo, basis: complex, spin: independent-spin}
+    - {geminal_kind: agp-mo, basis: complex, spin: time-reversal}
+    - {geminal_kind: agpn, basis: real, spin: independent-spin}
+    - {geminal_kind: agpn, basis: real, spin: time-reversal}
+    - {geminal_kind: agpn, basis: complex, spin: independent-spin}
+    - {geminal_kind: agpn, basis: complex, spin: time-reversal}
+  - pytest_node: tests/test_jqmc_kernel/test_open_shell_canonical_form.py::test_hf_converted_open_shell_geminals_are_unchanged
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {hf: uhf, target: agp}
+    - {hf: uhf, target: agpn}
+    - {hf: rohf, target: agp}
+    - {hf: rohf, target: agpn}

@@ -3,12 +3,15 @@ kind: mathematical
 name: trexio convert-to --ao-conv-to sphe writes the S-metric projection and reports any discarded part
 plain_language: >-
   jqmc-tool trexio convert-to --ao-conv-to sphe on a Cartesian source writes the projection of its occupied MOs onto
-  the pure-spherical subspace in the AO overlap metric. When the discarded part
+  the pure-spherical subspace in the AO overlap metric, made orthonormal in the AO overlap. When the discarded part
   of an occupied MO (the s/p-like trace of Cartesian d/f shells in a native Cartesian SCF) has a relative S-norm above
   AO_SPHERICAL_PROJECTION_RESIDUAL_THRESHOLD, the command still exits 0 and writes the file, and logs one WARNING per
-  spin with the maximum residual and its MO index. The reported residual and index, and the written ln|Psi|, equal an
-  independent S-metric projection built from fitted NumPy-oracle AO values and the analytic overlap, for molecular,
-  periodic Gamma and complex-twist sources. Sources already in the spherical subspace (s/p-only bases, and d/f bases
+  spin with the maximum residual and its MO index. The reported residual and index equal an independent S-metric
+  projection built from fitted NumPy-oracle AO values and the analytic overlap, for molecular, periodic Gamma and
+  complex-twist sources. The written rows span the space of that projection (for every MO set and for the rows each
+  determinant uses, NumPy projector difference within the strict det_eval atol), their NumPy Gram matrix in the
+  source Cartesian overlap is the identity within the MO orthonormality bound, and the written ln|Psi| equals the
+  projected one plus the constant sum over spins of ln|det T|, with T the written rows in terms of the projected rows. Sources already in the spherical subspace (s/p-only bases, and d/f bases
   whose MO coefficients lie on harmonic monomials) convert without a projection warning and give the same ln|Psi| as an
   independent NumPy Slater-determinant evaluation of the Cartesian source MOs.
 verdict_methods: [VM-MATH-REFERENCE-001]

@@ -400,11 +400,11 @@ def _assert_native_force(counts, expect_hf, expect_pp, fixture_id):
     and Pulay force (dln|Psi|/dR + Omega.dln|Psi|/dr + 1/2 sum dOmega) are gated SEPARATELY.
 
     * HF: native for MOLECULAR (``vmc_grad_e_L_ae`` / ``vmc_grad_e_L_ecp``, bit-identical at
-      strict incl MO-J3 + DTN) AND PERIODIC real-Gamma + complex-twist pGTO
+      strict incl J3 + DTN) AND PERIODIC real-Gamma + complex-twist pGTO
       (``vmc_grad_e_L_pbc`` / ``vmc_grad_e_L_pbc_complex``, at the documented periodic-force
       fp floor at near AND far-from-cell configs -- the far-config J3/DTN divergences were
       fixed kernel-level: J3 AO home-cell wrap + DTN min-image, see jqmc_mcmc gate comment).
-      Excluded (JAX): complex-twist NON-pGTO, periodic MO-wrapped J3. MPC has no force at all
+      Excluded (JAX): complex-twist NON-pGTO. MPC has no force at all
       (passive, energy-only observable) so it never appears in this comparison.
     * Pulay: native for MOLECULAR + periodic real-Gamma + complex-twist pGTO
       (``vmc_grad_ln_psi`` / ``vmc_grad_ln_psi_pbc`` / ``vmc_grad_ln_psi_pbc_complex``); the
@@ -902,7 +902,6 @@ def _ab_free_vs_ctx_identity(ham):
     asserted, so the caller can require it exercised a non-trivial set."""
     import jqmc_rs
 
-    from jqmc._precision import precision_policy_snapshot
     from jqmc.jqmc_mcmc import MCMC
 
     # Driver-initialized (near-nucleus) positions -- physically sane, deterministic.
@@ -925,7 +924,6 @@ def _ab_free_vs_ctx_identity(ham):
         False,
         False,
         True,
-        precision_policy=precision_policy_snapshot(),
     )
 
     def _eq(a, b, label):

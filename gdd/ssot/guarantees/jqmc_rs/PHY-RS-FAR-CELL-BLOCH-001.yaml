@@ -8,15 +8,14 @@ plain_language: >-
   plane-wave, complex B-spline, complex pGTO + plane-wave composite and complex spherical pGTO at the
   lithium k = (1/4, 1/4, 1/4) twist (compute_geminal_complex), and the real Gamma plane-wave and B-spline
   leaves (compute_geminal_all_elements, phase 1). The phase is written from the integer n and the restated
-  fixture k. Each mode is judged with its own ao_eval / det_eval strict zone policy relative to max |G|; in
-  mixed precision this requires the native f32 paths to reduce the Bloch phase and to wrap the B-spline
-  coordinate in f64 before the f32 cast. Full and mixed are judged separately.
+  fixture k. It is judged with the ao_eval / det_eval strict zone policy relative to max |G|, in full precision
+  (the Rust route computes in fp64 only).
 verdict_methods: [VM-PHY-INVARIANT-001]
 required_evidence:
 - verdict_method: VM-PHY-INVARIANT-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_periodic_invariants.py::test_far_lattice_translation_geminal_bloch_phase_native
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {pattern: pw_twist_jnone}
     - {pattern: bspline_twist_jnone}

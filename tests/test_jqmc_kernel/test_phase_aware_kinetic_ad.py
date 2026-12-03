@@ -43,6 +43,8 @@ from jqmc.hamiltonians import Hamiltonian_data, _compute_local_energy_auto
 from jqmc.molecular_orbital import MOs_data
 from jqmc.structure import Structure_data
 from jqmc.wavefunction import Wavefunction_data, _compute_kinetic_energy_all_elements_auto, _compute_kinetic_energy_auto
+from tests._orthonormal_fixture_mos import loewdin_rows
+from tests._pairing_matrix_norm import orbital_gram
 
 pytestmark = [pytest.mark.light, pytest.mark.without_chdir]
 
@@ -67,7 +69,9 @@ def _plane_wave_case(twist, miller_indices, coefficients):
         ao = AOs_plane_wave_data.build(structure, g, np.zeros(len(g)))
     else:
         ao = AOs_plane_wave_complex_data.build(structure, g, k_point=twist)
-    mo = MOs_data.build(aos_data=ao, mo_coefficients=coefficients[None, :])
+    # The MO row is constructed orthonormal in the plane-wave overlap (NumPy Loewdin of one
+    # row: a positive real scale, so the Fourier references, which are ratios, are unchanged).
+    mo = MOs_data.build(aos_data=ao, mo_coefficients=loewdin_rows(coefficients[None, :], orbital_gram(ao)))
     geminal = SD_data.build(num_electron_up=1, num_electron_dn=0, mos_up=mo, mos_dn=mo, time_reversal=False)
     coulomb = Coulomb_potential_data(structure_data=structure)
     coulomb = coulomb.replace(ewald_data=build_ewald_data(structure, coulomb, n_electron=1))

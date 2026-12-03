@@ -7,12 +7,10 @@ Every spherical primitive carries the radial normalization
 a constant of the basis that does not depend on the electron coordinates. Assembled from
 float32 pieces in mixed precision, ``(2a)^(l+3/2)`` (and the products around it) overflows
 float32 and the result comes out ``inf`` although N_n and the quantity itself are
-representable in float32, in three kernels:
+representable in float32, in two kernels (the Rust route computes in fp64 only):
 
 - the XLA periodic spherical pGTO value (``AOs_sphe_gto_data._compute_AOs``, non-guarded
   branch; also used by the complex-Bloch leaf);
-- the Rust f32 value kernel of periodic (and complex-Bloch) spherical pGTO leaves
-  (``primitive_normalization_sphe_f32``), whose window was 10-20x narrower than XLA's;
 - the mixed basis-parameter sensitivity ``d AO / d a`` and ``d AO / d c``
   (``derivatives/basis.py::_sphe_value_adjoint_fields``), for molecular and periodic leaves.
 
@@ -72,7 +70,6 @@ from __future__ import annotations
 import itertools
 from math import exp, lgamma, log, pi, sqrt
 
-import jax.numpy as jnp
 import numpy as np
 import pytest
 from numpy.polynomial import legendre
@@ -82,13 +79,7 @@ import jqmc_rs
 pytestmark = pytest.mark.with_chdir
 
 from jqmc._precision import get_tolerance
-from jqmc.atomic_orbital import (
-    AOs_sphe_gto_data,
-    AOs_sphe_pgto_data,
-    build_AOs_sphe_pgto_complex_data,
-    compute_AOs,
-)
-from jqmc.derivatives.basis import _value_general_leaf
+from jqmc.atomic_orbital import AOs_sphe_gto_data, AOs_sphe_pgto_data, build_AOs_sphe_pgto_complex_data
 from jqmc.structure import Structure_data
 
 #: Cubic cell edge (bohr) of the periodic leaves; the atom sits at the cell centre.
@@ -189,12 +180,12 @@ def _build(leaf, l_ang, a):
 @pytest.mark.parametrize("leaf", ["periodic", "complex"])
 @pytest.mark.parametrize("case", list(_CASES))
 def test_periodic_spherical_ao_value_normalization_keeps_fp32_range(case, leaf):
-    """XLA and Rust periodic / complex-Bloch spherical pGTO values stay finite and equal the closed form.
+    """Rust periodic / complex-Bloch spherical pGTO values stay finite and equal the closed form.
 
     Each case builds one m = 0 spherical primitive on a periodic (``AOs_sphe_pgto_data``) or
-    complex-Bloch (``AOs_sphe_pgto_complex_data``) leaf and evaluates the XLA ``compute_AOs``
-    and the Rust ``jqmc_rs.compute_AOs`` at the radial maximum (z axis and a tilted direction).
-    Both must be finite and equal the lgamma closed-form lattice sum within the strict ao_eval
+    complex-Bloch (``AOs_sphe_pgto_complex_data``) leaf and evaluates the Rust
+    ``jqmc_rs.compute_AOs`` at the radial maximum (z axis and a tilted direction).
+    The values must be finite and equal the lgamma closed-form lattice sum within the strict ao_eval
     tolerance of the active mode; the complex value must have a vanishing imaginary part (only
     the home image contributes). A radial normalization assembled from float32 pieces makes the
     mixed values ``inf``.
@@ -208,10 +199,7 @@ def test_periodic_spherical_ao_value_normalization_keeps_fp32_range(case, leaf):
     # The reference is O(1e2) .. O(1e8) here, far above atol: inf, 0 or a rescaled value cannot hide.
     assert np.all(np.isfinite(expected))
     assert np.min(np.abs(expected)) > atol
-    for what, actual in (
-        ("XLA compute_AOs", compute_AOs(aos, points)),
-        ("Rust compute_AOs", jqmc_rs.compute_AOs(aos, points)),
-    ):
+    for what, actual in (("Rust compute_AOs", jqmc_rs.compute_AOs(aos, points)),):
         actual = np.asarray(actual)
         assert actual.shape == (1, points.shape[0]), what
         assert np.all(np.isfinite(actual)), what
@@ -219,41 +207,3 @@ def test_periodic_spherical_ao_value_normalization_keeps_fp32_range(case, leaf):
             np.testing.assert_allclose(actual.imag, 0.0, atol=atol, rtol=rtol, err_msg=what)
             actual = actual.real
         np.testing.assert_allclose(np.asarray(actual, dtype=np.float64)[0], expected, atol=atol, rtol=rtol, err_msg=what)
-
-
-@pytest.mark.light
-@pytest.mark.parametrize("leaf", ["molecular", "periodic", "complex"])
-@pytest.mark.parametrize("case", list(_CASES))
-def test_spherical_basis_parameter_sensitivity_keeps_fp32_range(case, leaf):
-    """The spherical basis-parameter sensitivities d AO/d a and d AO/d c stay finite and match the closed form.
-
-    The value-block basis sensitivity ``_value_general_leaf`` (the determinant and J3 O_k
-    basis-exponent / coefficient leaf; in mixed it uses ``_sphe_value_adjoint_fields``) is
-    evaluated with a unit AO cotangent for one m = 0 spherical primitive on a molecular,
-    periodic or complex-Bloch leaf, at each point separately. ``d AO/d a`` must equal the
-    central finite difference of the lgamma closed form in ``a`` and ``d AO/d c`` the closed
-    form itself (coefficient 1), within the strict ao_eval tolerance of the active mode.
-    An N_n assembled from float32 pieces makes both ``inf`` in mixed, although the forward AO
-    value is finite.
-    """
-    l_ang, a = _CASES[case]
-    aos, centre = _build(leaf, l_ang, a)
-    points = _points(l_ang, a, centre)
-    h = _FD_REL_STEP * a
-    expected_da = (_reference(leaf, l_ang, a + h, points, centre) - _reference(leaf, l_ang, a - h, points, centre)) / (2.0 * h)
-    expected_dc = _reference(leaf, l_ang, a, points, centre)
-
-    atol, rtol = get_tolerance("ao_eval", "strict")
-    # d AO/d a is O(1e-4) .. O(1e-1) and d AO/d c O(1e2) .. O(1e8) here, above atol.
-    assert np.all(np.isfinite(expected_da)) and np.all(np.isfinite(expected_dc))
-    assert np.min(np.abs(expected_da)) > atol
-    actual_da, actual_dc = [], []
-    for p in points:
-        g_a, g_c = _value_general_leaf(aos, None, jnp.ones((1, 1)), jnp.asarray(p[None, :]))
-        assert np.asarray(g_a).shape == (1,) and np.asarray(g_c).shape == (1,)
-        actual_da.append(float(np.asarray(g_a)[0]))
-        actual_dc.append(float(np.asarray(g_c)[0]))
-    for what, actual, expected in (("d AO/d a", actual_da, expected_da), ("d AO/d c", actual_dc, expected_dc)):
-        actual = np.asarray(actual, dtype=np.float64)
-        assert np.all(np.isfinite(actual)), what
-        np.testing.assert_allclose(actual, expected, atol=atol, rtol=rtol, err_msg=what)

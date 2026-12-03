@@ -1,0 +1,28 @@
+id: MATH-DERIV-DLTMOVE-CORRECTION-FORCE-AD-001
+kind: mathematical
+name: The closed-form dltmove ECP correction forces equal autodiff of the correction value with a three-body Jastrow
+plain_language: >-
+  The molecular dltmove correction delta = sum_g max(V^det_g, 0) (1 - jr_g) is the difference between the dltmove
+  and tmove ECP non-local energies. Its closed-form electron and nuclear derivatives
+  (ecp_force.grad_V_ecp_nl_dltmove, wrt r and R) are assembled from the rank-one one-electron-move mesh state:
+  the determinant ratios of the mesh state and the configuration-weighted det-only and full Pulay sums.
+  On the committed N2 and Cl2 ccECP cc-pVTZ wavefunctions with J1 and J2 exponential Jastrows and an AO-leaf J3
+  with a random symmetric coupling block, seed-0 electrons and a tilted quadrature rotation, both derivatives equal
+  JAX autodiff of ecp_force._dltmove_delta, which forms the determinant ratio from whole determinants and the Jastrow
+  ratio from whole Jastrow values at every mesh configuration. delta is checked to be non-zero.
+  Full compares element by element at the strict zone tolerance; mixed rebases the same strict pair once onto the
+  largest reference element of each derivative block (get_tolerance_cancelling_mean). Full and mixed are judged
+  separately. This does not cover the strain axis, periodic or complex-twist wavefunctions, or the native Rust
+  derivative kernels.
+verdict_methods:
+- VM-MATH-AD-ORACLE-001
+required_evidence:
+- verdict_method: VM-MATH-AD-ORACLE-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_ecp_dltmove_force_autodiff.py::test_dltmove_correction_forces_match_autodiff_of_delta
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {stem: N2_ecp_ccpvtz_cart.h5, axis: r}
+    - {stem: N2_ecp_ccpvtz_cart.h5, axis: R}
+    - {stem: Cl2_ecp_ccpvtz_cart.h5, axis: r}
+    - {stem: Cl2_ecp_ccpvtz_cart.h5, axis: R}

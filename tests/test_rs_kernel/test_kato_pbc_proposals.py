@@ -36,7 +36,6 @@ import numpy as np
 import pytest
 import jqmc_rs
 
-from jqmc._precision import precision_policy_snapshot
 from jqmc.determinant import compute_geminal_all_elements
 from tests._mcmc_kato_reference import DT, PATTERNS, assert_kato_replay, kato_case, replay
 
@@ -52,24 +51,23 @@ def test_native_sweep_kato_width_matches_independent_periodic_replay(pattern, la
     matrix = np.asarray(compute_geminal_all_elements(gem, up, dn))
     kernel = jqmc_rs._mcmc_sweep_complex if np.iscomplexobj(matrix) else jqmc_rs._mcmc_sweep
     key_words = np.asarray(key, dtype=np.uint32)
-    with jqmc_rs.NativeConstructionPrecision(precision_policy_snapshot()):
-        actual = kernel(
-            gem,
-            jas,
-            np.asarray(sd.positions, dtype=np.float64),
-            charges,
-            up,
-            dn,
-            matrix,
-            np.linalg.inv(matrix),
-            DT,
-            0.0,
-            int(key_words[0]),
-            int(key_words[1]),
-            normals,
-            np.asarray(sd.cell, dtype=np.float64),
-            int(sd._n_max),
-        )
+    actual = kernel(
+        gem,
+        jas,
+        np.asarray(sd.positions, dtype=np.float64),
+        charges,
+        up,
+        dn,
+        matrix,
+        np.linalg.inv(matrix),
+        DT,
+        0.0,
+        int(key_words[0]),
+        int(key_words[1]),
+        normals,
+        np.asarray(sd.cell, dtype=np.float64),
+        int(sd._n_max),
+    )
     expected = replay(ham, charges, up, dn, key, normals)
     actual["key"] = actual["final_key"]
     assert_kato_replay(actual, expected)
@@ -100,5 +98,4 @@ def test_complex_as_acceptance_oracle_uses_periodic_kato_distance(seed, monkeypa
     monkeypatch.setattr(legacy, "_setup", lambda _pattern: setup)
     monkeypatch.setattr(legacy, "_DT", DT)
     monkeypatch.setattr(legacy, "_NMOVES", len(normals))
-    with jqmc_rs.NativeConstructionPrecision(precision_policy_snapshot()):
-        legacy.test_complex_sweep_as_regularization(seed)
+    legacy.test_complex_sweep_as_regularization(seed)

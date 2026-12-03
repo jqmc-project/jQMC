@@ -71,7 +71,6 @@ from tests.test_jqmc_kernel._generated_matrix_base import (
     _cell_id,
     _clear_bridge_caches,  # noqa: F401  (autouse fixture, re-exported for collection)
     _generate_matrix,
-    _make_j3,
     _resolve,
     _split_cell,
     make_inventory_report,
@@ -139,13 +138,7 @@ def test_mo_agp_fixture_axis_is_explicit_and_buildable():
 
 # --------------------------------------------------------------------------- #
 # Co-located analytic-vs-oracle tests.
-# These cover two combinations the GENERATED matrix does NOT reach:
-#   * an MO-backed three-body Jastrow (identity ``MOs_data`` leaf) on a MOLECULAR GTO
-#     leaf + plain SD geminal, on the R / eps (Pulay force / stress) + r (drift) axes.
-#     The matrix only builds an MO-wrapped J3 on the EXOTIC composite / plane-wave /
-#     B-spline leaves (``_J3_KIND``), never on a molecular GTO leaf, so the geminal-
-#     independent MO->bare-AO J3 fold (``assemble._j3_mo_to_bare_ao``) is exercised here
-#     directly against its ``_auto`` twin on the molecular repro.
+# These cover a combination the GENERATED matrix does NOT reach:
 #   * MPC (a ctx-driven correction threaded via ``mpc_ctx``, explicitly OUT OF SCOPE for
 #     the matrix -- see the base module docstring): the dense AO-AGP c-axis with MPC on ln_Psi
 #     and e_L, plus the rank-robust density-matrix cotangent anchored vs central FD at the
@@ -165,25 +158,6 @@ def _draw(gd, seed: int = 0):
     )
 
 
-def _build_mo_j3_ham() -> Hamiltonian_data:
-    """A plain MO/SD geminal (molecular H2 cart) + an ACTIVE three-body Jastrow whose orbital
-    leaf is an identity ``MOs_data`` -- the MO-backed J3 repro on a MOLECULAR GTO leaf that the
-    generated matrix never builds (it MO-wraps only the exotic composite/PW/bspline leaves).
-    """
-    (structure_data, aos_data, _mu, _md, geminal_data, coulomb_potential_data) = read_trexio_file(
-        os.path.join(_TREXIO, "H2_ae_ccpvdz_cart.h5"), store_tuple=True
-    )
-    mo_leaf = MOs_data(num_mo=aos_data.num_ao, aos_data=aos_data, mo_coefficients=np.eye(aos_data.num_ao))
-    jastrow_data = Jastrow_data(
-        jastrow_one_body_data=None,
-        jastrow_two_body_data=None,
-        jastrow_three_body_data=_make_j3(mo_leaf),
-        jastrow_dtn_data=None,
-    )
-    wf = Wavefunction_data(jastrow_data=jastrow_data, geminal_data=geminal_data)
-    return Hamiltonian_data(structure_data=structure_data, coulomb_potential_data=coulomb_potential_data, wavefunction_data=wf)
-
-
 def _build_dense_agp_ham() -> Hamiltonian_data:
     """A dense-lambda AO-AGP geminal (``convert_from_MOs_to_AOs`` -- deliberately RANK-DEFICIENT)
     and no J3, so the c-axis exercises purely the dense AO-AGP path."""
@@ -196,57 +170,6 @@ def _build_dense_agp_ham() -> Hamiltonian_data:
     )
     wf = Wavefunction_data(jastrow_data=jastrow_data, geminal_data=dense_agp)
     return Hamiltonian_data(structure_data=structure_data, coulomb_potential_data=coulomb_potential_data, wavefunction_data=wf)
-
-
-@pytest.mark.light
-@pytest.mark.parametrize("quantity", ["ln_Psi", "e_L"])
-@pytest.mark.parametrize("axis", ["R", "eps"])
-def test_mo_backed_j3_pulay_now_analytic(quantity, axis):
-    """MO-backed J3 on R / eps for a PLAIN (non dense-AO-AGP) MOLECULAR geminal: the analytic
-    (folded bare-AO) path matches the ``_auto`` twin within the zone-derived tolerance. The
-    MO->bare-AO J3 fold (``assemble._j3_mo_to_bare_ao``) is geminal-independent, so R/eps
-    force/stress serve an MO-backed J3 on a plain MO/SD geminal, not only the dense-AO-AGP
-    pairing the generated matrix exercises.
-    """
-    from jqmc._precision import get_tolerance_min
-
-    atol, rtol = get_tolerance_min(
-        ("ao_eval", "jastrow_eval", "jastrow_grad_lap", "det_eval", "coulomb", "wf_kinetic"),
-        "strict",
-    )
-    ham = _build_mo_j3_ham()
-    r_up, r_dn = _draw(ham.wavefunction_data.geminal_data)
-    axis_flag = {"R": "opt_R", "eps": "opt_eps"}[axis]
-
-    if quantity == "ln_Psi":
-        a = derivatives.compute_grad_ln_Psi(ham, r_up, r_dn, {axis_flag: True}, analytic=True)[axis]
-        b = derivatives.compute_grad_ln_Psi(ham, r_up, r_dn, {axis_flag: True}, analytic=False)[axis]
-    else:
-        a = derivatives.compute_grad_e_L(ham, r_up, r_dn, jnp.eye(3), {axis_flag: True}, analytic=True)[axis]
-        b = derivatives.compute_grad_e_L(ham, r_up, r_dn, jnp.eye(3), {axis_flag: True}, analytic=False)[axis]
-
-    la_, lb_ = jax.tree_util.tree_leaves(a), jax.tree_util.tree_leaves(b)
-    assert len(la_) == len(lb_)
-    for la, lb in zip(la_, lb_):
-        np.testing.assert_allclose(np.asarray(la), np.asarray(lb), atol=atol, rtol=rtol)
-
-
-@pytest.mark.light
-def test_mo_backed_j3_r_drift_matches_auto():
-    """NARROW: the MO-J3 r-axis (drift) IS implemented for the MO leaf -- the analytic ln_Psi/r
-    path runs and matches the ``_auto`` twin (the axis is not over-refused).
-    """
-    from jqmc._precision import get_tolerance_min
-
-    atol, rtol = get_tolerance_min(
-        ("ao_eval", "jastrow_eval", "jastrow_grad_lap", "det_eval"),
-        "strict",
-    )
-    ham = _build_mo_j3_ham()
-    r_up, r_dn = _draw(ham.wavefunction_data.geminal_data)
-    a = derivatives.compute_grad_ln_Psi(ham, r_up, r_dn, {"opt_r": True}, analytic=True)["r"]
-    b = derivatives.compute_grad_ln_Psi(ham, r_up, r_dn, {"opt_r": True}, analytic=False)["r"]
-    np.testing.assert_allclose(np.asarray(a), np.asarray(b), atol=atol, rtol=rtol)
 
 
 @pytest.mark.light

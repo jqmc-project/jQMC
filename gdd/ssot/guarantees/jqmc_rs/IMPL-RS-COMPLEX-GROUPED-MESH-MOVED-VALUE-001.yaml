@@ -1,0 +1,47 @@
+id: IMPL-RS-COMPLEX-GROUPED-MESH-MOVED-VALUE-001
+kind: implementation
+name: The grouped complex ECP mesh force and stress fold the unscreened moved orbital value
+plain_language: >-
+  At a twist a Cartesian determinant selects the grouped mesh reduction of the native MCMC force and stress
+  (NativeObsCtx.grad_e_L_pbc_complex_batch / grad_e_L_eps_pbc_complex_batch through MeshDetFastC::group and
+  gfmc_ecp_nonlocal_strain_complex): the moved electron's orbital values on the ECP mesh are folded against the
+  unscreened base bar column, so they take that column's value definition (every AO term, no value screen), and
+  their gradients, atom and strain fields are unscreened as the base tables. Input: a two-electron complex single
+  determinant (k = (1/4, 1/4, 1/4) for spin up, its opposite twist for spin down) in a 14-bohr cubic cell with one
+  charge-neutral He nucleus, one normalized Cartesian s Gaussian of exponent 6, no Jastrow, and an ECP with a unit s
+  projector exp(-r^2/4) and a zero local channel, with both electrons at r^2 = 5.2 from the nucleus, where the s value
+  (about 8e-14) is below the 1e-12 cut of the ECP mesh value screen; every quadrature point lies at the electron's
+  distance from the nucleus, so every candidate det ratio is one. The native nuclear force, electron force and
+  stress on the default Nv mesh equal the XLA derivatives of the same local energy (assemble.compute_grad_e_L) at
+  the strict XLA-Rust pair of the zones they cross (float64 in both modes at a twist). Full and mixed are each
+  required.
+verdict_methods: [VM-IMPL-BACKEND-PARITY-001]
+required_evidence:
+- verdict_method: VM-IMPL-BACKEND-PARITY-001
+  nodes:
+  - pytest_node: tests/test_rs_kernel/test_complex_grouped_mesh_moved_value.py::test_grouped_complex_mesh_force_and_stress_keep_a_moved_value_below_the_value_cut
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {}
+    executable_checks:
+      native-nuclear-force-vs-xla:
+        site: tests/test_rs_kernel/test_complex_grouped_mesh_moved_value.py::test_grouped_complex_mesh_force_and_stress_keep_a_moved_value_below_the_value_cut#comparison-1
+        comparator: numpy.testing.assert_allclose
+        actual: {role: native-grouped-complex-nuclear-force, expression: 'g_nuc[0]'}
+        reference: {role: xla-nuclear-force, expression: x_nuc}
+        precision:
+          full: {policy: CMP-XLA-RUST-STRICT-001, zones: [ao_bloch_eval, mo_eval, mo_grad, det_eval, det_grad_lap, det_ratio, jastrow_ratio, coulomb, ewald]}
+      native-electron-force-vs-xla:
+        site: tests/test_rs_kernel/test_complex_grouped_mesh_moved_value.py::test_grouped_complex_mesh_force_and_stress_keep_a_moved_value_below_the_value_cut#comparison-2
+        comparator: numpy.testing.assert_allclose
+        actual: {role: native-grouped-complex-electron-force, expression: 'np.concatenate([g_up[0], g_dn[0]])'}
+        reference: {role: xla-electron-force, expression: x_elec}
+        precision:
+          full: {policy: CMP-XLA-RUST-STRICT-001, zones: [ao_bloch_eval, mo_eval, mo_grad, det_eval, det_grad_lap, det_ratio, jastrow_ratio, coulomb, ewald]}
+      native-stress-vs-xla:
+        site: tests/test_rs_kernel/test_complex_grouped_mesh_moved_value.py::test_grouped_complex_mesh_force_and_stress_keep_a_moved_value_below_the_value_cut#comparison-3
+        comparator: numpy.testing.assert_allclose
+        actual: {role: native-grouped-complex-stress, expression: 'stress[0]'}
+        reference: {role: xla-stress, expression: x_stress}
+        precision:
+          full: {policy: CMP-XLA-RUST-STRICT-001, zones: [ao_bloch_eval, mo_eval, mo_grad, det_eval, det_grad_lap, det_ratio, jastrow_ratio, coulomb, ewald]}

@@ -10,7 +10,7 @@ proposals: a reproducer or suggested fix helps us understand the problem.
 These pull requests are not merged as submitted, even if their CI checks pass.
 The developers investigate the problem, implement and test the changes in
 `jQMC-forge`, and then integrate the reviewed and validated changes into public
-jQMC through maintainer-managed promotion pull requests. See also the
+jQMC through maintainer-managed promotion. See also the
 [README development policy](README.md#development).
 
 Bug reports, feature requests, and suggestions are welcome through public
@@ -158,7 +158,7 @@ reports at once that a published wheel does not work.
 
 The PyPI/TestPyPI jobs use the `PYPI_JQMC_TOKEN` and `TEST_PYPI_JQMC_TOKEN`
 secrets; no credentials are passed to the build or test jobs. Pages uses
-branch-based publishing.
+GitHub Actions to publish the documentation artifact.
 No deploy job runs for a PR or in forge.
 
 Publishing runs are not cancelled by new pushes.
@@ -174,8 +174,9 @@ source distribution, including all Rust build inputs, is also published; other
 platforms build from it and need a Rust toolchain. jaxlib provides no macOS
 x86_64, musllinux, ppc64le or s390x wheels, and Windows (MS-MPI, POSIX
 submission templates) is untested, so there are no wheels for those. Release
-builds override `target-cpu=native` with each platform's baseline (`x86-64`,
-`generic` aarch64, `apple-m1`); local source builds keep native tuning. The wheel's portability tag covers the
+builds override `target-cpu=native` with each platform's baseline (`x86-64-v3`,
+`generic` aarch64, `apple-m1`); local source builds keep native tuning. Linux
+x86_64 wheels require an x86-64-v3 CPU. The wheel's portability tag covers the
 extension, not JAX's independent system requirements. MPI remains a runtime
 dependency, and users select JAX's CUDA extras separately for GPU operation.
 
@@ -194,7 +195,7 @@ described in the [contribution policy](#contribution-policy).
 
 * Developer changes need lint, the static GDD checks and maintainer review; the developer runs the new or changed tests locally.
 * The `light` and `heavy` test markers classify each test's cost (see [Running tests and registering new tests](#running-tests-and-registering-new-tests)).
-* Validated changes are brought into public jQMC through maintainer-managed promotion pull requests; the public pull request must also pass the required public CI checks and receive maintainer approval.
+* Validated changes are brought into public jQMC by a maintainer-run promotion: CPU Nightly, GPU Nightly and the public distribution check must have passed on the exact development commit, and its snapshot is then pushed to public `main` directly. No promotion pull request is opened.
 * Passing CI does not automatically merge a pull request.
 
 ---

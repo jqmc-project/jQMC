@@ -15,25 +15,20 @@ mcmc (MCMC_Workflow, batch)  ->  03_mcmc/restart.h5/   E_TA
 ```
 
 All numbers below come from one run of `run_twist_pipeline.py` with the
-settings shown in step 2, except for the VMC dump frequency and the hand-off
-of the optimized trial (see the note in step 3): 128 MPI
+settings shown in step 2: 128 MPI
 ranks on one 128-core CPU node per batch job (8 walkers per rank, 16 ranks
 and 128 walkers per twist), CPU only, `OMP_NUM_THREADS=1`,
-`precision_mode="mixed"`.
+`precision_mode="full"`.
 
 | Stage | Where | Wall time |
 |---|---|---|
 | QE `pw.x`, 8 k points (prerequisite) | batch, 128 ranks | 54 s |
 | `qe`: `jqmc-tool qe --kind bspline --twist-average` | driver host | < 5 s |
-| `vmc`: 30 optimization steps x 150 measurements | batch, 128 ranks | 95 min |
-| `mcmc`: 10000 measurements | batch, 128 ranks | 5 min |
+| `vmc`: 30 optimization steps x 150 measurements | batch, 128 ranks | 24 min |
+| `mcmc`: 10000 measurements | batch, 128 ranks | 3 min |
 
-Each optimization step took about 186 s: 101 s of sampling plus 84 s that the
-log reports as `Time for computing E`. Those 84 s are not energy evaluation.
-The run landed on a node with a NUMA imbalance, so the twist groups
-finished their sampling at different times, and this timer also absorbs the
-wait for the slowest twist. The step and stage times above are therefore
-longer than on a balanced node.
+Each optimization step took about 14 s, of which about 13.7 s was sampling
+(`Total elapsed time for MCMC 150 steps` in the VMC log).
 
 The trial wavefunction is the QE determinant on the B-spline basis
 with a Pade J2 (`j2_parameter=1.0`). The step counts produce a visible energy
@@ -134,14 +129,13 @@ NUM_VMC_MCMC_STEPS = 150  # MCMC measurements per optimization step
 WF_DUMP_FREQ = 1  # dump every step: VMC_Workflow hands on the average of the last 20 steps
 NUM_MCMC_STEPS = 10000  # measurements of the downstream MCMC run
 DT = 2.0  # MCMC step size (bohr)
-PRECISION_MODE = "mixed"  # "full" (default, reference) or "mixed"
+PRECISION_MODE = "full"  # "full" (default, reference); "mixed" runs on GPU only
 ```
 
 Set `SERVER` and `QUEUE_LABEL` to a machine and queue of your
 configuration. The reference run used a PBS machine entry whose queue
 launches 128 MPI ranks on one node with a 3 h wall-time limit; all other
-values except `WF_DUMP_FREQ` (10 in the reference run) are the ones shown
-above.
+values are the ones shown above.
 
 The three containers:
 
@@ -173,7 +167,7 @@ The three containers:
             number_of_walkers=NUMBER_OF_WALKERS,
             num_opt_steps=NUM_OPT_STEPS,
             num_mcmc_steps=NUM_VMC_MCMC_STEPS,
-            # Code minimums: 30 warmup measurements and 10 bins.
+            # Recommended minimums (not enforced): 30 warmup measurements and 10 bins.
             num_mcmc_warmup_steps=30,
             num_mcmc_bin_blocks=10,
             Dt=DT,
@@ -219,14 +213,16 @@ Notes on these choices:
 
 - `kind="bspline"` interpolates the QE orbitals on a real-space mesh (default
   mesh factor 0.75 of the QE FFT grid), as in `jqmc-example09`; no Gaussian
-  fit is involved. `kind="pgto+pw"` is the other lossless choice.
+  fit is involved. `kind="pgto+pw"` is an approximate hybrid projection (not
+  lossless): its plane-wave block is limited by `g_cut` and the residual can be
+  nonzero, so check convergence as described in
+  [`doc/notes/ao.md`](../../doc/notes/ao.md#projection-to-hybrid-representations).
 - `num_mcmc_steps` puts both batch stages in fixed-step mode: no pilot run,
   and `target_error` is ignored.
 - `opt_geminal=True` optimizes each twist's determinant (the MO coefficients
   over the eight B-spline bands) in that twist's own sampler group; the J2
   parameter is shared by all twists.
-- `precision_mode="mixed"` keeps this demonstration cheap; `"full"` (the
-  default) is the reference setting, see
+- `precision_mode="full"` (the default) is the reference setting. Mixed precision runs on GPU only: on CPU jQMC uses the Rust kernels in fp64. See
   [`doc/notes/mixed_precision.md`](../../doc/notes/mixed_precision.md).
 - No MPC correction and no forces or stress are requested in the MCMC stage;
   see `jqmc-example09` for those observables on the same system.
@@ -254,6 +250,7 @@ jqmc-workflow-example06/
   02_vmc/hamiltonian_data_opt_averaged.h5   (average of steps 11-30)
   02_vmc/restart.h5/
   02_vmc/output_si-twist-vmc_1_<id>.out
+  02_vmc/jqmc_output.jsonl
   03_mcmc/hamiltonian_data.h5          (copy of hamiltonian_data_opt_averaged.h5)
   03_mcmc/restart.h5/
   03_mcmc/output_si-twist-mcmc_1_<id>.out
@@ -264,15 +261,14 @@ jqmc-workflow-example06/
 > [!NOTE]
 > `VMC_Workflow` hands the average of the last 20 optimization steps downstream by default
 > (`handoff_mode="average"`, `handoff_average_steps=20`, written by `jqmc-tool vmc average-wf` to
-> `hamiltonian_data_opt_averaged.h5`), so the script dumps every step (`WF_DUMP_FREQ = 1`). The numbers
-> quoted here were not sampled from this average: the reference run dumped every
-> 10 steps and handed the single last dump (`hamiltonian_data_opt_step_30.h5`) to the downstream stages; `handoff_mode="last"` selects this single-step hand-off.
+> `hamiltonian_data_opt_averaged.h5`), so the script dumps every step (`WF_DUMP_FREQ = 1`);
+> `handoff_mode="last"` selects the single last dump instead.
 
 The end of `driver.log`:
 
 ```text
   Running: jqmc-tool mcmc compute-energy restart.h5 -b 10 -w 30
-  MCMC energy: -7.981086927500488 +- 0.00012868953460768261 Ha
+  MCMC energy: -7.980254862189446 +- 0.00012999259416268918 Ha
 ...
 ==================================================
   DAG execution summary
@@ -282,8 +278,8 @@ The end of `driver.log`:
   Pending   : 0
 ==================================================
 Program ends ...
-Published optimized 8-twist Hamiltonian: hamiltonian_data_opt_step_30.h5
-Twist-averaged MCMC energy: -7.981086927500488 +- 0.00012868953460768261 Ha
+Published optimized 8-twist Hamiltonian: hamiltonian_data_opt_averaged.h5
+Twist-averaged MCMC energy: -7.980254862189446 +- 0.00012999259416268918 Ha
 ```
 
 ### Conversion
@@ -306,68 +302,64 @@ have no effect here because no DTN Jastrow is requested.
 ### VMC optimization history
 
 ```bash
-jqmc-tool vmc analyze-output 02_vmc/output_si-twist-vmc_1_*.out
+jqmc-tool vmc analyze-output 02_vmc/jqmc_output.jsonl
 ```
 
 ```text
 ------------------------------------------------------
 Iter     E (Ha)     Max generalized force (Ha/a.u.)  Max force S/N
 ------------------------------------------------------
-   1  -7.9669(14)  -0.0620(10)   107.788
-   2  -7.9711(13)  -0.0590(10)   100.011
-   3  -7.9725(13)  -0.0570(10)    93.950
-   4  -7.9749(13)  -0.0540(10)    84.346
-   5  -7.9728(12)  -0.0500(10)    76.250
-   6  -7.9765(12)  -0.0460(10)    69.397
-   7  -7.9785(12)  -0.0480(70)    62.264
-   8  -7.9779(12)  -0.0400(10)    56.918
-   9  -7.9788(12)  -0.0380(70)    49.984
-  10  -7.9776(12)  -0.0600(70)    46.641
-  11  -7.9786(12)  -0.0480(70)    40.456
-  12  -7.9795(12)  -0.0500(70)    36.055
-  13  -7.9792(12)  -0.0660(90)    32.618
-  14  -7.9812(12)  -0.0520(70)    25.865
-  15  -7.9810(12)  -0.0510(70)    23.794
-  16  -7.9825(12)  -0.0570(70)    22.169
-  17  -7.9795(12)  -0.0450(70)    20.696
-  18  -7.9801(12)  -0.0550(70)    17.478
-  19  -7.9809(12)  -0.0610(70)    15.836
-  20  -7.9817(12)  -0.0630(70)    12.312
-  21  -7.9799(12)  -0.0530(90)    12.326
-  22  -7.9823(12)  -0.0530(70)     9.530
-  23  -7.9794(12)  -0.0590(70)    10.897
-  24  -7.9816(12)  -0.0490(80)    10.407
-  25  -7.9822(12)  -0.0540(80)     7.444
-  26  -7.9817(12)  -0.0510(70)     8.217
-  27  -7.9818(12)  -0.047(11)     6.987
-  28  -7.9794(12)  -0.0490(70)     8.544
-  29  -7.9823(12)  -0.0620(70)     9.013
-  30  -7.9818(12)  -0.0370(80)     6.363
+   1  -7.9671(13)  -0.06051(57)   105.495
+   2  -7.9673(13)  -0.06006(59)   101.374
+   3  -7.9719(13)  -0.05636(61)    93.005
+   4  -7.9740(13)  -0.05298(64)    82.850
+   5  -7.9759(12)  -0.05018(66)    75.937
+   6  -7.9771(12)  -0.04512(67)    67.659
+   7  -7.9783(12)  -0.04226(68)    61.756
+   8  -7.9793(12)  -0.03939(70)    56.410
+   9  -7.9782(12)  -0.03607(72)    50.396
+  10  -7.9801(12)  -0.03133(72)    43.601
+  11  -7.9794(12)  -0.03096(74)    41.940
+  12  -7.9812(12)  -0.02744(75)    36.408
+  13  -7.9786(12)  -0.02705(76)    35.379
+  14  -7.9786(12)  -0.02233(76)    29.254
+  15  -7.9812(12)  -0.01981(78)    25.448
+  16  -7.9807(12)  -0.01711(77)    22.151
+  17  -7.9784(12)  -0.01614(79)    20.391
+  18  -7.9807(12)  -0.01406(78)    17.963
+  19  -7.9802(12)  -0.01094(79)    13.867
+  20  -7.9808(12)  -0.01274(80)    15.953
+  21  -7.9801(12)  -0.00956(82)    11.723
+  22  -7.9814(12)  -0.00836(82)    10.154
+  23  -7.9793(12)  -0.01046(82)    12.817
+  24  -7.9818(12)  -0.00530(81)     6.540
+  25  -7.9810(12)  -0.00750(83)     9.011
+  26  -7.9801(12)  -0.00642(83)     7.730
+  27  -7.9792(12)  -0.00543(84)     6.491
+  28  -7.9801(12)  -0.00494(86)     5.781
+  29  -7.9787(12)  -0.00345(84)     4.108
+  30  -7.9799(12)  -0.00285(85)     3.350
 ------------------------------------------------------
 ```
 
 `E` is the twist-averaged energy sampled before each update; step 1 is the
-unoptimized trial. The energy drops by about 15 mHa in the first 15 steps and
-then fluctuates around -7.981 Ha. The largest signal-to-noise ratio (in 24 of
-the 30 steps that of the shared J2 parameter) falls from 108 to about 6-9, so
-the optimization is approaching but has not reached convergence. The
-`Max generalized force` column shows the largest force over all parameters;
-from step 7 on it is mostly a determinant coefficient with a larger error
-bar. Each step used
+unoptimized trial. The energy drops by about 14 mHa in the first 15 steps and
+then fluctuates around -7.980 Ha. The largest signal-to-noise ratio falls from
+105 to 3.4 at step 30, so the optimization is approaching but has not reached
+convergence. The `Max generalized force` column shows the largest force over
+all parameters. Each step used
 `150 - 30 = 120` measurements x 128 walkers per twist.
 
 ### The published file
 
 `run_twist_pipeline.py` reads the `_meta` header of the published file and
-stops unless it is a multi-twist file with eight twists. With the shipped
-settings the published file is `hamiltonian_data_opt_averaged.h5`; the
-reference run, which handed over the single last dump, printed
-`Published optimized 8-twist Hamiltonian: hamiltonian_data_opt_step_30.h5`.
-The listing below is of that step-30 dump; the same command works on
-`02_vmc/hamiltonian_data_opt_averaged.h5`:
+stops unless it is a multi-twist file with eight twists. The published file
+is `hamiltonian_data_opt_averaged.h5`, the average of steps 11-30 (`driver.log`:
+`Hand-off: hamiltonian_data_opt_averaged.h5 = average of 20 dumps (steps 11-30).`);
+the same command works on any `hamiltonian_data_opt_step_N.h5` dump:
 
 ```bash
-jqmc-tool hamiltonian show-info 02_vmc/hamiltonian_data_opt_step_30.h5
+jqmc-tool hamiltonian show-info 02_vmc/hamiltonian_data_opt_averaged.h5
 ```
 
 ```text
@@ -383,41 +375,38 @@ Twist-averaged input: 8 twists (sum of BZ weights = 2.000000).
       7  (-0.250000, -0.250000, -0.250000)                           0.250000
 Showing twist 0:
 ...
-  Jastrow 2b param = 0.6800273060798645
+  Jastrow 2b param = 0.7004294706489425
 ...
 ```
 
 The same command on `01_qe_to_jqmc/hamiltonian_data.h5` prints
 `Jastrow 2b param = 1.0`: the optimization moved the shared J2 parameter
-from 1.0 to 0.68. Add `--twist N` to show twist `N`.
+from 1.0 to 0.70. Add `--twist N` to show twist `N`.
 
 ### Downstream MCMC
 
-In the reference run the MCMC stage sampled
-`hamiltonian_data_opt_step_30.h5`, i.e. the wavefunction after the 30th
-update (the VMC log entry for step 30 is the energy before that update);
-with the shipped settings it samples `hamiltonian_data_opt_averaged.h5`. From `03_mcmc/output_si-twist-mcmc_1_*.out`:
+The MCMC stage samples `hamiltonian_data_opt_averaged.h5`. From `03_mcmc/output_si-twist-mcmc_1_*.out`:
 
 ```text
 Final output(s):
-  BZ-averaged Energy: E_TA = -7.98109 +- 0.00013 Ha (s_twist = 0.16353 Ha).
+  BZ-averaged Energy: E_TA = -7.98025 +- 0.00013 Ha (s_twist = 0.16340 Ha).
   Per-twist energy (Level-1 outputs):
   ------------------------------------------------
   twist  k_point                 E_k (Ha)
   ------------------------------------------------
-      0  (+0.250,+0.250,+0.250)  -7.6983(4)
-      1  (+0.250,+0.250,-0.250)  -8.07507(35)
-      2  (+0.250,-0.250,+0.250)  -8.07500(35)
-      3  (+0.250,-0.250,-0.250)  -8.0755(4)
-      4  (-0.250,+0.250,+0.250)  -8.0754(4)
-      5  (-0.250,+0.250,-0.250)  -8.0759(4)
-      6  (-0.250,-0.250,+0.250)  -8.0761(4)
-      7  (-0.250,-0.250,-0.250)  -7.6974(4)
+      0  (+0.250,+0.250,+0.250)  -7.6969(4)
+      1  (+0.250,+0.250,-0.250)  -8.07419(35)
+      2  (+0.250,-0.250,+0.250)  -8.0747(4)
+      3  (+0.250,-0.250,-0.250)  -8.0746(4)
+      4  (-0.250,+0.250,+0.250)  -8.0750(4)
+      5  (-0.250,+0.250,-0.250)  -8.0748(4)
+      6  (-0.250,-0.250,+0.250)  -8.0743(4)
+      7  (-0.250,-0.250,-0.250)  -7.6976(4)
   ------------------------------------------------
 ```
 
-`E_TA = -7.98109(13)` Ha is 14 mHa below the unoptimized trial (step 1 of
-the VMC history, -7.9669(14) Ha). `s_twist` is the spread of the energies
+`E_TA = -7.98025(13)` Ha is 13 mHa below the unoptimized trial (step 1 of
+the VMC history, -7.9671(13) Ha). `s_twist` is the spread of the energies
 among the twists, not a statistical error; the two twists on the [111] axis
 (0 and 7) lie 0.38 Ha above the other six, as in `jqmc-example09`.
 
@@ -431,7 +420,7 @@ jqmc-tool mcmc compute-energy 03_mcmc/restart.h5 -w 30 -b 10
 ```text
 Read restart checkpoint file(s) from 03_mcmc/restart.h5.
 Found 8 twist checkpoints.
-E = -7.981086927500488 +- 0.00012868953460768261 Ha.
+E = -7.980254862189446 +- 0.00012999259416268918 Ha.
 ```
 
 The result is the BZ-weighted average over the eight twists. `-w` discards

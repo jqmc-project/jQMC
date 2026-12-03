@@ -41,7 +41,6 @@ See :mod:`jqmc._precision` for details.
 
 import logging
 import math
-import os
 import time
 from collections.abc import Callable, Mapping, Sequence
 from functools import partial
@@ -57,9 +56,11 @@ from jax import numpy as jnp
 from jax import typing as jnpt
 from mpi4py import MPI
 
+from . import _output_json as jsonl
 from ._build_info import log_build_info_once
 from ._diff_mask import DiffMask, apply_diff_mask
 from ._driver_helpers import (
+    SamplerStopReason,
     _generate_init_electron_configurations,
     _check_mpi4py_jax_distribution_consistency,
     _init_external_control_file,
@@ -68,24 +69,32 @@ from ._driver_helpers import (
     _read_external_stop_flag,
     _remove_external_control_file,
     _require,
+    _raise_collective_gfmc_n_projector_gap,
     _raise_collective_nonfinite_observables,
     _require_lrdmc_bra_num_mcmc_per_measurement,
     _validate_num_mcmc_per_measurement,
     derive_rank_rng_streams,
+    rust_route_active,
 )
 from ._route_probe import route_site
-from ._precision import get_tolerance_min, precision_policy_snapshot
+from ._precision import get_tolerance_min
 from . import _setting as _setting_module
+from ._block_history import (
+    RestartSizeTerms,
+    _force_jackknife_replicates,
+    _weighted_stress_bins,
+    refuse_oversized_step_history,
+    restart_limit_nbytes,
+)
 from ._setting import (
-    ANALYTIC_GRAD_ENABLED,
     GFMC_MIN_BIN_BLOCKS,
     GFMC_MIN_COLLECT_STEPS,
     GFMC_MIN_WARMUP_STEPS,
     GFMC_ON_THE_FLY_BIN_BLOCKS,
     GFMC_ON_THE_FLY_COLLECT_STEPS,
+    MAX_RESTART_CHK_SIZE_GB,
     MPC_CUTOFF_HA,
     Nv_default,
-    flag_rust_on_CPU,
     get_eps,
     walker_map,
 )
@@ -111,6 +120,7 @@ from .determinant import (
     _compute_u_dn_move_from_det_ratio_state,
     _compute_v_up_move_from_det_ratio_state,
     _det_state_inverse_probe_residual,
+    _equilibrated_geminal_lu_inverse_and_residual,
     _geminal_from_det_ratio_state,
     _sherman_morrison_ratio_and_inverse,
     compute_geminal_all_elements,
@@ -122,7 +132,6 @@ from .derivatives import bridge
 from .jqmc_mcmc import (
     _NV_BASE_MESH,
     _extract_active_positions_from_ham,
-    _geminal_inv_batched,
     _geminal_pinv_batched,
     _geminal_pinv_from_matrix,
     _haar_rotation_matrix_from_uniform,
@@ -138,7 +147,6 @@ from .jastrow_factor import (
     Jastrow_three_body_streaming_state,
     _compute_ratio_Jastrow_part_rank1_update,
     compute_Jastrow_part_ratio_zone,
-    structure_positions_grad_Jastrow,
 )
 from .mpc import build_mpc_data, compute_mpc_correction_ee
 from .swct import evaluate_swct_domega, evaluate_swct_omega, evaluate_swct_omega_dot_batched
@@ -174,47 +182,14 @@ logging.Logger.devel = _loglevel_devel
 # set logger
 logger = getLogger("jqmc").getChild(__name__)
 
-# Once-per-process latch for the native J3 slow-fallback warning.
-_NATIVE_J3_SLOW_FALLBACK_WARNED = False
+# The external stop file of this driver's sampling loop (``run``).
+_GFMC_CONTROL_FILE = "external_control_gfmc.toml"
 
-
-def _warn_native_j3_slow_fallback_once() -> bool:
-    """Log ONE warning per run when a native projection mesh took the J3 slow fallback.
-
-    The native GFMC kinetic/ECP meshes stream the three-body Jastrow through a
-    rank-1 ratio state and persistent candidate tables. A J3 the state cannot
-    cover (no streaming state, e.g. a periodic MO-wrapped J3) silently falls back
-    to re-evaluating every electron's J3 orbitals per mesh point, which is
-    correct but O(10-100x) slower. ``jqmc_rs.gfmc_take_j3_slow_fallback_seen``
-    reads and clears the always-on Rust witness; the first time it is set this
-    logs a warning, later hits stay silent.
-
-    Returns:
-        bool: Whether the witness was set since the previous call.
-    """
-    global _NATIVE_J3_SLOW_FALLBACK_WARNED
-    import jqmc_rs
-
-    seen = bool(jqmc_rs.gfmc_take_j3_slow_fallback_seen())
-    if seen and not _NATIVE_J3_SLOW_FALLBACK_WARNED:
-        _NATIVE_J3_SLOW_FALLBACK_WARNED = True
-        logger.warning(
-            "Native GFMC projection: the three-body Jastrow took the full-value slow fallback "
-            "(no streaming J3 ratio state for this J3 orbital type). Results are correct but the "
-            "LRDMC projection can be one to two orders of magnitude slower than with a "
-            "streamed J3."
-        )
-    return seen
-
-
-# Single-flag derivative backend for GFMC HF force/stress, mirroring jqmc_mcmc.
-# ``True`` (default; see jqmc._setting.ANALYTIC_GRAD_ENABLED) routes the Hellmann--Feynman
-# force/stress through the verified analytic continuum-measurement kernels
-# ``jqmc.derivatives.gfmc``; ``False`` keeps the autograd (``jax.grad`` /
-# ``jax.jacrev`` of the novar=0 measurement local energy) closures. The SAME flag drives both production drivers
-# (GFMC_t / GFMC_n) AND the ``_GFMC_{t,n}_debug`` oracles, so cross-backend parity tests compare
-# analytic-vs-analytic (or autograd-vs-autograd) at strict tolerance in BOTH precision modes.
-_ANALYTIC_GRAD_ENABLED = ANALYTIC_GRAD_ENABLED
+# GFMC HF force/stress, as in jqmc_mcmc, use the analytic continuum-measurement kernels
+# ``jqmc.derivatives.gfmc`` in production (GFMC_t / GFMC_n) and in the ``_GFMC_{t,n}_debug``
+# oracles. Their automatic-differentiation references (debug) are the module-level
+# ``_jit_vmap_grad_e_L_{t,n}_autograd`` / ``_jit_vmap_local_stress_HF_{t,n}_autograd``,
+# which no driver calls.
 
 NonLocalMove: TypeAlias = Literal["tmove", "dltmove"]
 GFMCIntervalPotState: TypeAlias = tuple[
@@ -291,6 +266,7 @@ GFMCProjectionNResult: TypeAlias = tuple[
     Kinetic_streaming_state,
     Discretized_kinetic_mesh_streaming_state,
     jax.Array,
+    jax.Array,
 ]
 GFMCProjectionNLoopState: TypeAlias = tuple[
     jax.Array,
@@ -300,6 +276,7 @@ GFMCProjectionNLoopState: TypeAlias = tuple[
     jax.Array,
     jax.Array,
     GFMCIntervalPotState,
+    jax.Array,
     jax.Array,
     jax.Array,
 ]
@@ -314,6 +291,7 @@ GFMCProjectionNStreamingState: TypeAlias = tuple[
     Discretized_kinetic_mesh_streaming_state,
     Ecp_candidate_mesh_streaming_state | None,
     GFMCIntervalPotState,
+    jax.Array,
     jax.Array,
     jax.Array,
     jax.Array,
@@ -333,42 +311,39 @@ GFMCProjectionNStepResult: TypeAlias = tuple[
 ]
 
 
+@partial(jit, static_argnames=("kernel", "non_local_move"))
+def _walker_gfmc_batched(
+    h: Hamiltonian_data,
+    ru: jax.Array,
+    rd: jax.Array,
+    rt: jax.Array,
+    al: jax.Array,
+    gi: jax.Array | None,
+    *,
+    kernel: Callable[..., object],
+    non_local_move: NonLocalMove,
+) -> object:
+    """Per-walker GFMC measurement-derivative ``kernel`` mapped over the walker batch."""
+    return walker_map(
+        lambda ru_, rd_, rt_, gi_: kernel(h, ru_, rd_, rt_, al, non_local_move=non_local_move, geminal_inv=gi_),
+        ru,
+        rd,
+        rt,
+        gi,
+    )
+
+
 def _walker_gfmc_kernel(kernel: Callable[..., object], non_local_move: NonLocalMove) -> Callable[..., object]:
     """``jit`` of a per-walker GFMC measurement-derivative ``kernel`` over the walker axis.
 
     Same call convention as ``jit(vmap(kernel, in_axes=(None, 0, 0, 0, None, 0)))`` --
     ``(h, r_up, r_dn, RT, alat, geminal_inv)`` with the Hamiltonian and ``alat`` unbatched --
     but the walkers are mapped by ``jqmc._setting.walker_map`` within
-    ``WALKER_STREAM_BUDGET_BYTES``.
+    ``WALKER_STREAM_BUDGET_BYTES``. ``kernel`` and ``non_local_move`` are static
+    arguments of one module-level jitted function, so JAX's compile cache shares
+    the executable between run() calls.
     """
-
-    def batched(
-        h: Hamiltonian_data,
-        ru: jax.Array,
-        rd: jax.Array,
-        rt: jax.Array,
-        al: jax.Array,
-        gi: jax.Array | None,
-    ) -> object:
-        return walker_map(
-            lambda ru_, rd_, rt_, gi_: kernel(h, ru_, rd_, rt_, al, non_local_move=non_local_move, geminal_inv=gi_),
-            ru,
-            rd,
-            rt,
-            gi,
-        )
-
-    return jit(batched)
-
-
-def _rust_cpu_backend_active() -> bool:
-    """Resolve the shared Rust-on-CPU flag independently of chunk eligibility."""
-    env_rust = os.environ.get("JQMC_FLAG_RUST_ON_CPU")
-    if env_rust is not None:
-        flag_rust = env_rust.strip().lower() not in ("0", "false", "no", "off", "")
-    else:
-        flag_rust = flag_rust_on_CPU
-    return flag_rust and jax.default_backend() == "cpu"
+    return partial(_walker_gfmc_batched, kernel=kernel, non_local_move=non_local_move)
 
 
 def _has_any_jastrow(hamiltonian_data: Hamiltonian_data) -> bool:
@@ -378,30 +353,6 @@ def _has_any_jastrow(hamiltonian_data: Hamiltonian_data) -> bool:
         getattr(jd, _n, None) is not None
         for _n in ("jastrow_one_body_data", "jastrow_two_body_data", "jastrow_three_body_data", "jastrow_dtn_data")
     )
-
-
-def _analytic_hf_enabled_for(hamiltonian_data: Hamiltonian_data, non_local_move: NonLocalMove) -> bool:
-    """Return whether the analytic HF force/stress backend is enabled.
-
-    Analytic whenever the module flag is set.  For ``dltmove`` the driver forms a DIFFERENT ``e_L``
-    than ``tmove`` (the fixed-node-clamped non-local hop uses the determinant-only amplitude and
-    re-weights only the accepted part by the Jastrow ratio ``exp(J_mesh - J_ref)``), so
-    ``e_L^dlt = e_L^t + delta`` with ``delta = sum_g max(V^det_g, 0)(1 - jr_g)``.  The ``delta``
-    force/stress is served in CLOSED FORM by
-    ``gfmc.grad_e_L_t_wrt_{positions,strain}(..., non_local_move="dltmove")`` for BOTH molecular AND
-    PERIODIC-Gamma ECP (including periodic ``dltmove + Jastrow``:
-    the ``delta`` FORCE reuses the min-image-aware molecular kernel verbatim, and the
-    ``delta`` STRESS uses the periodic-Pulay-stress ``gfmc._dltmove_delta_strain_pbc``; verified vs
-    the driver jacrev/grad oracle to 7e-15 / 1.1e-13 on lithium PBC ECP).  ``jnone + dltmove`` ==
-    ``tmove`` (``jr = 1``, no correction).
-
-    No intersection remains un-ported: complex-twist (k != 0) Hamiltonians, DTN included, are
-    served by the analytic kernels, and ``gfmc._assert_scope`` documents that boundary without
-    excluding any currently constructible Hamiltonian.
-    """
-    if not _ANALYTIC_GRAD_ENABLED:
-        return False
-    return True
 
 
 # --------------------------------------------------------------------------- #
@@ -464,8 +415,7 @@ def _sample_lrdmc_rotation_matrix(rotation_key: jax.Array, random_discretized_me
 # PBC-only (molecular Coulomb is measured-negligible and stays byte-identical
 # on the reference path). The state is ALWAYS present in the projection carry
 # (fixed pytree shape); whether it is USED is a static trace-time decision by
-# ``_gfmc_pot_active`` -- molecular systems and the debug full-recompute route
-# (env JQMC_GFMC_POT_FULL_RECOMPUTE=1, the twin oracle) carry inert leaves.
+# ``_gfmc_pot_active`` -- molecular systems carry inert leaves.
 # --------------------------------------------------------------------------- #
 
 # Trace-time liveness witness (anti-vacuity): incremented whenever a projection
@@ -474,22 +424,9 @@ def _sample_lrdmc_rotation_matrix(rotation_key: jax.Array, random_discretized_me
 _GFMC_POT_TRACE_WITNESS: int = 0
 
 
-def _gfmc_incremental_pot_enabled() -> bool:
-    """Static (trace-time) switch for the incremental interval potential.
-
-    Default ON. ``JQMC_GFMC_POT_FULL_RECOMPUTE=1`` selects the debug/oracle
-    full-recompute twin route (IMPL-GFMC-INCREMENTAL-TWIN-001) -- identical
-    walk, per-sub-step recomputed diagonal potentials.
-    """
-    env = os.environ.get("JQMC_GFMC_POT_FULL_RECOMPUTE")
-    if env is not None and env.strip().lower() not in ("0", "false", "no", "off", ""):
-        return False
-    return True
-
-
 def _gfmc_pot_active(hamiltonian_data: Hamiltonian_data) -> bool:
     """True when the incremental interval potential drives this Hamiltonian."""
-    return hamiltonian_data.coulomb_potential_data.ewald_data is not None and _gfmc_incremental_pot_enabled()
+    return hamiltonian_data.coulomb_potential_data.ewald_data is not None
 
 
 def _gfmc_build_interval_pot_state(
@@ -502,7 +439,7 @@ def _gfmc_build_interval_pot_state(
 
     Returns the fixed-shape tuple ``(e_real_half (), s_re (N_g,), s_im (N_g,),
     ei_bare (N,), ei_disc (N,), ecp_local (N,), n_updates ())``. For inactive
-    systems (molecular / full-recompute route) the leaves are inert zeros with
+    (molecular) systems the leaves are inert zeros with
     ``N_g = 0`` so the carry stays uniform and free.
     """
     cp = hamiltonian_data.coulomb_potential_data
@@ -681,36 +618,52 @@ def _interval_inverse_screen(
     (:func:`jqmc.determinant._det_state_inverse_probe_residual`). A walker whose
     residual exceeds ``SM_INVERSE_REFRESH_RESIDUAL_THRESHOLD`` (the existing
     internal constant; no user knob, no other trigger) gets ``G^-1`` rebuilt
-    from scratch -- the partial-pivoting LU inverse of that geminal, whose cache
-    columns are fresh orbital evaluations at the current positions (the same
-    factorization class as the Rust refresh, ``determinant::inverse``, so both
-    backends leave a residual of the same size and take the same decisions on
-    the same chain; an SVD pseudo-inverse leaves a residual of order
-    eps*cond(G) above the threshold and would refresh on every hop once cond(G)
-    exceeds about 1e7) -- and, through ``rebuild_dependents(A_refreshed)``,
-    every carried table derived from the old inverse.
+    from scratch with the guarded seed inverse of that geminal, whose cache
+    columns are fresh orbital evaluations at the current positions: the
+    equilibrated LU inverse, kept when it is finite and its probe residual is
+    at most ``GEMINAL_LU_GUARD_RESIDUAL_THRESHOLD``, else the equilibrated SVD
+    pseudo-inverse -- the per-walker selection of
+    :func:`jqmc.jqmc_mcmc._geminal_pinv_batched` and of the Rust refresh
+    (``determinant::geminal_inverse_guarded``), so both backends leave a
+    residual of the same size and take the same decisions on the same chain,
+    and an exactly singular geminal gets a finite inverse. An invertible
+    geminal keeps the LU result (an SVD pseudo-inverse would leave a residual
+    of order eps*cond(G) above the threshold and refresh on every hop once
+    cond(G) exceeds about 1e7). Through ``rebuild_dependents(A_refreshed)``
+    every carried table derived from the old inverse is rebuilt.
 
     The refresh runs inside ONE ``lax.cond`` taken iff any walker exceeds the
     threshold. Under the walker ``vmap`` the decision is reduced over
     ``axis_name`` with ``lax.psum``, so the cond predicate is walker-global (not
     batched) and stays a real conditional: hops on which no walker needs a
-    refresh pay no O(N^3) work. Inside the branch only the flagged walkers are
-    replaced (masks); the others are returned bit-identical. ``axis_name=None``
-    is the single-walker form.
+    refresh pay no O(N^3) work. The SVD runs inside a nested ``lax.cond``
+    reduced the same way, taken iff a refreshed walker's LU fails the guard.
+    Inside the branch only the flagged walkers are replaced (masks); the others
+    are returned bit-identical. ``axis_name=None`` is the single-walker form.
 
     Returns:
         ``(A_inv, dependents, refreshed)``; ``refreshed`` is this walker's bool.
     """
     residual = _det_state_inverse_probe_residual(geminal_data, det_state, A_new_inv)
     refreshed = residual > _setting_module.SM_INVERSE_REFRESH_RESIDUAL_THRESHOLD
-    if axis_name is None:
-        any_refreshed = refreshed
-    else:
-        any_refreshed = lax.psum(refreshed.astype(jnp.int32), axis_name) > 0
+
+    def _any_walker(flag: jax.Array) -> jax.Array:
+        return flag if axis_name is None else lax.psum(flag.astype(jnp.int32), axis_name) > 0
+
+    any_refreshed = _any_walker(refreshed)
 
     def _refresh(operand: tuple[jax.Array, Any]) -> tuple[jax.Array, Any]:
         A_inv, deps = operand
-        fresh = jnp.linalg.inv(_geminal_from_det_ratio_state(geminal_data, det_state)).astype(A_inv.dtype)
+        geminal = _geminal_from_det_ratio_state(geminal_data, det_state)
+        lu_inverse, lu_residual = _equilibrated_geminal_lu_inverse_and_residual(geminal)
+        lu_accepted = jnp.all(jnp.isfinite(lu_inverse)) & (
+            lu_residual <= float(_setting_module.GEMINAL_LU_GUARD_RESIDUAL_THRESHOLD)
+        )
+        fresh = lax.cond(
+            _any_walker(refreshed & ~lu_accepted),
+            lambda: jnp.where(lu_accepted, lu_inverse, _geminal_pinv_from_matrix(geminal)),
+            lambda: lu_inverse,
+        ).astype(A_inv.dtype)
         A_inv = jnp.where(refreshed, fresh, A_inv)
         if rebuild_dependents is not None:
             deps = jax.tree_util.tree_map(lambda new, old: jnp.where(refreshed, new, old), rebuild_dependents(A_inv), deps)
@@ -840,9 +793,8 @@ def _projection_t_core(
 
     # Incremental interval potential: a static trace-time route
     # decision. Active => the diagonal ee / per-electron ei rows come from the
-    # carried state (advanced per hop below); inactive (molecular, or the
-    # debug full-recompute twin via JQMC_GFMC_POT_FULL_RECOMPUTE=1) => the
-    # reference per-sub-step dispatch calls. b_L / hop cdf never touch the
+    # carried state (advanced per hop below); inactive (molecular) => the
+    # per-sub-step dispatch calls. b_L / hop cdf never touch the
     # state: the walk is route-invariant.
     _use_pot = pot_state is not None and _gfmc_pot_active(hamiltonian_data)
     if _use_pot:
@@ -1706,11 +1658,13 @@ def _compute_retained_G_L_debug(w_L: jnpt.ArrayLike, num_gfmc_collect_steps: int
 
 
 class _GFMCBase:
-    """Shared read-only accessors and the position-grad helper for the GFMC drivers.
+    """Shared state, accessors and helpers for the GFMC drivers.
 
     The four driver classes (GFMC_t, _GFMC_t_debug,
     GFMC_n, _GFMC_n_debug) inherit the single copy of the observable accessor
     properties and the position-grad object preparation helper defined here.
+    Walker exchange is shared only by the two production drivers; the debug
+    drivers retain their independent gather/scatter implementation.
     Divergent members remain overridden / kept per-class: the ``hamiltonian_data``
     setter and ``num_gfmc_collect_steps`` setter (they differ / call the
     name-mangled ``__init_attributes``), ``average_projection_counter`` (only the
@@ -1746,6 +1700,7 @@ class _GFMCBase:
         mpc_cutoff: float = MPC_CUTOFF_HA,
         mpi_comm_in: MPI.Comm | None = None,
         world_comm_in: MPI.Comm | None = None,
+        max_restart_chk_size_gb: float = MAX_RESTART_CHK_SIZE_GB,
     ) -> None:
         """Set up the shared GFMC driver state (walkers, RNG, stored buffers).
 
@@ -1761,6 +1716,12 @@ class _GFMCBase:
         self._world_comm = world_comm_in if world_comm_in is not None else self._mpi_comm
         self._mpi_rank = self._mpi_comm.Get_rank()
         self._mpi_size = self._mpi_comm.Get_size()
+
+        # Restart-checkpoint size limit (GB, 1 GB = 10^9 bytes). The LRDMC history
+        # keeps one row per step; a run whose checkpoint would exceed the limit is
+        # refused before sampling (see ``_refuse_oversized_restart_checkpoint``).
+        self._restart_limit_nbytes = restart_limit_nbytes(max_restart_chk_size_gb)
+        self._job_restart_size_terms = None
 
         _validate_gfmc_alat(alat)
 
@@ -1856,13 +1817,13 @@ class _GFMCBase:
 
         logger.debug(f"  initial r_up_carts= {self._latest_r_up_carts}")
         logger.debug(f"  initial r_dn_carts = {self._latest_r_dn_carts}")
-        logger.debug(f"  initial r_up_carts.shape = {self._latest_r_up_carts.shape}")
-        logger.debug(f"  initial r_dn_carts.shape = {self._latest_r_dn_carts.shape}")
+        logger.debug(jsonl.INITIAL_WALKER_SHAPE(name="up", value=self._latest_r_up_carts.shape))
+        logger.debug(jsonl.INITIAL_WALKER_SHAPE(name="dn", value=self._latest_r_dn_carts.shape))
         logger.debug("")
 
         # print out the number of walkers/MPI processes
-        logger.info(f"The number of MPI process = {self._mpi_size}.")
-        logger.info(f"The number of walkers assigned for each MPI process = {self._num_walkers}.")
+        logger.info(jsonl.MPI_PROCESSES(num_mpi_processes=self._mpi_size))
+        logger.info(jsonl.WALKERS_PER_PROCESS(num_walkers_per_process=self._num_walkers))
         logger.info("")
 
         # init attributes: the ``hamiltonian_data`` setter already applies the
@@ -1952,6 +1913,82 @@ class _GFMCBase:
     # HDF5 checkpoint save / load (shared skeleton)
     # ------------------------------------------------------------------
 
+    def _rng_state_payload(self) -> dict:
+        """The ``rng_state`` group of this rank's checkpoint (MT19937 is copied here, not per step)."""
+        branching_state = self._branching_rng.get_state()
+        return {
+            "jax_PRNG_key_list": np.asarray(self._jax_PRNG_key_list),
+            "jax_PRNG_key_list_init": np.asarray(self._jax_PRNG_key_list_init),
+            "mpi_seed": self._mpi_seed,
+            "np_seed_words": np.asarray(self._np_seed_words, dtype=np.uint32),
+            "branching_rng_algorithm": branching_state[0],
+            "branching_rng_keys": branching_state[1],
+            "branching_rng_position": branching_state[2],
+            "branching_rng_has_gauss": branching_state[3],
+            "branching_rng_cached_gaussian": branching_state[4],
+        }
+
+    def _walker_state_payload(self) -> dict:
+        """The ``walker_state`` group of this rank's checkpoint."""
+        return {
+            "latest_r_up_carts": np.asarray(self._latest_r_up_carts),
+            "latest_r_dn_carts": np.asarray(self._latest_r_dn_carts),
+        }
+
+    def _class_history_row_nbytes(self) -> int:
+        """Hook: bytes per step of the class-specific history arrays this rank stores."""
+        return 0
+
+    def _restart_size_terms(self) -> RestartSizeTerms:
+        """Array bytes this rank contributes to the restart checkpoint.
+
+        The fixed part is the walker and random-number state of this rank, plus
+        the Hamiltonian on rank 0 (written once per file). A history row is one
+        step: the walker-averaged observables, which rank 0 stores, and the
+        class-specific arrays. The terms of all ranks (and twists) are summed
+        before use.
+        """
+        from ._checkpoint import arrays_nbytes, dataclass_array_nbytes
+
+        fixed = arrays_nbytes(self._rng_state_payload()) + arrays_nbytes(self._walker_state_payload())
+        row = self._class_history_row_nbytes()
+        if self._mpi_rank == 0:
+            fixed += dataclass_array_nbytes(self._hamiltonian_data)
+            arrays = [self._stored_e_L, self._stored_e_L2, self._stored_w_L]
+            if self._mpc:
+                arrays.append(self._stored_mpc_dV)
+            if self._comput_position_deriv:
+                arrays += [self._stored_force_HF, self._stored_force_PP, self._stored_E_L_force_PP]
+            if self._comput_stress:
+                arrays += [self._stored_stress_HF, self._stored_stress_PP, self._stored_E_L_stress_PP]
+            row += sum(int(np.prod(array.shape[1:], dtype=np.int64)) * int(array.dtype.itemsize) for array in arrays)
+        return RestartSizeTerms(int(fixed), int(row), int(row))
+
+    def _set_job_restart_size_terms(self, terms: RestartSizeTerms) -> None:
+        """Give this driver the size terms of the whole job (a twist-averaged run: all twists)."""
+        self._job_restart_size_terms = RestartSizeTerms(*(int(value) for value in terms))
+
+    def _refuse_oversized_restart_checkpoint(self, num_mcmc_steps: int) -> None:
+        """Refuse, before sampling, a run whose restart checkpoint would exceed the limit.
+
+        The size at the end of the run is predicted from the stored history,
+        the requested steps and the fixed part, summed over all ranks. The
+        history layout is not changed and nothing is merged.
+
+        Raises:
+            ValueError: On every rank, naming the limit that would be needed.
+        """
+        terms = self._job_restart_size_terms
+        if terms is None:
+            summed = self._mpi_comm.allreduce(np.asarray(self._restart_size_terms(), dtype=np.int64), op=MPI.SUM)
+            terms = RestartSizeTerms(*(int(value) for value in summed))
+        refuse_oversized_step_history(
+            limit_nbytes=self._restart_limit_nbytes,
+            terms=terms,
+            num_stored_rows=int(self._mcmc_counter),
+            num_requested_steps=max(int(num_mcmc_steps), 0),
+        )
+
     def save_to_hdf5(self, filepath: str, *, driver_type: str, extra_config: dict, extra_observables: dict) -> None:
         """Write this rank's GFMC state to a temporary per-rank HDF5 file.
 
@@ -1990,25 +2027,9 @@ class _GFMCBase:
         }
         driver_config.update(extra_config)
 
-        # -- rng_state -- (copy MT19937 only at checkpoint time, not per step)
-        branching_state = self._branching_rng.get_state()
-        rng_state: dict = {
-            "jax_PRNG_key_list": np.asarray(self._jax_PRNG_key_list),
-            "jax_PRNG_key_list_init": np.asarray(self._jax_PRNG_key_list_init),
-            "mpi_seed": self._mpi_seed,
-            "np_seed_words": np.asarray(self._np_seed_words, dtype=np.uint32),
-            "branching_rng_algorithm": branching_state[0],
-            "branching_rng_keys": branching_state[1],
-            "branching_rng_position": branching_state[2],
-            "branching_rng_has_gauss": branching_state[3],
-            "branching_rng_cached_gaussian": branching_state[4],
-        }
-
-        # -- walker_state --
-        walker_state: dict = {
-            "latest_r_up_carts": np.asarray(self._latest_r_up_carts),
-            "latest_r_dn_carts": np.asarray(self._latest_r_dn_carts),
-        }
+        # -- rng_state / walker_state (the builders the size accounting uses) --
+        rng_state = self._rng_state_payload()
+        walker_state = self._walker_state_payload()
 
         # -- observables --
         observables: dict = {}
@@ -2052,6 +2073,7 @@ class _GFMCBase:
         *,
         mpi_comm_in: MPI.Comm | None = None,
         world_comm_in: MPI.Comm | None = None,
+        max_restart_chk_size_gb: float = MAX_RESTART_CHK_SIZE_GB,
     ) -> Self:
         """Restore a GFMC driver instance from a merged HDF5 checkpoint.
 
@@ -2068,6 +2090,9 @@ class _GFMCBase:
                 falls back to the module-level ``mpi_comm``.
             world_comm_in: All-rank comm, matching ``__init__``. ``None``
                 falls back to ``mpi_comm_in``.
+            max_restart_chk_size_gb: Upper limit in GB (1 GB = 10^9 bytes) on
+                the restart checkpoint, as in ``__init__``. It is not stored in
+                the checkpoint.
 
         Returns:
             A fully restored driver instance (``cls``).
@@ -2107,6 +2132,8 @@ class _GFMCBase:
         # Create an empty instance without calling __init__
         obj = cls.__new__(cls)
         log_build_info_once(logger)  # a restart-only Python API run also reports its code version (PR #184)
+        obj._restart_limit_nbytes = restart_limit_nbytes(max_restart_chk_size_gb)
+        obj._job_restart_size_terms = None
 
         # Per-instance comms (parallel of __init__). ``run`` reads
         # ``self._mpi_rank`` on entry, so missing these raises AttributeError.
@@ -2440,6 +2467,208 @@ class _GFMCBase:
         """Return whether periodic stress observables are computed."""
         return self._comput_stress
 
+    def _exchange_selected_walkers(
+        self,
+        latest_r_up_carts_before_branching: npt.NDArray[np.float64],
+        latest_r_dn_carts_before_branching: npt.NDArray[np.float64],
+        local_chosen_indices: npt.NDArray[np.int32],
+        local_assignment: list[tuple[int, int]],
+    ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+        """Copy selected parent coordinates for the production GFMC drivers.
+
+        All ranks participate using their current host float64 coordinates,
+        shaped (num_walkers, num_electrons_up/down, 3). The global parent
+        indices and matching (source_rank, source_local_index) assignments
+        are ordered by destination walker. Inputs and driver state are not
+        mutated; the returned arrays have the same shapes and dtypes.
+
+        Complete every MPI request before returning. The debug drivers keep
+        their independent gather/scatter reconfiguration.
+        """
+        #########################################
+        # 2. In each process, prepare for data exchange based on the new walker selection
+        #########################################
+        start_ = time.perf_counter()
+        reqs = {}
+        if self._mpi_size == 1:
+            # Advanced indexing copies the complete single-rank resampling in NumPy.
+            latest_r_up_carts_after_branching = latest_r_up_carts_before_branching[local_chosen_indices].copy()
+            latest_r_dn_carts_after_branching = latest_r_dn_carts_before_branching[local_chosen_indices].copy()
+        else:
+            latest_r_up_carts_after_branching = np.empty_like(latest_r_up_carts_before_branching)
+            latest_r_dn_carts_after_branching = np.empty_like(latest_r_dn_carts_before_branching)
+            for dest_idx, (src_rank, src_local_idx) in enumerate(local_assignment):
+                if src_rank == self._mpi_rank:
+                    # Local copy: no communication needed
+                    latest_r_up_carts_after_branching[dest_idx] = latest_r_up_carts_before_branching[src_local_idx]
+                    latest_r_dn_carts_after_branching[dest_idx] = latest_r_dn_carts_before_branching[src_local_idx]
+                else:
+                    reqs.setdefault(src_rank, []).append((dest_idx, src_local_idx))
+        end_ = time.perf_counter()
+        logger.devel(f"    timer_reconfigration step 2 = {(end_ - start_) * 1e3:.3f} msec.")
+
+        #########################################
+        # 3. Exchange only the necessary walker data between processes using asynchronous communication
+        #########################################
+
+        # 3.1.1: Flatten `reqs` into an (N_req x 3) int32 array of triplets
+        start_ = time.perf_counter()
+        flat_list = [
+            (src_rank, dest_idx, src_local_idx) for src_rank, pairs in reqs.items() for dest_idx, src_local_idx in pairs
+        ]
+        triplets = np.array(flat_list, dtype=np.int32) if flat_list else np.empty((0, 3), dtype=np.int32)
+        end_ = time.perf_counter()
+        logger.devel(f"    timer_reconfigration step 3.1.1 = {(end_ - start_) * 1e3:.3f} msec.")
+
+        # 3.1.2: Compute how many ints to send to each rank (3 ints per request)
+        start_ = time.perf_counter()
+        counts_per_rank = np.bincount(triplets[:, 0], minlength=self._mpi_size)  # # reqs per src_rank
+        send_counts = (counts_per_rank * 3).astype(np.int32)  # # ints per src_rank
+        end_ = time.perf_counter()
+        logger.devel(f"    timer_reconfigration step 3.1.2 = {(end_ - start_) * 1e3:.3f} msec.")
+
+        # 3.1.3: Post nonblocking Alltoall to exchange counts
+        start_ = time.perf_counter()
+        if self._mpi_size == 1:
+            recv_counts = send_counts.copy()
+            req_counts = None
+        else:
+            recv_counts = np.empty_like(send_counts)
+            req_counts = self._mpi_comm.Ialltoall([send_counts, MPI.INT], [recv_counts, MPI.INT])
+        end_ = time.perf_counter()
+        logger.devel(f"    timer_reconfigration step 3.1.3 = {(end_ - start_) * 1e3:.3f} msec.")
+
+        # 3.1.4: Build send_buf while counts exchange is in flight
+        start_ = time.perf_counter()
+        #   sort by src_rank so that each destination's data is contiguous
+        order = np.argsort(triplets[:, 0], kind="mergesort") if triplets.size else np.empty(0, dtype=np.int32)
+        sorted_tr = triplets[order]  # shape = (N_req, 3)
+        send_buf = sorted_tr.ravel()  # shape = (N_req*3,)
+        end_ = time.perf_counter()
+        logger.devel(f"    timer_reconfigration step 3.1.4 = {(end_ - start_) * 1e3:.3f} msec.")
+
+        # 3.1.5: Wait for counts exchange to complete
+        start_ = time.perf_counter()
+        if req_counts is not None:
+            req_counts.Wait()
+        end_ = time.perf_counter()
+        logger.devel(f"    timer_reconfigration step 3.1.5 = {(end_ - start_) * 1e3:.3f} msec.")
+
+        # 3.1.6: Build displacements for send/recv from counts
+        start_ = time.perf_counter()
+        send_displs = np.zeros_like(send_counts)
+        send_displs[1:] = np.cumsum(send_counts)[:-1]
+        recv_displs = np.zeros_like(recv_counts)
+        recv_displs[1:] = np.cumsum(recv_counts)[:-1]
+        end_ = time.perf_counter()
+        logger.devel(f"    timer_reconfigration step 3.1.6 = {(end_ - start_) * 1e3:.3f} msec.")
+
+        # 3.1.7: Allocate recv buffer of the exact size
+        start_ = time.perf_counter()
+        total_recv = int(np.sum(recv_counts))
+        recv_buf = np.empty(total_recv, dtype=np.int32)
+        end_ = time.perf_counter()
+        logger.devel(f"    timer_reconfigration step 3.1.7 = {(end_ - start_) * 1e3:.3f} msec.")
+
+        # 3.1.8: Post blocking Alltoallv to exchange the triplets
+        start_ = time.perf_counter()
+        if self._mpi_size == 1:
+            recv_buf[:] = send_buf
+        else:
+            self._mpi_comm.Alltoallv(
+                [send_buf, send_counts, send_displs, MPI.INT], [recv_buf, recv_counts, recv_displs, MPI.INT]
+            )
+        end_ = time.perf_counter()
+        logger.devel(f"    timer_reconfigration step 3.1.8 = {(end_ - start_) * 1e3:.3f} msec.")
+
+        # 3.1.9: Wait for data to arrive and reconstruct per-process request dicts
+        start_ = time.perf_counter()
+        all_reqs = []
+        for p in range(self._mpi_size):
+            off = recv_displs[p]
+            cnt = recv_counts[p]
+            block = recv_buf[off : off + cnt]
+            if block.size == 0:
+                all_reqs.append({})
+                continue
+            rec_tr = block.reshape(-1, 3)
+            proc_dict = {}
+            for sr, dest_idx, src_local_idx in rec_tr:
+                proc_dict.setdefault(int(sr), []).append((int(dest_idx), int(src_local_idx)))
+            all_reqs.append(proc_dict)
+        end_ = time.perf_counter()
+        logger.devel(f"    timer_reconfigration step 3.1.9 = {(end_ - start_) * 1e3:.3f} msec.")
+
+        # 3.1.10: Filter out empty request dicts
+        start_ = time.perf_counter()
+        non_empty_all_reqs = [(p, rd) for p, rd in enumerate(all_reqs) if rd]
+        end_ = time.perf_counter()
+        logger.devel(f"    timer_reconfigration step 3.1.10 = {(end_ - start_) * 1e3:.3f} msec.")
+
+        # --- 3-2. Build incoming_reqs: who needs data from me? ---
+        start_ = time.perf_counter()
+        incoming_reqs = [
+            (p, src_local_idx, dest_idx)
+            for p, proc_req in non_empty_all_reqs
+            if p != self._mpi_rank
+            for dest_idx, src_local_idx in proc_req.get(self._mpi_rank, [])
+        ]
+        end_ = time.perf_counter()
+        logger.devel(f"    timer_reconfigration step 3.2 = {(end_ - start_) * 1e3:.3f} msec.")
+
+        # --- 3-3. Post nonblocking receives using Irecv for both up and dn buffers. ---
+        start_ = time.perf_counter()
+        recv_buffers = {}
+        recv_reqs_up = {}
+        recv_reqs_dn = {}
+        for src_rank, req_list in reqs.items():
+            if not req_list:
+                continue
+            count = len(req_list)
+            shape_up = latest_r_up_carts_before_branching.shape[1:]
+            shape_dn = latest_r_dn_carts_before_branching.shape[1:]
+            buf_up = np.empty((count, *shape_up), dtype=latest_r_up_carts_before_branching.dtype)
+            buf_dn = np.empty((count, *shape_dn), dtype=latest_r_dn_carts_before_branching.dtype)
+            recv_buffers[src_rank] = (buf_up, buf_dn)
+            recv_reqs_up[src_rank] = self._mpi_comm.Irecv([buf_up, MPI.DOUBLE], source=src_rank, tag=200)
+            recv_reqs_dn[src_rank] = self._mpi_comm.Irecv([buf_dn, MPI.DOUBLE], source=src_rank, tag=201)
+        end_ = time.perf_counter()
+        logger.devel(f"    timer_reconfigration step 3.3 = {(end_ - start_) * 1e3:.3f} msec.")
+
+        # --- 3-4. Prepare and post nonblocking sends using Isend. ---
+        start_ = time.perf_counter()
+        send_requests = []
+        for dest_rank, group in groupby(sorted(incoming_reqs, key=lambda x: x[0]), key=lambda x: x[0]):
+            idxs = [src_local for (_, src_local, _) in group]
+            buf_up = latest_r_up_carts_before_branching[idxs]
+            buf_dn = latest_r_dn_carts_before_branching[idxs]
+            send_requests.append(self._mpi_comm.Isend([buf_up, MPI.DOUBLE], dest=dest_rank, tag=200))
+            send_requests.append(self._mpi_comm.Isend([buf_dn, MPI.DOUBLE], dest=dest_rank, tag=201))
+        end_ = time.perf_counter()
+        logger.devel(f"    timer_reconfigration step 3.4 = {(end_ - start_) * 1e3:.3f} msec.")
+
+        # --- 3-5. Wait for all nonblocking sends to complete. ---
+        start_ = time.perf_counter()
+        MPI.Request.Waitall(send_requests)
+        end_ = time.perf_counter()
+        logger.devel(f"    timer_reconfigration step 3.5 = {(end_ - start_) * 1e3:.3f} msec.")
+
+        # --- 3-6. Process the received walker data. ---
+        start_ = time.perf_counter()
+        for src_rank, req_list in reqs.items():
+            if not req_list:
+                continue
+            recv_reqs_up[src_rank].Wait()
+            recv_reqs_dn[src_rank].Wait()
+            buf_up, buf_dn = recv_buffers[src_rank]
+            dest_idxs = [dest for (dest, _) in req_list]
+            latest_r_up_carts_after_branching[dest_idxs] = buf_up
+            latest_r_dn_carts_after_branching[dest_idxs] = buf_dn
+        end_ = time.perf_counter()
+        logger.devel(f"    timer_reconfigration step 3.6 = {(end_ - start_) * 1e3:.3f} msec.")
+
+        return latest_r_up_carts_after_branching, latest_r_dn_carts_after_branching
+
     def _resolve_native_gfmc_chunk(self, driver: Literal["t", "n"]) -> NativeGFMCChunk | None:
         """Resolve the native GFMC projection-interval chunk gate.
 
@@ -2472,7 +2701,7 @@ class _GFMCBase:
         from the driver as well as the exception.
         """
         # --- flag_rust_on_CPU dispatch, matching jqmc_mcmc.run -------------------
-        rust_active = _rust_cpu_backend_active()
+        rust_active = rust_route_active()
         if not rust_active:
             self._native_gfmc_chunk_route = "jax:rust-inactive"
             return None
@@ -2582,37 +2811,24 @@ class _GFMCBase:
         _gem_f = _ham_f.wavefunction_data.geminal_data
         _jas_f = _ham_f.wavefunction_data.jastrow_data
         _cp_f = _ham_f.coulomb_potential_data
-        # Cross-run() ctx cache keyed on ham identity (checkpoint restarts / repeated
-        # run() calls reuse; a swapped-in ham rebuilds -- mirrors MCMC's ctx cache).
-        _precision_policy = precision_policy_snapshot()
-        _flags = (driver, _pbc, _complex, _want_force, _want_stress, tuple(_precision_policy.items()))
-        _cached = getattr(self, "_gfmc_rs_run_ctx", None)
-        if (
-            _cached is not None
-            and getattr(self, "_gfmc_rs_run_ctx_ham", None) is self._hamiltonian_data
-            and getattr(self, "_gfmc_rs_run_ctx_flags", None) == _flags
-        ):
-            _ctx = _cached
-        else:
-            # want_force/want_stress build the SAME force/stress ``*_Args`` the MCMC chunk
-            # uses (molecular ae/ecp or periodic ecp + periodic stress); ``run_gfmc_projection``
-            # drives them via the GFMC (LRDMC) compute methods on the projection final config.
-            # complex=True builds the complex-twist GfmcArgs (complex geminal + complex J3)
-            # for the energy-only ``run_gfmc_projection_{n,t}_complex`` interval.
-            _ctx = jqmc_rs.build_obs_ctx(
-                _gem_f,
-                _jas_f,
-                _cp_f,
-                _complex,
-                _pbc,
-                _want_stress,
-                want_force=_want_force,
-                want_gfmc=True,
-                precision_policy=_precision_policy,
-            )
-            self._gfmc_rs_run_ctx = _ctx
-            self._gfmc_rs_run_ctx_ham = self._hamiltonian_data
-            self._gfmc_rs_run_ctx_flags = _flags
+        # The context is built once per run() from the current Hamiltonian; it is not
+        # cached across run() calls (an identity-keyed cache goes stale when a NumPy
+        # leaf is edited in place).
+        # want_force/want_stress build the SAME force/stress ``*_Args`` the MCMC chunk
+        # uses (molecular ae/ecp or periodic ecp + periodic stress); ``run_gfmc_projection``
+        # drives them via the GFMC (LRDMC) compute methods on the projection final config.
+        # complex=True builds the complex-twist GfmcArgs (complex geminal + complex J3)
+        # for the energy-only ``run_gfmc_projection_{n,t}_complex`` interval.
+        _ctx = jqmc_rs.build_obs_ctx(
+            _gem_f,
+            _jas_f,
+            _cp_f,
+            _complex,
+            _pbc,
+            _want_stress,
+            want_force=_want_force,
+            want_gfmc=True,
+        )
         # ECP non-local quadrature: the SAME Nv_default base mesh jqmc's
         # ``compute_ecp_non_local_parts_nearest_neighbors`` uses (NN=1); the native
         # kernel RT-rotates it per sub-step internally.
@@ -2707,22 +2923,20 @@ class _GFMCBase:
         _require(stress_PP.shape == (M, 1, 3, 3), "")
         _require(E_L_stress_PP.shape == (M, 1, 3, 3), "")
 
-        w_L_split = np.array_split(w_L, num_mcmc_bin_blocks, axis=0)
-        w_L_e_L_split = np.array_split(w_L * e_L, num_mcmc_bin_blocks, axis=0)
-        w_L_stress_HF_split = np.array_split(np.einsum("iw,iwjk->iwjk", w_L, stress_HF), num_mcmc_bin_blocks, axis=0)
-        w_L_stress_PP_split = np.array_split(np.einsum("iw,iwjk->iwjk", w_L, stress_PP), num_mcmc_bin_blocks, axis=0)
-        w_L_E_L_stress_PP_split = np.array_split(np.einsum("iw,iwjk->iwjk", w_L, E_L_stress_PP), num_mcmc_bin_blocks, axis=0)
-
-        w_L_binned = np.array(list(np.ravel([np.sum(arr, axis=0) for arr in w_L_split])))
-        w_L_e_L_binned = np.array(list(np.ravel([np.sum(arr, axis=0) for arr in w_L_e_L_split])))
-
-        def _bin_tensor(splits: Sequence[npt.NDArray]) -> np.ndarray:
-            tensor_sum = np.array([np.sum(arr, axis=0) for arr in splits])
-            return tensor_sum.reshape(tensor_sum.shape[0] * tensor_sum.shape[1], 3, 3)
-
-        w_L_stress_HF_binned = _bin_tensor(w_L_stress_HF_split)
-        w_L_stress_PP_binned = _bin_tensor(w_L_stress_PP_split)
-        w_L_E_L_stress_PP_binned = _bin_tensor(w_L_E_L_stress_PP_split)
+        (
+            w_L_binned,
+            w_L_e_L_binned,
+            w_L_stress_HF_binned,
+            w_L_stress_PP_binned,
+            w_L_E_L_stress_PP_binned,
+        ) = _weighted_stress_bins(
+            weights=w_L,
+            energy=e_L,
+            stress_hf=stress_HF,
+            stress_pulay=stress_PP,
+            energy_stress_pulay=E_L_stress_PP,
+            num_bins=num_mcmc_bin_blocks,
+        )
 
         w_L_sum = float(np.sum(w_L_binned))
         # Keep the (possibly complex at a non-Gamma twist) dtype through the
@@ -2831,13 +3045,13 @@ class _GFMCBase:
         """
         # num_branching, num_gmfc_warmup_steps, num_gmfc_bin_blocks, num_gfmc_bin_collect
         if num_mcmc_warmup_steps < GFMC_MIN_WARMUP_STEPS:
-            logger.warning(f"num_mcmc_warmup_steps should be larger than {GFMC_MIN_WARMUP_STEPS}")
+            logger.warning(jsonl.WARNING_GFMC_WARMUP(_minimum=GFMC_MIN_WARMUP_STEPS))
         if num_mcmc_bin_blocks < GFMC_MIN_BIN_BLOCKS:
-            logger.warning(f"num_mcmc_bin_blocks should be larger than {GFMC_MIN_BIN_BLOCKS}")
+            logger.warning(jsonl.WARNING_GFMC_BIN_BLOCKS(_minimum=GFMC_MIN_BIN_BLOCKS))
 
         # num_branching, num_gmfc_warmup_steps, num_gmfc_bin_blocks, num_gfmc_bin_collect
         if self.mcmc_counter < num_mcmc_warmup_steps:
-            logger.error("mcmc_counter should be larger than num_mcmc_warmup_steps")
+            logger.error(jsonl.WARNING_MCMC_COUNTER())
             raise ValueError
         if self.mcmc_counter - num_mcmc_warmup_steps < num_mcmc_bin_blocks:
             logger.error("(mcmc_counter - num_mcmc_warmup_steps) should be larger than num_mcmc_bin_blocks.")
@@ -3117,12 +3331,12 @@ class _GFMCBase:
             raise ValueError("get_dE_mpc requires the MPC observable to be enabled: construct the driver with mpc=True.")
 
         if num_mcmc_warmup_steps < GFMC_MIN_WARMUP_STEPS:
-            logger.warning(f"num_mcmc_warmup_steps should be larger than {GFMC_MIN_WARMUP_STEPS}")
+            logger.warning(jsonl.WARNING_GFMC_WARMUP(_minimum=GFMC_MIN_WARMUP_STEPS))
         if num_mcmc_bin_blocks < GFMC_MIN_BIN_BLOCKS:
-            logger.warning(f"num_mcmc_bin_blocks should be larger than {GFMC_MIN_BIN_BLOCKS}")
+            logger.warning(jsonl.WARNING_GFMC_BIN_BLOCKS(_minimum=GFMC_MIN_BIN_BLOCKS))
 
         if self.mcmc_counter < num_mcmc_warmup_steps:
-            logger.error("mcmc_counter should be larger than num_mcmc_warmup_steps")
+            logger.error(jsonl.WARNING_MCMC_COUNTER())
             raise ValueError
         if self.mcmc_counter - num_mcmc_warmup_steps < num_mcmc_bin_blocks:
             logger.error("(mcmc_counter - num_mcmc_warmup_steps) should be larger than num_mcmc_bin_blocks.")
@@ -3327,28 +3541,17 @@ class _GFMCBase:
                 ## jackknie binned samples
                 M_local = w_L_binned_local.size
 
-                force_HF_jn_local = -1.0 * np.array(
-                    [
-                        (w_L_force_HF_binned_local_sum - w_L_force_HF_binned_local[j])
-                        / (w_L_binned_local_sum - w_L_binned_local[j])
-                        for j in range(M_local)
-                    ]
-                )
-
-                force_Pulay_jn_local = -2.0 * np.array(
-                    [
-                        (
-                            (w_L_E_L_force_PP_binned_local_sum - w_L_E_L_force_PP_binned_local[j])
-                            / (w_L_binned_local_sum - w_L_binned_local[j])
-                            - (
-                                (w_L_e_L_binned_local_sum - w_L_e_L_binned_local[j])
-                                / (w_L_binned_local_sum - w_L_binned_local[j])
-                                * (w_L_force_PP_binned_local_sum - w_L_force_PP_binned_local[j])
-                                / (w_L_binned_local_sum - w_L_binned_local[j])
-                            )
-                        )
-                        for j in range(M_local)
-                    ]
+                force_HF_jn_local, force_Pulay_jn_local = _force_jackknife_replicates(
+                    weight_bins=w_L_binned_local,
+                    weighted_energy_bins=w_L_e_L_binned_local,
+                    weighted_hf_bins=w_L_force_HF_binned_local,
+                    weighted_pulay_bins=w_L_force_PP_binned_local,
+                    weighted_energy_pulay_bins=w_L_E_L_force_PP_binned_local,
+                    weight_sum=w_L_binned_local_sum,
+                    weighted_energy_sum=w_L_e_L_binned_local_sum,
+                    weighted_hf_sum=w_L_force_HF_binned_local_sum,
+                    weighted_pulay_sum=w_L_force_PP_binned_local_sum,
+                    weighted_energy_pulay_sum=w_L_E_L_force_PP_binned_local_sum,
                 )
 
                 # Re-project the Hellmann-Feynman plus Pulay covariance.
@@ -3493,28 +3696,17 @@ class _GFMCBase:
             M_local = w_L_binned_local.size
             M_total = self._mpi_comm.allreduce(M_local, op=MPI.SUM)
 
-            force_HF_jn_local = -1.0 * np.array(
-                [
-                    (w_L_force_HF_binned_global_sum - w_L_force_HF_binned_local[j])
-                    / (w_L_binned_global_sum - w_L_binned_local[j])
-                    for j in range(M_local)
-                ]
-            )
-
-            force_Pulay_jn_local = -2.0 * np.array(
-                [
-                    (
-                        (w_L_E_L_force_PP_binned_global_sum - w_L_E_L_force_PP_binned_local[j])
-                        / (w_L_binned_global_sum - w_L_binned_local[j])
-                        - (
-                            (w_L_e_L_binned_global_sum - w_L_e_L_binned_local[j])
-                            / (w_L_binned_global_sum - w_L_binned_local[j])
-                            * (w_L_force_PP_binned_global_sum - w_L_force_PP_binned_local[j])
-                            / (w_L_binned_global_sum - w_L_binned_local[j])
-                        )
-                    )
-                    for j in range(M_local)
-                ]
+            force_HF_jn_local, force_Pulay_jn_local = _force_jackknife_replicates(
+                weight_bins=w_L_binned_local,
+                weighted_energy_bins=w_L_e_L_binned_local,
+                weighted_hf_bins=w_L_force_HF_binned_local,
+                weighted_pulay_bins=w_L_force_PP_binned_local,
+                weighted_energy_pulay_bins=w_L_E_L_force_PP_binned_local,
+                weight_sum=w_L_binned_global_sum,
+                weighted_energy_sum=w_L_e_L_binned_global_sum,
+                weighted_hf_sum=w_L_force_HF_binned_global_sum,
+                weighted_pulay_sum=w_L_force_PP_binned_global_sum,
+                weighted_energy_pulay_sum=w_L_E_L_force_PP_binned_global_sum,
             )
 
             # Take Re on the combined Hellmann-Feynman plus Pulay
@@ -3577,6 +3769,622 @@ def _validate_gfmc_alat(alat: float, *, comm: MPI.Comm | None = None, driver: st
     _validate_gfmc_positive("alat", alat, comm=comm, driver=driver)
 
 
+# --------------------------------------------------------------------------- #
+# GFMC_t projection kernels and while-loop drivers (module scope).
+# --------------------------------------------------------------------------- #
+
+# projection function.
+# _generate_rotation_matrix_t and _projection_t_core live at module scope.
+
+# Shared core of non-streaming and streaming GFMC_t projection. Two thin
+# wrappers (`_projection_t` non-streaming / `_projection_t_streaming`) below
+# supply the per-electron continuum kinetic energy and the optional
+# ``j3_state`` (None for non-streaming, ``kinetic_state.j3_state`` for
+# streaming) and call this body. Mirrors the ``_body_step_core`` /
+# ``_body_fun_n`` / ``_body_fun_n_streaming`` split in GFMC_n.
+# _projection_t_core hoisted to module scope; the wrappers below call the module fn.
+
+
+# Note: This jit drastically accelarates the computation!!
+@partial(jit, static_argnums=(10, 11, 12))
+def _projection_t(
+    projection_counter: int,
+    tau_left: float,
+    w_L: float,
+    r_up_carts: jnpt.ArrayLike,
+    r_dn_carts: jnpt.ArrayLike,
+    A_old_inv: jnpt.ArrayLike,
+    jax_PRNG_key: jnpt.ArrayLike,
+    interval_RT: jnpt.ArrayLike,
+    interval_ecp_RT: jnpt.ArrayLike,
+    pot_state: GFMCIntervalPotState,
+    random_discretized_mesh: bool,
+    non_local_move: NonLocalMove,
+    alat: float,
+    hamiltonian_data: Hamiltonian_data,
+) -> GFMCProjectionTLoopState:
+    """Non-streaming GFMC_t projection step (no streaming kinetic-energy state).
+
+    Recomputes the per-electron continuum kinetic energy fresh each step
+    via :func:`compute_kinetic_energy_all_elements_fast_update` and
+    delegates the rest of the body to :func:`_projection_t_core`.
+    """
+    ke_up, ke_dn = compute_kinetic_energy_all_elements_fast_update(
+        wavefunction_data=hamiltonian_data.wavefunction_data,
+        r_up_carts=r_up_carts,
+        r_dn_carts=r_dn_carts,
+        geminal_inverse=A_old_inv,
+    )
+    (e_L, pc, tl, wL, ru, rd, Ainv, key, RT, ecp_RT, _has_up, _up_idx, _dn_idx, pot_new) = _projection_t_core(
+        projection_counter,
+        tau_left,
+        w_L,
+        r_up_carts,
+        r_dn_carts,
+        A_old_inv,
+        jax_PRNG_key,
+        ke_up,
+        ke_dn,
+        None,  # j3_state
+        interval_RT,
+        interval_ecp_RT,
+        random_discretized_mesh,
+        non_local_move,
+        alat,
+        hamiltonian_data,
+        pot_state=pot_state,
+    )
+    return (e_L, pc, tl, wL, ru, rd, Ainv, key, RT, ecp_RT, pot_new)
+
+
+# Union signature (candidate mesh states + interval pot state + the
+# per-walker per-hop refresh count): static args are
+# random_discretized_mesh / non_local_move / alat.
+@partial(jit, static_argnums=(14, 15, 16))
+def _projection_t_streaming(
+    projection_counter: int,
+    tau_left: float,
+    w_L: float,
+    r_up_carts: jnpt.ArrayLike,
+    r_dn_carts: jnpt.ArrayLike,
+    A_old_inv: jnpt.ArrayLike,
+    jax_PRNG_key: jnpt.ArrayLike,
+    kinetic_state: Kinetic_streaming_state,
+    kinetic_mesh_state: Discretized_kinetic_mesh_streaming_state,
+    ecp_mesh_state: Ecp_candidate_mesh_streaming_state | None,
+    interval_RT: jnpt.ArrayLike,
+    interval_ecp_RT: jnpt.ArrayLike,
+    pot_state: GFMCIntervalPotState,
+    interval_refreshes: jax.Array,
+    random_discretized_mesh: bool,
+    non_local_move: NonLocalMove,
+    alat: float,
+    hamiltonian_data: Hamiltonian_data,
+) -> GFMCProjectionTStreamingState:
+    """Streaming GFMC_t projection step.
+
+    Reads per-electron kinetic energies from ``kinetic_state`` instead
+    of recomputing them, threads ``kinetic_state.j3_state`` into the
+    fast-update kernels (discretized kinetic / non-local ECP / rank-1
+    Jastrow ratio), delegates the body to :func:`_projection_t_core`,
+    then advances the kinetic streaming state to the post-step
+    ``(r_up_new, r_dn_new, A_new_inv)``.
+
+    Dispatch is Python-static at the ``run()`` entry point. When
+    ``tau_left <= 0.0`` the move is suppressed (positions unchanged,
+    A_new_inv == A_old_inv), so the advance is a numerical no-op.
+
+    The kinetic / ECP mesh states are initialized by the UNROLLED
+    substep-0 call (``_projection_t_streaming_first``, outside the
+    while_loop) and advanced UNCONDITIONALLY here; a traced
+    ``first_substep ? init : advance`` select would pay init AND
+    advance on every substep under the walker vmap.
+    """
+    ke_up, ke_dn = _kinetic_energy_from_streaming_state(kinetic_state)
+    (e_L, pc, tl, wL, ru, rd, Ainv, key, RT, ecp_RT, has_up, up_idx, dn_idx, pot_new) = _projection_t_core(
+        projection_counter,
+        tau_left,
+        w_L,
+        r_up_carts,
+        r_dn_carts,
+        A_old_inv,
+        jax_PRNG_key,
+        ke_up,
+        ke_dn,
+        kinetic_state.j3_state,
+        interval_RT,
+        interval_ecp_RT,
+        random_discretized_mesh,
+        non_local_move,
+        alat,
+        hamiltonian_data,
+        det_ratio_state=kinetic_state.det_state,
+        kinetic_mesh_state=kinetic_mesh_state,
+        ecp_mesh_state=ecp_mesh_state,
+        pot_state=pot_state,
+    )
+    moved_spin_is_up, moved_index = _streaming_mover(has_up, up_idx, dn_idx, r_up_carts.shape[0], r_dn_carts.shape[0])
+
+    def _advance_kinetic(A_new_inv: jax.Array) -> Kinetic_streaming_state:
+        return _advance_kinetic_energy_all_elements_streaming_state(
+            wavefunction_data=hamiltonian_data.wavefunction_data,
+            state=kinetic_state,
+            moved_spin_is_up=moved_spin_is_up,
+            moved_index=moved_index,
+            r_up_carts_new=ru,
+            r_dn_carts_new=rd,
+            A_new_inv=A_new_inv,
+        )
+
+    kinetic_state_new = _advance_kinetic(Ainv)
+    # Per-hop screen of the carried inverse against the
+    # post-hop det caches; a refreshed walker re-runs the det
+    # grad/lap advance with the rebuilt inverse.
+    Ainv, kinetic_state_new, refreshed = _interval_inverse_screen(
+        hamiltonian_data.wavefunction_data.geminal_data,
+        kinetic_state_new.det_state,
+        Ainv,
+        kinetic_state_new,
+        _advance_kinetic,
+        axis_name=_GFMC_WALKER_AXIS,
+    )
+    interval_refreshes = interval_refreshes + refreshed.astype(jnp.int32)
+    # Unconditional advance: the interval-start init happens OUTSIDE
+    # the while_loop (GFMC_n structure), so no first-substep selection
+    # remains here.  On a suppressed move (tau exhausted, old == new
+    # positions) the advance re-evaluates the clamped electron's rows
+    # at unchanged positions -- the existing numerical no-op
+    # convention (identical to what every post-first substep already
+    # did).  The fully-polarized Python-static shape guards inside the
+    # advance kernels are unaffected (they dispatch on candidate array
+    # shapes, not on the substep index).
+    kinetic_mesh_state_new = _advance_discretized_kinetic_mesh_streaming_state(
+        wavefunction_data=hamiltonian_data.wavefunction_data,
+        state=kinetic_mesh_state,
+        moved_spin_is_up=moved_spin_is_up,
+        moved_index=moved_index,
+        r_up_carts_old=r_up_carts,
+        r_dn_carts_old=r_dn_carts,
+        r_up_carts_new=ru,
+        r_dn_carts_new=rd,
+    )
+    if hamiltonian_data.coulomb_potential_data.ecp_flag:
+        ecp_mesh_state_new = _advance_ecp_candidate_mesh_streaming_state(
+            coulomb_potential_data=hamiltonian_data.coulomb_potential_data,
+            wavefunction_data=hamiltonian_data.wavefunction_data,
+            state=ecp_mesh_state,
+            moved_spin_is_up=moved_spin_is_up,
+            moved_index=moved_index,
+            r_up_carts_old=r_up_carts,
+            r_dn_carts_old=r_dn_carts,
+            r_up_carts_new=ru,
+            r_dn_carts_new=rd,
+            RT=ecp_RT,
+        )
+    else:
+        ecp_mesh_state_new = None
+    return (
+        e_L,
+        pc,
+        tl,
+        wL,
+        ru,
+        rd,
+        Ainv,
+        kinetic_state_new,
+        kinetic_mesh_state_new,
+        ecp_mesh_state_new,
+        key,
+        RT,
+        ecp_RT,
+        pot_new,
+        interval_refreshes,
+    )
+
+
+@partial(jit, static_argnums=(12, 13, 14))
+def _projection_t_streaming_first(
+    projection_counter: int,
+    tau_left: float,
+    w_L: float,
+    r_up_carts: jnpt.ArrayLike,
+    r_dn_carts: jnpt.ArrayLike,
+    A_old_inv: jnpt.ArrayLike,
+    jax_PRNG_key: jnpt.ArrayLike,
+    kinetic_state: Kinetic_streaming_state,
+    interval_RT: jnpt.ArrayLike,
+    interval_ecp_RT: jnpt.ArrayLike,
+    pot_state: GFMCIntervalPotState,
+    interval_refreshes: jax.Array,
+    random_discretized_mesh: bool,
+    non_local_move: NonLocalMove,
+    alat: float,
+    hamiltonian_data: Hamiltonian_data,
+) -> GFMCProjectionTStreamingState:
+    """Substep-0 of a projection interval, unrolled OUTSIDE the while_loop.
+
+    Runs the FULL kinetic/ECP kernels via the Python-static
+    ``kinetic_mesh_state is None`` branches of ``_projection_t_core``
+    then initializes both mesh states from the POST-hop positions and
+    the substep-0 rotation.  Because this
+    step is unrolled eagerly, the loop body never carries a
+    first-substep dispatch: no dual kernel execution anywhere.
+    ``pot_state`` is consumed and advanced exactly like every other
+    substep.
+    """
+    ke_up, ke_dn = _kinetic_energy_from_streaming_state(kinetic_state)
+    (e_L, pc, tl, wL, ru, rd, Ainv, key, RT, ecp_RT, has_up, up_idx, dn_idx, pot_new) = _projection_t_core(
+        projection_counter,
+        tau_left,
+        w_L,
+        r_up_carts,
+        r_dn_carts,
+        A_old_inv,
+        jax_PRNG_key,
+        ke_up,
+        ke_dn,
+        kinetic_state.j3_state,
+        interval_RT,
+        interval_ecp_RT,
+        random_discretized_mesh,
+        non_local_move,
+        alat,
+        hamiltonian_data,
+        det_ratio_state=kinetic_state.det_state,
+        kinetic_mesh_state=None,
+        ecp_mesh_state=None,
+        pot_state=pot_state,
+    )
+    moved_spin_is_up, moved_index = _streaming_mover(has_up, up_idx, dn_idx, r_up_carts.shape[0], r_dn_carts.shape[0])
+
+    def _advance_kinetic(A_new_inv: jax.Array) -> Kinetic_streaming_state:
+        return _advance_kinetic_energy_all_elements_streaming_state(
+            wavefunction_data=hamiltonian_data.wavefunction_data,
+            state=kinetic_state,
+            moved_spin_is_up=moved_spin_is_up,
+            moved_index=moved_index,
+            r_up_carts_new=ru,
+            r_dn_carts_new=rd,
+            A_new_inv=A_new_inv,
+        )
+
+    kinetic_state_new = _advance_kinetic(Ainv)
+    # Per-hop screen of the carried inverse against the
+    # post-hop det caches; a refreshed walker re-runs the det
+    # grad/lap advance with the rebuilt inverse.
+    Ainv, kinetic_state_new, refreshed = _interval_inverse_screen(
+        hamiltonian_data.wavefunction_data.geminal_data,
+        kinetic_state_new.det_state,
+        Ainv,
+        kinetic_state_new,
+        _advance_kinetic,
+        axis_name=_GFMC_WALKER_AXIS,
+    )
+    interval_refreshes = interval_refreshes + refreshed.astype(jnp.int32)
+    kinetic_mesh_state_new = _init_discretized_kinetic_mesh_streaming_state(
+        alat=alat,
+        wavefunction_data=hamiltonian_data.wavefunction_data,
+        r_up_carts=ru,
+        r_dn_carts=rd,
+        RT=RT,
+    )
+    if hamiltonian_data.coulomb_potential_data.ecp_flag:
+        ecp_mesh_state_new = _init_ecp_candidate_mesh_streaming_state(
+            coulomb_potential_data=hamiltonian_data.coulomb_potential_data,
+            wavefunction_data=hamiltonian_data.wavefunction_data,
+            r_up_carts=ru,
+            r_dn_carts=rd,
+            RT=ecp_RT,
+        )
+    else:
+        ecp_mesh_state_new = None
+    return (
+        e_L,
+        pc,
+        tl,
+        wL,
+        ru,
+        rd,
+        Ainv,
+        kinetic_state_new,
+        kinetic_mesh_state_new,
+        ecp_mesh_state_new,
+        key,
+        RT,
+        ecp_RT,
+        pot_new,
+        interval_refreshes,
+    )
+
+
+def _cond_t(carry: GFMCProjectionTLoopState | GFMCProjectionTStreamingState) -> jax.Array:
+    tau_left = carry[2]
+    return jnp.max(tau_left) > 0.0
+
+
+_body_vmap_t = vmap(
+    _projection_t,
+    in_axes=(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, None, None, None, None),
+)
+
+# Build the interval potential once from each walker configuration.
+# Inactive Hamiltonians carry fixed-shape inert leaves.
+_build_pot_vmap = vmap(_gfmc_build_interval_pot_state, in_axes=(None, 0, 0, None))
+
+_body_vmap_t_streaming = vmap(
+    _projection_t_streaming,
+    in_axes=(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, None, None, None, None),
+    axis_name=_GFMC_WALKER_AXIS,
+)
+# Without ECP the candidate-mesh state is ``None`` and is not mapped.
+_body_vmap_t_streaming_ae = vmap(
+    _projection_t_streaming,
+    in_axes=(0, 0, 0, 0, 0, 0, 0, 0, 0, None, 0, 0, 0, 0, None, None, None, None),
+    axis_name=_GFMC_WALKER_AXIS,
+)
+
+_first_vmap_t_streaming = vmap(
+    _projection_t_streaming_first,
+    in_axes=(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, None, None, None, None),
+    axis_name=_GFMC_WALKER_AXIS,
+)
+
+
+# The GFMC_t while-loop projection drivers. They are pure jitted functions:
+# every input is an argument (the Hamiltonian and the interval rotation seeds
+# are traced, the mesh / move / lattice settings are static), so JAX's own
+# compile cache reuses the executable across branching steps and run() calls
+# and recompiles when a static setting or an input shape changes.
+@partial(jit, static_argnames=("random_discretized_mesh", "non_local_move", "alat"))
+def _run_projection_loop(
+    pcl: jax.Array,
+    tll: jax.Array,
+    wll: jax.Array,
+    ru: jax.Array,
+    rd: jax.Array,
+    Ainv: jax.Array,
+    key: jax.Array,
+    interval_RT_init: jax.Array,
+    interval_ecp_RT_init: jax.Array,
+    hamiltonian_data: Hamiltonian_data,
+    *,
+    random_discretized_mesh: bool,
+    non_local_move: NonLocalMove,
+    alat: float,
+) -> GFMCProjectionTLoopState:
+    """Non-streaming GFMC_t projection interval of the walker batch."""
+
+    def _body_t(carry: GFMCProjectionTLoopState) -> GFMCProjectionTLoopState:
+        (_, pcl, tll, wll, ru, rd, Ainv, key, interval_RT, interval_ecp_RT, pot) = carry
+        return _body_vmap_t(
+            pcl,
+            tll,
+            wll,
+            ru,
+            rd,
+            Ainv,
+            key,
+            interval_RT,
+            interval_ecp_RT,
+            pot,
+            random_discretized_mesh,
+            non_local_move,
+            alat,
+            hamiltonian_data,
+        )
+
+    pot0 = _build_pot_vmap(hamiltonian_data, ru, rd, alat)
+    init_carry = _body_vmap_t(
+        pcl,
+        tll,
+        wll,
+        ru,
+        rd,
+        Ainv,
+        key,
+        interval_RT_init,
+        interval_ecp_RT_init,
+        pot0,
+        random_discretized_mesh,
+        non_local_move,
+        alat,
+        hamiltonian_data,
+    )
+    return lax.while_loop(_cond_t, _body_t, init_carry)
+
+
+@partial(jit, static_argnames=("random_discretized_mesh", "non_local_move", "alat"))
+def _run_projection_loop_streaming(
+    pcl: jax.Array,
+    tll: jax.Array,
+    wll: jax.Array,
+    ru: jax.Array,
+    rd: jax.Array,
+    Ainv: jax.Array,
+    key: jax.Array,
+    ks: Kinetic_streaming_state,
+    interval_RT_init: jax.Array,
+    interval_ecp_RT_init: jax.Array,
+    hamiltonian_data: Hamiltonian_data,
+    *,
+    random_discretized_mesh: bool,
+    non_local_move: NonLocalMove,
+    alat: float,
+) -> GFMCProjectionTStreamingState:
+    """Streaming GFMC_t projection interval of the walker batch."""
+    body_vmap = _body_vmap_t_streaming if hamiltonian_data.coulomb_potential_data.ecp_flag else _body_vmap_t_streaming_ae
+
+    def _body_t_streaming(carry: GFMCProjectionTStreamingState) -> GFMCProjectionTStreamingState:
+        (_, pcl, tll, wll, ru, rd, Ainv, ks, kms, ems, key, interval_RT, interval_ecp_RT, pot, n_ref) = carry
+        return body_vmap(
+            pcl,
+            tll,
+            wll,
+            ru,
+            rd,
+            Ainv,
+            key,
+            ks,
+            kms,
+            ems,
+            interval_RT,
+            interval_ecp_RT,
+            pot,
+            n_ref,
+            random_discretized_mesh,
+            non_local_move,
+            alat,
+            hamiltonian_data,
+        )
+
+    pot0 = _build_pot_vmap(hamiltonian_data, ru, rd, alat)
+    # Substep 0 is UNROLLED here (outside the while_loop) through
+    # the Python-static full-kernel branches of
+    # ``_projection_t_core`` -- full-kernel substep-0 values and
+    # post-hop mesh-state init -- while the loop body
+    # only ever runs the cached kernels + unconditional advances.
+    # No dual kernel execution on any substep; substep 0 consumes
+    # its key splits inside the unrolled call, so the key stream
+    # and rotation cadence are those of a rolled loop.
+    init_carry = _first_vmap_t_streaming(
+        pcl,
+        tll,
+        wll,
+        ru,
+        rd,
+        Ainv,
+        key,
+        ks,
+        interval_RT_init,
+        interval_ecp_RT_init,
+        pot0,
+        jnp.zeros(ru.shape[0], dtype=jnp.int32),
+        random_discretized_mesh,
+        non_local_move,
+        alat,
+        hamiltonian_data,
+    )
+    return lax.while_loop(_cond_t, _body_t_streaming, init_carry)
+
+
+# --------------------------------------------------------------------------- #
+# Automatic-differentiation references (debug) of the GFMC_t Hellmann--Feynman force
+# and stress. Production (``GFMC_t.run``) uses the analytic continuum-measurement
+# kernels ``jqmc.derivatives.gfmc.grad_e_L_t_wrt_{positions,strain}``; no driver calls
+# the functions below, tests call them explicitly as the references.
+# --------------------------------------------------------------------------- #
+
+
+@partial(jit, static_argnums=(4,))
+def _compute_local_energy_t(
+    hamiltonian_data: Hamiltonian_data,
+    r_up_carts: jnpt.ArrayLike,
+    r_dn_carts: jnpt.ArrayLike,
+    RT: jnpt.ArrayLike,
+    non_local_move: NonLocalMove,
+    alat: float,
+) -> jax.Array:
+    _V_diag, _V_nondiag, e_L_meas = _compute_V_elements_t(
+        hamiltonian_data=hamiltonian_data,
+        r_up_carts=r_up_carts,
+        r_dn_carts=r_dn_carts,
+        RT=RT,
+        non_local_move=non_local_move,
+        alat=alat,
+    )
+    # novar=0 split: forces/stress differentiate the MEASUREMENT
+    # (continuum) local energy -- mixed-average estimator, no dw/dR.
+    return e_L_meas
+
+
+# In-trace position-gradient mask. An eager mask is ineffective because
+# stop_gradient only acts on values participating in the active trace.
+_POSITION_GRAD_MASK_KWARGS_LRDMC_T = dict(
+    opt_J1_param=False,
+    opt_J2_param=False,
+    opt_J3_param=False,
+    opt_geminal=False,
+)
+
+
+def _e_L_t_with_position_mask(
+    active_positions: ActivePositions,
+    base_h: Hamiltonian_data,
+    r_up: jax.Array,
+    r_dn: jax.Array,
+    RT: jax.Array,
+    non_local_move: NonLocalMove,
+    alat: float,
+) -> jax.Array:
+    h = _inject_active_positions(base_h, active_positions)
+    masked_wf = h.wavefunction_data.with_param_grad_mask(**_POSITION_GRAD_MASK_KWARGS_LRDMC_T)
+    return _compute_local_energy_t(h.replace(wavefunction_data=masked_wf), r_up, r_dn, RT, non_local_move, alat)
+
+
+# For complex Bloch, e_L is complex per sample and jax.grad rejects complex
+# outputs on real inputs. The HF force is Re(de_L/dR), which equals
+# d(Re e_L)/dR for real R, so wrap with jnp.real before grad. Bit-identical
+# at Gamma where e_L is real.
+def _real_e_L_t_with_position_mask(*args: Any, **kwargs: Any) -> jax.Array:
+    return jnp.real(_e_L_t_with_position_mask(*args, **kwargs))
+
+
+# HF force reference: ``jax.grad`` over (active_positions, r_up, r_dn) of the LRDMC
+# lattice-discretised local energy ``_compute_local_energy_t`` (``alat`` regularisation +
+# fixed-node sign-flip, ``w_L``-consistent). The active-positions output is the per-walker
+# total dE/dR; extracting positions into one differentiable leaf prevents unrelated
+# parameter gradients.
+_jit_vmap_grad_e_L_t_autograd = jit(
+    vmap(
+        grad(_real_e_L_t_with_position_mask, argnums=(0, 2, 3)),
+        in_axes=(None, None, 0, 0, 0, None, None),
+    ),
+    static_argnums=(5,),  # non_local_move
+)
+
+
+# LRDMC strained-energy kernel for the Hellmann-Feynman stress reference.
+# ``F = I + eps`` is applied to every Structure_data leaf in the Hamiltonian (via
+# ``_apply_strain``) and to the electron coords; ``jax.jacrev`` at ``eps = 0``
+# yields the per-walker sigma_HF. ``non_local_move`` and ``alat`` are forwarded
+# unchanged.
+def _compute_local_energy_t_strained(
+    hamiltonian_data: Hamiltonian_data,
+    r_up_carts: jax.Array,
+    r_dn_carts: jax.Array,
+    RT: jax.Array,
+    non_local_move: NonLocalMove,
+    alat: float,
+    strain: jax.Array,
+) -> jax.Array:
+    F = jnp.eye(3, dtype=jnp.float64) + strain
+    new_h = hamiltonian_data._apply_strain(F)
+    new_r_up = r_up_carts @ F.T
+    new_r_dn = r_dn_carts @ F.T
+    # The lattice / ECP quadrature rotation is not strained: the strained ECP
+    # quadrature points stay on the sphere of the strained electron-nucleus
+    # distance along fixed directions.
+    return _compute_local_energy_t(new_h, new_r_up, new_r_dn, RT, non_local_move, alat)
+
+
+# Complex Bloch uses the same physical-real projection as the force
+# gradient; differentiating Re(e_L) yields the physical stress and is
+# a no-op at Gamma.
+def _real_compute_local_energy_t_strained(*args: Any, **kwargs: Any) -> jax.Array:
+    return jnp.real(_compute_local_energy_t_strained(*args, **kwargs))
+
+
+# HF stress reference: ``jax.jacrev`` of the LRDMC lattice-discretised
+# ``_compute_local_energy_t`` (alat/fixed-node, w_L-consistent).
+_jit_vmap_local_stress_HF_t_autograd = jit(
+    vmap(
+        jax.jacrev(_real_compute_local_energy_t_strained, argnums=6),
+        in_axes=(None, 0, 0, 0, None, None, None),
+    ),
+    static_argnums=(4,),  # non_local_move
+)
+
+
 class GFMC_t(_GFMCBase):
     """GFMC class.
 
@@ -3626,6 +4434,14 @@ class GFMC_t(_GFMCBase):
             (``COMM_WORLD``); the twist-averaged driver passes one communicator per twist.
         world_comm_in (MPI.Comm | None):
             all-rank communicator. ``None`` uses ``mpi_comm_in``.
+        max_restart_chk_size_gb (float):
+            upper limit, in GB (1 GB = 10^9 bytes), on the restart checkpoint as a whole. The history
+            keeps one row per measurement step; its observables are averaged over the walkers of all
+            MPI processes and stored once, so its size does not grow with the number of walkers, and
+            grows with the number of processes only by one counter per process and step. ``run``
+            raises ``ValueError`` before sampling if the stored history, the requested steps and the
+            part that does not grow with the steps would exceed the limit.
+            Default is ``MAX_RESTART_CHK_SIZE_GB``. It is not stored in the checkpoint.
     """
 
     def __init__(
@@ -3646,6 +4462,7 @@ class GFMC_t(_GFMCBase):
         mpc_cutoff: float = MPC_CUTOFF_HA,
         mpi_comm_in: MPI.Comm | None = None,
         world_comm_in: MPI.Comm | None = None,
+        max_restart_chk_size_gb: float = MAX_RESTART_CHK_SIZE_GB,
     ) -> None:
         """Initialize a GFMC_t driver and set up walker state."""
         _validate_gfmc_tau(tau)
@@ -3666,7 +4483,12 @@ class GFMC_t(_GFMCBase):
             mpc_cutoff=mpc_cutoff,
             mpi_comm_in=mpi_comm_in,
             world_comm_in=world_comm_in,
+            max_restart_chk_size_gb=max_restart_chk_size_gb,
         )
+
+    def _class_history_row_nbytes(self) -> int:
+        """``average_projection_counter``: one value per step on every rank."""
+        return int(self._stored_average_projection_counter.dtype.itemsize)
 
     def _init_attributes_class_specific(self) -> None:
         # average projection counter (GFMC_t only)
@@ -3770,14 +4592,29 @@ class GFMC_t(_GFMCBase):
         """Return the stored average projection counter array."""
         return np.asarray(self._stored_average_projection_counter)
 
-    def run(self, num_mcmc_steps: int = 50, max_time: int = 86400) -> None:
+    def run(
+        self, num_mcmc_steps: int = 50, max_time: int = 86400, *, _manage_external_control: bool = True
+    ) -> SamplerStopReason | None:
         """Run LRDMC with multiple walkers.
 
         Args:
             num_mcmc_steps (int): number of branching steps (reconfigurations of walkers).
             max_time (int): maximum time in sec.
+
+        Returns:
+            ``"max_time"`` or ``"stop_flag"`` (``stop = true`` in ``external_control_gfmc.toml``)
+            when that check left the branching loop, else ``None``. Every rank of the run's
+            communicator returns the same value; a stop at the last requested step still names its reason.
+
+        Notes:
+            Creates ``external_control_gfmc.toml`` to allow external stop requests and
+            removes it at the end. With ``_manage_external_control=False`` the caller
+            owns that file: this run only reads it. The twist-averaged driver uses it to
+            keep one file alive until every twist has finished.
         """
         _check_mpi4py_jax_distribution_consistency()
+        # The restart checkpoint at the end of this run must fit the size limit.
+        self._refuse_oversized_restart_checkpoint(num_mcmc_steps)
 
         # set timer
         timer_projection_init = 0.0
@@ -3791,11 +4628,14 @@ class GFMC_t(_GFMCBase):
         gfmc_total_start = time.perf_counter()
 
         # toml(control) filename
-        toml_filename = "external_control_gfmc.toml"
+        toml_filename = _GFMC_CONTROL_FILE
+        # Why the loop below was left early (decided on the root, broadcast): returned to the caller.
+        stop_reason: SamplerStopReason | None = None
 
         # create the single per-invocation control file (world root owns it;
         # see _init_external_control_file for the twist-average rationale).
-        _init_external_control_file(toml_filename, self._world_comm)
+        if _manage_external_control:
+            _init_external_control_file(toml_filename, self._world_comm)
         self._mpi_comm.Barrier()
 
         # Native GFMC_t projection-interval chunk gate. Production uses the native
@@ -3807,7 +4647,7 @@ class GFMC_t(_GFMCBase):
         # binning stay Python (MPI collectives), unchanged.
         _rs_gfmc = self._resolve_native_gfmc_chunk("t")
         _rs_gfmc_chunk = _rs_gfmc is not None
-        _rs_mpc_observable = self._mpc and _rust_cpu_backend_active()
+        _rs_mpc_observable = self._mpc and rust_route_active()
         if _rs_gfmc_chunk:
             _rs_obs_ctx = _rs_gfmc["ctx"]
             _rs_ecp_w = _rs_gfmc["ecp_w"]
@@ -3827,336 +4667,15 @@ class GFMC_t(_GFMCBase):
                 self._hamiltonian_data.wavefunction_data.geminal_data, self._latest_r_up_carts, self._latest_r_dn_carts
             )
 
-        # projection function.
-        # _generate_rotation_matrix_t and _projection_t_core live at module scope.
-
-        # Shared core of non-streaming and streaming GFMC_t projection. Two thin
-        # wrappers (`_projection_t` non-streaming / `_projection_t_streaming`) below
-        # supply the per-electron continuum kinetic energy and the optional
-        # ``j3_state`` (None for non-streaming, ``kinetic_state.j3_state`` for
-        # streaming) and call this body. Mirrors the ``_body_step_core`` /
-        # ``_body_fun_n`` / ``_body_fun_n_streaming`` split in GFMC_n.
-        # _projection_t_core hoisted to module scope; the wrappers below call the module fn.
-
-        # Note: This jit drastically accelarates the computation!!
-        @partial(jit, static_argnums=(10, 11, 12))
-        def _projection_t(
-            projection_counter: int,
-            tau_left: float,
-            w_L: float,
-            r_up_carts: jnpt.ArrayLike,
-            r_dn_carts: jnpt.ArrayLike,
-            A_old_inv: jnpt.ArrayLike,
-            jax_PRNG_key: jnpt.ArrayLike,
-            interval_RT: jnpt.ArrayLike,
-            interval_ecp_RT: jnpt.ArrayLike,
-            pot_state: GFMCIntervalPotState,
-            random_discretized_mesh: bool,
-            non_local_move: NonLocalMove,
-            alat: float,
-            hamiltonian_data: Hamiltonian_data,
-        ) -> GFMCProjectionTLoopState:
-            """Non-streaming GFMC_t projection step (no streaming kinetic-energy state).
-
-            Recomputes the per-electron continuum kinetic energy fresh each step
-            via :func:`compute_kinetic_energy_all_elements_fast_update` and
-            delegates the rest of the body to :func:`_projection_t_core`.
-            """
-            ke_up, ke_dn = compute_kinetic_energy_all_elements_fast_update(
-                wavefunction_data=hamiltonian_data.wavefunction_data,
-                r_up_carts=r_up_carts,
-                r_dn_carts=r_dn_carts,
-                geminal_inverse=A_old_inv,
-            )
-            (e_L, pc, tl, wL, ru, rd, Ainv, key, RT, ecp_RT, _has_up, _up_idx, _dn_idx, pot_new) = _projection_t_core(
-                projection_counter,
-                tau_left,
-                w_L,
-                r_up_carts,
-                r_dn_carts,
-                A_old_inv,
-                jax_PRNG_key,
-                ke_up,
-                ke_dn,
-                None,  # j3_state
-                interval_RT,
-                interval_ecp_RT,
-                random_discretized_mesh,
-                non_local_move,
-                alat,
-                hamiltonian_data,
-                pot_state=pot_state,
-            )
-            return (e_L, pc, tl, wL, ru, rd, Ainv, key, RT, ecp_RT, pot_new)
-
-        # Union signature (candidate mesh states + interval pot state + the
-        # per-walker per-hop refresh count): static args are
-        # random_discretized_mesh / non_local_move / alat.
-        @partial(jit, static_argnums=(14, 15, 16))
-        def _projection_t_streaming(
-            projection_counter: int,
-            tau_left: float,
-            w_L: float,
-            r_up_carts: jnpt.ArrayLike,
-            r_dn_carts: jnpt.ArrayLike,
-            A_old_inv: jnpt.ArrayLike,
-            jax_PRNG_key: jnpt.ArrayLike,
-            kinetic_state: Kinetic_streaming_state,
-            kinetic_mesh_state: Discretized_kinetic_mesh_streaming_state,
-            ecp_mesh_state: Ecp_candidate_mesh_streaming_state | None,
-            interval_RT: jnpt.ArrayLike,
-            interval_ecp_RT: jnpt.ArrayLike,
-            pot_state: GFMCIntervalPotState,
-            interval_refreshes: jax.Array,
-            random_discretized_mesh: bool,
-            non_local_move: NonLocalMove,
-            alat: float,
-            hamiltonian_data: Hamiltonian_data,
-        ) -> GFMCProjectionTStreamingState:
-            """Streaming GFMC_t projection step.
-
-            Reads per-electron kinetic energies from ``kinetic_state`` instead
-            of recomputing them, threads ``kinetic_state.j3_state`` into the
-            fast-update kernels (discretized kinetic / non-local ECP / rank-1
-            Jastrow ratio), delegates the body to :func:`_projection_t_core`,
-            then advances the kinetic streaming state to the post-step
-            ``(r_up_new, r_dn_new, A_new_inv)``.
-
-            Dispatch is Python-static at the ``run()`` entry point. When
-            ``tau_left <= 0.0`` the move is suppressed (positions unchanged,
-            A_new_inv == A_old_inv), so the advance is a numerical no-op.
-
-            The kinetic / ECP mesh states are initialized by the UNROLLED
-            substep-0 call (``_projection_t_streaming_first``, outside the
-            while_loop) and advanced UNCONDITIONALLY here; a traced
-            ``first_substep ? init : advance`` select would pay init AND
-            advance on every substep under the walker vmap.
-            """
-            ke_up, ke_dn = _kinetic_energy_from_streaming_state(kinetic_state)
-            (e_L, pc, tl, wL, ru, rd, Ainv, key, RT, ecp_RT, has_up, up_idx, dn_idx, pot_new) = _projection_t_core(
-                projection_counter,
-                tau_left,
-                w_L,
-                r_up_carts,
-                r_dn_carts,
-                A_old_inv,
-                jax_PRNG_key,
-                ke_up,
-                ke_dn,
-                kinetic_state.j3_state,
-                interval_RT,
-                interval_ecp_RT,
-                random_discretized_mesh,
-                non_local_move,
-                alat,
-                hamiltonian_data,
-                det_ratio_state=kinetic_state.det_state,
-                kinetic_mesh_state=kinetic_mesh_state,
-                ecp_mesh_state=ecp_mesh_state,
-                pot_state=pot_state,
-            )
-            moved_spin_is_up, moved_index = _streaming_mover(has_up, up_idx, dn_idx, r_up_carts.shape[0], r_dn_carts.shape[0])
-
-            def _advance_kinetic(A_new_inv: jax.Array) -> Kinetic_streaming_state:
-                return _advance_kinetic_energy_all_elements_streaming_state(
-                    wavefunction_data=hamiltonian_data.wavefunction_data,
-                    state=kinetic_state,
-                    moved_spin_is_up=moved_spin_is_up,
-                    moved_index=moved_index,
-                    r_up_carts_new=ru,
-                    r_dn_carts_new=rd,
-                    A_new_inv=A_new_inv,
-                )
-
-            kinetic_state_new = _advance_kinetic(Ainv)
-            # Per-hop screen of the carried inverse against the
-            # post-hop det caches; a refreshed walker re-runs the det
-            # grad/lap advance with the rebuilt inverse.
-            Ainv, kinetic_state_new, refreshed = _interval_inverse_screen(
-                hamiltonian_data.wavefunction_data.geminal_data,
-                kinetic_state_new.det_state,
-                Ainv,
-                kinetic_state_new,
-                _advance_kinetic,
-                axis_name=_GFMC_WALKER_AXIS,
-            )
-            interval_refreshes = interval_refreshes + refreshed.astype(jnp.int32)
-            # Unconditional advance: the interval-start init happens OUTSIDE
-            # the while_loop (GFMC_n structure), so no first-substep selection
-            # remains here.  On a suppressed move (tau exhausted, old == new
-            # positions) the advance re-evaluates the clamped electron's rows
-            # at unchanged positions -- the existing numerical no-op
-            # convention (identical to what every post-first substep already
-            # did).  The fully-polarized Python-static shape guards inside the
-            # advance kernels are unaffected (they dispatch on candidate array
-            # shapes, not on the substep index).
-            kinetic_mesh_state_new = _advance_discretized_kinetic_mesh_streaming_state(
-                wavefunction_data=hamiltonian_data.wavefunction_data,
-                state=kinetic_mesh_state,
-                moved_spin_is_up=moved_spin_is_up,
-                moved_index=moved_index,
-                r_up_carts_old=r_up_carts,
-                r_dn_carts_old=r_dn_carts,
-                r_up_carts_new=ru,
-                r_dn_carts_new=rd,
-            )
-            if hamiltonian_data.coulomb_potential_data.ecp_flag:
-                ecp_mesh_state_new = _advance_ecp_candidate_mesh_streaming_state(
-                    coulomb_potential_data=hamiltonian_data.coulomb_potential_data,
-                    wavefunction_data=hamiltonian_data.wavefunction_data,
-                    state=ecp_mesh_state,
-                    moved_spin_is_up=moved_spin_is_up,
-                    moved_index=moved_index,
-                    r_up_carts_old=r_up_carts,
-                    r_dn_carts_old=r_dn_carts,
-                    r_up_carts_new=ru,
-                    r_dn_carts_new=rd,
-                    RT=ecp_RT,
-                )
-            else:
-                ecp_mesh_state_new = None
-            return (
-                e_L,
-                pc,
-                tl,
-                wL,
-                ru,
-                rd,
-                Ainv,
-                kinetic_state_new,
-                kinetic_mesh_state_new,
-                ecp_mesh_state_new,
-                key,
-                RT,
-                ecp_RT,
-                pot_new,
-                interval_refreshes,
-            )
-
-        @partial(jit, static_argnums=(12, 13, 14))
-        def _projection_t_streaming_first(
-            projection_counter: int,
-            tau_left: float,
-            w_L: float,
-            r_up_carts: jnpt.ArrayLike,
-            r_dn_carts: jnpt.ArrayLike,
-            A_old_inv: jnpt.ArrayLike,
-            jax_PRNG_key: jnpt.ArrayLike,
-            kinetic_state: Kinetic_streaming_state,
-            interval_RT: jnpt.ArrayLike,
-            interval_ecp_RT: jnpt.ArrayLike,
-            pot_state: GFMCIntervalPotState,
-            interval_refreshes: jax.Array,
-            random_discretized_mesh: bool,
-            non_local_move: NonLocalMove,
-            alat: float,
-            hamiltonian_data: Hamiltonian_data,
-        ) -> GFMCProjectionTStreamingState:
-            """Substep-0 of a projection interval, unrolled OUTSIDE the while_loop.
-
-            Runs the FULL kinetic/ECP kernels via the Python-static
-            ``kinetic_mesh_state is None`` branches of ``_projection_t_core``
-            then initializes both mesh states from the POST-hop positions and
-            the substep-0 rotation.  Because this
-            step is unrolled eagerly, the loop body never carries a
-            first-substep dispatch: no dual kernel execution anywhere.
-            ``pot_state`` is consumed and advanced exactly like every other
-            substep.
-            """
-            ke_up, ke_dn = _kinetic_energy_from_streaming_state(kinetic_state)
-            (e_L, pc, tl, wL, ru, rd, Ainv, key, RT, ecp_RT, has_up, up_idx, dn_idx, pot_new) = _projection_t_core(
-                projection_counter,
-                tau_left,
-                w_L,
-                r_up_carts,
-                r_dn_carts,
-                A_old_inv,
-                jax_PRNG_key,
-                ke_up,
-                ke_dn,
-                kinetic_state.j3_state,
-                interval_RT,
-                interval_ecp_RT,
-                random_discretized_mesh,
-                non_local_move,
-                alat,
-                hamiltonian_data,
-                det_ratio_state=kinetic_state.det_state,
-                kinetic_mesh_state=None,
-                ecp_mesh_state=None,
-                pot_state=pot_state,
-            )
-            moved_spin_is_up, moved_index = _streaming_mover(has_up, up_idx, dn_idx, r_up_carts.shape[0], r_dn_carts.shape[0])
-
-            def _advance_kinetic(A_new_inv: jax.Array) -> Kinetic_streaming_state:
-                return _advance_kinetic_energy_all_elements_streaming_state(
-                    wavefunction_data=hamiltonian_data.wavefunction_data,
-                    state=kinetic_state,
-                    moved_spin_is_up=moved_spin_is_up,
-                    moved_index=moved_index,
-                    r_up_carts_new=ru,
-                    r_dn_carts_new=rd,
-                    A_new_inv=A_new_inv,
-                )
-
-            kinetic_state_new = _advance_kinetic(Ainv)
-            # Per-hop screen of the carried inverse against the
-            # post-hop det caches; a refreshed walker re-runs the det
-            # grad/lap advance with the rebuilt inverse.
-            Ainv, kinetic_state_new, refreshed = _interval_inverse_screen(
-                hamiltonian_data.wavefunction_data.geminal_data,
-                kinetic_state_new.det_state,
-                Ainv,
-                kinetic_state_new,
-                _advance_kinetic,
-                axis_name=_GFMC_WALKER_AXIS,
-            )
-            interval_refreshes = interval_refreshes + refreshed.astype(jnp.int32)
-            kinetic_mesh_state_new = _init_discretized_kinetic_mesh_streaming_state(
-                alat=alat,
-                wavefunction_data=hamiltonian_data.wavefunction_data,
-                r_up_carts=ru,
-                r_dn_carts=rd,
-                RT=RT,
-            )
-            if hamiltonian_data.coulomb_potential_data.ecp_flag:
-                ecp_mesh_state_new = _init_ecp_candidate_mesh_streaming_state(
-                    coulomb_potential_data=hamiltonian_data.coulomb_potential_data,
-                    wavefunction_data=hamiltonian_data.wavefunction_data,
-                    r_up_carts=ru,
-                    r_dn_carts=rd,
-                    RT=ecp_RT,
-                )
-            else:
-                ecp_mesh_state_new = None
-            return (
-                e_L,
-                pc,
-                tl,
-                wL,
-                ru,
-                rd,
-                Ainv,
-                kinetic_state_new,
-                kinetic_mesh_state_new,
-                ecp_mesh_state_new,
-                key,
-                RT,
-                ecp_RT,
-                pot_new,
-                interval_refreshes,
-            )
-
         # The determinant streaming path (consuming ``kinetic_state.det_state``
         # in the LRDMC mesh kernels and the GFMC inv-update) is always used.
         use_streaming = True
 
         # Avoid per-run XLA compilation: do not warm the dead non-streaming path
-        # while streaming is enabled; construct AOT inputs with the same dtypes as
-        # the branching-step inputs; and cache the jitted while-loop drivers by
-        # Hamiltonian object identity so later run() calls reuse their executables.
-        _driver_cache = getattr(self, "_projection_driver_cache", None)
-        _drivers_cached = _driver_cache is not None and _driver_cache[0] is self._hamiltonian_data
+        # while streaming is enabled, and construct AOT inputs with the same dtypes
+        # as the branching-step inputs. The while-loop drivers are module-level
+        # jitted functions, so a later run() with the same input shapes and static
+        # settings reuses their executables through JAX's compile cache.
 
         # projection compilation.
         start_init = time.perf_counter()
@@ -4167,7 +4686,7 @@ class GFMC_t(_GFMCBase):
         interval_ecp_RT_init = interval_RT_init
         # The native chunk never dispatches the JAX projection graph, so skip its
         # (pure compile-time) warmups entirely.
-        if not _drivers_cached and not use_streaming and not _rs_gfmc_chunk:
+        if not use_streaming and not _rs_gfmc_chunk:
             # Warm the single-projection non-streaming path only when
             # that path is the one the branching loop dispatches.
             logger.info("Start compilation of the GFMC projection funciton.")
@@ -4197,7 +4716,7 @@ class GFMC_t(_GFMCBase):
                 self._alat,
                 self._hamiltonian_data,
             )
-        if not _drivers_cached and use_streaming and not _rs_gfmc_chunk:
+        if use_streaming and not _rs_gfmc_chunk:
             # Fresh kinetic state for the streaming AOT lower below. No eager
             # ``vmap(_projection_t_streaming)`` execution here: the standalone
             # single-projection executable would be inlined inside the
@@ -4220,85 +4739,60 @@ class GFMC_t(_GFMCBase):
         logger.info(f"Elapsed Time = {timer_projection_init:.2f} sec.")
         logger.info("")
 
-        # --- Force gradient infrastructure ---
-        # _compute_V_elements_t lives at module scope.
-
-        @partial(jit, static_argnums=(4,))
-        def _compute_local_energy_t(
-            hamiltonian_data: Hamiltonian_data,
-            r_up_carts: jnpt.ArrayLike,
-            r_dn_carts: jnpt.ArrayLike,
-            RT: jnpt.ArrayLike,
-            non_local_move: NonLocalMove,
-            alat: float,
-        ) -> jax.Array:
-            _V_diag, _V_nondiag, e_L_meas = _compute_V_elements_t(
-                hamiltonian_data=hamiltonian_data,
-                r_up_carts=r_up_carts,
-                r_dn_carts=r_dn_carts,
-                RT=RT,
-                non_local_move=non_local_move,
-                alat=alat,
-            )
-            # novar=0 split: forces/stress differentiate the MEASUREMENT
-            # (continuum) local energy -- mixed-average estimator, no dw/dR.
-            return e_L_meas
-
         wavefunction_for_position_grads, hamiltonian_for_position_grads = self._prepare_position_grad_objects()
 
-        # In-trace position-gradient mask. An eager mask is ineffective because
-        # stop_gradient only acts on values participating in the active trace.
-        # Wrapping the local energy / ln_psi here
-        # ensures the variational-param freeze actually takes effect on the
-        # tracer that grad sees.
-        _POSITION_GRAD_MASK_KWARGS_LRDMC = dict(
-            opt_J1_param=False,
-            opt_J2_param=False,
-            opt_J3_param=False,
-            opt_geminal=False,
+        # dln|Psi|/dR (Pulay,
+        # per-atom accumulate) + dln|Psi|/dr_up,dr_dn (drift) route through the
+        # unified ``jqmc.derivatives`` interface on its analytic route. ln|Psi| has
+        # no potential so it is LRDMC-independent, differentiating the same
+        # ``evaluate_ln_wavefunction`` as MCMC. Reuse MCMC's module-level LRU-cached
+        # ``jit(vmap)`` wrapper so the closure object is shared (JAX compilation-cache
+        # hit). Returns ``(grad_ln_Psi_R, grad_ln_Psi_r_up, grad_ln_Psi_r_dn)``
+        # (``"R"`` is the interface's ``accumulate_position_grad`` axis).
+        # GFMC production ln|Psi| (drift/Pulay/stress) builds the same
+        # ``bridge.batched_grad_ln_Psi`` closure MCMC's run() does;
+        # ``bridge._build`` is ``@lru_cache(None)``, so the compiled inner jit is shared.
+        _grad_ln_psi_rR = bridge.batched_grad_ln_Psi(wrt=("r", "R"), with_geminal_inv=True)
+        _active_positions_t = _extract_active_positions_from_ham(self._hamiltonian_data)
+
+        # The Pulay stress dln|Psi|/deps routes through the same ``jqmc.derivatives``
+        # interface; ln|Psi| is potential-free so this is LRDMC-independent and maps cleanly.
+        _grad_ln_psi_eps = bridge.batched_grad_ln_Psi(wrt="eps", with_geminal_inv=True)
+
+        # HF force/stress route through the verified analytic continuum-measurement
+        # kernels (``jqmc.derivatives.gfmc``) for every configuration. Their
+        # automatic-differentiation references (debug) are the module-level
+        # ``_jit_vmap_grad_e_L_t_autograd`` / ``_jit_vmap_local_stress_HF_t_autograd``,
+        # which no driver calls.
+        # The analytic kernels return ``(dR (n_atom,3), dr_up, dr_dn)``
+        # per walker; wrap ``dR`` back into the ``{"positions": ...}`` active-position dict the driver
+        # consumes (``grad_e_L_pos_dict["positions"]``). ``active_positions`` / ``non_local_move`` are
+        # unused on this path (the sentinel positions already live on ``base_h``; the ECP non-local is
+        # the continuous ``tmove`` reassembly). ``_assert_scope`` inside the kernel only documents
+        # the derivative boundary: complex-twist DTN is supported analytically and nothing is
+        # rejected at warmup.
+        from .derivatives import gfmc as _gfmc_deriv
+
+        _nlm_t = self._non_local_move  # static: threads tmove/dltmove into the analytic kernels
+        # The base-position geminal inverse is threaded as a traced vmapped argument
+        # (``geminal_inv``, one per walker) so the analytic measurement derivative reuses it instead of
+        # recomputing a fresh SVD-pinv (2 SVDs/step -> 0).  The GFMC_t tau-projection SM carry is
+        # NOT G^-1 at the observable positions (measured desync), so the driver passes a FRESH
+        # per-step ``_geminal_inv_batched`` (== what the kernel would compute internally, so
+        # fp-identical) SHARED across force / stress / the ln|Psi| seeds below.
+        _vmap_analytic_force_t = _walker_gfmc_kernel(_gfmc_deriv.grad_e_L_t_wrt_positions, _nlm_t)
+        _vmap_analytic_stress_t = _walker_gfmc_kernel(_gfmc_deriv.grad_e_L_t_wrt_strain, _nlm_t)
+        # When force and stress are both consumed each step
+        # (position_deriv + PBC), one fused program shares the continuous
+        # measurement primal between the two observables; the force closure
+        # stashes stress for the same-step consumer.
+        _vmap_analytic_both_t = _walker_gfmc_kernel(_gfmc_deriv.grad_e_L_t_wrt_positions_and_strain, _nlm_t)
+        _fused_stress_stash: dict = {}
+        # comput_stress=False -> force-only variant.
+        _fuse_force_stress = bool(
+            self._comput_position_deriv and self._comput_stress and self._hamiltonian_data.structure_data.pbc_flag
         )
 
-        def _e_L_t_with_position_mask(
-            active_positions: ActivePositions,
-            base_h: Hamiltonian_data,
-            r_up: jax.Array,
-            r_dn: jax.Array,
-            RT: jax.Array,
-            non_local_move: NonLocalMove,
-            alat: float,
-        ) -> jax.Array:
-            h = _inject_active_positions(base_h, active_positions)
-            masked_wf = h.wavefunction_data.with_param_grad_mask(**_POSITION_GRAD_MASK_KWARGS_LRDMC)
-            return _compute_local_energy_t(h.replace(wavefunction_data=masked_wf), r_up, r_dn, RT, non_local_move, alat)
-
-        # argnums=(0, 2, 3): grad over (active_positions, r_up, r_dn).
-        # Active-positions output is the per-walker total dE/dR (or
-        # dln|Psi|/dR for the ln_psi path); extracting positions into one
-        # differentiable leaf prevents unrelated parameter gradients.
-        # For complex Bloch, e_L is complex per sample and jax.grad rejects
-        # complex outputs on real inputs. The HF force is Re(de_L/dR), which
-        # equals d(Re e_L)/dR for real R, so wrap with jnp.real before grad.
-        # Bit-identical at Gamma where e_L is real.
-        def _real_e_L_t_with_position_mask(*args: Any, **kwargs: Any) -> jax.Array:
-            return jnp.real(_e_L_t_with_position_mask(*args, **kwargs))
-
-        # This autograd closure is the fallback (``_ANALYTIC_GRAD_ENABLED=False``); the default
-        # HF force routes through the analytic
-        # ``jqmc.derivatives.gfmc.grad_e_L_t_wrt_positions`` kernel (rebound below, after the ln|Psi|
-        # closures). This ``jax.grad`` twin differentiates the LRDMC *lattice-discretised* local
-        # energy ``_compute_local_energy_t`` (``alat`` regularisation + fixed-node sign-flip,
-        # ``w_L``-consistent) -- the exact oracle the analytic kernel is verified against
-        # (tests/test_jqmc_kernel/test_gfmc_force_analytic.py).
-        _jit_vmap_grad_e_L_t_autograd = jit(
-            vmap(
-                grad(_real_e_L_t_with_position_mask, argnums=(0, 2, 3)),
-                in_axes=(None, None, 0, 0, 0, None, None),
-            ),
-            static_argnums=(5,),  # non_local_move
-        )
-
-        # Uniform signature with the analytic closure (below): accept-and-ignore the trailing
-        # ``geminal_inv`` (the autograd fallback recomputes the inverse through its own graph).
         def _jit_vmap_grad_e_L_t(
             active_positions: ActivePositions,
             base_h: Hamiltonian_data,
@@ -4309,69 +4803,13 @@ class GFMC_t(_GFMCBase):
             alat: float,
             geminal_inv: jax.Array | None = None,
         ) -> GFMCPositionGradient:
-            return _jit_vmap_grad_e_L_t_autograd(active_positions, base_h, r_up_b, r_dn_b, RT_b, non_local_move, alat)
+            if _fuse_force_stress:
+                dR, dru, drd, sHF = _vmap_analytic_both_t(base_h, r_up_b, r_dn_b, RT_b, alat, geminal_inv)
+                _fused_stress_stash["stress"] = sHF
+                return {"positions": dR}, dru, drd
+            dR, dru, drd = _vmap_analytic_force_t(base_h, r_up_b, r_dn_b, RT_b, alat, geminal_inv)
+            return {"positions": dR}, dru, drd
 
-        # dln|Psi|/dR (Pulay,
-        # per-atom accumulate) + dln|Psi|/dr_up,dr_dn (drift) route through the
-        # unified ``jqmc.derivatives`` interface (``analytic=False`` selects
-        # masked autograd -- ln|Psi| has no potential so it is
-        # LRDMC-independent, differentiating the same ``evaluate_ln_wavefunction``
-        # as MCMC). Reuse MCMC's module-level LRU-cached ``jit(vmap)`` wrapper so
-        # the closure object is shared (JAX compilation-cache hit). Returns
-        # ``(grad_ln_Psi_R, grad_ln_Psi_r_up, grad_ln_Psi_r_dn)`` (``"R"`` is the
-        # interface's ``accumulate_position_grad`` axis).
-        # GFMC production ln|Psi| (drift/Pulay/stress) builds the same
-        # ``bridge.batched_grad_ln_Psi`` closure MCMC's run() does;
-        # ``bridge._build`` is ``@lru_cache(None)``, so the compiled inner jit is shared.
-        # ``analytic`` is driven by this module's ``_ANALYTIC_GRAD_ENABLED``,
-        # the same flag MCMC uses.
-        _grad_ln_psi_rR = bridge.batched_grad_ln_Psi(wrt=("r", "R"), with_geminal_inv=True, analytic=_ANALYTIC_GRAD_ENABLED)
-        _active_positions_t = _extract_active_positions_from_ham(self._hamiltonian_data)
-
-        # LRDMC strained-energy kernels for Hellmann-Feynman and Pulay stress.
-        # ``F = I + eps`` is applied to every Structure_data leaf in the
-        # Hamiltonian (via ``_apply_strain``) and to the electron coords
-        # / ECP mesh / wavefunction; ``jax.jacrev`` at ``eps = 0`` yields
-        # the per-walker sigma_HF / sigma_PP. ``non_local_move`` and ``alat`` are
-        # forwarded unchanged --- the LRDMC lattice-projector discretisation
-        # operates in the strained frame just like in the un-strained one.
-        def _compute_local_energy_t_strained(
-            hamiltonian_data: Hamiltonian_data,
-            r_up_carts: jax.Array,
-            r_dn_carts: jax.Array,
-            RT: jax.Array,
-            non_local_move: NonLocalMove,
-            alat: float,
-            strain: jax.Array,
-        ) -> jax.Array:
-            F = jnp.eye(3, dtype=jnp.float64) + strain
-            new_h = hamiltonian_data._apply_strain(F)
-            new_r_up = r_up_carts @ F.T
-            new_r_dn = r_dn_carts @ F.T
-            # The lattice / ECP quadrature rotation is not strained: the strained ECP
-            # quadrature points stay on the sphere of the strained electron-nucleus
-            # distance along fixed directions.
-            return _compute_local_energy_t(new_h, new_r_up, new_r_dn, RT, non_local_move, alat)
-
-        # Complex Bloch uses the same physical-real projection as the force
-        # gradient; differentiating Re(e_L) yields the physical stress and is
-        # a no-op at Gamma.
-        def _real_compute_local_energy_t_strained(*args: Any, **kwargs: Any) -> jax.Array:
-            return jnp.real(_compute_local_energy_t_strained(*args, **kwargs))
-
-        # Fallback HF stress (autograd twin); the default routes through the analytic
-        # ``jqmc.derivatives.gfmc.grad_e_L_t_wrt_strain`` kernel (rebound below). This jacrev of the
-        # LRDMC lattice-discretised ``_compute_local_energy_t`` (alat/fixed-node, w_L-consistent)
-        # is the oracle the analytic stress kernel is verified against.
-        _jit_vmap_local_stress_HF_t_autograd = jit(
-            vmap(
-                jax.jacrev(_real_compute_local_energy_t_strained, argnums=6),
-                in_axes=(None, 0, 0, 0, None, None, None),
-            ),
-            static_argnums=(4,),  # non_local_move
-        )
-
-        # Uniform signature with the analytic stress closure: accept-and-ignore trailing ``geminal_inv``.
         def _jit_vmap_local_stress_HF_t(
             base_h: Hamiltonian_data,
             r_up_b: jax.Array,
@@ -4382,78 +4820,9 @@ class GFMC_t(_GFMCBase):
             strain: jax.Array,
             geminal_inv: jax.Array | None = None,
         ) -> jax.Array:
-            return _jit_vmap_local_stress_HF_t_autograd(base_h, r_up_b, r_dn_b, RT_b, non_local_move, alat, strain)
-
-        # The Pulay stress
-        # dln|Psi|/deps routes through the ``jqmc.derivatives`` interface
-        # (``analytic=False`` reuses MCMC's ``_local_log_psi_strained`` at strain 0
-        # -- identical to the removed local ``_local_log_psi_strained_t``). ln|Psi|
-        # is potential-free so this is LRDMC-independent and maps cleanly.
-        _grad_ln_psi_eps = bridge.batched_grad_ln_Psi(wrt="eps", with_geminal_inv=True, analytic=_ANALYTIC_GRAD_ENABLED)
-
-        # Route HF force/stress from the autograd closures above to the verified
-        # analytic continuum-measurement kernels (``jqmc.derivatives.gfmc``) when ``_ANALYTIC_GRAD_ENABLED``
-        # (see ``_analytic_hf_enabled_for``; no configuration is carved out to autograd).
-        # The analytic kernels return ``(dR (n_atom,3), dr_up, dr_dn)``
-        # per walker; wrap ``dR`` back into the ``{"positions": ...}`` active-position dict the driver
-        # consumes (``grad_e_L_pos_dict["positions"]``). ``active_positions`` / ``non_local_move`` are
-        # unused on this path (the sentinel positions already live on ``base_h``; the ECP non-local is
-        # the continuous ``tmove`` reassembly). ``_assert_scope`` inside the kernel only documents
-        # the derivative boundary: complex-twist DTN is supported analytically and nothing is
-        # rejected at warmup.
-        if _analytic_hf_enabled_for(self._hamiltonian_data, self._non_local_move):
-            from .derivatives import gfmc as _gfmc_deriv
-
-            _nlm_t = self._non_local_move  # static: threads tmove/dltmove into the analytic kernels
-            # The base-position geminal inverse is threaded as a traced vmapped argument
-            # (``geminal_inv``, one per walker) so the analytic measurement derivative reuses it instead of
-            # recomputing a fresh SVD-pinv (2 SVDs/step -> 0).  The GFMC_t tau-projection SM carry is
-            # NOT G^-1 at the observable positions (measured desync), so the driver passes a FRESH
-            # per-step ``_geminal_inv_batched`` (== what the kernel would compute internally, so
-            # fp-identical) SHARED across force / stress / the ln|Psi| seeds below.
-            _vmap_analytic_force_t = _walker_gfmc_kernel(_gfmc_deriv.grad_e_L_t_wrt_positions, _nlm_t)
-            _vmap_analytic_stress_t = _walker_gfmc_kernel(_gfmc_deriv.grad_e_L_t_wrt_strain, _nlm_t)
-            # When force and stress are both consumed each step
-            # (position_deriv + PBC), one fused program shares the continuous
-            # measurement primal between the two observables; the force closure
-            # stashes stress for the same-step consumer.
-            _vmap_analytic_both_t = _walker_gfmc_kernel(_gfmc_deriv.grad_e_L_t_wrt_positions_and_strain, _nlm_t)
-            _fused_stress_stash: dict = {}
-            # comput_stress=False -> force-only variant.
-            _fuse_force_stress = bool(
-                self._comput_position_deriv and self._comput_stress and self._hamiltonian_data.structure_data.pbc_flag
-            )
-
-            def _jit_vmap_grad_e_L_t(
-                active_positions: ActivePositions,
-                base_h: Hamiltonian_data,
-                r_up_b: jax.Array,
-                r_dn_b: jax.Array,
-                RT_b: jax.Array,
-                non_local_move: NonLocalMove,
-                alat: float,
-                geminal_inv: jax.Array | None = None,
-            ) -> GFMCPositionGradient:
-                if _fuse_force_stress:
-                    dR, dru, drd, sHF = _vmap_analytic_both_t(base_h, r_up_b, r_dn_b, RT_b, alat, geminal_inv)
-                    _fused_stress_stash["stress"] = sHF
-                    return {"positions": dR}, dru, drd
-                dR, dru, drd = _vmap_analytic_force_t(base_h, r_up_b, r_dn_b, RT_b, alat, geminal_inv)
-                return {"positions": dR}, dru, drd
-
-            def _jit_vmap_local_stress_HF_t(
-                base_h: Hamiltonian_data,
-                r_up_b: jax.Array,
-                r_dn_b: jax.Array,
-                RT_b: jax.Array,
-                non_local_move: NonLocalMove,
-                alat: float,
-                strain: jax.Array,
-                geminal_inv: jax.Array | None = None,
-            ) -> jax.Array:
-                if _fuse_force_stress and "stress" in _fused_stress_stash:
-                    return _fused_stress_stash.pop("stress")
-                return _vmap_analytic_stress_t(base_h, r_up_b, r_dn_b, RT_b, alat, geminal_inv)
+            if _fuse_force_stress and "stress" in _fused_stress_stash:
+                return _fused_stress_stash.pop("stress")
+            return _vmap_analytic_stress_t(base_h, r_up_b, r_dn_b, RT_b, alat, geminal_inv)
 
         if self._use_swct:
             _jit_vmap_swct_omega_t = jit(vmap(evaluate_swct_omega, in_axes=(None, 0)))
@@ -4470,11 +4839,6 @@ class GFMC_t(_GFMCBase):
             # fp-exact G^-1 at the observable positions (flat ``jnp.where`` SM
             # selection in ``_projection_t_core``), so the analytic force/stress
             # + ln|Psi| seeds thread it directly (no fresh per-step SVD-pinv).
-            # ``GFMC_T_OBS_FRESH_INV=1`` selects the shared fresh pinv
-            # (fp-equivalence oracle).
-            import os as _os_gfmc_obs
-
-            _obs_use_fresh_inv = bool(_os_gfmc_obs.environ.get("GFMC_T_OBS_FRESH_INV"))
             _dummy_RTs = jnp.stack([jnp.eye(3, dtype=jnp.float64)] * self._num_walkers)
             # GFMC_t: thread the tau-projection SM carry ``self.__latest_A_old_inv``
             # into the analytic HF force / stress and the ln|Psi| drift/Pulay/eps
@@ -4482,22 +4846,14 @@ class GFMC_t(_GFMCBase):
             # rationale). The carry is fp-exact ``G^-1`` at the returned
             # positions, so it equals the fresh pinv of the shared
             # ``_geminal_inv_batched`` without that standalone SVD-pinv launch
-            # per observable step. Warm-up mirrors the per-step choice so both
-            # compile the same graph. ``GFMC_T_OBS_FRESH_INV=1`` selects the
-            # shared fresh pinv (equivalence oracle).
+            # per observable step. Warm-up threads the same carry so both
+            # compile the same graph.
             # The native force fold-in never dispatches these JAX HF/Pulay/stress
             # grad kernels (the LRDMC force is folded into ``run_gfmc_projection_t``), so
             # skip their compile warmups on the native path. SWCT is native too,
             # so its JAX warmups are needed only on the XLA path.
             if not _rs_gfmc_chunk:
-                if _obs_use_fresh_inv:
-                    _gemin_inv_t_warmup = _geminal_inv_batched(
-                        hamiltonian_for_position_grads.wavefunction_data.geminal_data,
-                        self._latest_r_up_carts,
-                        self._latest_r_dn_carts,
-                    )[1]
-                else:
-                    _gemin_inv_t_warmup = self.__latest_A_old_inv
+                _gemin_inv_t_warmup = self.__latest_A_old_inv
                 if self._comput_position_deriv:
                     _, _, _ = _jit_vmap_grad_e_L_t(
                         _active_positions_t,
@@ -4558,171 +4914,22 @@ class GFMC_t(_GFMCBase):
         control_poll_interval = min(max(num_mcmc_steps, 1), 30)
 
         # ------------------------------------------------------------------
-        # Pre-build the per-branching projection driver. Defined ONCE here
-        # (outside the ``for i_branching`` loop) so that:
-        #   * The Python closure objects ``_body_t`` / ``_body_t_streaming``
-        #     are stable across iterations -> the implicit jit cache key
-        #     for ``lax.while_loop`` hits after the first compile.
-        #   * Closing over ``self._random_discretized_mesh``,
-        #     ``self._non_local_move``, ``self._alat``, and
-        #     ``self._hamiltonian_data`` is safe because none of them
-        #     change between branching steps within a single ``run()``.
-        # If these were defined inside the per-branching loop, every step
-        # would create a fresh function identity and trigger a full
-        # re-trace + re-compile.
-        # ------------------------------------------------------------------
-        def _cond_t(carry: GFMCProjectionTLoopState | GFMCProjectionTStreamingState) -> jax.Array:
-            tau_left = carry[2]
-            return jnp.max(tau_left) > 0.0
-
-        _body_vmap_t = vmap(
-            _projection_t,
-            in_axes=(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, None, None, None, None),
-        )
-
-        # Build the interval potential once from each walker configuration.
-        # Inactive Hamiltonians carry fixed-shape inert leaves.
-        _build_pot_vmap = vmap(_gfmc_build_interval_pot_state, in_axes=(None, 0, 0, None))
-
-        def _body_t(carry: GFMCProjectionTLoopState) -> GFMCProjectionTLoopState:
-            (_, pcl, tll, wll, ru, rd, Ainv, key, interval_RT, interval_ecp_RT, pot) = carry
-            return _body_vmap_t(
-                pcl,
-                tll,
-                wll,
-                ru,
-                rd,
-                Ainv,
-                key,
-                interval_RT,
-                interval_ecp_RT,
-                pot,
-                self._random_discretized_mesh,
-                self._non_local_move,
-                self._alat,
-                self._hamiltonian_data,
-            )
-
-        @jit
-        def _run_projection_loop(
-            pcl: jax.Array,
-            tll: jax.Array,
-            wll: jax.Array,
-            ru: jax.Array,
-            rd: jax.Array,
-            Ainv: jax.Array,
-            key: jax.Array,
-        ) -> GFMCProjectionTLoopState:
-            pot0 = _build_pot_vmap(self._hamiltonian_data, ru, rd, self._alat)
-            init_carry = _body_vmap_t(
-                pcl,
-                tll,
-                wll,
-                ru,
-                rd,
-                Ainv,
-                key,
-                interval_RT_init,
-                interval_ecp_RT_init,
-                pot0,
-                self._random_discretized_mesh,
-                self._non_local_move,
-                self._alat,
-                self._hamiltonian_data,
-            )
-            return lax.while_loop(_cond_t, _body_t, init_carry)
-
-        if use_streaming:
-            _ecp_mesh_in_axis = 0 if self._hamiltonian_data.coulomb_potential_data.ecp_flag else None
-            _body_vmap_t_streaming = vmap(
-                _projection_t_streaming,
-                in_axes=(0, 0, 0, 0, 0, 0, 0, 0, 0, _ecp_mesh_in_axis, 0, 0, 0, 0, None, None, None, None),
-                axis_name=_GFMC_WALKER_AXIS,
-            )
-
-            def _body_t_streaming(carry: GFMCProjectionTStreamingState) -> GFMCProjectionTStreamingState:
-                (_, pcl, tll, wll, ru, rd, Ainv, ks, kms, ems, key, interval_RT, interval_ecp_RT, pot, n_ref) = carry
-                return _body_vmap_t_streaming(
-                    pcl,
-                    tll,
-                    wll,
-                    ru,
-                    rd,
-                    Ainv,
-                    key,
-                    ks,
-                    kms,
-                    ems,
-                    interval_RT,
-                    interval_ecp_RT,
-                    pot,
-                    n_ref,
-                    self._random_discretized_mesh,
-                    self._non_local_move,
-                    self._alat,
-                    self._hamiltonian_data,
-                )
-
-            _first_vmap_t_streaming = vmap(
-                _projection_t_streaming_first,
-                in_axes=(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, None, None, None, None),
-                axis_name=_GFMC_WALKER_AXIS,
-            )
-
-            @jit
-            def _run_projection_loop_streaming(
-                pcl: jax.Array,
-                tll: jax.Array,
-                wll: jax.Array,
-                ru: jax.Array,
-                rd: jax.Array,
-                Ainv: jax.Array,
-                key: jax.Array,
-                ks: Kinetic_streaming_state,
-            ) -> GFMCProjectionTStreamingState:
-                pot0 = _build_pot_vmap(self._hamiltonian_data, ru, rd, self._alat)
-                # Substep 0 is UNROLLED here (outside the while_loop) through
-                # the Python-static full-kernel branches of
-                # ``_projection_t_core`` -- full-kernel substep-0 values and
-                # post-hop mesh-state init -- while the loop body
-                # only ever runs the cached kernels + unconditional advances.
-                # No dual kernel execution on any substep; substep 0 consumes
-                # its key splits inside the unrolled call, so the key stream
-                # and rotation cadence are those of a rolled loop.
-                init_carry = _first_vmap_t_streaming(
-                    pcl,
-                    tll,
-                    wll,
-                    ru,
-                    rd,
-                    Ainv,
-                    key,
-                    ks,
-                    interval_RT_init,
-                    interval_ecp_RT_init,
-                    pot0,
-                    jnp.zeros(ru.shape[0], dtype=jnp.int32),
-                    self._random_discretized_mesh,
-                    self._non_local_move,
-                    self._alat,
-                    self._hamiltonian_data,
-                )
-                return lax.while_loop(_cond_t, _body_t_streaming, init_carry)
-
-        # ------------------------------------------------------------------
         # Warm up the lax.while_loop driver(s) via AOT compilation, so that
         # the first ``branching step`` does NOT include compile time.
         # ``.lower(*args).compile()`` traces & compiles without executing,
         # so walker state / RNG keys are not consumed.
         # ------------------------------------------------------------------
         start_warmup = time.perf_counter()
-        if _drivers_cached:
-            # Reuse the instance-cached jitted drivers and their compiled
-            # executables); the freshly defined closures above are discarded.
-            _run_projection_loop = _driver_cache[1]
-            _run_projection_loop_streaming = _driver_cache[2]
+        # The interval rotations start from the identity, the Hamiltonian is a
+        # traced input and the mesh / move / lattice settings are static.
+        _loop_inputs = (interval_RT_init, interval_ecp_RT_init, self._hamiltonian_data)
+        _loop_static = dict(
+            random_discretized_mesh=self._random_discretized_mesh,
+            non_local_move=self._non_local_move,
+            alat=self._alat,
+        )
         # The native chunk never runs the while-loop drivers, so skip their AOT compiles.
-        elif not _rs_gfmc_chunk:
+        if not _rs_gfmc_chunk:
             logger.info("Start compilation of the GFMC projection while_loop driver.")
             logger.info("  Compilation is in progress...")
             if not use_streaming:
@@ -4736,6 +4943,8 @@ class GFMC_t(_GFMCBase):
                     self._latest_r_dn_carts,
                     self.__latest_A_old_inv,
                     self._jax_PRNG_key_list,
+                    *_loop_inputs,
+                    **_loop_static,
                 ).compile()
             if use_streaming:
                 _run_projection_loop_streaming.lower(
@@ -4747,13 +4956,9 @@ class GFMC_t(_GFMCBase):
                     self.__latest_A_old_inv,
                     self._jax_PRNG_key_list,
                     _init_kinetic_state_list_compile,
+                    *_loop_inputs,
+                    **_loop_static,
                 ).compile()
-        if not _drivers_cached:
-            self._projection_driver_cache = (
-                self._hamiltonian_data,
-                _run_projection_loop,
-                _run_projection_loop_streaming,
-            )
         self._mpi_comm.Barrier()
         end_warmup = time.perf_counter()
         timer_projection_init += end_warmup - start_warmup
@@ -4816,7 +5021,12 @@ class GFMC_t(_GFMCBase):
                 progress = (i_branching + self._mcmc_counter) / (num_mcmc_steps + self._mcmc_counter) * 100.0
                 gmfc_total_current = time.perf_counter()
                 logger.info(
-                    f"  branching step = {i_branching + self._mcmc_counter}/{num_mcmc_steps + self._mcmc_counter}: {progress:.1f} %. Elapsed time = {(gmfc_total_current - gfmc_loop_start):.1f} sec."
+                    jsonl.GFMC_BRANCHING_PROGRESS(
+                        gfmc_counter=i_branching + self._mcmc_counter,
+                        gfmc_counter_target=num_mcmc_steps + self._mcmc_counter,
+                        _progress=progress,
+                        _elapsed=gmfc_total_current - gfmc_loop_start,
+                    )
                 )
 
             # Always set the initial weight list to 1.0
@@ -4854,11 +5064,10 @@ class GFMC_t(_GFMCBase):
             # condition is ``jnp.max(tau_left) > 0.0``; the only host sync is
             # the ``block_until_ready`` call after the loop.
             #
-            # The driver functions ``_run_projection_loop_*`` are defined
-            # **outside** this ``for i_branching`` loop (see above) so the
-            # jit cache hits after the first compile; defining them here
-            # would create a fresh Python closure each branching and force
-            # a re-trace + re-compile per step (catastrophic slowdown).
+            # The driver functions ``_run_projection_loop_*`` are module-level
+            # jitted functions, so the jit cache hits after the first compile;
+            # a closure defined per branching step would force a re-trace +
+            # re-compile per step (catastrophic slowdown).
             if _rs_gfmc_chunk:
                 # ===== NATIVE GFMC_t PROJECTION INTERVAL =====
                 # One ``run_gfmc_projection_t`` call per walker advances the whole tau
@@ -4896,11 +5105,6 @@ class GFMC_t(_GFMCBase):
                         dltmove=bool(self._non_local_move == "dltmove"),
                         want_force=_rs_want_force,
                         want_stress=_rs_want_stress,
-                        # Debug/oracle twin knob (IMPL-GFMC-INCREMENTAL-TWIN-001):
-                        # the SAME env switch that selects the XLA full-recompute
-                        # route also selects it on the native chunk, so the twin
-                        # semantics are backend-uniform.
-                        debug_full_recompute=not _gfmc_incremental_pot_enabled(),
                         # Screen the projection-carried inverse handed to the
                         # Pulay force/stress fold-in (drifted -> fresh route).
                         inverse_refresh_threshold=float(_setting_module.SM_INVERSE_REFRESH_RESIDUAL_THRESHOLD),
@@ -4918,16 +5122,10 @@ class GFMC_t(_GFMCBase):
                         dltmove=_rs_dltmove,
                         want_force=_rs_want_force,
                         want_stress=_rs_want_stress,
-                        # Debug/oracle twin knob (IMPL-GFMC-INCREMENTAL-TWIN-001):
-                        # the SAME env switch that selects the XLA full-recompute
-                        # route also selects it on the native chunk, so the twin
-                        # semantics are backend-uniform.
-                        debug_full_recompute=not _gfmc_incremental_pot_enabled(),
                         # Screen the projection-carried inverse handed to the
                         # Pulay force/stress fold-in (drifted -> fresh route).
                         inverse_refresh_threshold=float(_setting_module.SM_INVERSE_REFRESH_RESIDUAL_THRESHOLD),
                     )
-                _warn_native_j3_slow_fallback_once()
                 e_L_list = np.asarray(_res["e_L"])
                 w_L_list = np.asarray(_res["w_L"], dtype=np.float64)
                 projection_counter_list = np.asarray(_res["n_substeps"], dtype=np.float64)
@@ -4935,7 +5133,7 @@ class GFMC_t(_GFMCBase):
                 self._latest_r_dn_carts = np.asarray(_res["r_dn"], dtype=np.float64)
                 self._jax_PRNG_key_list = np.asarray(_res["final_key"], dtype=np.uint32)
                 # Incremental-potential liveness witness (native chunk; zeros on
-                # molecular / BITEXACT / debug full-recompute routes).
+                # molecular / BITEXACT routes).
                 if "n_pot_updates" in _res:
                     self._latest_gfmc_pot_updates = np.asarray(_res["n_pot_updates"], dtype=np.float64)
                 # Stash native raw grads for the force block below (native chunk path).
@@ -4975,6 +5173,8 @@ class GFMC_t(_GFMCBase):
                     self.__latest_A_old_inv,
                     self._jax_PRNG_key_list,
                     kinetic_state_list,
+                    *_loop_inputs,
+                    **_loop_static,
                 )
                 # In-interval refresh witness (walker-hops whose carried
                 # inverse was rebuilt by the per-hop residual screen).
@@ -5005,6 +5205,8 @@ class GFMC_t(_GFMCBase):
                     self._latest_r_dn_carts,
                     self.__latest_A_old_inv,
                     self._jax_PRNG_key_list,
+                    *_loop_inputs,
+                    **_loop_static,
                 )
                 self._latest_gfmc_pot_updates = np.asarray(_latest_pot_state[6])
 
@@ -5031,24 +5233,17 @@ class GFMC_t(_GFMCBase):
                 self._comput_stress and self._hamiltonian_data.structure_data.pbc_flag
             )
             if not _rs_gfmc_chunk and _want_xla_position_observable:
-                if _obs_use_fresh_inv:
-                    _gemin_inv_t = _geminal_inv_batched(
-                        hamiltonian_for_position_grads.wavefunction_data.geminal_data,
-                        self._latest_r_up_carts,
-                        self._latest_r_dn_carts,
-                    )[1]
-                else:
-                    # An interval that leaves a near-singular start
-                    # carries the seed's inverse error to the observables;
-                    # refresh the drifted walkers from G at these positions.
-                    _gemin_inv_t, _n_inv_refreshed = _refresh_observable_geminal_inv(
-                        hamiltonian_for_position_grads.wavefunction_data.geminal_data,
-                        self._latest_r_up_carts,
-                        self._latest_r_dn_carts,
-                        self.__latest_A_old_inv,
-                        kinetic_state_list.det_state if use_streaming else None,
-                    )
-                    self._num_inverse_refreshes = getattr(self, "_num_inverse_refreshes", 0) + _n_inv_refreshed
+                # An interval that leaves a near-singular start
+                # carries the seed's inverse error to the observables;
+                # refresh the drifted walkers from G at these positions.
+                _gemin_inv_t, _n_inv_refreshed = _refresh_observable_geminal_inv(
+                    hamiltonian_for_position_grads.wavefunction_data.geminal_data,
+                    self._latest_r_up_carts,
+                    self._latest_r_dn_carts,
+                    self.__latest_A_old_inv,
+                    kinetic_state_list.det_state if use_streaming else None,
+                )
+                self._num_inverse_refreshes = getattr(self, "_num_inverse_refreshes", 0) + _n_inv_refreshed
 
             # atomic force related
             if self._comput_position_deriv:
@@ -5069,7 +5264,6 @@ class GFMC_t(_GFMCBase):
                 # SVD/observable-step). (The analytic force/stress
                 # kernels carry their own internal SVDs independent of this
                 # threaded inverse.)
-                # ``GFMC_T_OBS_FRESH_INV=1`` selects the shared fresh pinv.
                 if _rs_gfmc_chunk:
                     # ===== NATIVE FORCE FOLD-IN =====
                     # The HF-force (dE_L/dR,dr) + Pulay (dln|Psi|/dR,dr) grads were folded
@@ -5476,186 +5670,12 @@ class GFMC_t(_GFMCBase):
             end_ = time.perf_counter()
             logger.devel(f"    timer_reconfigration step 1.5 = {(end_ - start_) * 1e3:.3f} msec.")
 
-            #########################################
-            # 2. In each process, prepare for data exchange based on the new walker selection
-            #########################################
-            start_ = time.perf_counter()
-            reqs = {}
-            if self._mpi_size == 1:
-                latest_r_up_carts_after_branching = latest_r_up_carts_before_branching[local_chosen_indices].copy()
-                latest_r_dn_carts_after_branching = latest_r_dn_carts_before_branching[local_chosen_indices].copy()
-            else:
-                latest_r_up_carts_after_branching = np.empty_like(latest_r_up_carts_before_branching)
-                latest_r_dn_carts_after_branching = np.empty_like(latest_r_dn_carts_before_branching)
-                for dest_idx, (src_rank, src_local_idx) in enumerate(local_assignment):
-                    if src_rank == self._mpi_rank:
-                        # Local copy: no communication needed
-                        latest_r_up_carts_after_branching[dest_idx] = latest_r_up_carts_before_branching[src_local_idx]
-                        latest_r_dn_carts_after_branching[dest_idx] = latest_r_dn_carts_before_branching[src_local_idx]
-                    else:
-                        reqs.setdefault(src_rank, []).append((dest_idx, src_local_idx))
-            end_ = time.perf_counter()
-            logger.devel(f"    timer_reconfigration step 2 = {(end_ - start_) * 1e3:.3f} msec.")
-
-            #########################################
-            # 3. Exchange only the necessary walker data between processes using asynchronous communication
-            #########################################
-
-            # 3.1.1: Flatten `reqs` into an (N_req x 3) int32 array of triplets
-            start_ = time.perf_counter()
-            flat_list = [
-                (src_rank, dest_idx, src_local_idx) for src_rank, pairs in reqs.items() for dest_idx, src_local_idx in pairs
-            ]
-            triplets = np.array(flat_list, dtype=np.int32) if flat_list else np.empty((0, 3), dtype=np.int32)
-            end_ = time.perf_counter()
-            logger.devel(f"    timer_reconfigration step 3.1.1 = {(end_ - start_) * 1e3:.3f} msec.")
-
-            # 3.1.2: Compute how many ints to send to each rank (3 ints per request)
-            start_ = time.perf_counter()
-            counts_per_rank = np.bincount(triplets[:, 0], minlength=self._mpi_size)  # # reqs per src_rank
-            send_counts = (counts_per_rank * 3).astype(np.int32)  # # ints per src_rank
-            end_ = time.perf_counter()
-            logger.devel(f"    timer_reconfigration step 3.1.2 = {(end_ - start_) * 1e3:.3f} msec.")
-
-            # 3.1.3: Post nonblocking Alltoall to exchange counts
-            start_ = time.perf_counter()
-            if self._mpi_size == 1:
-                recv_counts = send_counts.copy()
-                req_counts = None
-            else:
-                recv_counts = np.empty_like(send_counts)
-                req_counts = self._mpi_comm.Ialltoall([send_counts, MPI.INT], [recv_counts, MPI.INT])
-            end_ = time.perf_counter()
-            logger.devel(f"    timer_reconfigration step 3.1.3 = {(end_ - start_) * 1e3:.3f} msec.")
-
-            # 3.1.4: Build send_buf while counts exchange is in flight
-            start_ = time.perf_counter()
-            #   sort by src_rank so that each destination's data is contiguous
-            order = np.argsort(triplets[:, 0], kind="mergesort") if triplets.size else np.empty(0, dtype=np.int32)
-            sorted_tr = triplets[order]  # shape = (N_req, 3)
-            send_buf = sorted_tr.ravel()  # shape = (N_req*3,)
-            end_ = time.perf_counter()
-            logger.devel(f"    timer_reconfigration step 3.1.4 = {(end_ - start_) * 1e3:.3f} msec.")
-
-            # 3.1.5: Wait for counts exchange to complete
-            start_ = time.perf_counter()
-            if req_counts is not None:
-                req_counts.Wait()
-            end_ = time.perf_counter()
-            logger.devel(f"    timer_reconfigration step 3.1.5 = {(end_ - start_) * 1e3:.3f} msec.")
-
-            # 3.1.6: Build displacements for send/recv from counts
-            start_ = time.perf_counter()
-            send_displs = np.zeros_like(send_counts)
-            send_displs[1:] = np.cumsum(send_counts)[:-1]
-            recv_displs = np.zeros_like(recv_counts)
-            recv_displs[1:] = np.cumsum(recv_counts)[:-1]
-            end_ = time.perf_counter()
-            logger.devel(f"    timer_reconfigration step 3.1.6 = {(end_ - start_) * 1e3:.3f} msec.")
-
-            # 3.1.7: Allocate recv buffer of the exact size
-            start_ = time.perf_counter()
-            total_recv = int(np.sum(recv_counts))
-            recv_buf = np.empty(total_recv, dtype=np.int32)
-            end_ = time.perf_counter()
-            logger.devel(f"    timer_reconfigration step 3.1.7 = {(end_ - start_) * 1e3:.3f} msec.")
-
-            # 3.1.8: Post blocking Alltoallv to exchange the triplets
-            start_ = time.perf_counter()
-            if self._mpi_size == 1:
-                recv_buf[:] = send_buf
-            else:
-                self._mpi_comm.Alltoallv(
-                    [send_buf, send_counts, send_displs, MPI.INT], [recv_buf, recv_counts, recv_displs, MPI.INT]
-                )
-            end_ = time.perf_counter()
-            logger.devel(f"    timer_reconfigration step 3.1.8 = {(end_ - start_) * 1e3:.3f} msec.")
-
-            # 3.1.9: Wait for data to arrive and reconstruct per-process request dicts
-            start_ = time.perf_counter()
-            all_reqs = []
-            for p in range(self._mpi_size):
-                off = recv_displs[p]
-                cnt = recv_counts[p]
-                block = recv_buf[off : off + cnt]
-                if block.size == 0:
-                    all_reqs.append({})
-                    continue
-                rec_tr = block.reshape(-1, 3)
-                proc_dict = {}
-                for sr, dest_idx, src_local_idx in rec_tr:
-                    proc_dict.setdefault(int(sr), []).append((int(dest_idx), int(src_local_idx)))
-                all_reqs.append(proc_dict)
-            end_ = time.perf_counter()
-            logger.devel(f"    timer_reconfigration step 3.1.9 = {(end_ - start_) * 1e3:.3f} msec.")
-
-            # 3.1.10: Filter out empty request dicts
-            start_ = time.perf_counter()
-            non_empty_all_reqs = [(p, rd) for p, rd in enumerate(all_reqs) if rd]
-            end_ = time.perf_counter()
-            logger.devel(f"    timer_reconfigration step 3.1.10 = {(end_ - start_) * 1e3:.3f} msec.")
-
-            # --- 3-2. Build incoming_reqs: who needs data from me? ---
-            start_ = time.perf_counter()
-            incoming_reqs = [
-                (p, src_local_idx, dest_idx)
-                for p, proc_req in non_empty_all_reqs
-                if p != self._mpi_rank
-                for dest_idx, src_local_idx in proc_req.get(self._mpi_rank, [])
-            ]
-            end_ = time.perf_counter()
-            logger.devel(f"    timer_reconfigration step 3.2 = {(end_ - start_) * 1e3:.3f} msec.")
-
-            # --- 3-3. Post nonblocking receives using Irecv for both up and dn buffers. ---
-            start_ = time.perf_counter()
-            recv_buffers = {}
-            recv_reqs_up = {}
-            recv_reqs_dn = {}
-            for src_rank, req_list in reqs.items():
-                if not req_list:
-                    continue
-                count = len(req_list)
-                shape_up = latest_r_up_carts_before_branching.shape[1:]
-                shape_dn = latest_r_dn_carts_before_branching.shape[1:]
-                buf_up = np.empty((count, *shape_up), dtype=latest_r_up_carts_before_branching.dtype)
-                buf_dn = np.empty((count, *shape_dn), dtype=latest_r_dn_carts_before_branching.dtype)
-                recv_buffers[src_rank] = (buf_up, buf_dn)
-                recv_reqs_up[src_rank] = self._mpi_comm.Irecv([buf_up, MPI.DOUBLE], source=src_rank, tag=200)
-                recv_reqs_dn[src_rank] = self._mpi_comm.Irecv([buf_dn, MPI.DOUBLE], source=src_rank, tag=201)
-            end_ = time.perf_counter()
-            logger.devel(f"    timer_reconfigration step 3.3 = {(end_ - start_) * 1e3:.3f} msec.")
-
-            # --- 3-4. Prepare and post nonblocking sends using Isend. ---
-            start_ = time.perf_counter()
-            send_requests = []
-            for dest_rank, group in groupby(sorted(incoming_reqs, key=lambda x: x[0]), key=lambda x: x[0]):
-                idxs = [src_local for (_, src_local, _) in group]
-                buf_up = latest_r_up_carts_before_branching[idxs]
-                buf_dn = latest_r_dn_carts_before_branching[idxs]
-                send_requests.append(self._mpi_comm.Isend([buf_up, MPI.DOUBLE], dest=dest_rank, tag=200))
-                send_requests.append(self._mpi_comm.Isend([buf_dn, MPI.DOUBLE], dest=dest_rank, tag=201))
-            end_ = time.perf_counter()
-            logger.devel(f"    timer_reconfigration step 3.4 = {(end_ - start_) * 1e3:.3f} msec.")
-
-            # --- 3-5. Wait for all nonblocking sends to complete. ---
-            start_ = time.perf_counter()
-            MPI.Request.Waitall(send_requests)
-            end_ = time.perf_counter()
-            logger.devel(f"    timer_reconfigration step 3.5 = {(end_ - start_) * 1e3:.3f} msec.")
-
-            # --- 3-6. Process the received walker data. ---
-            start_ = time.perf_counter()
-            for src_rank, req_list in reqs.items():
-                if not req_list:
-                    continue
-                recv_reqs_up[src_rank].Wait()
-                recv_reqs_dn[src_rank].Wait()
-                buf_up, buf_dn = recv_buffers[src_rank]
-                dest_idxs = [dest for (dest, _) in req_list]
-                latest_r_up_carts_after_branching[dest_idxs] = buf_up
-                latest_r_dn_carts_after_branching[dest_idxs] = buf_dn
-            end_ = time.perf_counter()
-            logger.devel(f"    timer_reconfigration step 3.6 = {(end_ - start_) * 1e3:.3f} msec.")
+            latest_r_up_carts_after_branching, latest_r_dn_carts_after_branching = self._exchange_selected_walkers(
+                latest_r_up_carts_before_branching,
+                latest_r_dn_carts_before_branching,
+                local_chosen_indices,
+                local_assignment,
+            )
 
             # np.array -> jnp.array
             self._num_survived_walkers += num_survived_walkers
@@ -5699,22 +5719,30 @@ class GFMC_t(_GFMCBase):
             if self._mpi_size > 1:
                 should_stop = self._mpi_comm.bcast(should_stop, root=0)
             if should_stop:
-                logger.info(f"  Stopping... Max_time = {max_time} sec. exceeds.")
+                logger.info(jsonl.GFMC_STOP_MAX_TIME(_max_time=max_time))
                 logger.info("  Break the branching loop.")
+                stop_reason = "max_time"
                 break
 
-            # check the control file (stop flag); shared across all ranks / twists
+            # check the control file (stop flag); every rank of this run's communicator
+            # gets the decision of its root
             poll_control = (i_branching + 1) % control_poll_interval == 0 or i_branching + 1 == num_mcmc_steps
             stop_flag = _read_external_stop_flag(toml_filename, self._mpi_comm) if poll_control else False
             if stop_flag:
-                logger.info(f"  Stopping... stop_flag in {toml_filename} is true.")
+                logger.info(jsonl.GFMC_STOP_FLAG(_file=toml_filename))
                 logger.info("  Break the mcmc loop.")
+                stop_reason = "stop_flag"
                 break
 
         progress = (num_mcmc_done + self._mcmc_counter) / (num_mcmc_steps + self._mcmc_counter) * 100.0
         gmfc_total_current = time.perf_counter()
         logger.info(
-            f"  branching step = {num_mcmc_done + self._mcmc_counter}/{num_mcmc_steps + self._mcmc_counter}: {progress:.1f} %. Elapsed time = {(gmfc_total_current - gfmc_loop_start):.1f} sec."
+            jsonl.GFMC_BRANCHING_PROGRESS(
+                gfmc_counter=num_mcmc_done + self._mcmc_counter,
+                gfmc_counter_target=num_mcmc_steps + self._mcmc_counter,
+                _progress=progress,
+                _elapsed=gmfc_total_current - gfmc_loop_start,
+            )
         )
         logger.info("")
 
@@ -5758,7 +5786,8 @@ class GFMC_t(_GFMCBase):
 
         # remove the control file (world root owns it; EAFP-guarded)
         self._mpi_comm.Barrier()
-        _remove_external_control_file(toml_filename, self._world_comm)
+        if _manage_external_control:
+            _remove_external_control_file(toml_filename, self._world_comm)
 
         # net GFMC time
         timer_net_gfmc_total = timer_gfmc_total - timer_projection_init
@@ -5783,24 +5812,27 @@ class GFMC_t(_GFMCBase):
             self._mpi_comm.allreduce(np.mean(self._stored_average_projection_counter), op=MPI.SUM) / self._mpi_size
         )
 
-        logger.info(f"Total GFMC time for {num_mcmc_done} branching steps = {ave_timer_gfmc_total: .3f} sec.")
-        logger.info(f"Pre-compilation time for GFMC = {ave_timer_projection_init: .3f} sec.")
-        logger.info(f"Net GFMC time without pre-compilations = {ave_timer_net_gfmc_total: .3f} sec.")
+        logger.info(jsonl.GFMC_TOTAL_TIME(_steps=num_mcmc_done, total_time_sec=ave_timer_gfmc_total))
+        logger.info(jsonl.GFMC_PRECOMPILATION_TIME(precompilation_time_sec=ave_timer_projection_init))
+        logger.info(jsonl.GFMC_NET_TIME(net_time_sec=ave_timer_net_gfmc_total))
         logger.info(f"Elapsed times per branching, averaged over {num_mcmc_done} branching steps.")
-        logger.info(f"  Projection time per branching = {ave_timer_projection_total * 10**3: .3f} msec.")
-        logger.info(f"  Time for Observable measurement time per branching = {ave_timer_observable * 10**3: .3f} msec.")
-        logger.info(f"  Time for computing de_L/deps and dln_Psi/deps = {ave_timer_stress * 10**3:.2f} msec.")
-        logger.info(f"  Time for MPI barrier before branching = {ave_timer_mpi_barrier * 10**3:.2f} msec.")
-        logger.info(f"  Time for walker observable collections time per branching = {ave_timer_collection * 10**3: .3f} msec.")
-        logger.info(f"  Time for walker reconfiguration time per branching = {ave_timer_reconfiguration * 10**3: .3f} msec.")
-        logger.info(f"  Time for misc. (others) = {ave_timer_misc * 10**3:.2f} msec.")
+        logger.info(jsonl.GFMC_TIME_PROJECTION_PER_BRANCHING(projection=ave_timer_projection_total * 10**3))
+        logger.info(jsonl.GFMC_TIME_OBSERVABLE(observable=ave_timer_observable * 10**3))
+        logger.info(jsonl.GFMC_TIME_STRESS(stress=ave_timer_stress * 10**3))
+        logger.info(jsonl.GFMC_TIME_MPI_BARRIER(mpi_barrier=ave_timer_mpi_barrier * 10**3))
+        logger.info(jsonl.GFMC_TIME_COLLECTION(collection=ave_timer_collection * 10**3))
+        logger.info(jsonl.GFMC_TIME_RECONFIGURATION(reconfiguration=ave_timer_reconfiguration * 10**3))
+        logger.info(jsonl.GFMC_TIME_MISC(misc=ave_timer_misc * 10**3))
         logger.info(
-            f"Survived walkers ratio = {sum_survived_walkers / (sum_survived_walkers + sum_killed_walkers) * 100:.2f} %"
+            jsonl.SURVIVED_WALKERS_TAU(
+                survived_walkers_ratio=sum_survived_walkers / (sum_survived_walkers + sum_killed_walkers)
+            )
         )
-        logger.info(f"Average of the number of projections  = {ave_stored_average_projection_counter:.0f}")
+        logger.info(jsonl.AVG_NUM_PROJECTIONS(avg_num_projections=ave_stored_average_projection_counter))
         logger.info("")
 
         _log_memory_usage("gfmc_t_post_run", comm=self._mpi_comm)
+        return stop_reason
 
 
 class _GFMC_t_debug(_GFMCBase):
@@ -6032,14 +6064,11 @@ class _GFMC_t_debug(_GFMCBase):
 
         # The ln|Psi| drift (r), Pulay
         # force (R) / Pulay stress (eps) grads route through the unified
-        # ``jqmc.derivatives`` interface with ``analytic=_ANALYTIC_GRAD_ENABLED``,
+        # ``jqmc.derivatives`` interface on its analytic route (``analytic=True``),
         # looped per walker (this class is the slow oracle). The e_L
-        # Hellmann-Feynman force and stress follow the SAME flag: when enabled they use the verified analytic
-        # continuum-measurement kernels ``gfmc.grad_e_L_t_wrt_{positions,strain}``,
-        # else the novar=0 measurement ``grad`` / ``jacrev`` fallback of
-        # ``_compute_local_energy_t_debug`` (flag off only; no configuration is
-        # carved out to autograd -- see ``_analytic_hf_enabled_for``).
-        # So production AND this debug oracle share ONE derivative backend flag.
+        # Hellmann-Feynman force and stress use the verified analytic
+        # continuum-measurement kernels ``gfmc.grad_e_L_t_wrt_{positions,strain}``.
+        # So production AND this debug oracle share ONE derivative backend.
         # ln|Psi| is potential-free so its axes are LRDMC-independent.
         # Imported lazily to avoid the ``derivatives._auto`` -> ``jqmc_mcmc``
         # strained-helper import cycle.
@@ -6665,73 +6694,49 @@ class _GFMC_t_debug(_GFMCBase):
 
             # atomic force related
             if self._comput_position_deriv:
+                # Reference geminal inverse: the fresh SVD pseudo-inverse of each walker's geminal at
+                # the returned positions (``determinant.fresh_geminal_inverse``), the inverse the derivative
+                # kernels below would otherwise compute inside their own programs. It is independent of any
+                # carried walker state, so the reference values are those of the kernels' own fresh
+                # inverse, and it is computed by a separate compiled program, so the derivative programs
+                # contain no LAPACK custom call (``lapack_dgesdd_ffi`` can be unregistered on some
+                # multi-process host backends).
+                from .determinant import fresh_geminal_inverse_program
+
+                _ref_geminal_inv = [
+                    fresh_geminal_inverse_program(
+                        self._hamiltonian_data.wavefunction_data.geminal_data,
+                        self._latest_r_up_carts[i],
+                        self._latest_r_dn_carts[i],
+                    )
+                    for i in range(self._num_walkers)
+                ]
                 # The e_L Hellmann-Feynman force uses the same derivative backend
-                # flag as production. When ``_ANALYTIC_GRAD_ENABLED``, route through the verified
-                # analytic continuum-measurement kernel
+                # as production: the verified analytic continuum-measurement kernel
                 # ``jqmc.derivatives.gfmc.grad_e_L_t_wrt_positions`` using the same
                 # final interval rotation as the debug forward (complex-twist DTN
-                # included; ``_assert_scope`` rejects nothing). Otherwise (flag off)
-                # fall back to the LRDMC lattice-discretised ``jax.grad`` oracle, whose
-                # per-path structure-position cotangents are hand-summed.
-                if _analytic_hf_enabled_for(self._hamiltonian_data, self._non_local_move):
-                    from .derivatives import gfmc as _gfmc_deriv
+                # included; ``_assert_scope`` rejects nothing).
+                from .derivatives import gfmc as _gfmc_deriv
 
-                    _hf_results = [
-                        _gfmc_deriv.grad_e_L_t_wrt_positions(
-                            self._hamiltonian_data,
-                            self._latest_r_up_carts[i],
-                            self._latest_r_dn_carts[i],
-                            latest_RTs[i],
-                            self._alat,
-                            non_local_move=self._non_local_move,
-                        )
-                        for i in range(self._num_walkers)
-                    ]
-                    grad_e_L_R = jnp.stack([r[0] for r in _hf_results])
-                    grad_e_L_r_up = jnp.stack([r[1] for r in _hf_results])
-                    grad_e_L_r_dn = jnp.stack([r[2] for r in _hf_results])
-                else:
-                    # Project complex Bloch local energy to its physical real component.
-                    # The physical force differentiates Re(e_L).
-                    def _real_compute_local_energy_t_debug(*args: Any, **kwargs: Any) -> jax.Array:
-                        return jnp.real(_compute_local_energy_t_debug(*args, **kwargs))
-
-                    _grad_e_L_fn = grad(_real_compute_local_energy_t_debug, argnums=(0, 1, 2))
-                    _grad_e_L_results = [
-                        _grad_e_L_fn(
-                            self._hamiltonian_data,
-                            self._latest_r_up_carts[i],
-                            self._latest_r_dn_carts[i],
-                            latest_RTs[i],
-                            self._non_local_move,
-                            self._alat,
-                        )
-                        for i in range(self._num_walkers)
-                    ]
-                    grad_e_L_h = jax.tree_util.tree_map(lambda *arrs: jnp.stack(arrs), *[r[0] for r in _grad_e_L_results])
-                    grad_e_L_r_up = jnp.stack([r[1] for r in _grad_e_L_results])
-                    grad_e_L_r_dn = jnp.stack([r[2] for r in _grad_e_L_results])
-
-                    grad_e_L_R = (
-                        grad_e_L_h.wavefunction_data.geminal_data.orb_data_up_spin.structure_data.positions
-                        + grad_e_L_h.wavefunction_data.geminal_data.orb_data_dn_spin.structure_data.positions
-                        + grad_e_L_h.coulomb_potential_data.structure_data.positions
+                _hf_results = [
+                    _gfmc_deriv.grad_e_L_t_wrt_positions(
+                        self._hamiltonian_data,
+                        self._latest_r_up_carts[i],
+                        self._latest_r_dn_carts[i],
+                        latest_RTs[i],
+                        self._alat,
+                        non_local_move=self._non_local_move,
+                        geminal_inv=_ref_geminal_inv[i],
                     )
-
-                    # Which Jastrow channels carry geometry, and where the leaf
-                    # sits inside each, is Jastrow-internal knowledge -- the
-                    # driver only asks for their summed contribution
-                    # so this driver remains independent of channel membership.
-                    _jastrow_R = structure_positions_grad_Jastrow(
-                        self._hamiltonian_data.wavefunction_data.jastrow_data,
-                        grad_e_L_h.wavefunction_data.jastrow_data,
-                    )
-                    if _jastrow_R is not None:
-                        grad_e_L_R += _jastrow_R
+                    for i in range(self._num_walkers)
+                ]
+                grad_e_L_R = jnp.stack([r[0] for r in _hf_results])
+                grad_e_L_r_up = jnp.stack([r[1] for r in _hf_results])
+                grad_e_L_r_dn = jnp.stack([r[2] for r in _hf_results])
 
                 # dln|Psi|/dr (drift) and dln|Psi|/dR
                 # (Pulay) use the derivatives interface, looped per walker, with
-                # the ``_ANALYTIC_GRAD_ENABLED`` flag (same backend as production); ln|Psi| is
+                # the analytic route (same backend as production); ln|Psi| is
                 # potential-free so it is LRDMC/non_local_move-independent (no carve-out). The "R"
                 # axis returns the per-atom force already summed by ``accumulate_position_grad``.
                 _grad_ln_psi_results = [
@@ -6740,7 +6745,8 @@ class _GFMC_t_debug(_GFMCBase):
                         self._latest_r_up_carts[i],
                         self._latest_r_dn_carts[i],
                         _pos_flags,
-                        analytic=_ANALYTIC_GRAD_ENABLED,
+                        analytic=True,
+                        geminal_inv=_ref_geminal_inv[i],
                     )
                     for i in range(self._num_walkers)
                 ]
@@ -6802,66 +6808,28 @@ class _GFMC_t_debug(_GFMCBase):
                 # (sigma_HF = d e_L / d eps, sigma_PP = d ln|Psi| / d eps at
                 # eps = 0). Each walker uses the same final interval rotation as
                 # the debug projection and HF force above.
-                # Periodic only. The HF stress uses the
-                # ``_ANALYTIC_GRAD_ENABLED`` flag (analytic continuum-measurement kernel
-                # ``gfmc.grad_e_L_t_wrt_strain`` when enabled, else the local LRDMC
-                # jacrev fallback); the Pulay stress "eps" axis follows the same flag.
+                # Periodic only. The HF stress uses the analytic continuum-measurement
+                # kernel ``gfmc.grad_e_L_t_wrt_strain``; the Pulay stress "eps" axis uses
+                # the analytic route of the derivatives interface.
                 if self._hamiltonian_data.structure_data.pbc_flag:
-                    _zero_eps = jnp.zeros((3, 3), dtype=jnp.float64)
-                    if _analytic_hf_enabled_for(self._hamiltonian_data, self._non_local_move):
-                        from .derivatives import gfmc as _gfmc_deriv
+                    from .derivatives import gfmc as _gfmc_deriv
 
-                        _stress_HF_latest = np.array(
-                            [
-                                np.asarray(
-                                    _gfmc_deriv.grad_e_L_t_wrt_strain(
-                                        self._hamiltonian_data,
-                                        self._latest_r_up_carts[i],
-                                        self._latest_r_dn_carts[i],
-                                        latest_RTs[i],
-                                        self._alat,
-                                        non_local_move=self._non_local_move,
-                                    )
-                                )
-                                for i in range(self._num_walkers)
-                            ]
-                        )
-                    else:
-
-                        def _real_e_L_t_strained(
-                            hamiltonian_data: Hamiltonian_data,
-                            r_up_carts: jax.Array,
-                            r_dn_carts: jax.Array,
-                            RT: jax.Array,
-                            non_local_move: NonLocalMove,
-                            alat: float,
-                            strain: jax.Array,
-                        ) -> jax.Array:
-                            F = jnp.eye(3, dtype=jnp.float64) + strain
-                            new_h = hamiltonian_data._apply_strain(F)
-                            return jnp.real(
-                                _compute_local_energy_t_debug(
-                                    new_h, r_up_carts @ F.T, r_dn_carts @ F.T, RT, non_local_move, alat
+                    _stress_HF_latest = np.array(
+                        [
+                            np.asarray(
+                                _gfmc_deriv.grad_e_L_t_wrt_strain(
+                                    self._hamiltonian_data,
+                                    self._latest_r_up_carts[i],
+                                    self._latest_r_dn_carts[i],
+                                    latest_RTs[i],
+                                    self._alat,
+                                    non_local_move=self._non_local_move,
+                                    geminal_inv=_ref_geminal_inv[i],
                                 )
                             )
-
-                        _stress_HF_fn = jax.jacrev(_real_e_L_t_strained, argnums=6)
-                        _stress_HF_latest = np.array(
-                            [
-                                np.asarray(
-                                    _stress_HF_fn(
-                                        self._hamiltonian_data,
-                                        self._latest_r_up_carts[i],
-                                        self._latest_r_dn_carts[i],
-                                        latest_RTs[i],
-                                        self._non_local_move,
-                                        self._alat,
-                                        _zero_eps,
-                                    )
-                                )
-                                for i in range(self._num_walkers)
-                            ]
-                        )
+                            for i in range(self._num_walkers)
+                        ]
+                    )
                     _stress_PP_latest = np.array(
                         [
                             np.asarray(
@@ -6870,7 +6838,8 @@ class _GFMC_t_debug(_GFMCBase):
                                     self._latest_r_up_carts[i],
                                     self._latest_r_dn_carts[i],
                                     _eps_flags,
-                                    analytic=_ANALYTIC_GRAD_ENABLED,
+                                    analytic=True,
+                                    geminal_inv=_ref_geminal_inv[i],
                                 )["eps"]
                             )
                             for i in range(self._num_walkers)
@@ -7450,6 +7419,1339 @@ class _GFMC_t_debug(_GFMCBase):
         return -np.diag(sigma_mean), np.diag(sigma_std)
 
 
+# --------------------------------------------------------------------------- #
+# GFMC_n projection kernels and their walker-batch drivers (module scope).
+# They are pure jitted functions: every input is an argument or a static
+# argument, so JAX's compile cache reuses an executable across run() calls
+# and recompiles when a static setting or an input shape changes.
+# --------------------------------------------------------------------------- #
+
+
+# projection function.
+@partial(jit, static_argnums=(6, 7, 8))
+def _projection_n(
+    init_w_L: float,
+    init_r_up_carts: jnpt.ArrayLike,
+    init_r_dn_carts: jnpt.ArrayLike,
+    init_A_old_inv: jnpt.ArrayLike,
+    init_jax_PRNG_key: jnpt.ArrayLike,
+    E_scf: float,
+    num_mcmc_per_measurement: int,
+    random_discretized_mesh: bool,
+    non_local_move: NonLocalMove,
+    alat: float,
+    hamiltonian_data: Hamiltonian_data,
+) -> GFMCProjectionNResult:
+    """Do projection, compatible with vmap.
+
+    Do projection for a set of (r_up_cart, r_dn_cart).
+
+    Args:
+        init_w_L (float): weight before projection
+        init_r_up_carts (jnpt.ArrayLike): up-electron positions (N_e^up, 3) before projection
+        init_r_dn_carts (jnpt.ArrayLike): dn-electron positions (N_e^dn, 3) before projection
+        init_A_old_inv (jnpt.ArrayLike): cached inverse geminal matrix before projection
+        init_jax_PRNG_key (jnpt.ArrayLike): JAX PRNG key before projection
+        E_scf (float): Self-consistent E (Hartree)
+        num_mcmc_per_measurement (int): the number of GFMC projections per measurement
+        random_discretized_mesh (bool): Flag for the random discretization mesh in the kinetic part.
+        non_local_move (str): treatment of the spin-flip term. tmove (Casula's T-move) or dtmove (Determinant Locality Approximation with Casula's T-move)
+        alat (float): discretized grid length (bohr)
+        hamiltonian_data (Hamiltonian_data): an instance of Hamiltonian_data
+
+    Returns:
+        latest_w_L (float): weight after the final projection
+        latest_r_up_carts (N_e^up, 3) after the final projection
+        latest_r_dn_carts (N_e^dn, 3) after the final projection
+        latest_A_old_inv: cached inverse geminal matrix after the final projection
+        latest_RT (3, 3) rotation matrix used in the last projection
+        latest_V_diag (float): diagonal part of H (importance sampled) at the last projection
+        latest_V_nondiag (float): non-diagonal part of H (importance sampled) at the last projection
+        (the remaining entries up to the in-interval refresh count are listed at the return)
+        min_V_diag_minus_E_scf (float): last entry, the minimum over the projection hops of
+            ``Re(V_diag) - E_scf``, the denominator of the hop weight ``b_x``.
+            The projector requires it to be positive at every hop; the driver
+            refuses the interval otherwise (issue #1353). NaN propagates.
+    """
+
+    @jit
+    def _body_step_core(
+        i: jax.Array,
+        w_L: jax.Array,
+        r_up_carts: jax.Array,
+        r_dn_carts: jax.Array,
+        A_old_inv: jax.Array,
+        diagonal_kinetic_continuum_elements_up: jax.Array,
+        diagonal_kinetic_continuum_elements_dn: jax.Array,
+        j3_state: Jastrow_three_body_streaming_state | None = None,
+        det_ratio_state: Det_ratio_streaming_state | None = None,
+        kinetic_mesh_state: Discretized_kinetic_mesh_streaming_state | None = None,
+        ecp_mesh_state: Ecp_candidate_mesh_streaming_state | None = None,
+        pot_state: GFMCIntervalPotState | None = None,
+    ) -> GFMCProjectionNStepResult:
+        """Single GFMC projection step, parameterized by per-electron continuum kinetic energy.
+
+        Shared so that both the non-streaming path
+        (which recomputes ``compute_kinetic_energy_all_elements_fast_update`` from
+        scratch every step) and the streaming path (which reads the kinetic
+        energy from a maintained ``Kinetic_streaming_state``) can share the
+        identical post-kinetic logic. Returns the carry components plus the
+        ``(moved_spin_is_up, moved_index)`` pair that the streaming path needs
+        to advance its auxiliary state.
+
+        The optional ``j3_state`` (a ``Jastrow_three_body_streaming_state``
+        consistent with the current ``r_{up,dn}_carts``) lets the streaming
+        path avoid re-evaluating J3 AOs / W,U / cross-vec auxiliaries inside
+        the discretized-mesh kinetic ratio and the ECP non-local ratio. Pass
+        ``None`` (default) on the non-streaming path; the callees fall back to fresh
+        AO evaluation when ``j3_state is None``.
+        """
+        # compute diagonal elements, kinetic part
+        diagonal_kinetic_part = 3.0 / alat**2 * (len(r_up_carts) + len(r_dn_carts))
+
+        # The first random rotation is held fixed for this projection
+        # interval.  ``rotation_keys`` is still generated for every
+        # substep below, so the PRNG key schedule is one split per substep.
+        R = interval_R
+        ecp_R = interval_ecp_R
+
+        # compute discretized kinetic energy and mesh (with a random rotation)
+        if kinetic_mesh_state is None:
+            # Same contract as the GFMC_t twin: the state-building
+            # sub-step cannot consume the state it produces.
+            with route_site("substep0"):
+                mesh_kinetic_part_r_up_carts, mesh_kinetic_part_r_dn_carts, elements_non_diagonal_kinetic_part = (
+                    compute_discretized_kinetic_energy_fast_update(
+                        alat=alat,
+                        wavefunction_data=hamiltonian_data.wavefunction_data,
+                        A_old_inv=A_old_inv,
+                        r_up_carts=r_up_carts,
+                        r_dn_carts=r_dn_carts,
+                        RT=R.T,
+                        j3_state=j3_state,
+                        det_ratio_state=det_ratio_state,
+                    )
+                )
+        else:
+            mesh_kinetic_part_r_up_carts, mesh_kinetic_part_r_dn_carts, elements_non_diagonal_kinetic_part = (
+                compute_discretized_kinetic_energy_from_streaming_state(
+                    alat=alat,
+                    wavefunction_data=hamiltonian_data.wavefunction_data,
+                    A_old_inv=A_old_inv,
+                    r_up_carts=r_up_carts,
+                    r_dn_carts=r_dn_carts,
+                    mesh_state=kinetic_mesh_state,
+                    j3_state=j3_state,
+                    det_ratio_state=det_ratio_state,
+                )
+            )
+        # spin-filp
+        elements_non_diagonal_kinetic_part_FN = jnp.minimum(elements_non_diagonal_kinetic_part, 0.0)
+        non_diagonal_sum_hamiltonian_kinetic = jnp.sum(elements_non_diagonal_kinetic_part_FN)
+        diagonal_kinetic_part_SP = jnp.sum(jnp.maximum(elements_non_diagonal_kinetic_part, 0.0))
+        # regularizations
+        elements_non_diagonal_kinetic_part_all = elements_non_diagonal_kinetic_part.reshape(-1, 6)
+        sign_flip_flags_elements = jnp.any(elements_non_diagonal_kinetic_part_all >= 0, axis=1)
+        non_diagonal_kinetic_part_elements = jnp.sum(elements_non_diagonal_kinetic_part_all + 1.0 / (2.0 * alat**2), axis=1)
+        sign_flip_flags_elements_up, sign_flip_flags_elements_dn = jnp.split(sign_flip_flags_elements, [len(r_up_carts)])
+        non_diagonal_kinetic_part_elements_up, non_diagonal_kinetic_part_elements_dn = jnp.split(
+            non_diagonal_kinetic_part_elements, [len(r_up_carts)]
+        )
+
+        # Incremental interval potential: static trace-time
+        # route decision -- see the GFMC_t `_projection_t_core` note.
+        _use_pot = pot_state is not None and _gfmc_pot_active(hamiltonian_data)
+        if _use_pot:
+            global _GFMC_POT_TRACE_WITNESS
+            _GFMC_POT_TRACE_WITNESS += 1
+            _n_up_static = r_up_carts.shape[0]
+            _n_e_static = _n_up_static + r_dn_carts.shape[0]
+            (_pot_e_real_half, _pot_s_re, _pot_s_im, _pot_ei_bare, _pot_ei_disc, _pot_ecp_local, _) = pot_state
+            diagonal_bare_coulomb_part_el_el = compute_ewald_ee_from_interval_state(
+                _pot_e_real_half,
+                _pot_s_re,
+                _pot_s_im,
+                _n_e_static,
+                hamiltonian_data.coulomb_potential_data.ewald_data,
+            )
+            diagonal_bare_coulomb_part_ion_ion = compute_coulomb_potential_ii_dispatch(
+                coulomb_potential_data=hamiltonian_data.coulomb_potential_data
+            )
+            diagonal_bare_coulomb_part_el_ion_elements_up = _pot_ei_bare[:_n_up_static]
+            diagonal_bare_coulomb_part_el_ion_elements_dn = _pot_ei_bare[_n_up_static:]
+            diagonal_bare_coulomb_part_el_ion_discretized_elements_up = _pot_ei_disc[:_n_up_static]
+            diagonal_bare_coulomb_part_el_ion_discretized_elements_dn = _pot_ei_disc[_n_up_static:]
+        else:
+            # compute diagonal elements, el-el
+            diagonal_bare_coulomb_part_el_el = compute_coulomb_potential_ee_dispatch(
+                coulomb_potential_data=hamiltonian_data.coulomb_potential_data,
+                r_up_carts=r_up_carts,
+                r_dn_carts=r_dn_carts,
+            )
+
+            # compute diagonal elements, ion-ion
+            diagonal_bare_coulomb_part_ion_ion = compute_coulomb_potential_ii_dispatch(
+                coulomb_potential_data=hamiltonian_data.coulomb_potential_data
+            )
+
+            # compute diagonal elements, el-ion
+            diagonal_bare_coulomb_part_el_ion_elements_up, diagonal_bare_coulomb_part_el_ion_elements_dn = (
+                compute_coulomb_potential_ei_dispatch(
+                    coulomb_potential_data=hamiltonian_data.coulomb_potential_data,
+                    r_up_carts=r_up_carts,
+                    r_dn_carts=r_dn_carts,
+                )
+            )
+
+            # compute diagonal elements, el-ion, discretized
+            (
+                diagonal_bare_coulomb_part_el_ion_discretized_elements_up,
+                diagonal_bare_coulomb_part_el_ion_discretized_elements_dn,
+            ) = compute_coulomb_potential_ei_discretized_dispatch(
+                coulomb_potential_data=hamiltonian_data.coulomb_potential_data,
+                r_up_carts=r_up_carts,
+                r_dn_carts=r_dn_carts,
+                alat=alat,
+            )
+
+        # compose discretized el-ion potentials
+        diagonal_bare_coulomb_part_el_ion_zv_up = (
+            diagonal_bare_coulomb_part_el_ion_elements_up
+            + diagonal_kinetic_continuum_elements_up
+            - non_diagonal_kinetic_part_elements_up
+        )
+        # The singularity of the bare coulomb potential is cut only for all-electron calculations. (c.f., parcutg=2 in TurboRVB).
+        # The discretized bare coulomb potential is replaced with the standard bare coulomb potential without any truncation for effective core potential calculations. (c.f., parcutg=1 in TurboRVB).
+        if hamiltonian_data.coulomb_potential_data.ecp_flag:
+            diagonal_bare_coulomb_part_el_ion_ei_up = diagonal_bare_coulomb_part_el_ion_elements_up
+        else:
+            diagonal_bare_coulomb_part_el_ion_ei_up = diagonal_bare_coulomb_part_el_ion_discretized_elements_up
+        diagonal_bare_coulomb_part_el_ion_max_up = jnp.maximum(
+            diagonal_bare_coulomb_part_el_ion_zv_up, diagonal_bare_coulomb_part_el_ion_ei_up
+        )
+        diagonal_bare_coulomb_part_el_ion_opt_up = jnp.where(
+            sign_flip_flags_elements_up,
+            diagonal_bare_coulomb_part_el_ion_max_up,
+            diagonal_bare_coulomb_part_el_ion_zv_up,
+        )
+
+        # compose discretized el-ion potentials
+        diagonal_bare_coulomb_part_el_ion_zv_dn = (
+            diagonal_bare_coulomb_part_el_ion_elements_dn
+            + diagonal_kinetic_continuum_elements_dn
+            - non_diagonal_kinetic_part_elements_dn
+        )
+        # The singularity of the bare coulomb potential is cut only for all-electron calculations. (c.f., parcutg=2 in TurboRVB).
+        # The discretized bare coulomb potential is replaced with the standard bare coulomb potential without any truncation for effective core potential calculations. (c.f., parcutg=1 in TurboRVB).
+        if hamiltonian_data.coulomb_potential_data.ecp_flag:
+            diagonal_bare_coulomb_part_el_ion_ei_dn = diagonal_bare_coulomb_part_el_ion_elements_dn
+        else:
+            diagonal_bare_coulomb_part_el_ion_ei_dn = diagonal_bare_coulomb_part_el_ion_discretized_elements_dn
+        diagonal_bare_coulomb_part_el_ion_max_dn = jnp.maximum(
+            diagonal_bare_coulomb_part_el_ion_zv_dn, diagonal_bare_coulomb_part_el_ion_ei_dn
+        )
+        diagonal_bare_coulomb_part_el_ion_opt_dn = jnp.where(
+            sign_flip_flags_elements_dn,
+            diagonal_bare_coulomb_part_el_ion_max_dn,
+            diagonal_bare_coulomb_part_el_ion_zv_dn,
+        )
+
+        # final bare coulomb part
+        discretized_diagonal_bare_coulomb_part = (
+            diagonal_bare_coulomb_part_el_el
+            + diagonal_bare_coulomb_part_ion_ion
+            + jnp.sum(diagonal_bare_coulomb_part_el_ion_opt_up)
+            + jnp.sum(diagonal_bare_coulomb_part_el_ion_opt_dn)
+        )
+
+        # if-else for all-electron, ECP with tmove, and ECP with dltmove
+        # with ECP
+        if hamiltonian_data.coulomb_potential_data.ecp_flag:
+            # compute local energy, i.e., sum of all the hamiltonian (with importance sampling)
+            # ecp local (carried per-electron rows on the incremental
+            # route; electron-major sum -- an fp reordering of the
+            # reference channel-major total, twin-bounded)
+            if _use_pot:
+                diagonal_ecp_local_part = jnp.sum(_pot_ecp_local)
+            else:
+                diagonal_ecp_local_part = compute_ecp_local_parts_all_pairs(
+                    coulomb_potential_data=hamiltonian_data.coulomb_potential_data,
+                    r_up_carts=r_up_carts,
+                    r_dn_carts=r_dn_carts,
+                )
+
+            if non_local_move == "tmove":
+                # ecp non-local (t-move)
+                mesh_non_local_ecp_part_r_up_carts, mesh_non_local_ecp_part_r_dn_carts, V_nonlocal, _ = (
+                    compute_ecp_non_local_parts_nearest_neighbors_fast_update(
+                        coulomb_potential_data=hamiltonian_data.coulomb_potential_data,
+                        wavefunction_data=hamiltonian_data.wavefunction_data,
+                        r_up_carts=r_up_carts,
+                        r_dn_carts=r_dn_carts,
+                        flag_determinant_only=False,
+                        A_old_inv=A_old_inv,
+                        RT=ecp_R.T,
+                        j3_state=j3_state,
+                        det_ratio_state=det_ratio_state,
+                        candidate_mesh_state=ecp_mesh_state,
+                    )
+                )
+
+                V_nonlocal_FN = jnp.minimum(V_nonlocal, 0.0)
+                diagonal_ecp_part_SP = jnp.sum(jnp.maximum(V_nonlocal, 0.0))
+                non_diagonal_sum_hamiltonian_ecp = jnp.sum(V_nonlocal_FN)
+                non_diagonal_sum_hamiltonian = non_diagonal_sum_hamiltonian_kinetic + non_diagonal_sum_hamiltonian_ecp
+
+                diagonal_sum_hamiltonian = (
+                    diagonal_kinetic_part
+                    + discretized_diagonal_bare_coulomb_part
+                    + diagonal_ecp_local_part
+                    + diagonal_kinetic_part_SP
+                    + diagonal_ecp_part_SP
+                )
+
+            elif non_local_move == "dltmove":
+                mesh_non_local_ecp_part_r_up_carts, mesh_non_local_ecp_part_r_dn_carts, V_nonlocal, _ = (
+                    compute_ecp_non_local_parts_nearest_neighbors_fast_update(
+                        coulomb_potential_data=hamiltonian_data.coulomb_potential_data,
+                        wavefunction_data=hamiltonian_data.wavefunction_data,
+                        r_up_carts=r_up_carts,
+                        r_dn_carts=r_dn_carts,
+                        flag_determinant_only=True,
+                        A_old_inv=A_old_inv,
+                        RT=ecp_R.T,
+                        j3_state=j3_state,
+                        det_ratio_state=det_ratio_state,
+                        candidate_mesh_state=ecp_mesh_state,
+                    )
+                )
+
+                V_nonlocal_FN = jnp.minimum(V_nonlocal, 0.0)
+                diagonal_ecp_part_SP = jnp.sum(jnp.maximum(V_nonlocal, 0.0))
+
+                with route_site("projection" if ecp_mesh_state is not None else "substep0"):
+                    Jastrow_ratio = _compute_ratio_Jastrow_part_rank1_update(
+                        jastrow_data=hamiltonian_data.wavefunction_data.jastrow_data,
+                        old_r_up_carts=r_up_carts,
+                        old_r_dn_carts=r_dn_carts,
+                        new_r_up_carts_arr=mesh_non_local_ecp_part_r_up_carts,
+                        new_r_dn_carts_arr=mesh_non_local_ecp_part_r_dn_carts,
+                        j3_state=j3_state,
+                        j1_candidate_state=(ecp_mesh_state.j1_candidate_state if ecp_mesh_state is not None else None),
+                        _route_mesh="ecp" if ecp_mesh_state is not None else None,
+                        j3_candidate_state=(ecp_mesh_state.j3_candidate_state if ecp_mesh_state is not None else None),
+                        j2_candidate_state=(ecp_mesh_state.j2_candidate_state if ecp_mesh_state is not None else None),
+                        j_dtn_candidate_state=(ecp_mesh_state.j_dtn_candidate_state if ecp_mesh_state is not None else None),
+                    )
+
+                V_nonlocal_FN = V_nonlocal_FN * Jastrow_ratio
+
+                non_diagonal_sum_hamiltonian_ecp = jnp.sum(V_nonlocal_FN)
+                non_diagonal_sum_hamiltonian = non_diagonal_sum_hamiltonian_kinetic + non_diagonal_sum_hamiltonian_ecp
+
+                diagonal_sum_hamiltonian = (
+                    diagonal_kinetic_part
+                    + discretized_diagonal_bare_coulomb_part
+                    + diagonal_ecp_local_part
+                    + diagonal_kinetic_part_SP
+                    + diagonal_ecp_part_SP
+                )
+
+            else:
+                logger.error(f"non_local_move = {non_local_move} is not yet implemented.")
+                raise NotImplementedError
+
+            # probability
+            p_list = jnp.concatenate([jnp.ravel(elements_non_diagonal_kinetic_part_FN), jnp.ravel(V_nonlocal_FN)])
+            # Under complex Bloch fixed-phase, take Re for the
+            # categorical sampling so the cdf passed to searchsorted is
+            # real-valued. Bit-identical at Gamma where p_list is real.
+            p_list = jnp.real(p_list)
+            non_diagonal_move_probabilities = p_list / p_list.sum()
+            non_diagonal_move_mesh_r_up_carts = jnp.concatenate(
+                [mesh_kinetic_part_r_up_carts, mesh_non_local_ecp_part_r_up_carts], axis=0
+            )
+            non_diagonal_move_mesh_r_dn_carts = jnp.concatenate(
+                [mesh_kinetic_part_r_dn_carts, mesh_non_local_ecp_part_r_dn_carts], axis=0
+            )
+
+        # with all electrons
+        else:
+            non_diagonal_sum_hamiltonian = non_diagonal_sum_hamiltonian_kinetic
+            # compute local energy, i.e., sum of all the hamiltonian (with importance sampling)
+            p_list = jnp.ravel(elements_non_diagonal_kinetic_part_FN)
+            # Under complex Bloch fixed-phase, take Re for the
+            # categorical sampling so the cdf passed to searchsorted is
+            # real-valued. Bit-identical at Gamma where p_list is real.
+            p_list = jnp.real(p_list)
+            non_diagonal_move_probabilities = p_list / p_list.sum()
+            non_diagonal_move_mesh_r_up_carts = mesh_kinetic_part_r_up_carts
+            non_diagonal_move_mesh_r_dn_carts = mesh_kinetic_part_r_dn_carts
+
+            diagonal_sum_hamiltonian = diagonal_kinetic_part + discretized_diagonal_bare_coulomb_part + diagonal_kinetic_part_SP
+
+        # compute b_L_bar
+        # Complex Bloch uses the classical fixed-phase approximation
+        # for GFMC_n. The branching factor b_x is derived from a
+        # projector step exp(-(H - E_scf)); for complex Bloch we
+        # project both diagonal and non-diagonal pieces onto their Re
+        # parts so b_x stays real and w_L stays real-positive. Im
+        # parts contribute only a per-walker phase, which fixed-phase
+        # branching discards.
+        # Bit-identical at Gamma where everything is real.
+        b_x_bar = -1.0 * jnp.real(non_diagonal_sum_hamiltonian)
+
+        # compute bar_b_L
+        b_x = 1.0 / (jnp.real(diagonal_sum_hamiltonian) - E_scf) * b_x_bar
+
+        # update weight
+        w_L = w_L * b_x
+
+        # electron position update
+        # random choice
+        move_key = move_keys[i]
+        cdf = jnp.cumsum(non_diagonal_move_probabilities)
+        random_value = jax.random.uniform(move_key, minval=0.0, maxval=1.0)
+        k = jnp.searchsorted(cdf, random_value)
+        proposed_r_up_carts = non_diagonal_move_mesh_r_up_carts[k]
+        proposed_r_dn_carts = non_diagonal_move_mesh_r_dn_carts[k]
+
+        num_up_electrons = r_up_carts.shape[0]
+        num_dn_electrons = r_dn_carts.shape[0]
+
+        if num_up_electrons == 0:
+            has_up_move = False
+            up_index = 0
+        else:
+            up_diff = jnp.any(r_up_carts != proposed_r_up_carts, axis=1)
+            has_up_move = jnp.any(up_diff)
+            up_index = jnp.argmax(up_diff)
+
+        if num_dn_electrons == 0:
+            has_dn_move = False
+            dn_index = 0
+        else:
+            dn_diff = jnp.any(r_dn_carts != proposed_r_dn_carts, axis=1)
+            has_dn_move = jnp.any(dn_diff)
+            dn_index = jnp.argmax(dn_diff)
+
+        def _update_inv_up_n(_: None) -> jax.Array:
+            # v construction: streaming path uses cached AO +
+            # paired_dn from ``det_ratio_state``; non-streaming path falls
+            # back to the twice-called row helper.
+            if det_ratio_state is None:
+                v = (
+                    compute_geminal_up_one_row_elements(
+                        geminal_data=hamiltonian_data.wavefunction_data.geminal_data,
+                        r_up_cart=jnp.reshape(proposed_r_up_carts[up_index], (1, 3)),
+                        r_dn_carts=r_dn_carts,
+                    )
+                    - compute_geminal_up_one_row_elements(
+                        geminal_data=hamiltonian_data.wavefunction_data.geminal_data,
+                        r_up_cart=jnp.reshape(r_up_carts[up_index], (1, 3)),
+                        r_dn_carts=r_dn_carts,
+                    )
+                )[:, None]
+            else:
+                v = _compute_v_up_move_from_det_ratio_state(
+                    geminal_data=hamiltonian_data.wavefunction_data.geminal_data,
+                    state=det_ratio_state,
+                    moved_index=up_index,
+                    r_up_carts_proposed=proposed_r_up_carts,
+                )[:, None]
+            u = jax.nn.one_hot(up_index, num_up_electrons)[:, None]
+            # The SM rank-1 update returns A_old_inv's dtype, so the result
+            # agrees with the _no_update_n lax.cond branch, and a complex
+            # Bloch A_old_inv keeps its imaginary part. Both lax.cond branches return
+            # the same dtype (A_old_inv.dtype) keeping the cond-output
+            # invariant intact.
+            _, A_new_inv = _sherman_morrison_ratio_and_inverse(A_old_inv, u, v, moved_index=up_index, moved_is_up=True)
+            return A_new_inv
+
+        def _no_update_n(_: None) -> jax.Array:
+            return A_old_inv
+
+        if num_dn_electrons == 0:
+            _update_inv_dn_n = _no_update_n
+        else:
+
+            def _update_inv_dn_n(_: None) -> jax.Array:
+                if det_ratio_state is None:
+                    u = (
+                        compute_geminal_dn_one_column_elements(
+                            geminal_data=hamiltonian_data.wavefunction_data.geminal_data,
+                            r_up_carts=r_up_carts,
+                            r_dn_cart=jnp.reshape(proposed_r_dn_carts[dn_index], (1, 3)),
+                        )
+                        - compute_geminal_dn_one_column_elements(
+                            geminal_data=hamiltonian_data.wavefunction_data.geminal_data,
+                            r_up_carts=r_up_carts,
+                            r_dn_cart=jnp.reshape(r_dn_carts[dn_index], (1, 3)),
+                        )
+                    )[:, None]
+                else:
+                    u = _compute_u_dn_move_from_det_ratio_state(
+                        geminal_data=hamiltonian_data.wavefunction_data.geminal_data,
+                        state=det_ratio_state,
+                        moved_index=dn_index,
+                        r_dn_carts_proposed=proposed_r_dn_carts,
+                    )[:, None]
+                v = jax.nn.one_hot(dn_index, num_up_electrons)[:, None]
+                # See note in _update_inv_up_n: consumer-zone explicit cast.
+                # Preserve A_old_inv's complex Bloch dtype so its imaginary part
+                # survives the SM rank-1 update. Both lax.cond branches return
+                # the same dtype (A_old_inv.dtype) keeping the cond-output
+                # invariant intact.
+                _, A_new_inv = _sherman_morrison_ratio_and_inverse(A_old_inv, u, v, moved_index=dn_index, moved_is_up=False)
+                return A_new_inv
+
+        if num_up_electrons == 0:
+            A_new_inv = A_old_inv
+        else:
+            A_new_inv = lax.cond(
+                has_up_move,
+                _update_inv_up_n,
+                lambda __: lax.cond(has_dn_move, _update_inv_dn_n, _no_update_n, operand=None),
+                operand=None,
+            )
+
+        # Advance the incremental interval potential to the post-hop
+        # config (one-electron delta) BEFORE the position carry is
+        # shadowed by the proposed positions.
+        if _use_pot:
+            pot_state_new = _gfmc_advance_interval_pot_state(
+                hamiltonian_data,
+                pot_state,
+                r_up_carts,
+                r_dn_carts,
+                proposed_r_up_carts,
+                proposed_r_dn_carts,
+                has_up_move,
+                up_index,
+                has_dn_move,
+                dn_index,
+                alat,
+            )
+        else:
+            pot_state_new = pot_state
+
+        # Walker carry stays unwrapped (in R^3):
+        # wrapping the carry between SM updates puts the running
+        # ``A_new_inv`` out of phase with the carried walker at twist
+        # k != 0 (``compute_AOs`` is wrap-equivariant). Mirror of the
+        # MCMC ``_accepted_fun`` fix.
+        r_up_carts = proposed_r_up_carts
+        r_dn_carts = proposed_r_dn_carts
+
+        # ``moved_index`` is whichever of (up_index, dn_index) is the
+        # one whose spin actually moved this step. Used by the streaming
+        # path to identify the column-changed by the rank-1 update.
+        # GFMC_n always applies its hop, but the mover is named through
+        # the same static per-spin rule as GFMC_t so that no advance can
+        # ever be handed a nonexistent electron (issue #784 B).
+        moved_spin_is_up, moved_index = _streaming_mover(has_up_move, up_index, dn_index, num_up_electrons, num_dn_electrons)
+
+        return (
+            w_L,
+            r_up_carts,
+            r_dn_carts,
+            R.T,
+            ecp_R.T,
+            A_new_inv,
+            diagonal_sum_hamiltonian,
+            non_diagonal_sum_hamiltonian,
+            moved_spin_is_up,
+            moved_index,
+            pot_state_new,
+        )
+
+    @jit
+    def _body_fun_n(i: jax.Array, carry: GFMCProjectionNLoopState) -> GFMCProjectionNLoopState:
+        """Non-streaming GFMC projection body -- recomputes kinetic energies fresh per step."""
+        (
+            w_L,
+            r_up_carts,
+            r_dn_carts,
+            RT,
+            ecp_RT,
+            A_old_inv,
+            pot_state,
+            _,
+            _,
+            min_V_diag_minus_E_scf,
+        ) = carry
+
+        # compute continuum kinetic energy from scratch (non-streaming path).
+        ke_up, ke_dn = compute_kinetic_energy_all_elements_fast_update(
+            wavefunction_data=hamiltonian_data.wavefunction_data,
+            r_up_carts=r_up_carts,
+            r_dn_carts=r_dn_carts,
+            geminal_inverse=A_old_inv,
+        )
+
+        (
+            w_L_new,
+            r_up_new,
+            r_dn_new,
+            RT_new,
+            ecp_RT_new,
+            A_new_inv,
+            diag_sum_H,
+            nondiag_sum_H,
+            _moved_spin_is_up,
+            _moved_index,
+            pot_state_new,
+        ) = _body_step_core(i, w_L, r_up_carts, r_dn_carts, A_old_inv, ke_up, ke_dn, pot_state=pot_state)
+
+        return (
+            w_L_new,
+            r_up_new,
+            r_dn_new,
+            RT_new,
+            ecp_RT_new,
+            A_new_inv,
+            pot_state_new,
+            diag_sum_H,
+            nondiag_sum_H,
+            # Carried minimum of the hop-weight denominator, as in the streaming body.
+            jnp.minimum(min_V_diag_minus_E_scf, jnp.real(diag_sum_H) - E_scf),
+        )
+
+    @jit
+    def _body_fun_n_streaming(
+        i: jax.Array,
+        carry: GFMCProjectionNStreamingState,
+    ) -> GFMCProjectionNStreamingState:
+        """Streaming GFMC projection body -- reads kinetic energies from a maintained
+        ``Kinetic_streaming_state`` (J3 incrementally; J1/J2/det rebuilt) and
+        advances the state at the end of each step.
+
+        Dispatch is Python-static at the ``_projection_n`` entry point.
+        """
+        (
+            w_L,
+            r_up_carts,
+            r_dn_carts,
+            RT,
+            ecp_RT,
+            A_old_inv,
+            kinetic_state,
+            kinetic_mesh_state,
+            ecp_mesh_state,
+            pot_state,
+            _,
+            _,
+            interval_refreshes,
+            min_V_diag_minus_E_scf,
+        ) = carry
+
+        ke_up, ke_dn = _kinetic_energy_from_streaming_state(kinetic_state)
+
+        (
+            w_L_new,
+            r_up_new,
+            r_dn_new,
+            RT_new,
+            ecp_RT_new,
+            A_new_inv,
+            diag_sum_H,
+            nondiag_sum_H,
+            moved_spin_is_up,
+            moved_index,
+            pot_state_new,
+        ) = _body_step_core(
+            i,
+            w_L,
+            r_up_carts,
+            r_dn_carts,
+            A_old_inv,
+            ke_up,
+            ke_dn,
+            j3_state=kinetic_state.j3_state,
+            det_ratio_state=kinetic_state.det_state,
+            kinetic_mesh_state=kinetic_mesh_state,
+            ecp_mesh_state=ecp_mesh_state,
+            pot_state=pot_state,
+        )
+
+        def _advance_kinetic(A_inv: jax.Array) -> Kinetic_streaming_state:
+            return _advance_kinetic_energy_all_elements_streaming_state(
+                wavefunction_data=hamiltonian_data.wavefunction_data,
+                state=kinetic_state,
+                moved_spin_is_up=moved_spin_is_up,
+                moved_index=moved_index,
+                r_up_carts_new=r_up_new,
+                r_dn_carts_new=r_dn_new,
+                A_new_inv=A_inv,
+            )
+
+        kinetic_state_new = _advance_kinetic(A_new_inv)
+        # Per-hop screen of the carried inverse against the
+        # post-hop det caches (walker-global cond over the vmap axis).
+        A_new_inv, kinetic_state_new, refreshed = _interval_inverse_screen(
+            hamiltonian_data.wavefunction_data.geminal_data,
+            kinetic_state_new.det_state,
+            A_new_inv,
+            kinetic_state_new,
+            _advance_kinetic,
+            axis_name=_GFMC_WALKER_AXIS,
+        )
+        kinetic_mesh_state_new = _advance_discretized_kinetic_mesh_streaming_state(
+            wavefunction_data=hamiltonian_data.wavefunction_data,
+            state=kinetic_mesh_state,
+            moved_spin_is_up=moved_spin_is_up,
+            moved_index=moved_index,
+            r_up_carts_old=r_up_carts,
+            r_dn_carts_old=r_dn_carts,
+            r_up_carts_new=r_up_new,
+            r_dn_carts_new=r_dn_new,
+        )
+        if hamiltonian_data.coulomb_potential_data.ecp_flag:
+            ecp_mesh_state_new = _advance_ecp_candidate_mesh_streaming_state(
+                coulomb_potential_data=hamiltonian_data.coulomb_potential_data,
+                wavefunction_data=hamiltonian_data.wavefunction_data,
+                state=ecp_mesh_state,
+                moved_spin_is_up=moved_spin_is_up,
+                moved_index=moved_index,
+                r_up_carts_old=r_up_carts,
+                r_dn_carts_old=r_dn_carts,
+                r_up_carts_new=r_up_new,
+                r_dn_carts_new=r_dn_new,
+                RT=interval_ecp_R.T,
+            )
+        else:
+            ecp_mesh_state_new = None
+
+        return (
+            w_L_new,
+            r_up_new,
+            r_dn_new,
+            RT_new,
+            ecp_RT_new,
+            A_new_inv,
+            kinetic_state_new,
+            kinetic_mesh_state_new,
+            ecp_mesh_state_new,
+            pot_state_new,
+            diag_sum_H,
+            nondiag_sum_H,
+            interval_refreshes + refreshed.astype(jnp.int32),
+            # The hop weight b_x = -V_nondiag / (V_diag - E_scf) needs a positive
+            # denominator at EVERY hop; an even number of negative factors would
+            # leave w_L positive, so the minimum is carried (issue #1353).
+            # ``jnp.minimum`` propagates NaN, as the native twin's ``nan_min``.
+            jnp.minimum(min_V_diag_minus_E_scf, jnp.real(diag_sum_H) - E_scf),
+        )
+
+    def _split_body(current_key: jax.Array, _: None) -> tuple[jax.Array, tuple[jax.Array, jax.Array]]:
+        current_key, rot_key = jax.random.split(current_key)
+        current_key, move_key = jax.random.split(current_key)
+        return current_key, (rot_key, move_key)
+
+    latest_jax_PRNG_key, (rotation_keys, move_keys) = lax.scan(
+        _split_body,
+        init_jax_PRNG_key,
+        xs=None,
+        length=num_mcmc_per_measurement,
+    )
+    kinetic_key, ecp_key = _split_lrdmc_rotation_keys(rotation_keys[0])
+    interval_R = _sample_lrdmc_rotation_matrix(kinetic_key, random_discretized_mesh)
+    interval_ecp_R = _sample_lrdmc_rotation_matrix(ecp_key, random_discretized_mesh)
+
+    # The determinant streaming path (consuming ``kinetic_state.det_state``
+    # in the LRDMC mesh kernels and the GFMC inv-update) is always used.
+    # Mirrors the GFMC_t dispatch policy.
+    use_streaming = True
+
+    init_pot_state = _gfmc_build_interval_pot_state(hamiltonian_data, init_r_up_carts, init_r_dn_carts, alat)
+    if use_streaming:
+        init_kinetic_state = _init_kinetic_energy_all_elements_streaming_state(
+            wavefunction_data=hamiltonian_data.wavefunction_data,
+            r_up_carts=init_r_up_carts,
+            r_dn_carts=init_r_dn_carts,
+            geminal_inverse=init_A_old_inv,
+        )
+        init_kinetic_mesh_state = _init_discretized_kinetic_mesh_streaming_state(
+            alat=alat,
+            wavefunction_data=hamiltonian_data.wavefunction_data,
+            r_up_carts=init_r_up_carts,
+            r_dn_carts=init_r_dn_carts,
+            RT=interval_R.T,
+        )
+        init_ecp_mesh_state = (
+            _init_ecp_candidate_mesh_streaming_state(
+                coulomb_potential_data=hamiltonian_data.coulomb_potential_data,
+                wavefunction_data=hamiltonian_data.wavefunction_data,
+                r_up_carts=init_r_up_carts,
+                r_dn_carts=init_r_dn_carts,
+                RT=interval_ecp_R.T,
+            )
+            if hamiltonian_data.coulomb_potential_data.ecp_flag
+            else None
+        )
+        (
+            latest_w_L,
+            latest_r_up_carts,
+            latest_r_dn_carts,
+            latest_RT,
+            latest_ecp_RT,
+            latest_A_old_inv,
+            _latest_kinetic_state,
+            _latest_kinetic_mesh_state,
+            _latest_ecp_mesh_state,
+            _latest_pot_state,
+            latest_diagonal_sum_hamiltonian,
+            latest_non_diagonal_sum_hamiltonian,
+            latest_interval_refreshes,
+            latest_min_V_diag_minus_E_scf,
+        ) = jax.lax.fori_loop(
+            0,
+            num_mcmc_per_measurement,
+            _body_fun_n_streaming,
+            (
+                init_w_L,
+                init_r_up_carts,
+                init_r_dn_carts,
+                jnp.eye(3, dtype=jnp.float64),
+                jnp.eye(3, dtype=jnp.float64),
+                init_A_old_inv,
+                init_kinetic_state,
+                init_kinetic_mesh_state,
+                init_ecp_mesh_state,
+                init_pot_state,
+                # For complex Bloch, diagonal_sum_hamiltonian
+                # / non_diagonal_sum_hamiltonian carry-out are complex
+                # on the twist k != 0 path. Use init_A_old_inv.dtype so
+                # the fori_loop input carry dtype matches the body
+                # output. Bit-identical at Gamma where A_old_inv is
+                # real.
+                jnp.asarray(0.0, dtype=init_A_old_inv.dtype),
+                jnp.asarray(0.0, dtype=init_A_old_inv.dtype),
+                jnp.zeros((), dtype=jnp.int32),
+                jnp.asarray(jnp.inf, dtype=jnp.float64),
+            ),
+        )
+    else:
+        latest_interval_refreshes = jnp.zeros((), dtype=jnp.int32)
+        (
+            latest_w_L,
+            latest_r_up_carts,
+            latest_r_dn_carts,
+            latest_RT,
+            latest_ecp_RT,
+            latest_A_old_inv,
+            _latest_pot_state,
+            latest_diagonal_sum_hamiltonian,
+            latest_non_diagonal_sum_hamiltonian,
+            latest_min_V_diag_minus_E_scf,
+        ) = jax.lax.fori_loop(
+            0,
+            num_mcmc_per_measurement,
+            _body_fun_n,
+            (
+                init_w_L,
+                init_r_up_carts,
+                init_r_dn_carts,
+                jnp.eye(3, dtype=jnp.float64),
+                jnp.eye(3, dtype=jnp.float64),
+                init_A_old_inv,
+                init_pot_state,
+                # Complex Bloch follows the same fixed-phase real projection as
+                # the streaming variant above.
+                jnp.asarray(0.0, dtype=init_A_old_inv.dtype),
+                jnp.asarray(0.0, dtype=init_A_old_inv.dtype),
+                jnp.asarray(jnp.inf, dtype=jnp.float64),
+            ),
+        )
+
+    return (
+        latest_w_L,
+        latest_r_up_carts,
+        latest_r_dn_carts,
+        latest_A_old_inv,
+        latest_jax_PRNG_key,
+        latest_RT,
+        latest_ecp_RT,
+        latest_diagonal_sum_hamiltonian,
+        latest_non_diagonal_sum_hamiltonian,
+        # Incremental-potential liveness counter (applied one-electron
+        # updates of the finished interval; 0 when the state is inactive).
+        _latest_pot_state[6],
+        _latest_kinetic_state,
+        _latest_kinetic_mesh_state,
+        # In-interval refresh witness (hops of this walker
+        # whose carried inverse was rebuilt by the per-hop screen).
+        latest_interval_refreshes,
+        latest_min_V_diag_minus_E_scf,
+    )
+
+
+@partial(jit, static_argnums=(5, 7))
+def _compute_V_elements_n(
+    hamiltonian_data: Hamiltonian_data,
+    r_up_carts: jnpt.ArrayLike,
+    r_dn_carts: jnpt.ArrayLike,
+    kinetic_RT: jnpt.ArrayLike,
+    ecp_RT: jnpt.ArrayLike,
+    non_local_move: NonLocalMove,
+    alat: float,
+    use_fast_update: bool = True,
+    A_old_inv: jnpt.ArrayLike | None = None,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Compute V elements.
+
+    ``A_old_inv``: the running Sherman-Morrison geminal
+    inverse maintained by the projection loop for exactly
+    ``(r_up_carts, r_dn_carts)``. When provided (the per-step
+    observable path), the fresh SVD-pinv seed below is skipped so this
+    graph lowers zero SVDs. When ``None`` (trace-time Python default;
+    e.g. the autograd ``_compute_local_energy_n`` reference), the
+    behaviour is unchanged (fresh thresholded SVD pseudoinverse).
+    """
+    # coulomb regularization
+    # compute diagonal elements, kinetic part
+    diagonal_kinetic_part = 3.0 / alat**2 * (len(r_up_carts) + len(r_dn_carts))
+
+    # compute continuum kinetic energy
+    if A_old_inv is not None:
+        # Reuse the running Sherman-Morrison inverse for the continuum
+        # kinetic energy too (same closed form; the internal SVD-pinv
+        # of ``compute_kinetic_energy_all_elements`` does not lower).
+        # Identical to the per-substep projection-loop usage.
+        diagonal_kinetic_continuum_elements_up, diagonal_kinetic_continuum_elements_dn = (
+            compute_kinetic_energy_all_elements_fast_update(
+                wavefunction_data=hamiltonian_data.wavefunction_data,
+                r_up_carts=r_up_carts,
+                r_dn_carts=r_dn_carts,
+                geminal_inverse=A_old_inv,
+            )
+        )
+    else:
+        diagonal_kinetic_continuum_elements_up, diagonal_kinetic_continuum_elements_dn = compute_kinetic_energy_all_elements(
+            wavefunction_data=hamiltonian_data.wavefunction_data,
+            r_up_carts=r_up_carts,
+            r_dn_carts=r_dn_carts,
+        )
+
+    if use_fast_update:
+        if A_old_inv is None:
+            # precompute geminal inverse for fast updates: the shared seed
+            # pseudo-inverse (row/column-equilibrated SVD, ``rcond_svd`` cutoff,
+            # conjugate factors for complex Bloch geminals).
+            geminal = compute_geminal_all_elements(
+                geminal_data=hamiltonian_data.wavefunction_data.geminal_data,
+                r_up_carts=r_up_carts,
+                r_dn_carts=r_dn_carts,
+            )
+            A_old_inv = _geminal_pinv_from_matrix(geminal)
+        # Otherwise use the running Sherman-Morrison inverse threaded from the
+        # projection loop is used verbatim (no fresh SVD lowers).
+
+        # compute discretized kinetic energy and mesh (with a random rotation)
+        # Measurement-point e_L: this is the OBSERVABLE evaluation, not
+        # a projection sub-step, and it currently takes no mesh state.
+        with route_site("observable"):
+            _, _, elements_non_diagonal_kinetic_part = compute_discretized_kinetic_energy_fast_update(
+                alat=alat,
+                wavefunction_data=hamiltonian_data.wavefunction_data,
+                A_old_inv=A_old_inv,
+                r_up_carts=r_up_carts,
+                r_dn_carts=r_dn_carts,
+                RT=kinetic_RT,
+            )
+    else:
+        A_old_inv = None
+        # compute discretized kinetic energy and mesh (with a random rotation)
+        _, _, elements_non_diagonal_kinetic_part = compute_discretized_kinetic_energy(
+            alat=alat,
+            wavefunction_data=hamiltonian_data.wavefunction_data,
+            r_up_carts=r_up_carts,
+            r_dn_carts=r_dn_carts,
+            RT=kinetic_RT,
+        )
+    # spin-filp
+    elements_non_diagonal_kinetic_part_FN = jnp.minimum(elements_non_diagonal_kinetic_part, 0.0)
+    non_diagonal_sum_hamiltonian_kinetic = jnp.sum(elements_non_diagonal_kinetic_part_FN)
+    diagonal_kinetic_part_SP = jnp.sum(jnp.maximum(elements_non_diagonal_kinetic_part, 0.0))
+    # regularizations
+    elements_non_diagonal_kinetic_part_all = elements_non_diagonal_kinetic_part.reshape(-1, 6)
+    sign_flip_flags_elements = jnp.any(elements_non_diagonal_kinetic_part_all >= 0, axis=1)
+    non_diagonal_kinetic_part_elements = jnp.sum(elements_non_diagonal_kinetic_part_all + 1.0 / (2.0 * alat**2), axis=1)
+    sign_flip_flags_elements_up, sign_flip_flags_elements_dn = jnp.split(sign_flip_flags_elements, [len(r_up_carts)])
+    non_diagonal_kinetic_part_elements_up, non_diagonal_kinetic_part_elements_dn = jnp.split(
+        non_diagonal_kinetic_part_elements, [len(r_up_carts)]
+    )
+
+    # compute diagonal elements, el-el
+    diagonal_bare_coulomb_part_el_el = compute_coulomb_potential_ee_dispatch(
+        coulomb_potential_data=hamiltonian_data.coulomb_potential_data,
+        r_up_carts=r_up_carts,
+        r_dn_carts=r_dn_carts,
+    )
+
+    # compute diagonal elements, ion-ion
+    diagonal_bare_coulomb_part_ion_ion = compute_coulomb_potential_ii_dispatch(
+        coulomb_potential_data=hamiltonian_data.coulomb_potential_data
+    )
+
+    # compute diagonal elements, el-ion
+    diagonal_bare_coulomb_part_el_ion_elements_up, diagonal_bare_coulomb_part_el_ion_elements_dn = (
+        compute_coulomb_potential_ei_dispatch(
+            coulomb_potential_data=hamiltonian_data.coulomb_potential_data,
+            r_up_carts=r_up_carts,
+            r_dn_carts=r_dn_carts,
+        )
+    )
+
+    # compute diagonal elements, el-ion, discretized
+    (
+        diagonal_bare_coulomb_part_el_ion_discretized_elements_up,
+        diagonal_bare_coulomb_part_el_ion_discretized_elements_dn,
+    ) = compute_coulomb_potential_ei_discretized_dispatch(
+        coulomb_potential_data=hamiltonian_data.coulomb_potential_data,
+        r_up_carts=r_up_carts,
+        r_dn_carts=r_dn_carts,
+        alat=alat,
+    )
+
+    # compose discretized el-ion potentials
+    diagonal_bare_coulomb_part_el_ion_zv_up = (
+        diagonal_bare_coulomb_part_el_ion_elements_up
+        + diagonal_kinetic_continuum_elements_up
+        - non_diagonal_kinetic_part_elements_up
+    )
+    # The singularity of the bare coulomb potential is cut only for all-electron calculations. (c.f., parcutg=2 in TurboRVB).
+    # The discretized bare coulomb potential is replaced with the standard bare coulomb potential without any truncation for effective core potential calculations. (c.f., parcutg=1 in TurboRVB).
+    if hamiltonian_data.coulomb_potential_data.ecp_flag:
+        diagonal_bare_coulomb_part_el_ion_ei_up = diagonal_bare_coulomb_part_el_ion_elements_up
+    else:
+        diagonal_bare_coulomb_part_el_ion_ei_up = diagonal_bare_coulomb_part_el_ion_discretized_elements_up
+    diagonal_bare_coulomb_part_el_ion_max_up = jnp.maximum(
+        diagonal_bare_coulomb_part_el_ion_zv_up, diagonal_bare_coulomb_part_el_ion_ei_up
+    )
+    diagonal_bare_coulomb_part_el_ion_opt_up = jnp.where(
+        sign_flip_flags_elements_up, diagonal_bare_coulomb_part_el_ion_max_up, diagonal_bare_coulomb_part_el_ion_zv_up
+    )
+
+    # compose discretized el-ion potentials
+    diagonal_bare_coulomb_part_el_ion_zv_dn = (
+        diagonal_bare_coulomb_part_el_ion_elements_dn
+        + diagonal_kinetic_continuum_elements_dn
+        - non_diagonal_kinetic_part_elements_dn
+    )
+    # The singularity of the bare coulomb potential is cut only for all-electron calculations. (c.f., parcutg=2 in TurboRVB).
+    # The discretized bare coulomb potential is replaced with the standard bare coulomb potential without any truncation for effective core potential calculations. (c.f., parcutg=1 in TurboRVB).
+    if hamiltonian_data.coulomb_potential_data.ecp_flag:
+        diagonal_bare_coulomb_part_el_ion_ei_dn = diagonal_bare_coulomb_part_el_ion_elements_dn
+    else:
+        diagonal_bare_coulomb_part_el_ion_ei_dn = diagonal_bare_coulomb_part_el_ion_discretized_elements_dn
+    diagonal_bare_coulomb_part_el_ion_max_dn = jnp.maximum(
+        diagonal_bare_coulomb_part_el_ion_zv_dn, diagonal_bare_coulomb_part_el_ion_ei_dn
+    )
+    diagonal_bare_coulomb_part_el_ion_opt_dn = jnp.where(
+        sign_flip_flags_elements_dn, diagonal_bare_coulomb_part_el_ion_max_dn, diagonal_bare_coulomb_part_el_ion_zv_dn
+    )
+
+    # final bare coulomb part
+    discretized_diagonal_bare_coulomb_part = (
+        diagonal_bare_coulomb_part_el_el
+        + diagonal_bare_coulomb_part_ion_ion
+        + jnp.sum(diagonal_bare_coulomb_part_el_ion_opt_up)
+        + jnp.sum(diagonal_bare_coulomb_part_el_ion_opt_dn)
+    )
+
+    # with ECP
+    if hamiltonian_data.coulomb_potential_data.ecp_flag:
+        # ecp local
+        diagonal_ecp_local_part = compute_ecp_local_parts_all_pairs(
+            coulomb_potential_data=hamiltonian_data.coulomb_potential_data,
+            r_up_carts=r_up_carts,
+            r_dn_carts=r_dn_carts,
+        )
+
+        if non_local_move == "tmove":
+            # ecp non-local (t-move)
+            if use_fast_update:
+                mesh_non_local_ecp_part_r_up_carts, mesh_non_local_ecp_part_r_dn_carts, V_nonlocal, _ = (
+                    compute_ecp_non_local_parts_nearest_neighbors_fast_update(
+                        coulomb_potential_data=hamiltonian_data.coulomb_potential_data,
+                        wavefunction_data=hamiltonian_data.wavefunction_data,
+                        r_up_carts=r_up_carts,
+                        r_dn_carts=r_dn_carts,
+                        flag_determinant_only=False,
+                        A_old_inv=A_old_inv,
+                        RT=ecp_RT,
+                    )
+                )
+            else:
+                mesh_non_local_ecp_part_r_up_carts, mesh_non_local_ecp_part_r_dn_carts, V_nonlocal, _ = (
+                    compute_ecp_non_local_parts_nearest_neighbors(
+                        coulomb_potential_data=hamiltonian_data.coulomb_potential_data,
+                        wavefunction_data=hamiltonian_data.wavefunction_data,
+                        r_up_carts=r_up_carts,
+                        r_dn_carts=r_dn_carts,
+                        flag_determinant_only=False,
+                        RT=ecp_RT,
+                    )
+                )
+
+            V_nonlocal_FN = jnp.minimum(V_nonlocal, 0.0)
+            diagonal_ecp_part_SP = jnp.sum(jnp.maximum(V_nonlocal, 0.0))
+            non_diagonal_sum_hamiltonian_ecp = jnp.sum(V_nonlocal_FN)
+            non_diagonal_sum_hamiltonian = non_diagonal_sum_hamiltonian_kinetic + non_diagonal_sum_hamiltonian_ecp
+
+        elif non_local_move == "dltmove":
+            if use_fast_update:
+                mesh_non_local_ecp_part_r_up_carts, mesh_non_local_ecp_part_r_dn_carts, V_nonlocal, _ = (
+                    compute_ecp_non_local_parts_nearest_neighbors_fast_update(
+                        coulomb_potential_data=hamiltonian_data.coulomb_potential_data,
+                        wavefunction_data=hamiltonian_data.wavefunction_data,
+                        r_up_carts=r_up_carts,
+                        r_dn_carts=r_dn_carts,
+                        flag_determinant_only=True,
+                        A_old_inv=A_old_inv,
+                        RT=ecp_RT,
+                    )
+                )
+            else:
+                mesh_non_local_ecp_part_r_up_carts, mesh_non_local_ecp_part_r_dn_carts, V_nonlocal, _ = (
+                    compute_ecp_non_local_parts_nearest_neighbors(
+                        coulomb_potential_data=hamiltonian_data.coulomb_potential_data,
+                        wavefunction_data=hamiltonian_data.wavefunction_data,
+                        r_up_carts=r_up_carts,
+                        r_dn_carts=r_dn_carts,
+                        flag_determinant_only=True,
+                        RT=ecp_RT,
+                    )
+                )
+
+            V_nonlocal_FN = jnp.minimum(V_nonlocal, 0.0)
+            diagonal_ecp_part_SP = jnp.sum(jnp.maximum(V_nonlocal, 0.0))
+
+            if use_fast_update:
+                Jastrow_ratio = _compute_ratio_Jastrow_part_rank1_update(
+                    jastrow_data=hamiltonian_data.wavefunction_data.jastrow_data,
+                    old_r_up_carts=r_up_carts,
+                    old_r_dn_carts=r_dn_carts,
+                    new_r_up_carts_arr=mesh_non_local_ecp_part_r_up_carts,
+                    new_r_dn_carts_arr=mesh_non_local_ecp_part_r_dn_carts,
+                )
+            else:
+                Jastrow_ref = compute_Jastrow_part_ratio_zone(
+                    jastrow_data=hamiltonian_data.wavefunction_data.jastrow_data,
+                    r_up_carts=r_up_carts,
+                    r_dn_carts=r_dn_carts,
+                )
+                Jastrow_on_mesh = vmap(compute_Jastrow_part_ratio_zone, in_axes=(None, 0, 0))(
+                    hamiltonian_data.wavefunction_data.jastrow_data,
+                    mesh_non_local_ecp_part_r_up_carts,
+                    mesh_non_local_ecp_part_r_dn_carts,
+                )
+                Jastrow_ratio = jnp.exp(Jastrow_on_mesh - Jastrow_ref)
+            V_nonlocal_FN = V_nonlocal_FN * Jastrow_ratio
+
+            non_diagonal_sum_hamiltonian_ecp = jnp.sum(V_nonlocal_FN)
+            non_diagonal_sum_hamiltonian = non_diagonal_sum_hamiltonian_kinetic + non_diagonal_sum_hamiltonian_ecp
+
+        else:
+            raise NotImplementedError
+
+        V_diag = (
+            diagonal_kinetic_part
+            + discretized_diagonal_bare_coulomb_part
+            + diagonal_ecp_local_part
+            + diagonal_kinetic_part_SP
+            + diagonal_ecp_part_SP
+        )
+
+        V_nondiag = non_diagonal_sum_hamiltonian
+
+        # Measurement local energy (novar=0 split, cf. TurboRVB
+        # enertrue with novar=0): continuum e_L from the per-electron
+        # continuum kinetic + BARE el-ion potential, no lattice hop
+        # terms, no sign-flip max clip. Equals V_diag + V_nondiag on
+        # non-clipped configurations by the zero-variance identity.
+        e_L_meas = (
+            diagonal_bare_coulomb_part_el_el
+            + diagonal_bare_coulomb_part_ion_ion
+            + jnp.sum(diagonal_bare_coulomb_part_el_ion_elements_up + diagonal_kinetic_continuum_elements_up)
+            + jnp.sum(diagonal_bare_coulomb_part_el_ion_elements_dn + diagonal_kinetic_continuum_elements_dn)
+            + diagonal_ecp_local_part
+            + diagonal_ecp_part_SP
+            + non_diagonal_sum_hamiltonian_ecp
+        )
+
+    # with all electrons
+    else:
+        non_diagonal_sum_hamiltonian = non_diagonal_sum_hamiltonian_kinetic
+
+        V_diag = diagonal_kinetic_part + discretized_diagonal_bare_coulomb_part + diagonal_kinetic_part_SP
+
+        V_nondiag = non_diagonal_sum_hamiltonian
+
+        # Measurement local energy (novar=0 split) -- see ECP branch.
+        e_L_meas = (
+            diagonal_bare_coulomb_part_el_el
+            + diagonal_bare_coulomb_part_ion_ion
+            + jnp.sum(diagonal_bare_coulomb_part_el_ion_elements_up + diagonal_kinetic_continuum_elements_up)
+            + jnp.sum(diagonal_bare_coulomb_part_el_ion_elements_dn + diagonal_kinetic_continuum_elements_dn)
+        )
+
+    return (V_diag, V_nondiag, e_L_meas)
+
+
+@partial(jit, static_argnums=(4, 6))
+def _compute_local_energy_n(
+    hamiltonian_data: Hamiltonian_data,
+    r_up_carts: jnpt.ArrayLike,
+    r_dn_carts: jnpt.ArrayLike,
+    RT: jnpt.ArrayLike,
+    non_local_move: NonLocalMove,
+    alat: float,
+    use_fast_update: bool = True,
+) -> jax.Array:
+    _V_diag, _V_nondiag, e_L_meas = _compute_V_elements_n(
+        hamiltonian_data=hamiltonian_data,
+        r_up_carts=r_up_carts,
+        r_dn_carts=r_dn_carts,
+        kinetic_RT=RT,
+        ecp_RT=RT,
+        non_local_move=non_local_move,
+        alat=alat,
+        use_fast_update=use_fast_update,
+    )
+    # novar=0 split: forces/stress differentiate the MEASUREMENT
+    # (continuum) local energy -- mixed-average estimator, no dw/dR.
+    return e_L_meas
+
+
+# Pre-compile all vmap callables once so the JAX jit cache is always hit
+# on subsequent calls (avoids per-step re-trace / re-compile overhead).
+# static_argnums mirrors the @partial(jit, static_argnums=...) on the inner
+# functions so that Python-level conditionals are resolved at compile time.
+_jit_vmap_projection_n = jit(
+    vmap(
+        _projection_n,
+        in_axes=(0, 0, 0, 0, 0, None, None, None, None, None, None),
+        axis_name=_GFMC_WALKER_AXIS,
+    ),
+    static_argnums=(6, 7, 8),  # num_mcmc_per_measurement, random_discretized_mesh, non_local_move
+)
+_jit_vmap_V_elements_n = jit(
+    # The trailing axis-0 argument is the per-walker running SM inverse.
+    # (``self.__latest_A_old_inv``), so the per-step e_L recompute lowers
+    # zero fresh SVDs (the inline pinv seed above is skipped).
+    vmap(_compute_V_elements_n, in_axes=(None, 0, 0, 0, 0, None, None, None, 0)),
+    static_argnums=(5, 7),  # non_local_move, use_fast_update
+)
+
+# In-trace position-gradient mask. As in the t-move route, an eager
+# mask is ineffective because stop_gradient only acts on traced values.
+_POSITION_GRAD_MASK_KWARGS_LRDMC_N = dict(
+    opt_J1_param=False,
+    opt_J2_param=False,
+    opt_J3_param=False,
+    opt_geminal=False,
+)
+
+
+def _e_L_n_with_position_mask(
+    active_positions: ActivePositions,
+    base_h: Hamiltonian_data,
+    r_up: jax.Array,
+    r_dn: jax.Array,
+    RT: jax.Array,
+    non_local_move: NonLocalMove,
+    alat: float,
+    use_fast_update: bool,
+) -> jax.Array:
+    h = _inject_active_positions(base_h, active_positions)
+    masked_wf = h.wavefunction_data.with_param_grad_mask(**_POSITION_GRAD_MASK_KWARGS_LRDMC_N)
+    return _compute_local_energy_n(
+        h.replace(wavefunction_data=masked_wf), r_up, r_dn, RT, non_local_move, alat, use_fast_update
+    )
+
+
+# Project the complex Bloch local energy to its physical real component
+# before differentiating the force.
+def _real_e_L_n_with_position_mask(*args: Any, **kwargs: Any) -> jax.Array:
+    return jnp.real(_e_L_n_with_position_mask(*args, **kwargs))
+
+
+# Automatic-differentiation reference (debug) of the GFMC_n HF force. Production
+# (``GFMC_n.run``) uses the analytic ``jqmc.derivatives.gfmc.grad_e_L_n_wrt_positions``
+# kernel; no driver calls this ``jax.grad`` of the LRDMC lattice-discretised
+# ``_compute_local_energy_n`` (alat/fixed-node, ``w_L``-consistent).
+_jit_vmap_grad_e_L_n_autograd = jit(
+    vmap(
+        grad(_real_e_L_n_with_position_mask, argnums=(0, 2, 3)),
+        in_axes=(None, None, 0, 0, 0, None, None, None),
+    ),
+    static_argnums=(5, 7),  # non_local_move, use_fast_update
+)
+
+
+# LRDMC strained-energy kernels for Hellmann-Feynman and Pulay stress mirror
+# of the GFMC_t variant (see ``GFMC_t.run``). ``F = I + eps`` is applied
+# to every Structure_data leaf in the Hamiltonian (via ``_apply_strain``)
+# and to the electron coords / ECP mesh / wavefunction; ``jax.jacrev``
+# at ``eps = 0`` yields the per-walker sigma_HF / sigma_PP.
+# ``non_local_move`` and ``alat`` are forwarded unchanged --- the LRDMC
+# lattice-projector discretisation operates in the strained frame just
+# like in the un-strained one.
+def _compute_local_energy_n_strained(
+    hamiltonian_data: Hamiltonian_data,
+    r_up_carts: jax.Array,
+    r_dn_carts: jax.Array,
+    RT: jax.Array,
+    non_local_move: NonLocalMove,
+    alat: float,
+    strain: jax.Array,
+) -> jax.Array:
+    F = jnp.eye(3, dtype=jnp.float64) + strain
+    new_h = hamiltonian_data._apply_strain(F)
+    new_r_up = r_up_carts @ F.T
+    new_r_dn = r_dn_carts @ F.T
+    # Rotation not strained: fixed ECP quadrature directions.
+    new_RT = RT
+    # use_fast_update=False (eager recompute): the fast-update kinetic
+    # path builds the geminal inverse via an SVD pseudo-inverse
+    # (``jnp.where(s > eps_rcond * s[0], 1/s, 0)``), whose strain
+    # derivative is NaN (dropped / near-degenerate singular values make
+    # the masked 1/s branch non-differentiable). The eager path has a
+    # clean strain gradient and is value-identical. Matches the GFMC_n
+    # force kernel (``_jit_vmap_grad_e_L_n`` is called with
+    # use_fast_update=False) and the eager _GFMC_n_debug oracle. The
+    # strain derivative is a per-measurement observable, not the hot
+    # move path, so the fast-update speedup is irrelevant here.
+    return _compute_local_energy_n(new_h, new_r_up, new_r_dn, new_RT, non_local_move, alat, use_fast_update=False)
+
+
+# Complex Bloch uses the same physical-real projection as the force
+# gradient; differentiating Re(e_L) yields the physical stress and is
+# a no-op at Gamma.
+def _real_compute_local_energy_n_strained(*args: Any, **kwargs: Any) -> jax.Array:
+    return jnp.real(_compute_local_energy_n_strained(*args, **kwargs))
+
+
+# Automatic-differentiation reference (debug) of the GFMC_n HF stress. Production
+# (``GFMC_n.run``) uses the analytic ``jqmc.derivatives.gfmc.grad_e_L_n_wrt_strain``
+# kernel; no driver calls this jacrev of the LRDMC lattice-discretised
+# ``_compute_local_energy_n`` (alat/fixed-node, w_L-consistent).
+_jit_vmap_local_stress_HF_n_autograd = jit(
+    vmap(
+        jax.jacrev(_real_compute_local_energy_n_strained, argnums=6),
+        in_axes=(None, 0, 0, 0, None, None, None),
+    ),
+    static_argnums=(4,),  # non_local_move
+)
+
+_jit_vmap_swct_omega_n = jit(vmap(evaluate_swct_omega, in_axes=(None, 0)))
+# Fused twin (see swct.evaluate_swct_omega_dot / the GFMC_t site).
+_jit_vmap_swct_omega_dot_n = jit(evaluate_swct_omega_dot_batched)
+_jit_vmap_swct_domega_n = jit(vmap(evaluate_swct_domega, in_axes=(None, 0)))
+
+
 class GFMC_n(_GFMCBase):
     """GFMC class. Running GFMC with multiple walkers.
 
@@ -7503,6 +8805,13 @@ class GFMC_n(_GFMCBase):
             (``COMM_WORLD``); the twist-averaged driver passes one communicator per twist.
         world_comm_in (MPI.Comm | None):
             all-rank communicator. ``None`` uses ``mpi_comm_in``.
+        max_restart_chk_size_gb (float):
+            upper limit, in GB (1 GB = 10^9 bytes), on the restart checkpoint as a whole. The history
+            keeps one row per measurement step; its observables are averaged over the walkers of all
+            MPI processes and stored once, so its size does not grow with the number of walkers or
+            processes. ``run`` raises ``ValueError`` before sampling if the stored history, the
+            requested steps and the part that does not grow with the steps would exceed the limit.
+            Default is ``MAX_RESTART_CHK_SIZE_GB``. It is not stored in the checkpoint.
     """
 
     def __init__(
@@ -7524,6 +8833,7 @@ class GFMC_n(_GFMCBase):
         mpc_cutoff: float = MPC_CUTOFF_HA,
         mpi_comm_in: MPI.Comm | None = None,
         world_comm_in: MPI.Comm | None = None,
+        max_restart_chk_size_gb: float = MAX_RESTART_CHK_SIZE_GB,
     ) -> None:
         """Initialize a GFMC_n driver and set up walker state."""
         _validate_gfmc_alat(alat)
@@ -7547,7 +8857,14 @@ class GFMC_n(_GFMCBase):
             mpc_cutoff=mpc_cutoff,
             mpi_comm_in=mpi_comm_in,
             world_comm_in=world_comm_in,
+            max_restart_chk_size_gb=max_restart_chk_size_gb,
         )
+
+    def _class_history_row_nbytes(self) -> int:
+        """The root-owned E_scf products ``G_L`` and ``G_e_L``: one value each per step."""
+        if self._mpi_rank != 0:
+            return 0
+        return int(np.dtype(np.float64).itemsize + self._stored_e_L.dtype.itemsize)
 
     def _init_attributes_class_specific(self) -> None:
         # stored G_L and G_e_L for updating the E_scf (kept as lists -- variable count per run)
@@ -7657,17 +8974,32 @@ class GFMC_n(_GFMCBase):
     def num_gfmc_collect_steps(self, num_gfmc_collect_steps: int) -> None:
         """Set num_gfmc_collect_steps."""
         if num_gfmc_collect_steps < GFMC_MIN_COLLECT_STEPS:
-            logger.warning(f"num_gfmc_collect_steps should be larger than {GFMC_MIN_COLLECT_STEPS}")
+            logger.warning(jsonl.WARNING_GFMC_COLLECT_STEPS(_minimum=GFMC_MIN_COLLECT_STEPS))
         self._num_gfmc_collect_steps = num_gfmc_collect_steps
 
-    def run(self, num_mcmc_steps: int = 50, max_time: int = 86400) -> None:
+    def run(
+        self, num_mcmc_steps: int = 50, max_time: int = 86400, *, _manage_external_control: bool = True
+    ) -> SamplerStopReason | None:
         """Run LRDMC with multiple walkers.
 
         Args:
             num_mcmc_steps (int): number of branching steps (reconfigurations of walkers).
             max_time (int): maximum time in sec.
+
+        Returns:
+            ``"max_time"`` or ``"stop_flag"`` (``stop = true`` in ``external_control_gfmc.toml``)
+            when that check left the branching loop, else ``None``. Every rank of the run's
+            communicator returns the same value; a stop at the last requested step still names its reason.
+
+        Notes:
+            Creates ``external_control_gfmc.toml`` to allow external stop requests and
+            removes it at the end. With ``_manage_external_control=False`` the caller
+            owns that file: this run only reads it. The twist-averaged driver uses it to
+            keep one file alive until every twist has finished.
         """
         _check_mpi4py_jax_distribution_consistency()
+        # The restart checkpoint at the end of this run must fit the size limit.
+        self._refuse_oversized_restart_checkpoint(num_mcmc_steps)
 
         # set timer
         timer_projection_init = 0.0
@@ -7684,11 +9016,14 @@ class GFMC_n(_GFMCBase):
         timer_update_E_scf = 0.0
 
         # toml(control) filename
-        toml_filename = "external_control_gfmc.toml"
+        toml_filename = _GFMC_CONTROL_FILE
+        # Why the loop below was left early (decided on the root, broadcast): returned to the caller.
+        stop_reason: SamplerStopReason | None = None
 
         # create the single per-invocation control file (world root owns it;
         # see _init_external_control_file for the twist-average rationale).
-        _init_external_control_file(toml_filename, self._world_comm)
+        if _manage_external_control:
+            _init_external_control_file(toml_filename, self._world_comm)
         self._mpi_comm.Barrier()
 
         gfmc_total_start = time.perf_counter()
@@ -7705,7 +9040,7 @@ class GFMC_n(_GFMCBase):
         # update / binning stay Python (MPI collectives), unchanged.
         _rs_gfmc = self._resolve_native_gfmc_chunk("n")
         _rs_gfmc_chunk = _rs_gfmc is not None
-        _rs_mpc_observable = self._mpc and _rust_cpu_backend_active()
+        _rs_mpc_observable = self._mpc and rust_route_active()
         if _rs_gfmc_chunk:
             _rs_obs_ctx = _rs_gfmc["ctx"]
             _rs_ecp_w = _rs_gfmc["ecp_w"]
@@ -7717,1306 +9052,56 @@ class GFMC_n(_GFMCBase):
             # Empty injected-rotation input selects native mesh generation.
             _RS_EMPTY_RTS_BATCH = np.zeros((0, 1, 3, 3), dtype=np.float64)
 
-        # precompute geminal inverses per walker for fast updates across projections
-
-        def _compute_initial_geminal_n(r_up_carts: jax.Array, r_dn_carts: jax.Array) -> jax.Array:
-            return compute_geminal_all_elements(
-                geminal_data=self._hamiltonian_data.wavefunction_data.geminal_data,
-                r_up_carts=r_up_carts,
-                r_dn_carts=r_dn_carts,
-            )
-
-        # Reuse the cached jit callable when present. This one is
-        # EXECUTED right here (it reseeds the running SM inverse at the
-        # current walker positions), so only the compile is skippable.
-        _driver_cache_early = getattr(self, "_projection_driver_cache", None)
-        if _driver_cache_early is not None and _driver_cache_early["hamiltonian"] is self._hamiltonian_data:
-            _jit_vmap_A_inv_n = _driver_cache_early["A_inv"]
-        else:
-            # The shared seed / refresh inverse of the whole walker batch (LU-first with an SVD
-            # fallback off the CPU backend, issue #533).
-            _jit_vmap_A_inv_n = jit(
-                lambda r_up, r_dn: _geminal_pinv_batched(vmap(_compute_initial_geminal_n, in_axes=(0, 0))(r_up, r_dn))
-            )
-        self.__latest_A_old_inv = _jit_vmap_A_inv_n(self._latest_r_up_carts, self._latest_r_dn_carts)
-
-        # projection function.
-        @jit
-        def _generate_rotation_matrix_n(
-            alpha: jnpt.ArrayLike,
-            beta: jnpt.ArrayLike,
-            gamma: jnpt.ArrayLike,
-        ) -> jax.Array:
-            # Precompute all necessary cosines and sines
-            cos_a, sin_a = jnp.cos(alpha), jnp.sin(alpha)
-            cos_b, sin_b = jnp.cos(beta), jnp.sin(beta)
-            cos_g, sin_g = jnp.cos(gamma), jnp.sin(gamma)
-
-            # Combine the rotations directly
-            R = jnp.array(
-                [
-                    [cos_b * cos_g, cos_g * sin_a * sin_b - cos_a * sin_g, sin_a * sin_g + cos_a * cos_g * sin_b],
-                    [cos_b * sin_g, cos_a * cos_g + sin_a * sin_b * sin_g, cos_a * sin_b * sin_g - cos_g * sin_a],
-                    [-sin_b, cos_b * sin_a, cos_a * cos_b],
-                ],
-                dtype=jnp.float64,
-            )
-            return R
-
-        @partial(jit, static_argnums=(6, 7, 8))
-        def _projection_n(
-            init_w_L: float,
-            init_r_up_carts: jnpt.ArrayLike,
-            init_r_dn_carts: jnpt.ArrayLike,
-            init_A_old_inv: jnpt.ArrayLike,
-            init_jax_PRNG_key: jnpt.ArrayLike,
-            E_scf: float,
-            num_mcmc_per_measurement: int,
-            random_discretized_mesh: bool,
-            non_local_move: NonLocalMove,
-            alat: float,
-            hamiltonian_data: Hamiltonian_data,
-        ) -> GFMCProjectionNResult:
-            """Do projection, compatible with vmap.
-
-            Do projection for a set of (r_up_cart, r_dn_cart).
-
-            Args:
-                init_w_L (float): weight before projection
-                init_r_up_carts (jnpt.ArrayLike): up-electron positions (N_e^up, 3) before projection
-                init_r_dn_carts (jnpt.ArrayLike): dn-electron positions (N_e^dn, 3) before projection
-                init_A_old_inv (jnpt.ArrayLike): cached inverse geminal matrix before projection
-                init_jax_PRNG_key (jnpt.ArrayLike): JAX PRNG key before projection
-                E_scf (float): Self-consistent E (Hartree)
-                num_mcmc_per_measurement (int): the number of GFMC projections per measurement
-                random_discretized_mesh (bool): Flag for the random discretization mesh in the kinetic part.
-                non_local_move (str): treatment of the spin-flip term. tmove (Casula's T-move) or dtmove (Determinant Locality Approximation with Casula's T-move)
-                alat (float): discretized grid length (bohr)
-                hamiltonian_data (Hamiltonian_data): an instance of Hamiltonian_data
-
-            Returns:
-                latest_w_L (float): weight after the final projection
-                latest_r_up_carts (N_e^up, 3) after the final projection
-                latest_r_dn_carts (N_e^dn, 3) after the final projection
-                latest_A_old_inv: cached inverse geminal matrix after the final projection
-                latest_RT (3, 3) rotation matrix used in the last projection
-                latest_V_diag (float): diagonal part of H (importance sampled) at the last projection
-                latest_V_nondiag (float): non-diagonal part of H (importance sampled) at the last projection
-            """
-
-            @jit
-            def _body_step_core(
-                i: jax.Array,
-                w_L: jax.Array,
-                r_up_carts: jax.Array,
-                r_dn_carts: jax.Array,
-                A_old_inv: jax.Array,
-                diagonal_kinetic_continuum_elements_up: jax.Array,
-                diagonal_kinetic_continuum_elements_dn: jax.Array,
-                j3_state: Jastrow_three_body_streaming_state | None = None,
-                det_ratio_state: Det_ratio_streaming_state | None = None,
-                kinetic_mesh_state: Discretized_kinetic_mesh_streaming_state | None = None,
-                ecp_mesh_state: Ecp_candidate_mesh_streaming_state | None = None,
-                pot_state: GFMCIntervalPotState | None = None,
-            ) -> GFMCProjectionNStepResult:
-                """Single GFMC projection step, parameterized by per-electron continuum kinetic energy.
-
-                Shared so that both the non-streaming path
-                (which recomputes ``compute_kinetic_energy_all_elements_fast_update`` from
-                scratch every step) and the streaming path (which reads the kinetic
-                energy from a maintained ``Kinetic_streaming_state``) can share the
-                identical post-kinetic logic. Returns the carry components plus the
-                ``(moved_spin_is_up, moved_index)`` pair that the streaming path needs
-                to advance its auxiliary state.
-
-                The optional ``j3_state`` (a ``Jastrow_three_body_streaming_state``
-                consistent with the current ``r_{up,dn}_carts``) lets the streaming
-                path avoid re-evaluating J3 AOs / W,U / cross-vec auxiliaries inside
-                the discretized-mesh kinetic ratio and the ECP non-local ratio. Pass
-                ``None`` (default) on the non-streaming path; the callees fall back to fresh
-                AO evaluation when ``j3_state is None``.
-                """
-                # compute diagonal elements, kinetic part
-                diagonal_kinetic_part = 3.0 / alat**2 * (len(r_up_carts) + len(r_dn_carts))
-
-                # The first random rotation is held fixed for this projection
-                # interval.  ``rotation_keys`` is still generated for every
-                # substep below, so the PRNG key schedule is one split per substep.
-                R = interval_R
-                ecp_R = interval_ecp_R
-
-                # compute discretized kinetic energy and mesh (with a random rotation)
-                if kinetic_mesh_state is None:
-                    # Same contract as the GFMC_t twin: the state-building
-                    # sub-step cannot consume the state it produces.
-                    with route_site("substep0"):
-                        mesh_kinetic_part_r_up_carts, mesh_kinetic_part_r_dn_carts, elements_non_diagonal_kinetic_part = (
-                            compute_discretized_kinetic_energy_fast_update(
-                                alat=alat,
-                                wavefunction_data=hamiltonian_data.wavefunction_data,
-                                A_old_inv=A_old_inv,
-                                r_up_carts=r_up_carts,
-                                r_dn_carts=r_dn_carts,
-                                RT=R.T,
-                                j3_state=j3_state,
-                                det_ratio_state=det_ratio_state,
-                            )
-                        )
-                else:
-                    mesh_kinetic_part_r_up_carts, mesh_kinetic_part_r_dn_carts, elements_non_diagonal_kinetic_part = (
-                        compute_discretized_kinetic_energy_from_streaming_state(
-                            alat=alat,
-                            wavefunction_data=hamiltonian_data.wavefunction_data,
-                            A_old_inv=A_old_inv,
-                            r_up_carts=r_up_carts,
-                            r_dn_carts=r_dn_carts,
-                            mesh_state=kinetic_mesh_state,
-                            j3_state=j3_state,
-                            det_ratio_state=det_ratio_state,
-                        )
-                    )
-                # spin-filp
-                elements_non_diagonal_kinetic_part_FN = jnp.minimum(elements_non_diagonal_kinetic_part, 0.0)
-                non_diagonal_sum_hamiltonian_kinetic = jnp.sum(elements_non_diagonal_kinetic_part_FN)
-                diagonal_kinetic_part_SP = jnp.sum(jnp.maximum(elements_non_diagonal_kinetic_part, 0.0))
-                # regularizations
-                elements_non_diagonal_kinetic_part_all = elements_non_diagonal_kinetic_part.reshape(-1, 6)
-                sign_flip_flags_elements = jnp.any(elements_non_diagonal_kinetic_part_all >= 0, axis=1)
-                non_diagonal_kinetic_part_elements = jnp.sum(
-                    elements_non_diagonal_kinetic_part_all + 1.0 / (2.0 * alat**2), axis=1
-                )
-                sign_flip_flags_elements_up, sign_flip_flags_elements_dn = jnp.split(
-                    sign_flip_flags_elements, [len(r_up_carts)]
-                )
-                non_diagonal_kinetic_part_elements_up, non_diagonal_kinetic_part_elements_dn = jnp.split(
-                    non_diagonal_kinetic_part_elements, [len(r_up_carts)]
-                )
-
-                # Incremental interval potential: static trace-time
-                # route decision -- see the GFMC_t `_projection_t_core` note.
-                _use_pot = pot_state is not None and _gfmc_pot_active(hamiltonian_data)
-                if _use_pot:
-                    global _GFMC_POT_TRACE_WITNESS
-                    _GFMC_POT_TRACE_WITNESS += 1
-                    _n_up_static = r_up_carts.shape[0]
-                    _n_e_static = _n_up_static + r_dn_carts.shape[0]
-                    (_pot_e_real_half, _pot_s_re, _pot_s_im, _pot_ei_bare, _pot_ei_disc, _pot_ecp_local, _) = pot_state
-                    diagonal_bare_coulomb_part_el_el = compute_ewald_ee_from_interval_state(
-                        _pot_e_real_half,
-                        _pot_s_re,
-                        _pot_s_im,
-                        _n_e_static,
-                        hamiltonian_data.coulomb_potential_data.ewald_data,
-                    )
-                    diagonal_bare_coulomb_part_ion_ion = compute_coulomb_potential_ii_dispatch(
-                        coulomb_potential_data=hamiltonian_data.coulomb_potential_data
-                    )
-                    diagonal_bare_coulomb_part_el_ion_elements_up = _pot_ei_bare[:_n_up_static]
-                    diagonal_bare_coulomb_part_el_ion_elements_dn = _pot_ei_bare[_n_up_static:]
-                    diagonal_bare_coulomb_part_el_ion_discretized_elements_up = _pot_ei_disc[:_n_up_static]
-                    diagonal_bare_coulomb_part_el_ion_discretized_elements_dn = _pot_ei_disc[_n_up_static:]
-                else:
-                    # compute diagonal elements, el-el
-                    diagonal_bare_coulomb_part_el_el = compute_coulomb_potential_ee_dispatch(
-                        coulomb_potential_data=hamiltonian_data.coulomb_potential_data,
-                        r_up_carts=r_up_carts,
-                        r_dn_carts=r_dn_carts,
-                    )
-
-                    # compute diagonal elements, ion-ion
-                    diagonal_bare_coulomb_part_ion_ion = compute_coulomb_potential_ii_dispatch(
-                        coulomb_potential_data=hamiltonian_data.coulomb_potential_data
-                    )
-
-                    # compute diagonal elements, el-ion
-                    diagonal_bare_coulomb_part_el_ion_elements_up, diagonal_bare_coulomb_part_el_ion_elements_dn = (
-                        compute_coulomb_potential_ei_dispatch(
-                            coulomb_potential_data=hamiltonian_data.coulomb_potential_data,
-                            r_up_carts=r_up_carts,
-                            r_dn_carts=r_dn_carts,
-                        )
-                    )
-
-                    # compute diagonal elements, el-ion, discretized
-                    (
-                        diagonal_bare_coulomb_part_el_ion_discretized_elements_up,
-                        diagonal_bare_coulomb_part_el_ion_discretized_elements_dn,
-                    ) = compute_coulomb_potential_ei_discretized_dispatch(
-                        coulomb_potential_data=hamiltonian_data.coulomb_potential_data,
-                        r_up_carts=r_up_carts,
-                        r_dn_carts=r_dn_carts,
-                        alat=alat,
-                    )
-
-                # compose discretized el-ion potentials
-                diagonal_bare_coulomb_part_el_ion_zv_up = (
-                    diagonal_bare_coulomb_part_el_ion_elements_up
-                    + diagonal_kinetic_continuum_elements_up
-                    - non_diagonal_kinetic_part_elements_up
-                )
-                # The singularity of the bare coulomb potential is cut only for all-electron calculations. (c.f., parcutg=2 in TurboRVB).
-                # The discretized bare coulomb potential is replaced with the standard bare coulomb potential without any truncation for effective core potential calculations. (c.f., parcutg=1 in TurboRVB).
-                if hamiltonian_data.coulomb_potential_data.ecp_flag:
-                    diagonal_bare_coulomb_part_el_ion_ei_up = diagonal_bare_coulomb_part_el_ion_elements_up
-                else:
-                    diagonal_bare_coulomb_part_el_ion_ei_up = diagonal_bare_coulomb_part_el_ion_discretized_elements_up
-                diagonal_bare_coulomb_part_el_ion_max_up = jnp.maximum(
-                    diagonal_bare_coulomb_part_el_ion_zv_up, diagonal_bare_coulomb_part_el_ion_ei_up
-                )
-                diagonal_bare_coulomb_part_el_ion_opt_up = jnp.where(
-                    sign_flip_flags_elements_up,
-                    diagonal_bare_coulomb_part_el_ion_max_up,
-                    diagonal_bare_coulomb_part_el_ion_zv_up,
-                )
-
-                # compose discretized el-ion potentials
-                diagonal_bare_coulomb_part_el_ion_zv_dn = (
-                    diagonal_bare_coulomb_part_el_ion_elements_dn
-                    + diagonal_kinetic_continuum_elements_dn
-                    - non_diagonal_kinetic_part_elements_dn
-                )
-                # The singularity of the bare coulomb potential is cut only for all-electron calculations. (c.f., parcutg=2 in TurboRVB).
-                # The discretized bare coulomb potential is replaced with the standard bare coulomb potential without any truncation for effective core potential calculations. (c.f., parcutg=1 in TurboRVB).
-                if hamiltonian_data.coulomb_potential_data.ecp_flag:
-                    diagonal_bare_coulomb_part_el_ion_ei_dn = diagonal_bare_coulomb_part_el_ion_elements_dn
-                else:
-                    diagonal_bare_coulomb_part_el_ion_ei_dn = diagonal_bare_coulomb_part_el_ion_discretized_elements_dn
-                diagonal_bare_coulomb_part_el_ion_max_dn = jnp.maximum(
-                    diagonal_bare_coulomb_part_el_ion_zv_dn, diagonal_bare_coulomb_part_el_ion_ei_dn
-                )
-                diagonal_bare_coulomb_part_el_ion_opt_dn = jnp.where(
-                    sign_flip_flags_elements_dn,
-                    diagonal_bare_coulomb_part_el_ion_max_dn,
-                    diagonal_bare_coulomb_part_el_ion_zv_dn,
-                )
-
-                # final bare coulomb part
-                discretized_diagonal_bare_coulomb_part = (
-                    diagonal_bare_coulomb_part_el_el
-                    + diagonal_bare_coulomb_part_ion_ion
-                    + jnp.sum(diagonal_bare_coulomb_part_el_ion_opt_up)
-                    + jnp.sum(diagonal_bare_coulomb_part_el_ion_opt_dn)
-                )
-
-                # if-else for all-electron, ECP with tmove, and ECP with dltmove
-                # with ECP
-                if hamiltonian_data.coulomb_potential_data.ecp_flag:
-                    # compute local energy, i.e., sum of all the hamiltonian (with importance sampling)
-                    # ecp local (carried per-electron rows on the incremental
-                    # route; electron-major sum -- an fp reordering of the
-                    # reference channel-major total, twin-bounded)
-                    if _use_pot:
-                        diagonal_ecp_local_part = jnp.sum(_pot_ecp_local)
-                    else:
-                        diagonal_ecp_local_part = compute_ecp_local_parts_all_pairs(
-                            coulomb_potential_data=hamiltonian_data.coulomb_potential_data,
-                            r_up_carts=r_up_carts,
-                            r_dn_carts=r_dn_carts,
-                        )
-
-                    if non_local_move == "tmove":
-                        # ecp non-local (t-move)
-                        mesh_non_local_ecp_part_r_up_carts, mesh_non_local_ecp_part_r_dn_carts, V_nonlocal, _ = (
-                            compute_ecp_non_local_parts_nearest_neighbors_fast_update(
-                                coulomb_potential_data=hamiltonian_data.coulomb_potential_data,
-                                wavefunction_data=hamiltonian_data.wavefunction_data,
-                                r_up_carts=r_up_carts,
-                                r_dn_carts=r_dn_carts,
-                                flag_determinant_only=False,
-                                A_old_inv=A_old_inv,
-                                RT=ecp_R.T,
-                                j3_state=j3_state,
-                                det_ratio_state=det_ratio_state,
-                                candidate_mesh_state=ecp_mesh_state,
-                            )
-                        )
-
-                        V_nonlocal_FN = jnp.minimum(V_nonlocal, 0.0)
-                        diagonal_ecp_part_SP = jnp.sum(jnp.maximum(V_nonlocal, 0.0))
-                        non_diagonal_sum_hamiltonian_ecp = jnp.sum(V_nonlocal_FN)
-                        non_diagonal_sum_hamiltonian = non_diagonal_sum_hamiltonian_kinetic + non_diagonal_sum_hamiltonian_ecp
-
-                        diagonal_sum_hamiltonian = (
-                            diagonal_kinetic_part
-                            + discretized_diagonal_bare_coulomb_part
-                            + diagonal_ecp_local_part
-                            + diagonal_kinetic_part_SP
-                            + diagonal_ecp_part_SP
-                        )
-
-                    elif non_local_move == "dltmove":
-                        mesh_non_local_ecp_part_r_up_carts, mesh_non_local_ecp_part_r_dn_carts, V_nonlocal, _ = (
-                            compute_ecp_non_local_parts_nearest_neighbors_fast_update(
-                                coulomb_potential_data=hamiltonian_data.coulomb_potential_data,
-                                wavefunction_data=hamiltonian_data.wavefunction_data,
-                                r_up_carts=r_up_carts,
-                                r_dn_carts=r_dn_carts,
-                                flag_determinant_only=True,
-                                A_old_inv=A_old_inv,
-                                RT=ecp_R.T,
-                                j3_state=j3_state,
-                                det_ratio_state=det_ratio_state,
-                                candidate_mesh_state=ecp_mesh_state,
-                            )
-                        )
-
-                        V_nonlocal_FN = jnp.minimum(V_nonlocal, 0.0)
-                        diagonal_ecp_part_SP = jnp.sum(jnp.maximum(V_nonlocal, 0.0))
-
-                        with route_site("projection" if ecp_mesh_state is not None else "substep0"):
-                            Jastrow_ratio = _compute_ratio_Jastrow_part_rank1_update(
-                                jastrow_data=hamiltonian_data.wavefunction_data.jastrow_data,
-                                old_r_up_carts=r_up_carts,
-                                old_r_dn_carts=r_dn_carts,
-                                new_r_up_carts_arr=mesh_non_local_ecp_part_r_up_carts,
-                                new_r_dn_carts_arr=mesh_non_local_ecp_part_r_dn_carts,
-                                j3_state=j3_state,
-                                j1_candidate_state=(ecp_mesh_state.j1_candidate_state if ecp_mesh_state is not None else None),
-                                _route_mesh="ecp" if ecp_mesh_state is not None else None,
-                                j3_candidate_state=(ecp_mesh_state.j3_candidate_state if ecp_mesh_state is not None else None),
-                                j2_candidate_state=(ecp_mesh_state.j2_candidate_state if ecp_mesh_state is not None else None),
-                                j_dtn_candidate_state=(
-                                    ecp_mesh_state.j_dtn_candidate_state if ecp_mesh_state is not None else None
-                                ),
-                            )
-
-                        V_nonlocal_FN = V_nonlocal_FN * Jastrow_ratio
-
-                        non_diagonal_sum_hamiltonian_ecp = jnp.sum(V_nonlocal_FN)
-                        non_diagonal_sum_hamiltonian = non_diagonal_sum_hamiltonian_kinetic + non_diagonal_sum_hamiltonian_ecp
-
-                        diagonal_sum_hamiltonian = (
-                            diagonal_kinetic_part
-                            + discretized_diagonal_bare_coulomb_part
-                            + diagonal_ecp_local_part
-                            + diagonal_kinetic_part_SP
-                            + diagonal_ecp_part_SP
-                        )
-
-                    else:
-                        logger.error(f"non_local_move = {non_local_move} is not yet implemented.")
-                        raise NotImplementedError
-
-                    # probability
-                    p_list = jnp.concatenate([jnp.ravel(elements_non_diagonal_kinetic_part_FN), jnp.ravel(V_nonlocal_FN)])
-                    # Under complex Bloch fixed-phase, take Re for the
-                    # categorical sampling so the cdf passed to searchsorted is
-                    # real-valued. Bit-identical at Gamma where p_list is real.
-                    p_list = jnp.real(p_list)
-                    non_diagonal_move_probabilities = p_list / p_list.sum()
-                    non_diagonal_move_mesh_r_up_carts = jnp.concatenate(
-                        [mesh_kinetic_part_r_up_carts, mesh_non_local_ecp_part_r_up_carts], axis=0
-                    )
-                    non_diagonal_move_mesh_r_dn_carts = jnp.concatenate(
-                        [mesh_kinetic_part_r_dn_carts, mesh_non_local_ecp_part_r_dn_carts], axis=0
-                    )
-
-                # with all electrons
-                else:
-                    non_diagonal_sum_hamiltonian = non_diagonal_sum_hamiltonian_kinetic
-                    # compute local energy, i.e., sum of all the hamiltonian (with importance sampling)
-                    p_list = jnp.ravel(elements_non_diagonal_kinetic_part_FN)
-                    # Under complex Bloch fixed-phase, take Re for the
-                    # categorical sampling so the cdf passed to searchsorted is
-                    # real-valued. Bit-identical at Gamma where p_list is real.
-                    p_list = jnp.real(p_list)
-                    non_diagonal_move_probabilities = p_list / p_list.sum()
-                    non_diagonal_move_mesh_r_up_carts = mesh_kinetic_part_r_up_carts
-                    non_diagonal_move_mesh_r_dn_carts = mesh_kinetic_part_r_dn_carts
-
-                    diagonal_sum_hamiltonian = (
-                        diagonal_kinetic_part + discretized_diagonal_bare_coulomb_part + diagonal_kinetic_part_SP
-                    )
-
-                # compute b_L_bar
-                # Complex Bloch uses the classical fixed-phase approximation
-                # for GFMC_n. The branching factor b_x is derived from a
-                # projector step exp(-(H - E_scf)); for complex Bloch we
-                # project both diagonal and non-diagonal pieces onto their Re
-                # parts so b_x stays real and w_L stays real-positive. Im
-                # parts contribute only a per-walker phase, which fixed-phase
-                # branching discards.
-                # Bit-identical at Gamma where everything is real.
-                b_x_bar = -1.0 * jnp.real(non_diagonal_sum_hamiltonian)
-
-                # compute bar_b_L
-                b_x = 1.0 / (jnp.real(diagonal_sum_hamiltonian) - E_scf) * b_x_bar
-
-                # update weight
-                w_L = w_L * b_x
-
-                # electron position update
-                # random choice
-                move_key = move_keys[i]
-                cdf = jnp.cumsum(non_diagonal_move_probabilities)
-                random_value = jax.random.uniform(move_key, minval=0.0, maxval=1.0)
-                k = jnp.searchsorted(cdf, random_value)
-                proposed_r_up_carts = non_diagonal_move_mesh_r_up_carts[k]
-                proposed_r_dn_carts = non_diagonal_move_mesh_r_dn_carts[k]
-
-                num_up_electrons = r_up_carts.shape[0]
-                num_dn_electrons = r_dn_carts.shape[0]
-
-                if num_up_electrons == 0:
-                    has_up_move = False
-                    up_index = 0
-                else:
-                    up_diff = jnp.any(r_up_carts != proposed_r_up_carts, axis=1)
-                    has_up_move = jnp.any(up_diff)
-                    up_index = jnp.argmax(up_diff)
-
-                if num_dn_electrons == 0:
-                    has_dn_move = False
-                    dn_index = 0
-                else:
-                    dn_diff = jnp.any(r_dn_carts != proposed_r_dn_carts, axis=1)
-                    has_dn_move = jnp.any(dn_diff)
-                    dn_index = jnp.argmax(dn_diff)
-
-                def _update_inv_up_n(_: None) -> jax.Array:
-                    # v construction: streaming path uses cached AO +
-                    # paired_dn from ``det_ratio_state``; non-streaming path falls
-                    # back to the twice-called row helper.
-                    if det_ratio_state is None:
-                        v = (
-                            compute_geminal_up_one_row_elements(
-                                geminal_data=hamiltonian_data.wavefunction_data.geminal_data,
-                                r_up_cart=jnp.reshape(proposed_r_up_carts[up_index], (1, 3)),
-                                r_dn_carts=r_dn_carts,
-                            )
-                            - compute_geminal_up_one_row_elements(
-                                geminal_data=hamiltonian_data.wavefunction_data.geminal_data,
-                                r_up_cart=jnp.reshape(r_up_carts[up_index], (1, 3)),
-                                r_dn_carts=r_dn_carts,
-                            )
-                        )[:, None]
-                    else:
-                        v = _compute_v_up_move_from_det_ratio_state(
-                            geminal_data=hamiltonian_data.wavefunction_data.geminal_data,
-                            state=det_ratio_state,
-                            moved_index=up_index,
-                            r_up_carts_proposed=proposed_r_up_carts,
-                        )[:, None]
-                    u = jax.nn.one_hot(up_index, num_up_electrons)[:, None]
-                    # The SM rank-1 update returns A_old_inv's dtype, so the result
-                    # agrees with the _no_update_n lax.cond branch, and a complex
-                    # Bloch A_old_inv keeps its imaginary part. Both lax.cond branches return
-                    # the same dtype (A_old_inv.dtype) keeping the cond-output
-                    # invariant intact.
-                    _, A_new_inv = _sherman_morrison_ratio_and_inverse(A_old_inv, u, v, moved_index=up_index, moved_is_up=True)
-                    return A_new_inv
-
-                def _no_update_n(_: None) -> jax.Array:
-                    return A_old_inv
-
-                if num_dn_electrons == 0:
-                    _update_inv_dn_n = _no_update_n
-                else:
-
-                    def _update_inv_dn_n(_: None) -> jax.Array:
-                        if det_ratio_state is None:
-                            u = (
-                                compute_geminal_dn_one_column_elements(
-                                    geminal_data=hamiltonian_data.wavefunction_data.geminal_data,
-                                    r_up_carts=r_up_carts,
-                                    r_dn_cart=jnp.reshape(proposed_r_dn_carts[dn_index], (1, 3)),
-                                )
-                                - compute_geminal_dn_one_column_elements(
-                                    geminal_data=hamiltonian_data.wavefunction_data.geminal_data,
-                                    r_up_carts=r_up_carts,
-                                    r_dn_cart=jnp.reshape(r_dn_carts[dn_index], (1, 3)),
-                                )
-                            )[:, None]
-                        else:
-                            u = _compute_u_dn_move_from_det_ratio_state(
-                                geminal_data=hamiltonian_data.wavefunction_data.geminal_data,
-                                state=det_ratio_state,
-                                moved_index=dn_index,
-                                r_dn_carts_proposed=proposed_r_dn_carts,
-                            )[:, None]
-                        v = jax.nn.one_hot(dn_index, num_up_electrons)[:, None]
-                        # See note in _update_inv_up_n: consumer-zone explicit cast.
-                        # Preserve A_old_inv's complex Bloch dtype so its imaginary part
-                        # survives the SM rank-1 update. Both lax.cond branches return
-                        # the same dtype (A_old_inv.dtype) keeping the cond-output
-                        # invariant intact.
-                        _, A_new_inv = _sherman_morrison_ratio_and_inverse(
-                            A_old_inv, u, v, moved_index=dn_index, moved_is_up=False
-                        )
-                        return A_new_inv
-
-                if num_up_electrons == 0:
-                    A_new_inv = A_old_inv
-                else:
-                    A_new_inv = lax.cond(
-                        has_up_move,
-                        _update_inv_up_n,
-                        lambda __: lax.cond(has_dn_move, _update_inv_dn_n, _no_update_n, operand=None),
-                        operand=None,
-                    )
-
-                # Advance the incremental interval potential to the post-hop
-                # config (one-electron delta) BEFORE the position carry is
-                # shadowed by the proposed positions.
-                if _use_pot:
-                    pot_state_new = _gfmc_advance_interval_pot_state(
-                        hamiltonian_data,
-                        pot_state,
-                        r_up_carts,
-                        r_dn_carts,
-                        proposed_r_up_carts,
-                        proposed_r_dn_carts,
-                        has_up_move,
-                        up_index,
-                        has_dn_move,
-                        dn_index,
-                        alat,
-                    )
-                else:
-                    pot_state_new = pot_state
-
-                # Walker carry stays unwrapped (in R^3):
-                # wrapping the carry between SM updates puts the running
-                # ``A_new_inv`` out of phase with the carried walker at twist
-                # k != 0 (``compute_AOs`` is wrap-equivariant). Mirror of the
-                # MCMC ``_accepted_fun`` fix.
-                r_up_carts = proposed_r_up_carts
-                r_dn_carts = proposed_r_dn_carts
-
-                # ``moved_index`` is whichever of (up_index, dn_index) is the
-                # one whose spin actually moved this step. Used by the streaming
-                # path to identify the column-changed by the rank-1 update.
-                # GFMC_n always applies its hop, but the mover is named through
-                # the same static per-spin rule as GFMC_t so that no advance can
-                # ever be handed a nonexistent electron (issue #784 B).
-                moved_spin_is_up, moved_index = _streaming_mover(
-                    has_up_move, up_index, dn_index, num_up_electrons, num_dn_electrons
-                )
-
-                return (
-                    w_L,
-                    r_up_carts,
-                    r_dn_carts,
-                    R.T,
-                    ecp_R.T,
-                    A_new_inv,
-                    diagonal_sum_hamiltonian,
-                    non_diagonal_sum_hamiltonian,
-                    moved_spin_is_up,
-                    moved_index,
-                    pot_state_new,
-                )
-
-            @jit
-            def _body_fun_n(i: jax.Array, carry: GFMCProjectionNLoopState) -> GFMCProjectionNLoopState:
-                """Non-streaming GFMC projection body -- recomputes kinetic energies fresh per step."""
-                (
-                    w_L,
-                    r_up_carts,
-                    r_dn_carts,
-                    RT,
-                    ecp_RT,
-                    A_old_inv,
-                    pot_state,
-                    _,
-                    _,
-                ) = carry
-
-                # compute continuum kinetic energy from scratch (non-streaming path).
-                ke_up, ke_dn = compute_kinetic_energy_all_elements_fast_update(
-                    wavefunction_data=hamiltonian_data.wavefunction_data,
-                    r_up_carts=r_up_carts,
-                    r_dn_carts=r_dn_carts,
-                    geminal_inverse=A_old_inv,
-                )
-
-                (
-                    w_L_new,
-                    r_up_new,
-                    r_dn_new,
-                    RT_new,
-                    ecp_RT_new,
-                    A_new_inv,
-                    diag_sum_H,
-                    nondiag_sum_H,
-                    _moved_spin_is_up,
-                    _moved_index,
-                    pot_state_new,
-                ) = _body_step_core(i, w_L, r_up_carts, r_dn_carts, A_old_inv, ke_up, ke_dn, pot_state=pot_state)
-
-                return (
-                    w_L_new,
-                    r_up_new,
-                    r_dn_new,
-                    RT_new,
-                    ecp_RT_new,
-                    A_new_inv,
-                    pot_state_new,
-                    diag_sum_H,
-                    nondiag_sum_H,
-                )
-
-            @jit
-            def _body_fun_n_streaming(
-                i: jax.Array,
-                carry: GFMCProjectionNStreamingState,
-            ) -> GFMCProjectionNStreamingState:
-                """Streaming GFMC projection body -- reads kinetic energies from a maintained
-                ``Kinetic_streaming_state`` (J3 incrementally; J1/J2/det rebuilt) and
-                advances the state at the end of each step.
-
-                Dispatch is Python-static at the ``_projection_n`` entry point.
-                """
-                (
-                    w_L,
-                    r_up_carts,
-                    r_dn_carts,
-                    RT,
-                    ecp_RT,
-                    A_old_inv,
-                    kinetic_state,
-                    kinetic_mesh_state,
-                    ecp_mesh_state,
-                    pot_state,
-                    _,
-                    _,
-                    interval_refreshes,
-                ) = carry
-
-                ke_up, ke_dn = _kinetic_energy_from_streaming_state(kinetic_state)
-
-                (
-                    w_L_new,
-                    r_up_new,
-                    r_dn_new,
-                    RT_new,
-                    ecp_RT_new,
-                    A_new_inv,
-                    diag_sum_H,
-                    nondiag_sum_H,
-                    moved_spin_is_up,
-                    moved_index,
-                    pot_state_new,
-                ) = _body_step_core(
-                    i,
-                    w_L,
-                    r_up_carts,
-                    r_dn_carts,
-                    A_old_inv,
-                    ke_up,
-                    ke_dn,
-                    j3_state=kinetic_state.j3_state,
-                    det_ratio_state=kinetic_state.det_state,
-                    kinetic_mesh_state=kinetic_mesh_state,
-                    ecp_mesh_state=ecp_mesh_state,
-                    pot_state=pot_state,
-                )
-
-                def _advance_kinetic(A_inv: jax.Array) -> Kinetic_streaming_state:
-                    return _advance_kinetic_energy_all_elements_streaming_state(
-                        wavefunction_data=hamiltonian_data.wavefunction_data,
-                        state=kinetic_state,
-                        moved_spin_is_up=moved_spin_is_up,
-                        moved_index=moved_index,
-                        r_up_carts_new=r_up_new,
-                        r_dn_carts_new=r_dn_new,
-                        A_new_inv=A_inv,
-                    )
-
-                kinetic_state_new = _advance_kinetic(A_new_inv)
-                # Per-hop screen of the carried inverse against the
-                # post-hop det caches (walker-global cond over the vmap axis).
-                A_new_inv, kinetic_state_new, refreshed = _interval_inverse_screen(
-                    hamiltonian_data.wavefunction_data.geminal_data,
-                    kinetic_state_new.det_state,
-                    A_new_inv,
-                    kinetic_state_new,
-                    _advance_kinetic,
-                    axis_name=_GFMC_WALKER_AXIS,
-                )
-                kinetic_mesh_state_new = _advance_discretized_kinetic_mesh_streaming_state(
-                    wavefunction_data=hamiltonian_data.wavefunction_data,
-                    state=kinetic_mesh_state,
-                    moved_spin_is_up=moved_spin_is_up,
-                    moved_index=moved_index,
-                    r_up_carts_old=r_up_carts,
-                    r_dn_carts_old=r_dn_carts,
-                    r_up_carts_new=r_up_new,
-                    r_dn_carts_new=r_dn_new,
-                )
-                if hamiltonian_data.coulomb_potential_data.ecp_flag:
-                    ecp_mesh_state_new = _advance_ecp_candidate_mesh_streaming_state(
-                        coulomb_potential_data=hamiltonian_data.coulomb_potential_data,
-                        wavefunction_data=hamiltonian_data.wavefunction_data,
-                        state=ecp_mesh_state,
-                        moved_spin_is_up=moved_spin_is_up,
-                        moved_index=moved_index,
-                        r_up_carts_old=r_up_carts,
-                        r_dn_carts_old=r_dn_carts,
-                        r_up_carts_new=r_up_new,
-                        r_dn_carts_new=r_dn_new,
-                        RT=interval_ecp_R.T,
-                    )
-                else:
-                    ecp_mesh_state_new = None
-
-                return (
-                    w_L_new,
-                    r_up_new,
-                    r_dn_new,
-                    RT_new,
-                    ecp_RT_new,
-                    A_new_inv,
-                    kinetic_state_new,
-                    kinetic_mesh_state_new,
-                    ecp_mesh_state_new,
-                    pot_state_new,
-                    diag_sum_H,
-                    nondiag_sum_H,
-                    interval_refreshes + refreshed.astype(jnp.int32),
-                )
-
-            def _split_body(current_key: jax.Array, _: None) -> tuple[jax.Array, tuple[jax.Array, jax.Array]]:
-                current_key, rot_key = jax.random.split(current_key)
-                current_key, move_key = jax.random.split(current_key)
-                return current_key, (rot_key, move_key)
-
-            latest_jax_PRNG_key, (rotation_keys, move_keys) = lax.scan(
-                _split_body,
-                init_jax_PRNG_key,
-                xs=None,
-                length=num_mcmc_per_measurement,
-            )
-            kinetic_key, ecp_key = _split_lrdmc_rotation_keys(rotation_keys[0])
-            interval_R = _sample_lrdmc_rotation_matrix(kinetic_key, random_discretized_mesh)
-            interval_ecp_R = _sample_lrdmc_rotation_matrix(ecp_key, random_discretized_mesh)
-
-            # The determinant streaming path (consuming ``kinetic_state.det_state``
-            # in the LRDMC mesh kernels and the GFMC inv-update) is always used.
-            # Mirrors the GFMC_t dispatch policy.
-            use_streaming = True
-
-            init_pot_state = _gfmc_build_interval_pot_state(hamiltonian_data, init_r_up_carts, init_r_dn_carts, alat)
-            if use_streaming:
-                init_kinetic_state = _init_kinetic_energy_all_elements_streaming_state(
-                    wavefunction_data=hamiltonian_data.wavefunction_data,
-                    r_up_carts=init_r_up_carts,
-                    r_dn_carts=init_r_dn_carts,
-                    geminal_inverse=init_A_old_inv,
-                )
-                init_kinetic_mesh_state = _init_discretized_kinetic_mesh_streaming_state(
-                    alat=alat,
-                    wavefunction_data=hamiltonian_data.wavefunction_data,
-                    r_up_carts=init_r_up_carts,
-                    r_dn_carts=init_r_dn_carts,
-                    RT=interval_R.T,
-                )
-                init_ecp_mesh_state = (
-                    _init_ecp_candidate_mesh_streaming_state(
-                        coulomb_potential_data=hamiltonian_data.coulomb_potential_data,
-                        wavefunction_data=hamiltonian_data.wavefunction_data,
-                        r_up_carts=init_r_up_carts,
-                        r_dn_carts=init_r_dn_carts,
-                        RT=interval_ecp_R.T,
-                    )
-                    if hamiltonian_data.coulomb_potential_data.ecp_flag
-                    else None
-                )
-                (
-                    latest_w_L,
-                    latest_r_up_carts,
-                    latest_r_dn_carts,
-                    latest_RT,
-                    latest_ecp_RT,
-                    latest_A_old_inv,
-                    _latest_kinetic_state,
-                    _latest_kinetic_mesh_state,
-                    _latest_ecp_mesh_state,
-                    _latest_pot_state,
-                    latest_diagonal_sum_hamiltonian,
-                    latest_non_diagonal_sum_hamiltonian,
-                    latest_interval_refreshes,
-                ) = jax.lax.fori_loop(
-                    0,
-                    num_mcmc_per_measurement,
-                    _body_fun_n_streaming,
-                    (
-                        init_w_L,
-                        init_r_up_carts,
-                        init_r_dn_carts,
-                        jnp.eye(3, dtype=jnp.float64),
-                        jnp.eye(3, dtype=jnp.float64),
-                        init_A_old_inv,
-                        init_kinetic_state,
-                        init_kinetic_mesh_state,
-                        init_ecp_mesh_state,
-                        init_pot_state,
-                        # For complex Bloch, diagonal_sum_hamiltonian
-                        # / non_diagonal_sum_hamiltonian carry-out are complex
-                        # on the twist k != 0 path. Use init_A_old_inv.dtype so
-                        # the fori_loop input carry dtype matches the body
-                        # output. Bit-identical at Gamma where A_old_inv is
-                        # real.
-                        jnp.asarray(0.0, dtype=init_A_old_inv.dtype),
-                        jnp.asarray(0.0, dtype=init_A_old_inv.dtype),
-                        jnp.zeros((), dtype=jnp.int32),
-                    ),
-                )
-            else:
-                latest_interval_refreshes = jnp.zeros((), dtype=jnp.int32)
-                (
-                    latest_w_L,
-                    latest_r_up_carts,
-                    latest_r_dn_carts,
-                    latest_RT,
-                    latest_ecp_RT,
-                    latest_A_old_inv,
-                    _latest_pot_state,
-                    latest_diagonal_sum_hamiltonian,
-                    latest_non_diagonal_sum_hamiltonian,
-                ) = jax.lax.fori_loop(
-                    0,
-                    num_mcmc_per_measurement,
-                    _body_fun_n,
-                    (
-                        init_w_L,
-                        init_r_up_carts,
-                        init_r_dn_carts,
-                        jnp.eye(3, dtype=jnp.float64),
-                        jnp.eye(3, dtype=jnp.float64),
-                        init_A_old_inv,
-                        init_pot_state,
-                        # Complex Bloch follows the same fixed-phase real projection as
-                        # the streaming variant above.
-                        jnp.asarray(0.0, dtype=init_A_old_inv.dtype),
-                        jnp.asarray(0.0, dtype=init_A_old_inv.dtype),
-                    ),
-                )
-
-            return (
-                latest_w_L,
-                latest_r_up_carts,
-                latest_r_dn_carts,
-                latest_A_old_inv,
-                latest_jax_PRNG_key,
-                latest_RT,
-                latest_ecp_RT,
-                latest_diagonal_sum_hamiltonian,
-                latest_non_diagonal_sum_hamiltonian,
-                # Incremental-potential liveness counter (applied one-electron
-                # updates of the finished interval; 0 when the state is inactive).
-                _latest_pot_state[6],
-                _latest_kinetic_state,
-                _latest_kinetic_mesh_state,
-                # In-interval refresh witness (hops of this walker
-                # whose carried inverse was rebuilt by the per-hop screen).
-                latest_interval_refreshes,
-            )
-
-        @partial(jit, static_argnums=(5, 7))
-        def _compute_V_elements_n(
-            hamiltonian_data: Hamiltonian_data,
-            r_up_carts: jnpt.ArrayLike,
-            r_dn_carts: jnpt.ArrayLike,
-            kinetic_RT: jnpt.ArrayLike,
-            ecp_RT: jnpt.ArrayLike,
-            non_local_move: NonLocalMove,
-            alat: float,
-            use_fast_update: bool = True,
-            A_old_inv: jnpt.ArrayLike | None = None,
-        ) -> tuple[jax.Array, jax.Array, jax.Array]:
-            """Compute V elements.
-
-            ``A_old_inv``: the running Sherman-Morrison geminal
-            inverse maintained by the projection loop for exactly
-            ``(r_up_carts, r_dn_carts)``. When provided (the per-step
-            observable path), the fresh SVD-pinv seed below is skipped so this
-            graph lowers zero SVDs. When ``None`` (trace-time Python default;
-            e.g. the autograd ``_compute_local_energy_n`` fallback), the
-            behaviour is unchanged (fresh thresholded SVD pseudoinverse).
-            """
-            # coulomb regularization
-            # compute diagonal elements, kinetic part
-            diagonal_kinetic_part = 3.0 / alat**2 * (len(r_up_carts) + len(r_dn_carts))
-
-            # compute continuum kinetic energy
-            if A_old_inv is not None:
-                # Reuse the running Sherman-Morrison inverse for the continuum
-                # kinetic energy too (same closed form; the internal SVD-pinv
-                # of ``compute_kinetic_energy_all_elements`` does not lower).
-                # Identical to the per-substep projection-loop usage.
-                diagonal_kinetic_continuum_elements_up, diagonal_kinetic_continuum_elements_dn = (
-                    compute_kinetic_energy_all_elements_fast_update(
-                        wavefunction_data=hamiltonian_data.wavefunction_data,
-                        r_up_carts=r_up_carts,
-                        r_dn_carts=r_dn_carts,
-                        geminal_inverse=A_old_inv,
-                    )
-                )
-            else:
-                diagonal_kinetic_continuum_elements_up, diagonal_kinetic_continuum_elements_dn = (
-                    compute_kinetic_energy_all_elements(
-                        wavefunction_data=hamiltonian_data.wavefunction_data,
-                        r_up_carts=r_up_carts,
-                        r_dn_carts=r_dn_carts,
-                    )
-                )
-
-            if use_fast_update:
-                if A_old_inv is None:
-                    # precompute geminal inverse for fast updates: the shared seed
-                    # pseudo-inverse (row/column-equilibrated SVD, ``rcond_svd`` cutoff,
-                    # conjugate factors for complex Bloch geminals).
-                    geminal = compute_geminal_all_elements(
-                        geminal_data=hamiltonian_data.wavefunction_data.geminal_data,
-                        r_up_carts=r_up_carts,
-                        r_dn_carts=r_dn_carts,
-                    )
-                    A_old_inv = _geminal_pinv_from_matrix(geminal)
-                # Otherwise use the running Sherman-Morrison inverse threaded from the
-                # projection loop is used verbatim (no fresh SVD lowers).
-
-                # compute discretized kinetic energy and mesh (with a random rotation)
-                # Measurement-point e_L: this is the OBSERVABLE evaluation, not
-                # a projection sub-step, and it currently takes no mesh state.
-                with route_site("observable"):
-                    _, _, elements_non_diagonal_kinetic_part = compute_discretized_kinetic_energy_fast_update(
-                        alat=alat,
-                        wavefunction_data=hamiltonian_data.wavefunction_data,
-                        A_old_inv=A_old_inv,
-                        r_up_carts=r_up_carts,
-                        r_dn_carts=r_dn_carts,
-                        RT=kinetic_RT,
-                    )
-            else:
-                A_old_inv = None
-                # compute discretized kinetic energy and mesh (with a random rotation)
-                _, _, elements_non_diagonal_kinetic_part = compute_discretized_kinetic_energy(
-                    alat=alat,
-                    wavefunction_data=hamiltonian_data.wavefunction_data,
-                    r_up_carts=r_up_carts,
-                    r_dn_carts=r_dn_carts,
-                    RT=kinetic_RT,
-                )
-            # spin-filp
-            elements_non_diagonal_kinetic_part_FN = jnp.minimum(elements_non_diagonal_kinetic_part, 0.0)
-            non_diagonal_sum_hamiltonian_kinetic = jnp.sum(elements_non_diagonal_kinetic_part_FN)
-            diagonal_kinetic_part_SP = jnp.sum(jnp.maximum(elements_non_diagonal_kinetic_part, 0.0))
-            # regularizations
-            elements_non_diagonal_kinetic_part_all = elements_non_diagonal_kinetic_part.reshape(-1, 6)
-            sign_flip_flags_elements = jnp.any(elements_non_diagonal_kinetic_part_all >= 0, axis=1)
-            non_diagonal_kinetic_part_elements = jnp.sum(elements_non_diagonal_kinetic_part_all + 1.0 / (2.0 * alat**2), axis=1)
-            sign_flip_flags_elements_up, sign_flip_flags_elements_dn = jnp.split(sign_flip_flags_elements, [len(r_up_carts)])
-            non_diagonal_kinetic_part_elements_up, non_diagonal_kinetic_part_elements_dn = jnp.split(
-                non_diagonal_kinetic_part_elements, [len(r_up_carts)]
-            )
-
-            # compute diagonal elements, el-el
-            diagonal_bare_coulomb_part_el_el = compute_coulomb_potential_ee_dispatch(
-                coulomb_potential_data=hamiltonian_data.coulomb_potential_data,
-                r_up_carts=r_up_carts,
-                r_dn_carts=r_dn_carts,
-            )
-
-            # compute diagonal elements, ion-ion
-            diagonal_bare_coulomb_part_ion_ion = compute_coulomb_potential_ii_dispatch(
-                coulomb_potential_data=hamiltonian_data.coulomb_potential_data
-            )
-
-            # compute diagonal elements, el-ion
-            diagonal_bare_coulomb_part_el_ion_elements_up, diagonal_bare_coulomb_part_el_ion_elements_dn = (
-                compute_coulomb_potential_ei_dispatch(
-                    coulomb_potential_data=hamiltonian_data.coulomb_potential_data,
-                    r_up_carts=r_up_carts,
-                    r_dn_carts=r_dn_carts,
-                )
-            )
-
-            # compute diagonal elements, el-ion, discretized
-            (
-                diagonal_bare_coulomb_part_el_ion_discretized_elements_up,
-                diagonal_bare_coulomb_part_el_ion_discretized_elements_dn,
-            ) = compute_coulomb_potential_ei_discretized_dispatch(
-                coulomb_potential_data=hamiltonian_data.coulomb_potential_data,
-                r_up_carts=r_up_carts,
-                r_dn_carts=r_dn_carts,
-                alat=alat,
-            )
-
-            # compose discretized el-ion potentials
-            diagonal_bare_coulomb_part_el_ion_zv_up = (
-                diagonal_bare_coulomb_part_el_ion_elements_up
-                + diagonal_kinetic_continuum_elements_up
-                - non_diagonal_kinetic_part_elements_up
-            )
-            # The singularity of the bare coulomb potential is cut only for all-electron calculations. (c.f., parcutg=2 in TurboRVB).
-            # The discretized bare coulomb potential is replaced with the standard bare coulomb potential without any truncation for effective core potential calculations. (c.f., parcutg=1 in TurboRVB).
-            if hamiltonian_data.coulomb_potential_data.ecp_flag:
-                diagonal_bare_coulomb_part_el_ion_ei_up = diagonal_bare_coulomb_part_el_ion_elements_up
-            else:
-                diagonal_bare_coulomb_part_el_ion_ei_up = diagonal_bare_coulomb_part_el_ion_discretized_elements_up
-            diagonal_bare_coulomb_part_el_ion_max_up = jnp.maximum(
-                diagonal_bare_coulomb_part_el_ion_zv_up, diagonal_bare_coulomb_part_el_ion_ei_up
-            )
-            diagonal_bare_coulomb_part_el_ion_opt_up = jnp.where(
-                sign_flip_flags_elements_up, diagonal_bare_coulomb_part_el_ion_max_up, diagonal_bare_coulomb_part_el_ion_zv_up
-            )
-
-            # compose discretized el-ion potentials
-            diagonal_bare_coulomb_part_el_ion_zv_dn = (
-                diagonal_bare_coulomb_part_el_ion_elements_dn
-                + diagonal_kinetic_continuum_elements_dn
-                - non_diagonal_kinetic_part_elements_dn
-            )
-            # The singularity of the bare coulomb potential is cut only for all-electron calculations. (c.f., parcutg=2 in TurboRVB).
-            # The discretized bare coulomb potential is replaced with the standard bare coulomb potential without any truncation for effective core potential calculations. (c.f., parcutg=1 in TurboRVB).
-            if hamiltonian_data.coulomb_potential_data.ecp_flag:
-                diagonal_bare_coulomb_part_el_ion_ei_dn = diagonal_bare_coulomb_part_el_ion_elements_dn
-            else:
-                diagonal_bare_coulomb_part_el_ion_ei_dn = diagonal_bare_coulomb_part_el_ion_discretized_elements_dn
-            diagonal_bare_coulomb_part_el_ion_max_dn = jnp.maximum(
-                diagonal_bare_coulomb_part_el_ion_zv_dn, diagonal_bare_coulomb_part_el_ion_ei_dn
-            )
-            diagonal_bare_coulomb_part_el_ion_opt_dn = jnp.where(
-                sign_flip_flags_elements_dn, diagonal_bare_coulomb_part_el_ion_max_dn, diagonal_bare_coulomb_part_el_ion_zv_dn
-            )
-
-            # final bare coulomb part
-            discretized_diagonal_bare_coulomb_part = (
-                diagonal_bare_coulomb_part_el_el
-                + diagonal_bare_coulomb_part_ion_ion
-                + jnp.sum(diagonal_bare_coulomb_part_el_ion_opt_up)
-                + jnp.sum(diagonal_bare_coulomb_part_el_ion_opt_dn)
-            )
-
-            # with ECP
-            if hamiltonian_data.coulomb_potential_data.ecp_flag:
-                # ecp local
-                diagonal_ecp_local_part = compute_ecp_local_parts_all_pairs(
-                    coulomb_potential_data=hamiltonian_data.coulomb_potential_data,
-                    r_up_carts=r_up_carts,
-                    r_dn_carts=r_dn_carts,
-                )
-
-                if non_local_move == "tmove":
-                    # ecp non-local (t-move)
-                    if use_fast_update:
-                        mesh_non_local_ecp_part_r_up_carts, mesh_non_local_ecp_part_r_dn_carts, V_nonlocal, _ = (
-                            compute_ecp_non_local_parts_nearest_neighbors_fast_update(
-                                coulomb_potential_data=hamiltonian_data.coulomb_potential_data,
-                                wavefunction_data=hamiltonian_data.wavefunction_data,
-                                r_up_carts=r_up_carts,
-                                r_dn_carts=r_dn_carts,
-                                flag_determinant_only=False,
-                                A_old_inv=A_old_inv,
-                                RT=ecp_RT,
-                            )
-                        )
-                    else:
-                        mesh_non_local_ecp_part_r_up_carts, mesh_non_local_ecp_part_r_dn_carts, V_nonlocal, _ = (
-                            compute_ecp_non_local_parts_nearest_neighbors(
-                                coulomb_potential_data=hamiltonian_data.coulomb_potential_data,
-                                wavefunction_data=hamiltonian_data.wavefunction_data,
-                                r_up_carts=r_up_carts,
-                                r_dn_carts=r_dn_carts,
-                                flag_determinant_only=False,
-                                RT=ecp_RT,
-                            )
-                        )
-
-                    V_nonlocal_FN = jnp.minimum(V_nonlocal, 0.0)
-                    diagonal_ecp_part_SP = jnp.sum(jnp.maximum(V_nonlocal, 0.0))
-                    non_diagonal_sum_hamiltonian_ecp = jnp.sum(V_nonlocal_FN)
-                    non_diagonal_sum_hamiltonian = non_diagonal_sum_hamiltonian_kinetic + non_diagonal_sum_hamiltonian_ecp
-
-                elif non_local_move == "dltmove":
-                    if use_fast_update:
-                        mesh_non_local_ecp_part_r_up_carts, mesh_non_local_ecp_part_r_dn_carts, V_nonlocal, _ = (
-                            compute_ecp_non_local_parts_nearest_neighbors_fast_update(
-                                coulomb_potential_data=hamiltonian_data.coulomb_potential_data,
-                                wavefunction_data=hamiltonian_data.wavefunction_data,
-                                r_up_carts=r_up_carts,
-                                r_dn_carts=r_dn_carts,
-                                flag_determinant_only=True,
-                                A_old_inv=A_old_inv,
-                                RT=ecp_RT,
-                            )
-                        )
-                    else:
-                        mesh_non_local_ecp_part_r_up_carts, mesh_non_local_ecp_part_r_dn_carts, V_nonlocal, _ = (
-                            compute_ecp_non_local_parts_nearest_neighbors(
-                                coulomb_potential_data=hamiltonian_data.coulomb_potential_data,
-                                wavefunction_data=hamiltonian_data.wavefunction_data,
-                                r_up_carts=r_up_carts,
-                                r_dn_carts=r_dn_carts,
-                                flag_determinant_only=True,
-                                RT=ecp_RT,
-                            )
-                        )
-
-                    V_nonlocal_FN = jnp.minimum(V_nonlocal, 0.0)
-                    diagonal_ecp_part_SP = jnp.sum(jnp.maximum(V_nonlocal, 0.0))
-
-                    if use_fast_update:
-                        Jastrow_ratio = _compute_ratio_Jastrow_part_rank1_update(
-                            jastrow_data=hamiltonian_data.wavefunction_data.jastrow_data,
-                            old_r_up_carts=r_up_carts,
-                            old_r_dn_carts=r_dn_carts,
-                            new_r_up_carts_arr=mesh_non_local_ecp_part_r_up_carts,
-                            new_r_dn_carts_arr=mesh_non_local_ecp_part_r_dn_carts,
-                        )
-                    else:
-                        Jastrow_ref = compute_Jastrow_part_ratio_zone(
-                            jastrow_data=hamiltonian_data.wavefunction_data.jastrow_data,
-                            r_up_carts=r_up_carts,
-                            r_dn_carts=r_dn_carts,
-                        )
-                        Jastrow_on_mesh = vmap(compute_Jastrow_part_ratio_zone, in_axes=(None, 0, 0))(
-                            hamiltonian_data.wavefunction_data.jastrow_data,
-                            mesh_non_local_ecp_part_r_up_carts,
-                            mesh_non_local_ecp_part_r_dn_carts,
-                        )
-                        Jastrow_ratio = jnp.exp(Jastrow_on_mesh - Jastrow_ref)
-                    V_nonlocal_FN = V_nonlocal_FN * Jastrow_ratio
-
-                    non_diagonal_sum_hamiltonian_ecp = jnp.sum(V_nonlocal_FN)
-                    non_diagonal_sum_hamiltonian = non_diagonal_sum_hamiltonian_kinetic + non_diagonal_sum_hamiltonian_ecp
-
-                else:
-                    raise NotImplementedError
-
-                V_diag = (
-                    diagonal_kinetic_part
-                    + discretized_diagonal_bare_coulomb_part
-                    + diagonal_ecp_local_part
-                    + diagonal_kinetic_part_SP
-                    + diagonal_ecp_part_SP
-                )
-
-                V_nondiag = non_diagonal_sum_hamiltonian
-
-                # Measurement local energy (novar=0 split, cf. TurboRVB
-                # enertrue with novar=0): continuum e_L from the per-electron
-                # continuum kinetic + BARE el-ion potential, no lattice hop
-                # terms, no sign-flip max clip. Equals V_diag + V_nondiag on
-                # non-clipped configurations by the zero-variance identity.
-                e_L_meas = (
-                    diagonal_bare_coulomb_part_el_el
-                    + diagonal_bare_coulomb_part_ion_ion
-                    + jnp.sum(diagonal_bare_coulomb_part_el_ion_elements_up + diagonal_kinetic_continuum_elements_up)
-                    + jnp.sum(diagonal_bare_coulomb_part_el_ion_elements_dn + diagonal_kinetic_continuum_elements_dn)
-                    + diagonal_ecp_local_part
-                    + diagonal_ecp_part_SP
-                    + non_diagonal_sum_hamiltonian_ecp
-                )
-
-            # with all electrons
-            else:
-                non_diagonal_sum_hamiltonian = non_diagonal_sum_hamiltonian_kinetic
-
-                V_diag = diagonal_kinetic_part + discretized_diagonal_bare_coulomb_part + diagonal_kinetic_part_SP
-
-                V_nondiag = non_diagonal_sum_hamiltonian
-
-                # Measurement local energy (novar=0 split) -- see ECP branch.
-                e_L_meas = (
-                    diagonal_bare_coulomb_part_el_el
-                    + diagonal_bare_coulomb_part_ion_ion
-                    + jnp.sum(diagonal_bare_coulomb_part_el_ion_elements_up + diagonal_kinetic_continuum_elements_up)
-                    + jnp.sum(diagonal_bare_coulomb_part_el_ion_elements_dn + diagonal_kinetic_continuum_elements_dn)
-                )
-
-            return (V_diag, V_nondiag, e_L_meas)
-
-        @partial(jit, static_argnums=(4, 6))
-        def _compute_local_energy_n(
-            hamiltonian_data: Hamiltonian_data,
-            r_up_carts: jnpt.ArrayLike,
-            r_dn_carts: jnpt.ArrayLike,
-            RT: jnpt.ArrayLike,
-            non_local_move: NonLocalMove,
-            alat: float,
-            use_fast_update: bool = True,
-        ) -> jax.Array:
-            _V_diag, _V_nondiag, e_L_meas = _compute_V_elements_n(
-                hamiltonian_data=hamiltonian_data,
-                r_up_carts=r_up_carts,
-                r_dn_carts=r_dn_carts,
-                kinetic_RT=RT,
-                ecp_RT=RT,
-                non_local_move=non_local_move,
-                alat=alat,
-                use_fast_update=use_fast_update,
-            )
-            # novar=0 split: forces/stress differentiate the MEASUREMENT
-            # (continuum) local energy -- mixed-average estimator, no dw/dR.
-            return e_L_meas
+        # Seed the running SM inverse of the whole walker batch at the current
+        # walker positions (LU-first with an SVD fallback off the CPU backend).
+        self.__latest_A_old_inv = _seed_gfmc_t_geminal_inverse(
+            self._hamiltonian_data.wavefunction_data.geminal_data, self._latest_r_up_carts, self._latest_r_dn_carts
+        )
 
         wavefunction_for_position_grads, hamiltonian_for_position_grads = self._prepare_position_grad_objects()
 
-        # Pre-compile all vmap callables once so the JAX jit cache is always hit
-        # on subsequent calls (avoids per-step re-trace / re-compile overhead).
-        # static_argnums mirrors the @partial(jit, static_argnums=...) on the inner
-        # functions so that Python-level conditionals are resolved at compile time.
-        _jit_vmap_projection_n = jit(
-            vmap(
-                _projection_n,
-                in_axes=(0, 0, 0, 0, 0, None, None, None, None, None, None),
-                axis_name=_GFMC_WALKER_AXIS,
-            ),
-            static_argnums=(6, 7, 8),  # num_mcmc_per_measurement, random_discretized_mesh, non_local_move
-        )
-        _jit_vmap_V_elements_n = jit(
-            # The trailing axis-0 argument is the per-walker running SM inverse.
-            # (``self.__latest_A_old_inv``), so the per-step e_L recompute lowers
-            # zero fresh SVDs (the inline pinv seed above is skipped).
-            vmap(_compute_V_elements_n, in_axes=(None, 0, 0, 0, 0, None, None, None, 0)),
-            static_argnums=(5, 7),  # non_local_move, use_fast_update
-        )
-        # In-trace position-gradient mask. As in the t-move route, an eager
-        # mask is ineffective because stop_gradient only acts on traced values.
-        _POSITION_GRAD_MASK_KWARGS_LRDMC_N = dict(
-            opt_J1_param=False,
-            opt_J2_param=False,
-            opt_J3_param=False,
-            opt_geminal=False,
-        )
+        # dln|Psi|/dR (Pulay) and
+        # dln|Psi|/dr drift route through the ``jqmc.derivatives`` interface on its
+        # analytic route. ln|Psi| is potential-free -> LRDMC-independent
+        # and differentiates the same ``evaluate_ln_wavefunction`` as MCMC, so it
+        # maps cleanly. Reuse MCMC's module-level LRU-cached ``jit(vmap)`` wrapper;
+        # returns ``(grad_ln_Psi_R, grad_ln_Psi_r_up, grad_ln_Psi_r_dn)`` (the "R"
+        # accumulate is ``accumulate_position_grad``).
+        # GFMC production ln|Psi| (drift/Pulay/stress) builds the same
+        # ``bridge.batched_grad_ln_Psi`` closure MCMC's run() does;
+        # ``bridge._build`` is ``@lru_cache(None)``, so the compiled inner jit is shared.
+        _grad_ln_psi_rR = bridge.batched_grad_ln_Psi(wrt=("r", "R"), with_geminal_inv=True)
+        _active_positions_n = _extract_active_positions_from_ham(self._hamiltonian_data)
 
-        def _e_L_n_with_position_mask(
-            active_positions: ActivePositions,
-            base_h: Hamiltonian_data,
-            r_up: jax.Array,
-            r_dn: jax.Array,
-            RT: jax.Array,
-            non_local_move: NonLocalMove,
-            alat: float,
-            use_fast_update: bool,
-        ) -> jax.Array:
-            h = _inject_active_positions(base_h, active_positions)
-            masked_wf = h.wavefunction_data.with_param_grad_mask(**_POSITION_GRAD_MASK_KWARGS_LRDMC_N)
-            return _compute_local_energy_n(
-                h.replace(wavefunction_data=masked_wf), r_up, r_dn, RT, non_local_move, alat, use_fast_update
-            )
+        # The Pulay stress dln|Psi|/deps routes through the same ``jqmc.derivatives`` interface.
+        _grad_ln_psi_eps = bridge.batched_grad_ln_Psi(wrt="eps", with_geminal_inv=True)
 
-        # Project the complex Bloch local energy to its physical real component
-        # before differentiating the force.
-        def _real_e_L_n_with_position_mask(*args: Any, **kwargs: Any) -> jax.Array:
-            return jnp.real(_e_L_n_with_position_mask(*args, **kwargs))
+        # HF force/stress route through the verified analytic continuum-measurement kernels
+        # (``jqmc.derivatives.gfmc``) -- same reconciliation as GFMC_t.run above
+        # (``e_L^n == e_L^t``, so the ``_n`` kernels delegate to the ``_t`` foundation).
+        # Complex-twist DTN is supported; ``_assert_scope`` rejects nothing.
+        # Their automatic-differentiation references (debug) are the module-level
+        # ``_jit_vmap_grad_e_L_n_autograd`` / ``_jit_vmap_local_stress_HF_n_autograd``,
+        # which no driver calls.
+        from .derivatives import gfmc as _gfmc_deriv
 
-        # Fallback HF force (autograd twin); the default routes through the analytic
-        # ``jqmc.derivatives.gfmc.grad_e_L_n_wrt_positions`` kernel (rebound below). This ``jax.grad``
-        # of the LRDMC lattice-discretised ``_compute_local_energy_n`` (alat/fixed-node,
-        # ``w_L``-consistent) is the oracle the analytic kernel is verified against.
-        _jit_vmap_grad_e_L_n_autograd = jit(
-            vmap(
-                grad(_real_e_L_n_with_position_mask, argnums=(0, 2, 3)),
-                in_axes=(None, None, 0, 0, 0, None, None, None),
-            ),
-            static_argnums=(5, 7),  # non_local_move, use_fast_update
+        _nlm_n = self._non_local_move  # static: threads tmove/dltmove into the analytic kernels
+        # The base-position geminal inverse is threaded as a traced vmapped
+        # arg so the analytic measurement derivative reuses it (2 SVDs/step -> 0). GFMC_n's running SM
+        # carry ``self.__latest_A_old_inv`` IS ``G^-1`` at the observable positions (verified
+        # fp-exact today, <=2e-14), so the driver passes it directly (no fresh recompute).
+        _vmap_analytic_force_n = _walker_gfmc_kernel(_gfmc_deriv.grad_e_L_n_wrt_positions, _nlm_n)
+        _vmap_analytic_stress_n = _walker_gfmc_kernel(_gfmc_deriv.grad_e_L_n_wrt_strain, _nlm_n)
+        # One fused program shares the continuous measurement primal between
+        # force and stress when both are consumed each step; the force
+        # closure stashes stress for the same-step consumer.
+        _vmap_analytic_both_n = _walker_gfmc_kernel(_gfmc_deriv.grad_e_L_n_wrt_positions_and_strain, _nlm_n)
+        _fused_stress_stash_n: dict = {}
+        # comput_stress=False -> force-only variant.
+        _fuse_force_stress_n = bool(
+            self._comput_position_deriv and self._comput_stress and self._hamiltonian_data.structure_data.pbc_flag
         )
 
-        # Uniform signature with the analytic closure: accept-and-ignore the trailing ``geminal_inv``
-        # (the autograd fallback recomputes the inverse through its own graph).
         def _jit_vmap_grad_e_L_n(
             active_positions: ActivePositions,
             base_h: Hamiltonian_data,
@@ -9028,79 +9113,13 @@ class GFMC_n(_GFMCBase):
             use_fast_update: bool,
             geminal_inv: jax.Array | None = None,
         ) -> GFMCPositionGradient:
-            return _jit_vmap_grad_e_L_n_autograd(
-                active_positions, base_h, r_up_b, r_dn_b, RT_b, non_local_move, alat, use_fast_update
-            )
+            if _fuse_force_stress_n:
+                dR, dru, drd, sHF = _vmap_analytic_both_n(base_h, r_up_b, r_dn_b, RT_b, alat, geminal_inv)
+                _fused_stress_stash_n["stress"] = sHF
+                return {"positions": dR}, dru, drd
+            dR, dru, drd = _vmap_analytic_force_n(base_h, r_up_b, r_dn_b, RT_b, alat, geminal_inv)
+            return {"positions": dR}, dru, drd
 
-        # dln|Psi|/dR (Pulay) and
-        # dln|Psi|/dr drift route through the ``jqmc.derivatives`` interface
-        # (``analytic=False``). ln|Psi| is potential-free -> LRDMC-independent
-        # and differentiates the same ``evaluate_ln_wavefunction`` as MCMC, so it
-        # maps cleanly. Reuse MCMC's module-level LRU-cached ``jit(vmap)`` wrapper;
-        # returns ``(grad_ln_Psi_R, grad_ln_Psi_r_up, grad_ln_Psi_r_dn)`` (the "R"
-        # accumulate is ``accumulate_position_grad``).
-        # GFMC production ln|Psi| (drift/Pulay/stress) builds the same
-        # ``bridge.batched_grad_ln_Psi`` closure MCMC's run() does;
-        # ``bridge._build`` is ``@lru_cache(None)``, so the compiled inner jit is shared.
-        # ``analytic`` is driven by this module's ``_ANALYTIC_GRAD_ENABLED``,
-        # the same flag MCMC uses.
-        _grad_ln_psi_rR = bridge.batched_grad_ln_Psi(wrt=("r", "R"), with_geminal_inv=True, analytic=_ANALYTIC_GRAD_ENABLED)
-        _active_positions_n = _extract_active_positions_from_ham(self._hamiltonian_data)
-
-        # LRDMC strained-energy kernels for Hellmann-Feynman and Pulay stress mirror
-        # of the GFMC_t variant (see ``GFMC_t.run``). ``F = I + eps`` is applied
-        # to every Structure_data leaf in the Hamiltonian (via ``_apply_strain``)
-        # and to the electron coords / ECP mesh / wavefunction; ``jax.jacrev``
-        # at ``eps = 0`` yields the per-walker sigma_HF / sigma_PP.
-        # ``non_local_move`` and ``alat`` are forwarded unchanged --- the LRDMC
-        # lattice-projector discretisation operates in the strained frame just
-        # like in the un-strained one.
-        def _compute_local_energy_n_strained(
-            hamiltonian_data: Hamiltonian_data,
-            r_up_carts: jax.Array,
-            r_dn_carts: jax.Array,
-            RT: jax.Array,
-            non_local_move: NonLocalMove,
-            alat: float,
-            strain: jax.Array,
-        ) -> jax.Array:
-            F = jnp.eye(3, dtype=jnp.float64) + strain
-            new_h = hamiltonian_data._apply_strain(F)
-            new_r_up = r_up_carts @ F.T
-            new_r_dn = r_dn_carts @ F.T
-            # Rotation not strained: fixed ECP quadrature directions.
-            new_RT = RT
-            # use_fast_update=False (eager recompute): the fast-update kinetic
-            # path builds the geminal inverse via an SVD pseudo-inverse
-            # (``jnp.where(s > eps_rcond * s[0], 1/s, 0)``), whose strain
-            # derivative is NaN (dropped / near-degenerate singular values make
-            # the masked 1/s branch non-differentiable). The eager path has a
-            # clean strain gradient and is value-identical. Matches the GFMC_n
-            # force kernel (``_jit_vmap_grad_e_L_n`` is called with
-            # use_fast_update=False) and the eager _GFMC_n_debug oracle. The
-            # strain derivative is a per-measurement observable, not the hot
-            # move path, so the fast-update speedup is irrelevant here.
-            return _compute_local_energy_n(new_h, new_r_up, new_r_dn, new_RT, non_local_move, alat, use_fast_update=False)
-
-        # Complex Bloch uses the same physical-real projection as the force
-        # gradient; differentiating Re(e_L) yields the physical stress and is
-        # a no-op at Gamma.
-        def _real_compute_local_energy_n_strained(*args: Any, **kwargs: Any) -> jax.Array:
-            return jnp.real(_compute_local_energy_n_strained(*args, **kwargs))
-
-        # Fallback HF stress (autograd twin); the default routes through the analytic
-        # ``jqmc.derivatives.gfmc.grad_e_L_n_wrt_strain`` kernel (rebound below). This jacrev of the
-        # LRDMC lattice-discretised ``_compute_local_energy_n`` (alat/fixed-node, w_L-consistent)
-        # is the oracle the analytic stress kernel is verified against.
-        _jit_vmap_local_stress_HF_n_autograd = jit(
-            vmap(
-                jax.jacrev(_real_compute_local_energy_n_strained, argnums=6),
-                in_axes=(None, 0, 0, 0, None, None, None),
-            ),
-            static_argnums=(4,),  # non_local_move
-        )
-
-        # Uniform signature with the analytic stress closure: accept-and-ignore trailing ``geminal_inv``.
         def _jit_vmap_local_stress_HF_n(
             base_h: Hamiltonian_data,
             r_up_b: jax.Array,
@@ -9111,111 +9130,9 @@ class GFMC_n(_GFMCBase):
             strain: jax.Array,
             geminal_inv: jax.Array | None = None,
         ) -> jax.Array:
-            return _jit_vmap_local_stress_HF_n_autograd(base_h, r_up_b, r_dn_b, RT_b, non_local_move, alat, strain)
-
-        # The Pulay stress
-        # dln|Psi|/deps routes through the ``jqmc.derivatives`` interface
-        # (``analytic=False`` reuses MCMC's ``_local_log_psi_strained`` at strain 0
-        # -- identical to the removed local ``_local_log_psi_strained_n``).
-        _grad_ln_psi_eps = bridge.batched_grad_ln_Psi(wrt="eps", with_geminal_inv=True, analytic=_ANALYTIC_GRAD_ENABLED)
-
-        # Route HF force/stress to the verified analytic continuum-measurement kernels
-        # (``jqmc.derivatives.gfmc``) when enabled -- same reconciliation as GFMC_t.run above
-        # (``e_L^n == e_L^t``, so the ``_n`` kernels delegate to the ``_t`` foundation).
-        # Complex-twist DTN is supported; ``_assert_scope`` rejects nothing.
-        if _analytic_hf_enabled_for(self._hamiltonian_data, self._non_local_move):
-            from .derivatives import gfmc as _gfmc_deriv
-
-            _nlm_n = self._non_local_move  # static: threads tmove/dltmove into the analytic kernels
-            # The base-position geminal inverse is threaded as a traced vmapped
-            # arg so the analytic measurement derivative reuses it (2 SVDs/step -> 0). GFMC_n's running SM
-            # carry ``self.__latest_A_old_inv`` IS ``G^-1`` at the observable positions (verified
-            # fp-exact today, <=2e-14), so the driver passes it directly (no fresh recompute).
-            _vmap_analytic_force_n = _walker_gfmc_kernel(_gfmc_deriv.grad_e_L_n_wrt_positions, _nlm_n)
-            _vmap_analytic_stress_n = _walker_gfmc_kernel(_gfmc_deriv.grad_e_L_n_wrt_strain, _nlm_n)
-            # One fused program shares the continuous measurement primal between
-            # force and stress when both are consumed each step; the force
-            # closure stashes stress for the same-step consumer.
-            _vmap_analytic_both_n = _walker_gfmc_kernel(_gfmc_deriv.grad_e_L_n_wrt_positions_and_strain, _nlm_n)
-            _fused_stress_stash_n: dict = {}
-            # comput_stress=False -> force-only variant.
-            _fuse_force_stress_n = bool(
-                self._comput_position_deriv and self._comput_stress and self._hamiltonian_data.structure_data.pbc_flag
-            )
-
-            def _jit_vmap_grad_e_L_n(
-                active_positions: ActivePositions,
-                base_h: Hamiltonian_data,
-                r_up_b: jax.Array,
-                r_dn_b: jax.Array,
-                RT_b: jax.Array,
-                non_local_move: NonLocalMove,
-                alat: float,
-                use_fast_update: bool,
-                geminal_inv: jax.Array | None = None,
-            ) -> GFMCPositionGradient:
-                if _fuse_force_stress_n:
-                    dR, dru, drd, sHF = _vmap_analytic_both_n(base_h, r_up_b, r_dn_b, RT_b, alat, geminal_inv)
-                    _fused_stress_stash_n["stress"] = sHF
-                    return {"positions": dR}, dru, drd
-                dR, dru, drd = _vmap_analytic_force_n(base_h, r_up_b, r_dn_b, RT_b, alat, geminal_inv)
-                return {"positions": dR}, dru, drd
-
-            def _jit_vmap_local_stress_HF_n(
-                base_h: Hamiltonian_data,
-                r_up_b: jax.Array,
-                r_dn_b: jax.Array,
-                RT_b: jax.Array,
-                non_local_move: NonLocalMove,
-                alat: float,
-                strain: jax.Array,
-                geminal_inv: jax.Array | None = None,
-            ) -> jax.Array:
-                if _fuse_force_stress_n and "stress" in _fused_stress_stash_n:
-                    return _fused_stress_stash_n.pop("stress")
-                return _vmap_analytic_stress_n(base_h, r_up_b, r_dn_b, RT_b, alat, geminal_inv)
-
-        if self._use_swct:
-            _jit_vmap_swct_omega_n = jit(vmap(evaluate_swct_omega, in_axes=(None, 0)))
-            # Fused twin (see swct.evaluate_swct_omega_dot / the GFMC_t site).
-            _jit_vmap_swct_omega_dot_n = jit(evaluate_swct_omega_dot_batched)
-            _jit_vmap_swct_domega_n = jit(vmap(evaluate_swct_domega, in_axes=(None, 0)))
-
-        # Every jitted callable above is run()-local, so a second run() call
-        # would recreate and recompile the whole set. Cache them on the
-        # instance (keyed on the hamiltonian object identity -- swapping the
-        # hamiltonian invalidates the cache, its leaves are closure constants)
-        # and skip the compile warmups on a cache hit.
-        _driver_cache = getattr(self, "_projection_driver_cache", None)
-        _drivers_cached = _driver_cache is not None and _driver_cache["hamiltonian"] is self._hamiltonian_data
-        if _drivers_cached:
-            _jit_vmap_A_inv_n = _driver_cache["A_inv"]
-            _jit_vmap_projection_n = _driver_cache["projection"]
-            _jit_vmap_V_elements_n = _driver_cache["V_elements"]
-            _jit_vmap_grad_e_L_n = _driver_cache["grad_e_L"]
-            _grad_ln_psi_rR = _driver_cache["grad_ln_psi_rR"]
-            _grad_ln_psi_eps = _driver_cache["grad_ln_psi_eps"]
-            _jit_vmap_local_stress_HF_n = _driver_cache["local_stress_HF"]
-            if self._use_swct:
-                _jit_vmap_swct_omega_n = _driver_cache["swct_omega"]
-                _jit_vmap_swct_omega_dot_n = _driver_cache["swct_omega_dot"]
-                _jit_vmap_swct_domega_n = _driver_cache["swct_domega"]
-        else:
-            _new_cache = {
-                "hamiltonian": self._hamiltonian_data,
-                "A_inv": _jit_vmap_A_inv_n,
-                "projection": _jit_vmap_projection_n,
-                "V_elements": _jit_vmap_V_elements_n,
-                "grad_e_L": _jit_vmap_grad_e_L_n,
-                "grad_ln_psi_rR": _grad_ln_psi_rR,
-                "grad_ln_psi_eps": _grad_ln_psi_eps,
-                "local_stress_HF": _jit_vmap_local_stress_HF_n,
-            }
-            if self._use_swct:
-                _new_cache["swct_omega"] = _jit_vmap_swct_omega_n
-                _new_cache["swct_omega_dot"] = _jit_vmap_swct_omega_dot_n
-                _new_cache["swct_domega"] = _jit_vmap_swct_domega_n
-            self._projection_driver_cache = _new_cache
+            if _fuse_force_stress_n and "stress" in _fused_stress_stash_n:
+                return _fused_stress_stash_n.pop("stress")
+            return _vmap_analytic_stress_n(base_h, r_up_b, r_dn_b, RT_b, alat, geminal_inv)
 
         # projection compilation.
         start_init = time.perf_counter()
@@ -9223,9 +9140,9 @@ class GFMC_n(_GFMCBase):
         # The native chunk never dispatches the JAX projection or V-elements graphs,
         # so skip their pure compile-time warmups. The chunk gate
         # excludes comput_position_deriv, so the force warmups below cannot need
-        # the warmup ``RTs`` on the native path. On a driver-cache hit the
-        # executables are already warm, so skip every warmup below.
-        if not _drivers_cached and not _rs_gfmc_chunk:
+        # the warmup ``RTs`` on the native path. A later run() with the same
+        # input shapes and static settings reuses the module-level executables.
+        if not _rs_gfmc_chunk:
             logger.info("Start compilation of the GFMC projection funciton.")
             logger.info("  Compilation is in progress...")
             (
@@ -9236,6 +9153,7 @@ class GFMC_n(_GFMCBase):
                 _,
                 kinetic_RTs,
                 RTs,
+                _,
                 _,
                 _,
                 _,
@@ -9270,7 +9188,7 @@ class GFMC_n(_GFMCBase):
                 self.__latest_A_old_inv,
             )
 
-        if not _drivers_cached and (self._comput_position_deriv or self._comput_stress):
+        if self._comput_position_deriv or self._comput_stress:
             # On the native force fold-in path the JAX HF/Pulay/stress grad
             # kernels are never dispatched (the LRDMC force is folded into
             # ``run_gfmc_projection_n``), so skip their compile warmups -- and the
@@ -9399,7 +9317,12 @@ class GFMC_n(_GFMCBase):
                 progress = (i_mcmc_step + self._mcmc_counter) / (num_mcmc_steps + self._mcmc_counter) * 100.0
                 gfmc_total_current = time.perf_counter()
                 logger.info(
-                    f"  Progress: GFMC step = {i_mcmc_step + self._mcmc_counter}/{num_mcmc_steps + self._mcmc_counter}: {progress:.1f} %. Elapsed time = {(gfmc_total_current - gfmc_loop_start):.1f} sec."
+                    jsonl.GFMC_PROGRESS(
+                        gfmc_counter=i_mcmc_step + self._mcmc_counter,
+                        gfmc_counter_target=num_mcmc_steps + self._mcmc_counter,
+                        _progress=progress,
+                        _elapsed=gfmc_total_current - gfmc_loop_start,
+                    )
                 )
 
             # Always set the initial weight list to 1.0.  Keep the native
@@ -9451,11 +9374,6 @@ class GFMC_n(_GFMCBase):
                         dltmove=bool(self._non_local_move == "dltmove"),
                         want_force=_rs_want_force,
                         want_stress=_rs_want_stress,
-                        # Debug/oracle twin knob (IMPL-GFMC-INCREMENTAL-TWIN-001):
-                        # the SAME env switch that selects the XLA full-recompute
-                        # route also selects it on the native chunk, so the twin
-                        # semantics are backend-uniform.
-                        debug_full_recompute=not _gfmc_incremental_pot_enabled(),
                         # Screen the projection-carried inverse handed to the
                         # Pulay force/stress fold-in (drifted -> fresh route).
                         inverse_refresh_threshold=float(_setting_module.SM_INVERSE_REFRESH_RESIDUAL_THRESHOLD),
@@ -9475,24 +9393,19 @@ class GFMC_n(_GFMCBase):
                         dltmove=_rs_dltmove,
                         want_force=_rs_want_force,
                         want_stress=_rs_want_stress,
-                        # Debug/oracle twin knob (IMPL-GFMC-INCREMENTAL-TWIN-001):
-                        # the SAME env switch that selects the XLA full-recompute
-                        # route also selects it on the native chunk, so the twin
-                        # semantics are backend-uniform.
-                        debug_full_recompute=not _gfmc_incremental_pot_enabled(),
                         # Screen the projection-carried inverse handed to the
                         # Pulay force/stress fold-in (drifted -> fresh route).
                         inverse_refresh_threshold=float(_setting_module.SM_INVERSE_REFRESH_RESIDUAL_THRESHOLD),
                     )
-                _warn_native_j3_slow_fallback_once()
                 w_L_list = np.asarray(_res["w_L"], dtype=np.float64)
+                min_V_diag_E_hops = np.asarray(_res["min_V_diag_minus_E_scf"], dtype=np.float64)
                 _e_L_np = np.asarray(_res["e_L"])
                 _V_diag_np = np.asarray(_res["V_diag"], dtype=np.float64)
                 self._latest_r_up_carts = np.asarray(_res["r_up"], dtype=np.float64)
                 self._latest_r_dn_carts = np.asarray(_res["r_dn"], dtype=np.float64)
                 self._jax_PRNG_key_list = np.asarray(_res["final_key"], dtype=np.uint32)
                 # Incremental-potential liveness witness (native chunk; zeros on
-                # molecular / BITEXACT / debug full-recompute routes).
+                # molecular / BITEXACT routes).
                 if "n_pot_updates" in _res:
                     self._latest_gfmc_pot_updates = np.asarray(_res["n_pot_updates"], dtype=np.float64)
                 if _rs_want_force:
@@ -9521,6 +9434,7 @@ class GFMC_n(_GFMCBase):
                     _kinetic_state_list_out_n,
                     _kinetic_mesh_state_list_out_n,
                     _interval_refreshes_n,
+                    min_V_diag_E_hops,
                 ) = _jit_vmap_projection_n(
                     w_L_list,
                     self._latest_r_up_carts,
@@ -9695,6 +9609,17 @@ class GFMC_n(_GFMCBase):
             # component. Bit-identical at Gamma where V_diag_list is real.
             V_diag_E_latest = np.real(np.array(V_diag_list)) - self._E_scf
             e_L2_latest = np.abs(e_L_latest) ** 2
+
+            # The projector b_x = -V_nondiag / (V_diag - E_scf) and the estimator
+            # weight w_L / (V_diag - E_scf) need V_diag > E_scf at every hop and
+            # at the measured configuration. Refuse at the cause, before the
+            # weights reach branching, the estimators or E_scf (issue #1353).
+            _raise_collective_gfmc_n_projector_gap(
+                self._mpi_comm,
+                step=self._mcmc_counter + num_mcmc_done,
+                E_scf=self._E_scf,
+                min_V_diag_minus_E_scf=np.minimum(np.asarray(min_V_diag_E_hops, dtype=np.float64), V_diag_E_latest),
+            )
 
             _raise_collective_nonfinite_observables(
                 self._mpi_comm,
@@ -10026,190 +9951,12 @@ class GFMC_n(_GFMCBase):
             end_ = time.perf_counter()
             logger.devel(f"    timer_reconfigration step 1.5 = {(end_ - start_) * 1e3:.3f} msec.")
 
-            #########################################
-            # 2. In each process, prepare for data exchange based on the new walker selection
-            #########################################
-            start_ = time.perf_counter()
-            reqs = {}
-            if self._mpi_size == 1:
-                # The production Rayon path uses one MPI rank.  NumPy's
-                # advanced indexing performs the complete systematic-resample
-                # copy in C and replaces 128 pairs of Python slice assignments.
-                latest_r_up_carts_after_branching = latest_r_up_carts_before_branching[local_chosen_indices].copy()
-                latest_r_dn_carts_after_branching = latest_r_dn_carts_before_branching[local_chosen_indices].copy()
-            else:
-                latest_r_up_carts_after_branching = np.empty_like(latest_r_up_carts_before_branching)
-                latest_r_dn_carts_after_branching = np.empty_like(latest_r_dn_carts_before_branching)
-
-                for dest_idx, (src_rank, src_local_idx) in enumerate(local_assignment):
-                    if src_rank == self._mpi_rank:
-                        # Local copy: no communication needed
-                        latest_r_up_carts_after_branching[dest_idx] = latest_r_up_carts_before_branching[src_local_idx]
-                        latest_r_dn_carts_after_branching[dest_idx] = latest_r_dn_carts_before_branching[src_local_idx]
-                    else:
-                        reqs.setdefault(src_rank, []).append((dest_idx, src_local_idx))
-            end_ = time.perf_counter()
-            logger.devel(f"    timer_reconfigration step 2 = {(end_ - start_) * 1e3:.3f} msec.")
-
-            #########################################
-            # 3. Exchange only the necessary walker data between processes using asynchronous communication
-            #########################################
-
-            # 3.1.1: Flatten `reqs` into an (N_req x 3) int32 array of triplets
-            start_ = time.perf_counter()
-            flat_list = [
-                (src_rank, dest_idx, src_local_idx) for src_rank, pairs in reqs.items() for dest_idx, src_local_idx in pairs
-            ]
-            triplets = np.array(flat_list, dtype=np.int32) if flat_list else np.empty((0, 3), dtype=np.int32)
-            end_ = time.perf_counter()
-            logger.devel(f"    timer_reconfigration step 3.1.1 = {(end_ - start_) * 1e3:.3f} msec.")
-
-            # 3.1.2: Compute how many ints to send to each rank (3 ints per request)
-            start_ = time.perf_counter()
-            counts_per_rank = np.bincount(triplets[:, 0], minlength=self._mpi_size)  # # reqs per src_rank
-            send_counts = (counts_per_rank * 3).astype(np.int32)  # # ints per src_rank
-            end_ = time.perf_counter()
-            logger.devel(f"    timer_reconfigration step 3.1.2 = {(end_ - start_) * 1e3:.3f} msec.")
-
-            # 3.1.3: Post nonblocking Alltoall to exchange counts
-            start_ = time.perf_counter()
-            if self._mpi_size == 1:
-                recv_counts = send_counts.copy()
-                req_counts = None
-            else:
-                recv_counts = np.empty_like(send_counts)
-                req_counts = self._mpi_comm.Ialltoall([send_counts, MPI.INT], [recv_counts, MPI.INT])
-            end_ = time.perf_counter()
-            logger.devel(f"    timer_reconfigration step 3.1.3 = {(end_ - start_) * 1e3:.3f} msec.")
-
-            # 3.1.4: Build send_buf while counts exchange is in flight
-            start_ = time.perf_counter()
-            #   sort by src_rank so that each destination's data is contiguous
-            order = np.argsort(triplets[:, 0], kind="mergesort") if triplets.size else np.empty(0, dtype=np.int32)
-            sorted_tr = triplets[order]  # shape = (N_req, 3)
-            send_buf = sorted_tr.ravel()  # shape = (N_req*3,)
-            end_ = time.perf_counter()
-            logger.devel(f"    timer_reconfigration step 3.1.4 = {(end_ - start_) * 1e3:.3f} msec.")
-
-            # 3.1.5: Wait for counts exchange to complete
-            start_ = time.perf_counter()
-            if req_counts is not None:
-                req_counts.Wait()
-            end_ = time.perf_counter()
-            logger.devel(f"    timer_reconfigration step 3.1.5 = {(end_ - start_) * 1e3:.3f} msec.")
-
-            # 3.1.6: Build displacements for send/recv from counts
-            start_ = time.perf_counter()
-            send_displs = np.zeros_like(send_counts)
-            send_displs[1:] = np.cumsum(send_counts)[:-1]
-            recv_displs = np.zeros_like(recv_counts)
-            recv_displs[1:] = np.cumsum(recv_counts)[:-1]
-            end_ = time.perf_counter()
-            logger.devel(f"    timer_reconfigration step 3.1.6 = {(end_ - start_) * 1e3:.3f} msec.")
-
-            # 3.1.7: Allocate recv buffer of the exact size
-            start_ = time.perf_counter()
-            total_recv = int(np.sum(recv_counts))
-            recv_buf = np.empty(total_recv, dtype=np.int32)
-            end_ = time.perf_counter()
-            logger.devel(f"    timer_reconfigration step 3.1.7 = {(end_ - start_) * 1e3:.3f} msec.")
-
-            # 3.1.8: Post blocking Alltoallv to exchange the triplets
-            start_ = time.perf_counter()
-            if self._mpi_size == 1:
-                recv_buf[:] = send_buf
-            else:
-                self._mpi_comm.Alltoallv(
-                    [send_buf, send_counts, send_displs, MPI.INT], [recv_buf, recv_counts, recv_displs, MPI.INT]
-                )
-            end_ = time.perf_counter()
-            logger.devel(f"    timer_reconfigration step 3.1.8 = {(end_ - start_) * 1e3:.3f} msec.")
-
-            # 3.1.9: Wait for data to arrive and reconstruct per-process request dicts
-            start_ = time.perf_counter()
-            all_reqs = []
-            for p in range(self._mpi_size):
-                off = recv_displs[p]
-                cnt = recv_counts[p]
-                block = recv_buf[off : off + cnt]
-                if block.size == 0:
-                    all_reqs.append({})
-                    continue
-                rec_tr = block.reshape(-1, 3)
-                proc_dict = {}
-                for sr, dest_idx, src_local_idx in rec_tr:
-                    proc_dict.setdefault(int(sr), []).append((int(dest_idx), int(src_local_idx)))
-                all_reqs.append(proc_dict)
-            end_ = time.perf_counter()
-            logger.devel(f"    timer_reconfigration step 3.1.9 = {(end_ - start_) * 1e3:.3f} msec.")
-
-            # 3.1.10: Filter out empty request dicts
-            start_ = time.perf_counter()
-            non_empty_all_reqs = [(p, rd) for p, rd in enumerate(all_reqs) if rd]
-            end_ = time.perf_counter()
-            logger.devel(f"    timer_reconfigration step 3.1.10 = {(end_ - start_) * 1e3:.3f} msec.")
-
-            # --- 3-2. Build incoming_reqs: who needs data from me? ---
-            start_ = time.perf_counter()
-            incoming_reqs = [
-                (p, src_local_idx, dest_idx)
-                for p, proc_req in non_empty_all_reqs
-                if p != self._mpi_rank
-                for dest_idx, src_local_idx in proc_req.get(self._mpi_rank, [])
-            ]
-            end_ = time.perf_counter()
-            logger.devel(f"    timer_reconfigration step 3.2 = {(end_ - start_) * 1e3:.3f} msec.")
-
-            # --- 3-3. Post nonblocking receives using Irecv for both up and dn buffers. ---
-            start_ = time.perf_counter()
-            recv_buffers = {}
-            recv_reqs_up = {}
-            recv_reqs_dn = {}
-            for src_rank, req_list in reqs.items():
-                if not req_list:
-                    continue
-                count = len(req_list)
-                shape_up = latest_r_up_carts_before_branching.shape[1:]
-                shape_dn = latest_r_dn_carts_before_branching.shape[1:]
-                buf_up = np.empty((count, *shape_up), dtype=latest_r_up_carts_before_branching.dtype)
-                buf_dn = np.empty((count, *shape_dn), dtype=latest_r_dn_carts_before_branching.dtype)
-                recv_buffers[src_rank] = (buf_up, buf_dn)
-                recv_reqs_up[src_rank] = self._mpi_comm.Irecv([buf_up, MPI.DOUBLE], source=src_rank, tag=200)
-                recv_reqs_dn[src_rank] = self._mpi_comm.Irecv([buf_dn, MPI.DOUBLE], source=src_rank, tag=201)
-            end_ = time.perf_counter()
-            logger.devel(f"    timer_reconfigration step 3.3 = {(end_ - start_) * 1e3:.3f} msec.")
-
-            # --- 3-4. Prepare and post nonblocking sends using Isend. ---
-            start_ = time.perf_counter()
-            send_requests = []
-            for dest_rank, group in groupby(sorted(incoming_reqs, key=lambda x: x[0]), key=lambda x: x[0]):
-                idxs = [src_local for (_, src_local, _) in group]
-                buf_up = latest_r_up_carts_before_branching[idxs]
-                buf_dn = latest_r_dn_carts_before_branching[idxs]
-                send_requests.append(self._mpi_comm.Isend([buf_up, MPI.DOUBLE], dest=dest_rank, tag=200))
-                send_requests.append(self._mpi_comm.Isend([buf_dn, MPI.DOUBLE], dest=dest_rank, tag=201))
-            end_ = time.perf_counter()
-            logger.devel(f"    timer_reconfigration step 3.4 = {(end_ - start_) * 1e3:.3f} msec.")
-
-            # --- 3-5. Wait for all nonblocking sends to complete. ---
-            start_ = time.perf_counter()
-            MPI.Request.Waitall(send_requests)
-            end_ = time.perf_counter()
-            logger.devel(f"    timer_reconfigration step 3.5 = {(end_ - start_) * 1e3:.3f} msec.")
-
-            # --- 3-6. Process the received walker data. ---
-            start_ = time.perf_counter()
-            for src_rank, req_list in reqs.items():
-                if not req_list:
-                    continue
-                recv_reqs_up[src_rank].Wait()
-                recv_reqs_dn[src_rank].Wait()
-                buf_up, buf_dn = recv_buffers[src_rank]
-                dest_idxs = [dest for (dest, _) in req_list]
-                latest_r_up_carts_after_branching[dest_idxs] = buf_up
-                latest_r_dn_carts_after_branching[dest_idxs] = buf_dn
-            end_ = time.perf_counter()
-            logger.devel(f"    timer_reconfigration step 3.6 = {(end_ - start_) * 1e3:.3f} msec.")
+            latest_r_up_carts_after_branching, latest_r_dn_carts_after_branching = self._exchange_selected_walkers(
+                latest_r_up_carts_before_branching,
+                latest_r_dn_carts_before_branching,
+                local_chosen_indices,
+                local_assignment,
+            )
 
             # here update the walker positions!!
             self._num_survived_walkers += num_survived_walkers
@@ -10223,7 +9970,9 @@ class GFMC_n(_GFMCBase):
             # SM-carry reseed: JAX projection path only (the native chunk evaluates
             # self-contained -- no A_inv crosses the boundary).
             if not _rs_gfmc_chunk:
-                self.__latest_A_old_inv = _jit_vmap_A_inv_n(self._latest_r_up_carts, self._latest_r_dn_carts)
+                self.__latest_A_old_inv = _seed_gfmc_t_geminal_inverse(
+                    self._hamiltonian_data.wavefunction_data.geminal_data, self._latest_r_up_carts, self._latest_r_dn_carts
+                )
                 # block before Barrier so the A_inv GPU work is included in timer_reconfiguration
                 # and dispatch-queue skew does not leak into the next step's barrier wait.
                 self.__latest_A_old_inv.block_until_ready()
@@ -10300,8 +10049,15 @@ class GFMC_n(_GFMCBase):
                     E_mean = self._mpi_comm.bcast(E_mean, root=0)
                     E_std = self._mpi_comm.bcast(E_std, root=0)
 
+                # E_mean is broadcast, so every rank refuses together (issue #1353).
+                if not np.isfinite(E_mean):
+                    raise FloatingPointError(
+                        f"GFMC_n on-the-fly E_scf jackknife at step={self._mcmc_counter + num_mcmc_done} is non-finite "
+                        f"(E_scf={E_mean!r}); refusing to store it as the next projection energy. The stored weight "
+                        "products G_L are non-finite or degenerate (0/0); check the walker weights w_L."
+                    )
                 self._E_scf = E_mean
-                logger.debug(f"    E_scf = {self._E_scf:.5f} +- {E_std:.5f} Ha.")
+                logger.debug(jsonl.E_SCF(energy=self._E_scf, energy_error=E_std))
 
             if self._mpi_size > 1:
                 self._mpi_comm.Barrier()
@@ -10323,22 +10079,30 @@ class GFMC_n(_GFMCBase):
             if self._mpi_size > 1:
                 should_stop = self._mpi_comm.bcast(should_stop, root=0)
             if should_stop:
-                logger.info(f"  Stopping... Max_time = {max_time} sec. exceeds.")
+                logger.info(jsonl.GFMC_STOP_MAX_TIME(_max_time=max_time))
                 logger.info("  Break the branching loop.")
+                stop_reason = "max_time"
                 break
 
-            # Check the control file periodically; shared across all ranks / twists.
+            # Check the control file periodically; every rank of this run's
+            # communicator gets the decision of its root.
             poll_control = (i_mcmc_step + 1) % control_poll_interval == 0 or i_mcmc_step + 1 == num_mcmc_steps
             stop_flag = _read_external_stop_flag(toml_filename, self._mpi_comm) if poll_control else False
             if stop_flag:
-                logger.info(f"  Stopping... stop_flag in {toml_filename} is true.")
+                logger.info(jsonl.GFMC_STOP_FLAG(_file=toml_filename))
                 logger.info("  Break the mcmc loop.")
+                stop_reason = "stop_flag"
                 break
 
         progress = (num_mcmc_done + self._mcmc_counter) / (num_mcmc_steps + self._mcmc_counter) * 100.0
         gfmc_total_current = time.perf_counter()
         logger.info(
-            f"  Progress: GFMC step = {num_mcmc_done + self._mcmc_counter}/{num_mcmc_steps + self._mcmc_counter}: {progress:.1f} %. Elapsed time = {(gfmc_total_current - gfmc_loop_start):.1f} sec."
+            jsonl.GFMC_PROGRESS(
+                gfmc_counter=num_mcmc_done + self._mcmc_counter,
+                gfmc_counter_target=num_mcmc_steps + self._mcmc_counter,
+                _progress=progress,
+                _elapsed=gfmc_total_current - gfmc_loop_start,
+            )
         )
         logger.info("")
 
@@ -10384,7 +10148,8 @@ class GFMC_n(_GFMCBase):
 
         # remove the control file (world root owns it; EAFP-guarded)
         self._mpi_comm.Barrier()
-        _remove_external_control_file(toml_filename, self._world_comm)
+        if _manage_external_control:
+            _remove_external_control_file(toml_filename, self._world_comm)
 
         # net GFMC time
         timer_net_gfmc_total = timer_gfmc_total - timer_projection_init
@@ -10410,28 +10175,29 @@ class GFMC_n(_GFMCBase):
         sum_killed_walkers = self._mpi_comm.allreduce(self._num_killed_walkers, op=MPI.SUM)
         sum_survived_walkers = self._mpi_comm.allreduce(self._num_survived_walkers, op=MPI.SUM)
 
-        logger.info(f"Total GFMC time for {num_mcmc_done} branching steps = {ave_timer_gfmc_total: .3f} sec.")
-        logger.info(f"Pre-compilation time for GFMC = {ave_timer_projection_init: .3f} sec.")
-        logger.info(f"Net GFMC time without pre-compilations = {ave_timer_net_gfmc_total: .3f} sec.")
+        logger.info(jsonl.GFMC_TOTAL_TIME(_steps=num_mcmc_done, total_time_sec=ave_timer_gfmc_total))
+        logger.info(jsonl.GFMC_PRECOMPILATION_TIME(precompilation_time_sec=ave_timer_projection_init))
+        logger.info(jsonl.GFMC_NET_TIME(net_time_sec=ave_timer_net_gfmc_total))
         logger.info(f"Elapsed times per branching, averaged over {num_mcmc_done} branching steps.")
-        logger.info(f"  Projection between branching = {ave_timer_projection_total * 10**3: .3f} msec.")
-        logger.info(f"  Time for computing e_L = {ave_timer_e_L * 10**3:.2f} msec.")
-        logger.info(f"  Time for computing de_L/dR and de_L/dr = {ave_timer_de_L_dR_dr * 10**3:.2f} msec.")
-        logger.info(f"  Time for computing dln_Psi/dR and dln_Psi/dr = {ave_timer_dln_Psi_dR_dr * 10**3:.2f} msec.")
-        logger.info(f"  Time for computing dln_Psi/dc = {ave_timer_dln_Psi_dc * 10**3:.2f} msec.")
-        logger.info(f"  Time for computing de_L/dc = {ave_timer_de_L_dc * 10**3:.2f} msec.")
-        logger.info(f"  Time for computing de_L/deps and dln_Psi/deps = {ave_timer_stress * 10**3:.2f} msec.")
-        logger.info(f"  Time for MPI barrier before branching = {ave_timer_mpi_barrier * 10**3:.2f} msec.")
-        logger.info(f"  Time for walker observable collections time per branching = {ave_timer_collection * 10**3: .3f} msec.")
-        logger.info(f"  Time for walker reconfiguration time per branching = {ave_timer_reconfiguration * 10**3: .3f} msec.")
-        logger.info(f"  Time for updating E_scf = {ave_timer_update_E_scf * 10**3:.2f} msec.")
-        logger.info(f"  Time for misc. (others) = {ave_timer_misc * 10**3:.2f} msec.")
+        logger.info(jsonl.GFMC_TIME_PROJECTION(projection=ave_timer_projection_total * 10**3))
+        logger.info(jsonl.GFMC_TIME_E_L(e_L=ave_timer_e_L * 10**3))
+        logger.info(jsonl.GFMC_TIME_DE_L_DR(de_L_dR_dr=ave_timer_de_L_dR_dr * 10**3))
+        logger.info(jsonl.GFMC_TIME_DLN_PSI_DR(dln_Psi_dR_dr=ave_timer_dln_Psi_dR_dr * 10**3))
+        logger.info(jsonl.GFMC_TIME_DLN_PSI_DC(dln_Psi_dc=ave_timer_dln_Psi_dc * 10**3))
+        logger.info(jsonl.GFMC_TIME_DE_L_DC(de_L_dc=ave_timer_de_L_dc * 10**3))
+        logger.info(jsonl.GFMC_TIME_STRESS(stress=ave_timer_stress * 10**3))
+        logger.info(jsonl.GFMC_TIME_MPI_BARRIER(mpi_barrier=ave_timer_mpi_barrier * 10**3))
+        logger.info(jsonl.GFMC_TIME_COLLECTION(collection=ave_timer_collection * 10**3))
+        logger.info(jsonl.GFMC_TIME_RECONFIGURATION(reconfiguration=ave_timer_reconfiguration * 10**3))
+        logger.info(jsonl.GFMC_TIME_UPDATE_E_SCF(update_E_scf=ave_timer_update_E_scf * 10**3))
+        logger.info(jsonl.GFMC_TIME_MISC(misc=ave_timer_misc * 10**3))
         logger.info(
-            f"Survived walkers ratio = {sum_survived_walkers / (sum_survived_walkers + sum_killed_walkers) * 100:.2f} %. Ideal is ~ 98 %. Adjust num_mcmc_per_measurement."
+            jsonl.SURVIVED_WALKERS(survived_walkers_ratio=sum_survived_walkers / (sum_survived_walkers + sum_killed_walkers))
         )
         logger.info("")
 
         _log_memory_usage("gfmc_n_post_run", comm=self._mpi_comm)
+        return stop_reason
 
 
 class _GFMC_n_debug(_GFMCBase):
@@ -10669,15 +10435,11 @@ class _GFMC_n_debug(_GFMCBase):
 
         # The ln|Psi| drift (r), Pulay
         # force (R) / Pulay stress (eps) grads route through the unified
-        # ``jqmc.derivatives`` interface with ``analytic=_ANALYTIC_GRAD_ENABLED``
-        # selected by the shared backend flag, looped per walker. The same flag
-        # unifies the e_L Hellmann-Feynman force / stress onto the SAME flag: when
-        # enabled they use the verified analytic continuum-measurement kernels
-        # ``gfmc.grad_e_L_n_wrt_{positions,strain}`` (RT = latest_RT[i]),
-        # else the LRDMC lattice-discretised ``grad`` / ``jacrev`` fallback
-        # of ``_compute_local_energy_n_debug`` (flag off only; no configuration is
-        # carved out to autograd -- see ``_analytic_hf_enabled_for``). So production AND
-        # this debug oracle share ONE derivative backend flag. ln|Psi| is
+        # ``jqmc.derivatives`` interface on its analytic route (``analytic=True``),
+        # looped per walker. The e_L Hellmann-Feynman force / stress use the
+        # verified analytic continuum-measurement kernels
+        # ``gfmc.grad_e_L_n_wrt_{positions,strain}`` (RT = latest_RT[i]).
+        # So production AND this debug oracle share ONE derivative backend. ln|Psi| is
         # potential-free -> LRDMC-independent. Imported lazily to avoid the
         # ``derivatives._auto`` -> ``jqmc_mcmc`` strained-helper import cycle.
         from . import derivatives
@@ -11372,72 +11134,48 @@ class _GFMC_n_debug(_GFMCBase):
 
             # atomic force related
             if self._comput_position_deriv:
+                # Reference geminal inverse: the fresh SVD pseudo-inverse of each walker's geminal at
+                # the returned positions (``determinant.fresh_geminal_inverse``), the inverse the derivative
+                # kernels below would otherwise compute inside their own programs. It is independent of any
+                # carried walker state, so the reference values are those of the kernels' own fresh
+                # inverse, and it is computed by a separate compiled program, so the derivative programs
+                # contain no LAPACK custom call (``lapack_dgesdd_ffi`` can be unregistered on some
+                # multi-process host backends).
+                from .determinant import fresh_geminal_inverse_program
+
+                _ref_geminal_inv = [
+                    fresh_geminal_inverse_program(
+                        self._hamiltonian_data.wavefunction_data.geminal_data,
+                        self._latest_r_up_carts[i],
+                        self._latest_r_dn_carts[i],
+                    )
+                    for i in range(self._num_walkers)
+                ]
                 # The e_L Hellmann-Feynman force uses the same derivative backend
-                # flag as production. When ``_ANALYTIC_GRAD_ENABLED``, route through the verified
-                # analytic continuum-measurement kernel
+                # as production: the verified analytic continuum-measurement kernel
                 # ``gfmc.grad_e_L_n_wrt_positions`` (RT = latest_ecp_RT[i] like the debug forward;
                 # complex-twist DTN included, ``_assert_scope`` rejects nothing).
-                # Otherwise (flag off) fall back to the LRDMC lattice-discretised
-                # ``jax.grad`` oracle (hand-summed structure grads).
-                if _analytic_hf_enabled_for(self._hamiltonian_data, self._non_local_move):
-                    from .derivatives import gfmc as _gfmc_deriv
+                from .derivatives import gfmc as _gfmc_deriv
 
-                    _hf_results = [
-                        _gfmc_deriv.grad_e_L_n_wrt_positions(
-                            self._hamiltonian_data,
-                            self._latest_r_up_carts[i],
-                            self._latest_r_dn_carts[i],
-                            latest_ecp_RT[i],
-                            self._alat,
-                            non_local_move=self._non_local_move,
-                        )
-                        for i in range(self._num_walkers)
-                    ]
-                    grad_e_L_R = jnp.stack([r[0] for r in _hf_results])
-                    grad_e_L_r_up = jnp.stack([r[1] for r in _hf_results])
-                    grad_e_L_r_dn = jnp.stack([r[2] for r in _hf_results])
-                else:
-                    # Project complex Bloch local energy to its physical real component.
-                    # The physical force differentiates Re(e_L).
-                    def _real_compute_local_energy_n_debug(*args: Any, **kwargs: Any) -> jax.Array:
-                        return jnp.real(_compute_local_energy_n_debug(*args, **kwargs))
-
-                    _grad_e_L_fn = grad(_real_compute_local_energy_n_debug, argnums=(0, 1, 2))
-                    _grad_e_L_results = [
-                        _grad_e_L_fn(
-                            self._hamiltonian_data,
-                            self._latest_r_up_carts[i],
-                            self._latest_r_dn_carts[i],
-                            latest_ecp_RT[i],
-                            self._non_local_move,
-                            self._alat,
-                        )
-                        for i in range(self._num_walkers)
-                    ]
-                    grad_e_L_h = jax.tree_util.tree_map(lambda *arrs: jnp.stack(arrs), *[r[0] for r in _grad_e_L_results])
-                    grad_e_L_r_up = jnp.stack([r[1] for r in _grad_e_L_results])
-                    grad_e_L_r_dn = jnp.stack([r[2] for r in _grad_e_L_results])
-
-                    grad_e_L_R = (
-                        grad_e_L_h.wavefunction_data.geminal_data.orb_data_up_spin.structure_data.positions
-                        + grad_e_L_h.wavefunction_data.geminal_data.orb_data_dn_spin.structure_data.positions
-                        + grad_e_L_h.coulomb_potential_data.structure_data.positions
+                _hf_results = [
+                    _gfmc_deriv.grad_e_L_n_wrt_positions(
+                        self._hamiltonian_data,
+                        self._latest_r_up_carts[i],
+                        self._latest_r_dn_carts[i],
+                        latest_ecp_RT[i],
+                        self._alat,
+                        non_local_move=self._non_local_move,
+                        geminal_inv=_ref_geminal_inv[i],
                     )
-
-                    # Which Jastrow channels carry geometry, and where the leaf
-                    # sits inside each, is Jastrow-internal knowledge -- the
-                    # driver only asks for their summed contribution
-                    # so this driver remains independent of channel membership.
-                    _jastrow_R = structure_positions_grad_Jastrow(
-                        self._hamiltonian_data.wavefunction_data.jastrow_data,
-                        grad_e_L_h.wavefunction_data.jastrow_data,
-                    )
-                    if _jastrow_R is not None:
-                        grad_e_L_R += _jastrow_R
+                    for i in range(self._num_walkers)
+                ]
+                grad_e_L_R = jnp.stack([r[0] for r in _hf_results])
+                grad_e_L_r_up = jnp.stack([r[1] for r in _hf_results])
+                grad_e_L_r_dn = jnp.stack([r[2] for r in _hf_results])
 
                 # dln|Psi|/dr (drift) and dln|Psi|/dR
                 # (Pulay) use the derivatives interface, looped per walker, with
-                # the ``_ANALYTIC_GRAD_ENABLED`` flag (same backend as production); ln|Psi| is
+                # the analytic route (same backend as production); ln|Psi| is
                 # potential-free -> LRDMC/non_local_move-independent (no carve-out). The "R" axis
                 # returns the per-atom force already summed by ``accumulate_position_grad``.
                 _grad_ln_psi_results = [
@@ -11446,7 +11184,8 @@ class _GFMC_n_debug(_GFMCBase):
                         self._latest_r_up_carts[i],
                         self._latest_r_dn_carts[i],
                         _pos_flags,
-                        analytic=_ANALYTIC_GRAD_ENABLED,
+                        analytic=True,
+                        geminal_inv=_ref_geminal_inv[i],
                     )
                     for i in range(self._num_walkers)
                 ]
@@ -11511,67 +11250,28 @@ class _GFMC_n_debug(_GFMCBase):
 
                 # Debug per-walker Hellmann-Feynman and Pulay stress.
                 # RT = latest_ecp_RT[i] matches the debug force convention above.
-                # Periodic only. The HF stress uses the
-                # ``_ANALYTIC_GRAD_ENABLED`` flag (analytic continuum-measurement kernel
-                # ``gfmc.grad_e_L_n_wrt_strain`` when enabled, else the local LRDMC
-                # jacrev fallback); the Pulay stress "eps" axis follows the same flag.
+                # Periodic only. The HF stress uses the analytic continuum-measurement
+                # kernel ``gfmc.grad_e_L_n_wrt_strain``; the Pulay stress "eps" axis uses
+                # the analytic route of the derivatives interface.
                 if self._hamiltonian_data.structure_data.pbc_flag:
-                    _zero_eps = jnp.zeros((3, 3), dtype=jnp.float64)
+                    from .derivatives import gfmc as _gfmc_deriv
 
-                    if _analytic_hf_enabled_for(self._hamiltonian_data, self._non_local_move):
-                        from .derivatives import gfmc as _gfmc_deriv
-
-                        _stress_HF_latest = np.array(
-                            [
-                                np.asarray(
-                                    _gfmc_deriv.grad_e_L_n_wrt_strain(
-                                        self._hamiltonian_data,
-                                        self._latest_r_up_carts[i],
-                                        self._latest_r_dn_carts[i],
-                                        latest_ecp_RT[i],
-                                        self._alat,
-                                        non_local_move=self._non_local_move,
-                                    )
-                                )
-                                for i in range(self._num_walkers)
-                            ]
-                        )
-                    else:
-
-                        def _real_e_L_n_strained(
-                            hamiltonian_data: Hamiltonian_data,
-                            r_up_carts: jax.Array,
-                            r_dn_carts: jax.Array,
-                            RT: jax.Array,
-                            non_local_move: NonLocalMove,
-                            alat: float,
-                            strain: jax.Array,
-                        ) -> jax.Array:
-                            F = jnp.eye(3, dtype=jnp.float64) + strain
-                            new_h = hamiltonian_data._apply_strain(F)
-                            return jnp.real(
-                                _compute_local_energy_n_debug(
-                                    new_h, r_up_carts @ F.T, r_dn_carts @ F.T, RT, non_local_move, alat
+                    _stress_HF_latest = np.array(
+                        [
+                            np.asarray(
+                                _gfmc_deriv.grad_e_L_n_wrt_strain(
+                                    self._hamiltonian_data,
+                                    self._latest_r_up_carts[i],
+                                    self._latest_r_dn_carts[i],
+                                    latest_ecp_RT[i],
+                                    self._alat,
+                                    non_local_move=self._non_local_move,
+                                    geminal_inv=_ref_geminal_inv[i],
                                 )
                             )
-
-                        _stress_HF_fn = jax.jacrev(_real_e_L_n_strained, argnums=6)
-                        _stress_HF_latest = np.array(
-                            [
-                                np.asarray(
-                                    _stress_HF_fn(
-                                        self._hamiltonian_data,
-                                        self._latest_r_up_carts[i],
-                                        self._latest_r_dn_carts[i],
-                                        latest_ecp_RT[i],
-                                        self._non_local_move,
-                                        self._alat,
-                                        _zero_eps,
-                                    )
-                                )
-                                for i in range(self._num_walkers)
-                            ]
-                        )
+                            for i in range(self._num_walkers)
+                        ]
+                    )
                     _stress_PP_latest = np.array(
                         [
                             np.asarray(
@@ -11580,7 +11280,8 @@ class _GFMC_n_debug(_GFMCBase):
                                     self._latest_r_up_carts[i],
                                     self._latest_r_dn_carts[i],
                                     _eps_flags,
-                                    analytic=_ANALYTIC_GRAD_ENABLED,
+                                    analytic=True,
+                                    geminal_inv=_ref_geminal_inv[i],
                                 )["eps"]
                             )
                             for i in range(self._num_walkers)

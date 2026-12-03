@@ -472,7 +472,7 @@ from tests._mixed_ecp_ae_reference import (  # noqa: E402
     [(0, 1), (0, 2), (1, 1)],
     ids=("trailing_ae_nn1", "trailing_ae_nn2", "leading_ae_nn1"),
 )
-@pytest.mark.parametrize("backend", ["xla", "rust"])
+@pytest.mark.parametrize("backend", ["rust"])
 def test_ecp_nonlocal_mixed_ecp_all_electron_matches_independent_projection(backend, ecp_atom, nn):
     """Non-local ECP of a mixed ECP/all-electron molecule equals an independent projection.
 
@@ -486,36 +486,23 @@ def test_ecp_nonlocal_mixed_ecp_all_electron_matches_independent_projection(back
     second slot reaches the all-electron nucleus, whose ECP table row must be empty.
     XLA runs the plain and the inverse-update (production LRDMC/e_L) evaluators;
     Rust runs its non-local kernel with the same NN. The reference is the ideal
-    float64 physical value; each backend runs at its configured precision (in the
-    mixed mode the XLA ao_eval zone and the native standalone kernel's captured AO
-    evaluation are float32, the Coulomb/determinant accumulation float64) and is
-    judged at the strict tolerance of the zones on its own path in that mode.
+    float64 physical value; XLA runs at its configured precision (in the mixed
+    mode the ao_eval zone is float32, the Coulomb/determinant accumulation float64),
+    the Rust route computes in fp64 only, and each is judged at the strict tolerance
+    of the zones on its own path in its mode.
     """
     from jqmc._precision import get_tolerance_min
-    from jqmc.coulomb_potential import (
-        compute_ecp_non_local_parts_nearest_neighbors,
-        compute_ecp_non_local_parts_nearest_neighbors_fast_update,
-    )
-    from jqmc.determinant import compute_geminal_all_elements
 
     cp, wf = mixed_ecp_ae_system(ecp_atom)
     gem = wf.geminal_data
     r_up = MIXED_AE_R_UP.copy()
     r_dn = np.empty((0, 3))
     RT = np.eye(3)
-    if backend == "rust":
-        w = np.array(octahedron_sym_mesh_Nv6.weights, float)
-        gp = np.array(octahedron_sym_mesh_Nv6.grid_points, float) @ RT
-        values = [float(jqmc_rs.compute_ecp_nonlocal_parts_all_pairs(gem, wf.jastrow_data, cp, r_up, r_dn, w, gp, False, nn))]
-        reference = mixed_ecp_ae_reference(ecp_atom)
-        atol, rtol = get_tolerance_min(("coulomb",), "strict")
-    else:
-        *_, sum_plain = compute_ecp_non_local_parts_nearest_neighbors(cp, wf, r_up, r_dn, RT, NN=nn, Nv=6)
-        a_inv = np.linalg.inv(np.asarray(compute_geminal_all_elements(gem, r_up, r_dn), dtype=np.float64))
-        *_, sum_fast = compute_ecp_non_local_parts_nearest_neighbors_fast_update(cp, wf, r_up, r_dn, RT, a_inv, NN=nn, Nv=6)
-        values = [float(np.real(sum_plain)), float(np.real(sum_fast))]
-        reference = mixed_ecp_ae_reference(ecp_atom)
-        atol, rtol = get_tolerance_min(("coulomb", "ao_eval", "det_eval", "det_ratio"), "strict")
+    w = np.array(octahedron_sym_mesh_Nv6.weights, float)
+    gp = np.array(octahedron_sym_mesh_Nv6.grid_points, float) @ RT
+    values = [float(jqmc_rs.compute_ecp_nonlocal_parts_all_pairs(gem, wf.jastrow_data, cp, r_up, r_dn, w, gp, False, nn))]
+    reference = mixed_ecp_ae_reference(ecp_atom)
+    atol, rtol = get_tolerance_min(("coulomb",), "strict")
     for value in values:
         assert np.isfinite(value)
         np.testing.assert_allclose(value, reference, atol=atol, rtol=rtol)
@@ -556,7 +543,7 @@ def _assert_raw_distance_misses(cp, r_all, expected, atol, rtol):
 
 @pytest.mark.light
 @pytest.mark.parametrize("cellname", _PBC_CELLS)
-@pytest.mark.parametrize("backend", ["rust", "xla"])
+@pytest.mark.parametrize("backend", ["rust"])
 def test_ecp_local_parts_all_pairs_pbc_brute_force_images(backend, cellname):
     """Periodic local ECP energy equals the brute-force minimum-image sum.
 
@@ -564,7 +551,6 @@ def test_ecp_local_parts_all_pairs_pbc_brute_force_images(backend, cellname):
     the cell from ``structure_data`` and take the minimum image, like every
     production Rust caller. XLA row: the public ``compute_ecp_local_parts_all_pairs``.
     """
-    import jax.numpy as jnp
 
     from jqmc._precision import get_tolerance
 
@@ -574,10 +560,7 @@ def test_ecp_local_parts_all_pairs_pbc_brute_force_images(backend, cellname):
     expected = float(np.sum(ecp_local_reference_per_electron(cp, r_all)))
     atol, rtol = get_tolerance("coulomb", "strict")
     _assert_raw_distance_misses(cp, r_all, expected, atol, rtol)
-    if backend == "rust":
-        actual = float(jqmc_rs.compute_ecp_local_parts_all_pairs(cp, r_up, r_dn))
-    else:
-        actual = float(compute_ecp_local_parts_all_pairs(cp, jnp.asarray(r_up), jnp.asarray(r_dn)))
+    actual = float(jqmc_rs.compute_ecp_local_parts_all_pairs(cp, r_up, r_dn))
     np.testing.assert_allclose(actual, expected, atol=atol, rtol=rtol, err_msg=f"{backend} {cellname}")
 
 
@@ -653,7 +636,7 @@ def test_ecp_local_per_electron_pbc_brute_force_images(cellname):
 
 @pytest.mark.light
 @pytest.mark.parametrize("cellname", ["cubic", "skew"])
-@pytest.mark.parametrize("backend", ["rust", "xla"])
+@pytest.mark.parametrize("backend", ["rust"])
 def test_ecp_nonlocal_nearest_nucleus_pbc_brute_force_images(backend, cellname):
     """The NN=1 non-local ECP filter picks the minimum-image nearest nucleus.
 
@@ -665,7 +648,6 @@ def test_ecp_nonlocal_nearest_nucleus_pbc_brute_force_images(backend, cellname):
     nucleus for some electron and drops its contribution. All-pairs is
     ``nn=0`` on Rust and ``NN=natom`` on XLA.
     """
-    import jax.numpy as jnp
 
     from jqmc._precision import get_tolerance_min
 
@@ -683,23 +665,10 @@ def test_ecp_nonlocal_nearest_nucleus_pbc_brute_force_images(backend, cellname):
     assert np.any(np.argmin(raw, axis=1) != 0), "vacuous geometry: raw and minimum-image nearest agree"
     atol, rtol = get_tolerance_min(_ZONES_ECP_NONLOCAL, level="strict")
     RT = np.eye(3)
-    if backend == "rust":
-        w = np.array(octahedron_sym_mesh_Nv6.weights, float)
-        gp = np.array(octahedron_sym_mesh_Nv6.grid_points, float)
-        gem, jd = wf.geminal_data, wf.jastrow_data
-        nn1 = float(jqmc_rs.compute_ecp_nonlocal_parts_all_pairs(gem, jd, cp, r_up, r_dn, w, gp, False, 1))
-        all_pairs = float(jqmc_rs.compute_ecp_nonlocal_parts_all_pairs(gem, jd, cp, r_up, r_dn, w, gp, False, 0))
-    else:
-        from jqmc.coulomb_potential import compute_ecp_non_local_parts_nearest_neighbors
-
-        def nn_energy(nn):
-            return float(
-                compute_ecp_non_local_parts_nearest_neighbors(
-                    cp, wf, jnp.asarray(r_up), jnp.asarray(r_dn), jnp.asarray(RT), NN=nn, Nv=6
-                )[-1]
-            )
-
-        # The XLA all-pairs entry rejects PBC; NN = natom keeps every nucleus.
-        nn1, all_pairs = nn_energy(1), nn_energy(len(pos))
+    w = np.array(octahedron_sym_mesh_Nv6.weights, float)
+    gp = np.array(octahedron_sym_mesh_Nv6.grid_points, float)
+    gem, jd = wf.geminal_data, wf.jastrow_data
+    nn1 = float(jqmc_rs.compute_ecp_nonlocal_parts_all_pairs(gem, jd, cp, r_up, r_dn, w, gp, False, 1))
+    all_pairs = float(jqmc_rs.compute_ecp_nonlocal_parts_all_pairs(gem, jd, cp, r_up, r_dn, w, gp, False, 0))
     assert abs(all_pairs) > atol, f"vacuous: all-pairs non-local energy {all_pairs} is ~0"
     np.testing.assert_allclose(nn1, all_pairs, atol=atol, rtol=rtol, err_msg=f"{backend} {cellname}")

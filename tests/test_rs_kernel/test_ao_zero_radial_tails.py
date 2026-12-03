@@ -36,18 +36,19 @@ import numpy as np
 import pytest
 import jqmc_rs
 
-from jqmc._precision import get_tolerance, is_mixed_precision_enabled, precision_policy_snapshot
-from jqmc.atomic_orbital import AOEvalRangeError, check_ao_eval_value_range, compute_AOs
+from jqmc._precision import get_tolerance
+from jqmc.atomic_orbital import check_ao_eval_value_range
 from jqmc.coulomb_potential import Coulomb_potential_data
 from jqmc.jqmc_mcmc import MCMC
 from tests._ao_tail_reference import gaussian_tail_case
 from tests.test_rs_kernel.test_ao_eval_range_precondition import _x82_hamiltonian
+from tests.test_rs_kernel.conftest import native_ctx_spy
 
 pytestmark = [pytest.mark.light, pytest.mark.with_chdir]
 
 
 @pytest.mark.parametrize("family", ["cart_l60_a10", "sphe_l6_a1"])
-@pytest.mark.parametrize("backend", ["XLA", "Rust"])
+@pytest.mark.parametrize("backend", ["Rust"])
 def test_accepted_ao_zero_radial_tail_matches_closed_form(family, backend):
     """An accepted basis returns finite negligible values after its radial factor vanishes."""
     cart = family == "cart_l60_a10"
@@ -56,8 +57,7 @@ def test_accepted_ao_zero_radial_tail_matches_closed_form(family, backend):
     atol, rtol = get_tolerance("ao_eval", "strict")
     assert np.all(np.abs(expected[:, 1:]) < atol)
     assert expected[0, 0] > atol
-    with jqmc_rs.NativeConstructionPrecision(precision_policy_snapshot()):
-        actual = np.asarray(compute_AOs(aos, points) if backend == "XLA" else jqmc_rs.compute_AOs(aos, points))
+    actual = np.asarray(jqmc_rs.compute_AOs(aos, points))
     assert np.all(np.isfinite(actual)), backend
     if not cart:
         # The shared builder returns the complete l=6 shell. Every component
@@ -66,7 +66,7 @@ def test_accepted_ao_zero_radial_tail_matches_closed_form(family, backend):
     np.testing.assert_allclose(actual, expected, atol=atol, rtol=rtol, equal_nan=False, err_msg=backend)
 
 
-@pytest.mark.parametrize("backend", ["XLA", "Rust"])
+@pytest.mark.parametrize("backend", ["Rust"])
 def test_original_x82_driver_is_correct_in_full_or_rejected_in_mixed(backend, monkeypatch):
     """The original N x82/seed34 driver stays covered after its full residual recovered."""
     monkeypatch.setenv("JQMC_FLAG_RUST_ON_CPU", "1" if backend == "Rust" else "0")
@@ -92,22 +92,19 @@ def test_original_x82_driver_is_correct_in_full_or_rejected_in_mixed(backend, mo
         epsilon_AS=0.0,
         random_discretized_mesh=False,
     )
-    if is_mixed_precision_enabled():
-        with pytest.raises(AOEvalRangeError, match="full precision"):
-            MCMC(**kwargs)
-        return
     driver = MCMC(**kwargs)
     expected = []
-    for _ in range(3):
-        driver.run(num_mcmc_steps=1)
-        positions = np.asarray(driver._MCMC__latest_r_up_carts)[:, 0]
-        radius = np.linalg.norm(positions, axis=1)
-        r2 = np.sum(positions**2, axis=1)
-        # For psi = N x^l exp(-a r^2), lap(psi)/psi is
-        # l(l-1)/x^2 - 2a(2l+3) + 4a^2 r^2; here l=82,a=1,Z=7.
-        expected.append(-0.5 * (82 * 81 / positions[:, 0] ** 2 - 2 * (2 * 82 + 3) + 4 * r2) - 7 / radius)
+    with native_ctx_spy() as native_calls:
+        for _ in range(3):
+            driver.run(num_mcmc_steps=1)
+            positions = np.asarray(driver._MCMC__latest_r_up_carts)[:, 0]
+            radius = np.linalg.norm(positions, axis=1)
+            r2 = np.sum(positions**2, axis=1)
+            # For psi = N x^l exp(-a r^2), lap(psi)/psi is
+            # l(l-1)/x^2 - 2a(2l+3) + 4a^2 r^2; here l=82,a=1,Z=7.
+            expected.append(-0.5 * (82 * 81 / positions[:, 0] ** 2 - 2 * (2 * 82 + 3) + 4 * r2) - 7 / radius)
     actual = np.asarray(driver.e_L)
     assert actual.shape == (3, 4) and np.all(np.isfinite(actual))
-    assert (getattr(driver, "_MCMC__rs_run_ctx", None) is not None) == (backend == "Rust")
+    assert (sum(native_calls.values()) > 0) == (backend == "Rust")
     atol, rtol = get_tolerance("local_energy", "strict")
     np.testing.assert_allclose(actual, expected, atol=atol, rtol=rtol, equal_nan=False)

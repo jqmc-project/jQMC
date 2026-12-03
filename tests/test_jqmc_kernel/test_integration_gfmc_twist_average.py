@@ -67,7 +67,7 @@ if project_root not in sys.path:
 from jqmc._setting import ATOL_BIT_EXACT
 from jqmc._setting import ATOL_PYTHON_FP64_BZ_MEAN
 from jqmc._setting import RTOL_PYTHON_FP64_ZERO
-from jqmc._twist_average import run_twist_average_gfmc
+from jqmc._twist_average import _run_twist_average_gfmc_debug, run_twist_average_gfmc
 from jqmc.hamiltonians import Hamiltonian_data
 from jqmc.jastrow_factor import Jastrow_data
 from jqmc.trexio_wrapper import read_trexio_file
@@ -143,11 +143,9 @@ class TestGFMCTwistAverageByteIdentity:
     @pytest.mark.heavy
     @requires_h_fixture
     def test_run_twist_average_gfmc_tau_debug_variant_byte_identity(self, h_atom_hamiltonian):
-        """``gfmc_kind='tau_debug'`` dispatches to ``_GFMC_t_debug``. At
-        N_twist=1 the orchestrator reproduces a direct ``_GFMC_t_debug.run +
-        get_E`` call byte-for-byte. Pins the four-variant
-        coverage contract (the production class + its debug twin share the
-        twist-driver entry point)."""
+        """``_run_twist_average_gfmc_debug(gfmc_kind='tau')`` runs ``_GFMC_t_debug``.
+        At N_twist=1 it reproduces a direct ``_GFMC_t_debug.run + get_E`` call
+        byte-for-byte."""
         from jqmc.jqmc_gfmc import _GFMC_t_debug
 
         common = dict(num_walkers=2, mcmc_seed=12345, tau=0.1, alat=0.1)
@@ -155,10 +153,10 @@ class TestGFMCTwistAverageByteIdentity:
         ref.run(num_mcmc_steps=20)
         E_ref, sigma_ref, _, _ = ref.get_E(num_mcmc_warmup_steps=5, num_mcmc_bin_blocks=3)
 
-        result = run_twist_average_gfmc(
+        result = _run_twist_average_gfmc_debug(
             hamiltonian_list=[h_atom_hamiltonian],
             weights=[1.0],
-            gfmc_kind="tau_debug",
+            gfmc_kind="tau",
             mcmc_seed=common["mcmc_seed"],
             num_mcmc_steps=20,
             num_walkers=common["num_walkers"],
@@ -171,7 +169,7 @@ class TestGFMCTwistAverageByteIdentity:
 
 
 class TestGFMCTwistAverageDispatches:
-    """``gfmc_kind`` dispatch smoke tests for the ``n`` and ``n_debug`` variants."""
+    """Smoke tests for ``gfmc_kind='n'`` and its debug function."""
 
     # ---------- gfmc_kind='n' dispatch ----------
     @pytest.mark.heavy
@@ -198,14 +196,13 @@ class TestGFMCTwistAverageDispatches:
     @pytest.mark.heavy
     @requires_h_fixture
     def test_run_twist_average_gfmc_n_debug_variant_smoke(self, h_atom_hamiltonian):
-        """``gfmc_kind='n_debug'`` dispatches to ``_GFMC_n_debug``. Smoke
-        pin -- the contract requires all 4 variants to share
-        the orchestrator entry point and a short chain on the
-        ``_GFMC_n_debug`` path must finish without raising."""
-        result = run_twist_average_gfmc(
+        """``_run_twist_average_gfmc_debug(gfmc_kind='n')`` runs ``_GFMC_n_debug``.
+        Smoke pin: a short chain on the ``_GFMC_n_debug`` path must finish
+        without raising."""
+        result = _run_twist_average_gfmc_debug(
             hamiltonian_list=[h_atom_hamiltonian],
             weights=[1.0],
-            gfmc_kind="n_debug",
+            gfmc_kind="n",
             mcmc_seed=12345,
             num_mcmc_steps=20,
             num_walkers=2,
@@ -265,9 +262,19 @@ class TestGFMCTwistAverageInputValidation:
     @pytest.mark.heavy
     def test_run_twist_average_gfmc_rejects_unknown_kind(self, h_atom_hamiltonian):
         """An unknown ``gfmc_kind`` raises with a clear message; pins the
-        dispatch table (``{'tau', 'n', 'tau_debug', 'n_debug'}``)."""
+        dispatch tables: ``{'tau', 'n'}`` for ``run_twist_average_gfmc`` (the
+        debug drivers are not reachable from it) and ``{'tau', 'n'}`` for
+        ``_run_twist_average_gfmc_debug``."""
+        for kind in ("invalid", "tau_debug", "n_debug"):
+            with pytest.raises(ValueError, match="gfmc_kind"):
+                run_twist_average_gfmc(
+                    hamiltonian_list=[h_atom_hamiltonian],
+                    weights=[1.0],
+                    gfmc_kind=kind,
+                    num_mcmc_steps=10,
+                )
         with pytest.raises(ValueError, match="gfmc_kind"):
-            run_twist_average_gfmc(
+            _run_twist_average_gfmc_debug(
                 hamiltonian_list=[h_atom_hamiltonian],
                 weights=[1.0],
                 gfmc_kind="invalid",
@@ -518,7 +525,7 @@ def _run_two_twist_gfmc(gfmc_kind):
     assert replay.calls == len(recorder.sent) == 9, "E, E_std, stopped, F, F_std, T, T_std, P, P_std Level-2 SUMs"
     # Both twists ran all their branching steps, so the ``per_twist_stopped`` operand is zeros.
     assert recorder.sent[2].dtype == np.int64
-    np.testing.assert_array_equal(recorder.sent[2], np.zeros(len(hams), dtype=np.int64))
+    np.testing.assert_array_equal(recorder.sent[2], np.zeros((len(hams), 2), dtype=np.int64))
 
     gfmc_cls = {"tau": GFMC_t, "n": GFMC_n}[gfmc_kind]
     warm = _TWO_TWIST_KNOBS["num_mcmc_warmup_steps"]

@@ -27,19 +27,27 @@ plain_language: >-
   leaves are accepted and checked numerically over the entire existing exponent grids, with complex128 XLA outputs.
   The native real-value export promotes its output to float64 independently of its arithmetic precision.
   The shell sample points and strict ao_eval comparison tolerances remain unchanged.
-  The precondition includes the contraction coefficient c of every primitive in the kernels'
-  order of operations (exp(-a r^2), c exp(-a r^2), N c exp(-a r^2), summed over the AO's primitives, then the angular
-  polynomial): c itself, the radial product |N c|, the peak |c| max_r |phi| and the values exp(-ln eps)
-  below it, the radial partial products inside the significant shell, and the AO value dropped where the polynomial or
-  the first radial partial product underflows. The witness x^53 at a = 100 with c = 1e15 (N c exp(-9) overflows
-  float32 at a r^2 = 9, inside the shell, while c phi = 2.8e11 there), the same primitive contracted with an ordinary
-  (a = 50, c = 1) primitive, and spherical l = 4 at a = 1e6 with c = 1e25 (molecular and periodic) are rejected by
-  check_ao_eval_value_range and by MOs_data.build with MO coefficient 1/c in mixed; in full they build, and XLA and
-  Rust compute_AOs equal c phi and compute_MOs equals phi of the closed form at the witness point and across the shell.
-  Over a coefficient scan c = 1e-40 ... 1e40 (plus a negative and a near-tiny c) on Cartesian l = 0, 2, 6 and (53,0,0)
-  and spherical l = 0, 4 (molecular) and l = 4 (periodic) bases, the orbital set is rejected exactly when the
-  coefficient-aware reference finds a violation (never in full), and every accepted basis gives XLA and Rust AO values
-  equal to c phi and compute_MOs values (MO = AO / c) equal to phi in AO units, within the strict tolerances. A bare
+  The precondition includes the unit-norm contraction coefficient u = c / sqrt(c^T S c) of every primitive (the
+  coefficient the kernels multiply) in the kernels' order of operations (exp(-a r^2), u exp(-a r^2),
+  N u exp(-a r^2), summed over the AO's primitives, then the angular polynomial): u itself, the radial product |N u|
+  and its sum over the AO's primitives, the peak |u| max_r |phi| and the values exp(-ln eps) below it, the radial
+  partial products inside the significant shell, and the AO value dropped where the polynomial or the first radial
+  partial product underflows. A one-primitive shell has u = sign(c); |u| > 1 comes only from nearly linearly
+  dependent primitives, and fp64 evaluates u to about eps |u|^2. Near-cancelling pairs (coefficients (1, -1)) with
+  |u| ~ 30 (x^53 at a = 130, alone and with an ordinary a = 50 partner, and spherical l = 4 at a = 2e11, molecular
+  and periodic), each primitive representable at unit coefficient, reach the polynomial-drop condition: they are
+  rejected by check_ao_eval_value_range and by MOs_data.build in mixed, and in full XLA and Rust compute_AOs equal
+  sum_p u_p phi_p and compute_MOs equals it divided by |u| across the shell, with u from an exact 80-digit
+  reference. Ill-conditioned pairs of spherical l = 4 at a = 3.47e11 with |u| ~ 4e6 .. 9e6 overflow the radial
+  product N u and the contracted radial sum in float32; the exact reference places them at least 0.3 in ln (and ten
+  times the fp64 error of u) beyond the bound, and in mixed they are rejected naming that condition (no AO values
+  are claimed for them: fp64 evaluates such inputs only to ~1e-2). The peak conditions need |u| > e^23 even at the
+  largest float32 exponent and are not reachable by an fp64 input.
+  Over a scan of the second coefficient c = 1e-40 ... 1e40 (plus a negative and a near-tiny c) of the contraction
+  (a, 1) + (0.7 a, c) on Cartesian l = 0, 2, 6 and (53,0,0) and spherical l = 0, 4 (molecular) and l = 4 (periodic)
+  bases, the orbital set is rejected exactly when the coefficient-aware reference at the exact u finds a violation
+  (never in full; in mixed both ends of the scan are rejected), and every accepted basis gives XLA and Rust AO values
+  and compute_MOs values equal to sum_p u_p phi_p within the strict tolerances. A bare
   AO leaf stays constructible in both modes. In full
   precision nothing is rejected and the same evaluations hold. Full and mixed are judged separately. Not claimed: AO values at electron-nucleus
   distances beyond a r^2 = 2 t_out (r^l can still overflow float32 there for very high l), gradients and
@@ -48,7 +56,7 @@ verdict_methods: [VM-MATH-REFERENCE-001, VM-ERROR-DISPOSITION-001]
 required_evidence:
 - verdict_method: VM-MATH-REFERENCE-001
   nodes:
-  - pytest_node: tests/test_rs_kernel/test_ao_eval_range_precondition.py::test_ao_eval_range_precondition_accepts_committed_fixtures
+  - pytest_node: tests/test_jqmc_kernel/test_ao_eval_range_precondition_xla.py::test_ao_eval_range_precondition_accepts_committed_fixtures
     required_precision_modes: [full, mixed]
     required_parameter_cases:
     - {fixture: Ar_ae_ccpvdz_cart.h5}
@@ -89,6 +97,22 @@ required_evidence:
     - {fixture: jastrow_data_w_2b_1b3b_w_ecp.h5}
     - {fixture: jastrow_data_w_2b_3b_w_ecp.h5}
   - pytest_node: tests/test_rs_kernel/test_ao_eval_range_precondition.py::test_ao_eval_range_precondition_accepted_basis_is_evaluated_within_tolerance
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {family: cart_shell_l0}
+    - {family: cart_shell_l2}
+    - {family: cart_shell_l4}
+    - {family: cart_shell_l6}
+    - {family: cart_shell_l8}
+    - {family: cart_axis_l13}
+    - {family: cart_axis_l20}
+    - {family: cart_axis_l28}
+    - {family: cart_axis_l40}
+    - {family: cart_axis_l53}
+    - {family: sphe_l2}
+    - {family: sphe_l4}
+    - {family: sphe_l6}
+  - pytest_node: tests/test_jqmc_kernel/test_ao_eval_range_precondition_xla.py::test_ao_eval_range_precondition_accepted_basis_is_evaluated_within_tolerance
     required_precision_modes: [full, mixed]
     required_parameter_cases:
     - {family: cart_shell_l0}
@@ -105,6 +129,15 @@ required_evidence:
     - {family: sphe_l4}
     - {family: sphe_l6}
   - pytest_node: tests/test_rs_kernel/test_ao_eval_range_precondition.py::test_ao_eval_range_precondition_periodic_spherical_basis_rejected_or_correct
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {family: l2, leaf: periodic}
+    - {family: l2, leaf: complex}
+    - {family: l4, leaf: periodic}
+    - {family: l4, leaf: complex}
+    - {family: l6, leaf: periodic}
+    - {family: l6, leaf: complex}
+  - pytest_node: tests/test_jqmc_kernel/test_ao_eval_range_precondition_xla.py::test_ao_eval_range_precondition_periodic_spherical_basis_rejected_or_correct
     required_precision_modes: [full, mixed]
     required_parameter_cases:
     - {family: l2, leaf: periodic}
@@ -113,14 +146,31 @@ required_evidence:
     - {family: l4, leaf: complex}
     - {family: l6, leaf: periodic}
     - {family: l6, leaf: complex}
-  - pytest_node: tests/test_rs_kernel/test_ao_eval_range_precondition.py::test_ao_eval_range_precondition_rejects_overflowing_coefficient_radial_product
+  - pytest_node: tests/test_rs_kernel/test_ao_eval_range_precondition.py::test_ao_eval_range_precondition_rejects_large_unit_norm_coefficient
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {case: cart_x53_a130_u30}
+    - {case: cart_x53_a130_u30_partner}
+    - {case: sphe_l4_a2e11_u30}
+    - {case: sphe_pgto_l4_a2e11_u30}
+  - pytest_node: tests/test_jqmc_kernel/test_ao_eval_range_precondition_xla.py::test_ao_eval_range_precondition_rejects_large_unit_norm_coefficient
     required_precision_modes: [full, mixed]
     required_parameter_cases:
-    - {case: cart_x53_a1e2_c1e15}
-    - {case: cart_x53_contracted_c1e15}
-    - {case: sphe_l4_a1e6_c1e25}
-    - {case: sphe_pgto_l4_a1e6_c1e25}
+    - {case: cart_x53_a130_u30}
+    - {case: cart_x53_a130_u30_partner}
+    - {case: sphe_l4_a2e11_u30}
+    - {case: sphe_pgto_l4_a2e11_u30}
   - pytest_node: tests/test_rs_kernel/test_ao_eval_range_precondition.py::test_ao_eval_range_precondition_coefficient_scan_rejected_or_correct
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {family: cart_axis_l53_a1e2}
+    - {family: cart_shell_l0_a1e4}
+    - {family: cart_shell_l2_a1}
+    - {family: cart_shell_l6_a1e-2}
+    - {family: sphe_l0_a1}
+    - {family: sphe_l4_a1e6}
+    - {family: sphe_pgto_l4_a1e6}
+  - pytest_node: tests/test_jqmc_kernel/test_ao_eval_range_precondition_xla.py::test_ao_eval_range_precondition_coefficient_scan_rejected_or_correct
     required_precision_modes: [full, mixed]
     required_parameter_cases:
     - {family: cart_axis_l53_a1e2}
@@ -133,7 +183,7 @@ required_evidence:
 # Registered outside VM-MATH-REFERENCE-001: the test asserts no value agreement, so it is not reference evidence. It asserts the reference-predicted refusal of the precondition.
 - verdict_method: VM-ERROR-DISPOSITION-001
   nodes:
-  - pytest_node: tests/test_rs_kernel/test_ao_eval_range_precondition.py::test_ao_eval_range_precondition_rejects_unrepresentable_mixed_basis
+  - pytest_node: tests/test_jqmc_kernel/test_ao_eval_range_precondition_xla.py::test_ao_eval_range_precondition_rejects_unrepresentable_mixed_basis
     required_precision_modes: [full, mixed]
     required_parameter_cases:
     - {case: cart_x82_a1}
@@ -144,9 +194,15 @@ required_evidence:
     - {case: sphe_l6_a1e11}
     - {case: sphe_l4_a1e15}
     - {case: sphe_pgto_l6_a1e11}
-# Registered outside VM-MATH-REFERENCE-001: the test asserts no value agreement, so it is not reference evidence. It asserts the refusal at the driver and J3 setup.
+# Registered outside VM-MATH-REFERENCE-001: the tests assert no value agreement, so they are not reference evidence. They assert the refusal at the driver and J3 setup, and the reference-predicted refusal of ill-conditioned contractions (mixed only: full precision never rejects).
 - verdict_method: VM-ERROR-DISPOSITION-001
   nodes:
-  - pytest_node: tests/test_rs_kernel/test_ao_eval_range_precondition.py::test_ao_eval_range_precondition_guards_driver_and_j3_setup
+  - pytest_node: tests/test_jqmc_kernel/test_ao_eval_range_precondition_xla.py::test_ao_eval_range_precondition_guards_driver_and_j3_setup
     required_precision_modes: [full, mixed]
-    required_parameter_cases: [{}]
+    required_parameter_cases:
+    - {}
+  - pytest_node: tests/test_jqmc_kernel/test_ao_eval_range_precondition_xla.py::test_ao_eval_range_precondition_rejects_ill_conditioned_contraction_overflow
+    required_precision_modes: [mixed]
+    required_parameter_cases:
+    - {condition: radial_product}
+    - {condition: contracted_radial_sum}

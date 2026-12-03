@@ -13,8 +13,8 @@ plain_language: >-
   source spherical form. On the committed Li_k_twist save and lithium_twist_222
   file, every loaded twist passes Hamiltonian sanity_check and has the same J3
   matrix and basis values at fixed points, which are invariant under a lattice
-  translation. MO J3 is rejected before conversion with the twist-dependent
-  basis reason; the TREXIO MO refusal is the mo case of the existing
+  translation. The J3 choice mo is rejected before conversion as an invalid
+  J3 basis type; the TREXIO refusal is the mo case of the existing
   unsupported-option refusal test. In an actual two-rank optimizer step on the
   converted QE input, a nonzero J3 is updated, stays symmetric and is identical
   on two twists with different determinant k, while J2 and the determinants are
@@ -34,6 +34,7 @@ required_evidence:
     required_precision_modes: [full, mixed]
     required_parameter_cases: [{}]
   - pytest_node: tests/test_jqmc_kernel/test_twist_optimize_update_mpi.py::test_actual_mpi_twist_optimizer_updates_one_converted_shared_ao_j3
+    required_execution_profiles: [{name: mpi, world_size: 2}]
     required_precision_modes: [full, mixed]
     required_parameter_cases: [{}]
 - verdict_method: VM-ERROR-DISPOSITION-001
@@ -44,4 +45,4 @@ required_evidence:
   - pytest_node: tests/test_jqmc_kernel/test_integration_trexio_multi_twist.py::TestTREXIOMultiTwist::test_cli_twist_average_rejects_unsupported_options
     required_precision_modes: [full, mixed]
     required_parameter_cases:
-    - {j3_basis_type: mo, ao_conv_to: null, message: twist-dependent}
+    - {j3_basis_type: mo, ao_conv_to: null, message: Invalid J3 basis type}

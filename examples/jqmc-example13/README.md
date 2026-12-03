@@ -78,12 +78,7 @@ from mpi4py import MPI  # noqa: E402
 from jqmc import (  # noqa: E402
     GFMC_t,
     Hamiltonian_data,
-    Jastrow_data,
-    Jastrow_three_body_data,
-    Jastrow_two_body_data,
     MCMC,
-    Wavefunction_data,
-    read_trexio_file,
 )
 
 # MPI Init
@@ -137,34 +132,23 @@ if not os.path.exists(trexio_file):
 if rank == 0:
     logger.info(f"Converting {trexio_file} to {hamiltonian_file}...")
 
-# All ranks read TREXIO (it's read-only)
-(structure_data, aos_data, mos_data, _, geminal_data, coulomb_potential_data) = read_trexio_file(trexio_file, store_tuple=True)
-
-# Jastrow factor J2 + J3, as `jqmc-tool trexio convert-to ... -j2 1.0 -j3 mo`.
+# Jastrow factor J2 + J3, built by the same command as in jqmc-example01: a
+# two-body Pade Jastrow (initial parameter 1.0) and a three-body Jastrow in the
+# ao-small atomic-orbital basis (J matrix initialized to zero).
 # No one-body Jastrow: the J1 form imposes the electron-nucleus cusp with the
 # effective charge, which the smooth ccECP pseudopotentials do not need.
-# Jastrow 2-body (Pade, initial parameter 1.0)
-jastrow_twobody_data = Jastrow_two_body_data.init_jastrow_two_body_data(jastrow_2b_param=1.0)
-
-# Jastrow 3-body in the occupied-MO basis (J matrix initialized to zero)
-jastrow_threebody_data = Jastrow_three_body_data.init_jastrow_three_body_data(orb_data=mos_data)
-
-jastrow_data = Jastrow_data(
-    jastrow_one_body_data=None,
-    jastrow_two_body_data=jastrow_twobody_data,
-    jastrow_three_body_data=jastrow_threebody_data,
-)
-
-wavefunction_data = Wavefunction_data(jastrow_data=jastrow_data, geminal_data=geminal_data)
-
-hamiltonian_data = Hamiltonian_data(
-    structure_data=structure_data,
-    coulomb_potential_data=coulomb_potential_data,
-    wavefunction_data=wavefunction_data,
-)
-
+# Rank 0 runs the serial converter (the MPI launcher variables are removed from
+# its environment); then every rank reads the result.
+status = 0
 if rank == 0:
-    hamiltonian_data.save_to_hdf5(hamiltonian_file)
+    launcher = ("PMI_", "PMIX_", "HYDRA_", "OMPI_", "MPI_LOCAL")
+    environment = {key: value for key, value in os.environ.items() if not key.startswith(launcher)}
+    command = ["jqmc-tool", "trexio", "convert-to", trexio_file, "-o", hamiltonian_file, "-j2", "1.0", "-j3", "ao-small"]
+    status = subprocess.run(command, env=environment).returncode
+if comm.bcast(status, root=0) != 0:
+    sys.exit(1)
+hamiltonian_data = Hamiltonian_data.load_from_hdf5(hamiltonian_file)
+if rank == 0:
     logger.info(f"Saved Hamiltonian data to {hamiltonian_file}")
 
 
@@ -323,10 +307,9 @@ What differs from the serial script:
   `jax.distributed.initialize(cluster_detection_method="mpi4py")`. The
   drivers use JAX collectives across ranks; without this call jQMC stops with
   `RuntimeError: MPI/JAX rank-count mismatch` for `-np > 1`. The `jqmc`
-  command does both steps itself; a Python script must do them. In our first
-  attempt, without removing the proxy variables, the ranks failed to register
-  with the JAX coordination service and the run aborted after 5 min with
-  `DEADLINE_EXCEEDED`.
+  command does both steps itself; a Python script must do them. Without
+  removing the proxy variables, the ranks fail to register with the JAX
+  coordination service and the run aborts with `DEADLINE_EXCEEDED`.
 * **Walkers.** `num_walkers` in `MCMC` and `GFMC_t` is the number of walkers
   per MPI process; the script sets it to `2000 // size`.
 * **Output.** The drivers write their own files (for example

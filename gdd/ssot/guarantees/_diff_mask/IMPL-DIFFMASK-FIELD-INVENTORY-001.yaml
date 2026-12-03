@@ -6,7 +6,7 @@ plain_language: 'Every pytree leaf field of every flax dataclass reachable from 
   with a role and a reason, and the table has no stale rows, so a new or renamed field fails until it is reviewed. Fields
   reviewed as name-masked variational parameters are classified "param" by the rule apply_diff_mask uses (diff_tag metadata,
   else _PARAM_FIELD_NAMES) and the nuclear positions "coord". On five fixtures (AGP over MOs with J1, J2, J3 and DTN; AO
-  AGP with J3 over MOs; open-shell SD; open-shell AGPn; periodic complex SD) every block returned by get_variational_blocks
+  AGP with J1, J2 and an AO J3; open-shell SD; open-shell AGPn; periodic complex SD) every block returned by get_variational_blocks
   with every flag on maps to reviewed variational source fields whose values equal the block values, its ln Psi gradient
   is nonzero with every flag on, exactly zero when only its own flag is off, and nonzero when another flag is off. A synthetic
   dataclass with an unreviewed field fails the inventory with the specific message, and dropping jastrow_1b_param from

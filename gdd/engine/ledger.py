@@ -76,6 +76,7 @@ GENERATOR_DEPENDENCIES = (
     Path("gdd/engine/case_binding_inventory.py"),
     Path("gdd/engine/comparison_paths.py"),
     Path("gdd/engine/inequality_receipts.py"),
+    Path("gdd/engine/execution_tables.py"),
     Path("gdd/engine/precision_exclusions.py"),
     Path("gdd/engine/tolerance_provenance.py"),
     Path("scripts/check_gdd_module_ledgers.py"),

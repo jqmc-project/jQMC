@@ -16,10 +16,10 @@ returns, every ``_CHECK_EVERY`` hops, the carried result next to
 * ``fresh``: a new state built at the same configuration, whose first
   contraction seeds every table and forms the contraction weights by full
   matrix products (the from-scratch reference of the whole chain), and
-* ``twin``: the matrix-product contraction of the CARRIED derivative tables
-  with the carried inverse and value state (real: ``contract_det_grad_lap_cache``;
-  complex: ``contract_det_grad_lap_cache_complex_matmul``), which isolates the
-  carried contraction weights from the rest of the chain.
+* ``twin`` for real states: the matrix-product contraction of the CARRIED
+  derivative tables with the carried inverse and value state
+  (``contract_det_grad_lap_cache``), which isolates the carried contraction
+  weights from the rest of the chain.
 
 The hop
 list is the deterministic LRDMC-like schedule of
@@ -28,16 +28,16 @@ frozen), so any per-hop corruption of a carried quantity accumulates.
 
 Tolerance, each mode judged within its own precision:
 
-* carried vs twin, every case: ``get_tolerance_min(_ZONES_LNDET, "strict")``
+* real carried vs twin: ``get_tolerance_min(_ZONES_LNDET, "strict")``
   (same tables, same inverse; only the carried weights differ);
 * carried vs fresh, molecular and complex-twist caches: the same pair.
   The ln|Det| derivatives cross the ``ao_eval`` zone (value state and ``G^-1``),
   so in mixed precision the pair resolves to the fp32 zone tier, exactly as the
   sibling carried-vs-fresh and carried-vs-rebuilt verdicts of
   ``test_lrdmc_mesh_chain_rust.py`` (``get_tolerance_min(zones, "strict")``); in
-  full precision it is the fp64 ``det_grad_lap`` strict pair. The context is
-  built with the active precision policy, so the mixed lane judges mixed arithmetic;
-* carried vs the XLA ``compute_grads_and_laplacian_ln_Det`` at the same
+  full precision it is the fp64 ``det_grad_lap`` strict pair. The Rust route
+  computes in fp64 only and this suite runs in full precision;
+* carried vs the XLA ``_compute_grads_and_laplacian_ln_Det_auto`` debug at the same
   configuration, every ``_ANCHOR_EVERY`` hops: an independent implementation,
   so a defect shared by the carried and the fresh Rust contraction (both use
   the same final kernel) cannot pass. Molecular: the strict XLA-Rust
@@ -92,9 +92,9 @@ import numpy as np
 import pytest
 
 import jqmc_rs
-from jqmc._precision import get_tolerance, get_tolerance_min, get_tolerance_xla_rust_consistency, precision_policy_snapshot
+from jqmc._precision import get_tolerance, get_tolerance_min, get_tolerance_xla_rust_consistency
 from jqmc._setting import ATOL_FLOOR_MEDIUM, RTOL_FLOOR_MEDIUM, get_tolerance_gfmc_fast_pbc
-from jqmc.determinant import compute_grads_and_laplacian_ln_Det
+from jqmc.determinant import _compute_grads_and_laplacian_ln_Det_auto
 from tests._det_gradlap_chain_fixtures import (
     N_HOPS,
     NEAR_SINGULAR_MIN_COND,
@@ -167,7 +167,6 @@ def _ctx(ham, complex_ctx):
         False,
         want_force=False,
         want_gfmc=True,
-        precision_policy=precision_policy_snapshot(),
     )
 
 
@@ -196,7 +195,14 @@ def test_rust_det_gradlap_cache_long_chain_matches_fresh(case, _chain_tmp):
     ham = build_case(case, _chain_tmp)
     hops, rows = _chain_rows(ham, complex_ctx, N_HOPS)
     assert {is_up for is_up, _, _ in hops} == {True, False}, f"{case}: the chain must move both spins"
-    checks = (("fresh", _tolerance(family)), ("twin", _tolerance("strict")))
+    checks = (
+        (("fresh", _tolerance(family)),)
+        if complex_ctx
+        else (
+            ("fresh", _tolerance(family)),
+            ("twin", _tolerance("strict")),
+        )
+    )
     geminal = ham.wavefunction_data.geminal_data
     anchor_atol, anchor_rtol = _anchor_tolerance(ham)
     r_up, r_dn = (np.array(r) for r in start_configuration(ham))
@@ -210,7 +216,7 @@ def test_rust_det_gradlap_cache_long_chain_matches_fresh(case, _chain_tmp):
             applied += 1
         if hop % _ANCHOR_EVERY == 0 or hop == N_HOPS:
             n_anchor += 1
-            reference = compute_grads_and_laplacian_ln_Det(geminal, r_up, r_dn)
+            reference = _compute_grads_and_laplacian_ln_Det_auto(geminal, r_up, r_dn)
             for name, got, ref in zip(_NAMES, row["carried"], reference):
                 got = np.asarray(got)
                 ref = np.asarray(ref)
@@ -235,24 +241,23 @@ _NEAR_SINGULAR_CASES = sorted(case for case in _CASES if case != "sd_complex_bsp
 
 @pytest.mark.light
 @pytest.mark.parametrize("case", _NEAR_SINGULAR_CASES)
-def test_rust_det_gradlap_cache_near_singular_excursions_match_twin(case, _chain_tmp):
-    """Carried contraction weights equal the matrix-product route through near-singular hops.
+def test_rust_det_gradlap_cache_near_singular_excursions_match_debug(case, _chain_tmp):
+    """Carried derivatives equal an independent oracle through near-singular hops.
 
     Along :func:`near_singular_schedule` (a same-spin pair repeatedly brought
     ``1e-5`` bohr apart, ``cond(G) >= NEAR_SINGULAR_MIN_COND``, and separated
     again) the Sherman-Morrison factors that advance the carried contraction
     weights -- the real ``winvup/winvdo`` rows and the complex
     ``m kin_ginv`` / ``O_up kin_ginv^T`` -- are as large as a walk can make
-    them. After EVERY hop the carried result must equal the matrix-product
+    them. After EVERY hop the real carried result must equal the matrix-product
     contraction of the same carried derivative tables with the same carried
-    inverse and value state (the complex matrix-product route / the real
-    ``contract_det_grad_lap_cache``): the A/B of the incremental weights against
-    their from-scratch rebuild, strict fp64 ``det_grad_lap`` pair, each precision
-    mode within itself.
+    inverse and value state (``contract_det_grad_lap_cache``). The complex
+    carried result is compared with the Python autodiff debug at the same
+    configuration. Both use the strict fp64 ``det_grad_lap`` pair.
 
     The fresh-state comparison of :func:`test_rust_det_gradlap_cache_long_chain_matches_fresh`
     is deliberately not repeated here: across such excursions the carried
-    Sherman-Morrison INVERSE itself (shared by the incremental and the
+    Sherman-Morrison INVERSE itself (shared by the incremental and the real
     matrix-product contraction, and by the value chain) departs from a fresh
     inverse at the ``eps * cond(G)`` class, which is the carried-inverse drift
     class, not a property of the contraction weights tested here.
@@ -267,11 +272,23 @@ def test_rust_det_gradlap_cache_near_singular_excursions_match_twin(case, _chain
     # Deliberately the fp64 det_grad_lap pair in both modes: the residual here is the fp64
     # carried-inverse drift at cond(G) ~ 2.5e9; the fp32 ln|Det| zone family would hide it.
     atol, rtol = get_tolerance("det_grad_lap", "strict")
+    r_up, r_dn = (np.array(r) for r in start_configuration(ham))
+    applied = 0
     for row in rows:
-        for name, got, ref in zip(_NAMES, row["carried"], row["twin"]):
+        hop = int(row["hop"])
+        while applied < hop:
+            is_up, e, new = hops[applied]
+            (r_up if is_up else r_dn)[e] = new
+            applied += 1
+        reference = (
+            _compute_grads_and_laplacian_ln_Det_auto(ham.wavefunction_data.geminal_data, r_up, r_dn)
+            if complex_ctx
+            else row["twin"]
+        )
+        for name, got, ref in zip(_NAMES, row["carried"], reference):
             got = np.asarray(got)
             ref = np.asarray(ref)
-            label = f"{case} hop {row['hop']}: {name} carried vs twin"
+            label = f"{case} hop {row['hop']}: {name} carried vs {'XLA debug' if complex_ctx else 'twin'}"
             assert np.iscomplexobj(got) == complex_ctx
             assert np.all(np.isfinite(got)) and np.all(np.isfinite(ref)), f"{label}: non-finite"
             np.testing.assert_allclose(got, ref, atol=atol, rtol=rtol, err_msg=label)

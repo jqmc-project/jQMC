@@ -179,7 +179,7 @@ def test_cli_restart_keeps_checkpoint_value(tmp_path, monkeypatch, toml_value):
             raise AssertionError("a restart must not construct a fresh GFMC_n")
 
         @classmethod
-        def load_from_hdf5(cls, filepath, rank=0):
+        def load_from_hdf5(cls, filepath, rank=0, max_restart_chk_size_gb=None):
             restored["driver"] = _LoadedDriver()
             raise _StopAtDriver
 
@@ -337,7 +337,9 @@ def test_python_api_explicit_value_is_used_unchanged(h_ae_hamiltonian, driver_na
 def test_twist_average_gfmc_without_value_is_refused(h_ae_hamiltonian, monkeypatch, gfmc_kind):
     """run_twist_average_gfmc for GFMC_n refuses gfmc_kwargs without the key before any driver is built."""
     from jqmc import jqmc_gfmc
-    from jqmc._twist_average import run_twist_average_gfmc
+    from jqmc._twist_average import _run_twist_average_gfmc_debug, run_twist_average_gfmc
+
+    run = _run_twist_average_gfmc_debug if gfmc_kind == "n_debug" else run_twist_average_gfmc
 
     class _MustNotBuild:
         def __init__(self, **kwargs):
@@ -346,10 +348,10 @@ def test_twist_average_gfmc_without_value_is_refused(h_ae_hamiltonian, monkeypat
     monkeypatch.setattr(jqmc_gfmc, "GFMC_n", _MustNotBuild)
     monkeypatch.setattr(jqmc_gfmc, "_GFMC_n_debug", _MustNotBuild)
     with pytest.raises(ValueError, match=re.escape(_REQUIRED_MESSAGE)):
-        run_twist_average_gfmc(
+        run(
             hamiltonian_list=[h_ae_hamiltonian],
             weights=[1.0],
-            gfmc_kind=gfmc_kind,
+            gfmc_kind="n",
             num_mcmc_steps=40,
             num_walkers=1,
             gfmc_kwargs={"alat": 0.30, "E_scf": -0.5},

@@ -1,0 +1,31 @@
+id: IMPL-MCMC-RESTART-SIZE-REFUSALS-001
+kind: implementation
+name: Size-limit refusals of the MCMC driver
+plain_language: >-
+  The MCMC driver takes the restart-checkpoint size limit as a constructor and loader argument and fixes the history
+  block length at the start of each run. Before a single step is sampled it refuses, naming the block length and the
+  valid values: a warmup that is not a multiple of the block length; more bins than blocks after the warmup; a block
+  length above the declared fraction of the total steps, including a stored block length that is already too long;
+  a fixed part above the limit; a wavefunction optimization that would need blocks longer than one step or that
+  continues a blocked history; and a limit that is not a positive number. A checkpoint without the two block
+  attributes is refused on load, without conversion. On a blocked history the estimators accept an aligned warmup,
+  refuse a warmup off a block boundary and more bins than blocks, and the per-sample consumers refuse.
+verdict_methods: [VM-ERROR-DISPOSITION-001]
+required_evidence:
+- verdict_method: VM-ERROR-DISPOSITION-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_mcmc_block_history.py::test_driver_refuses_before_sampling
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {case: warmup-off-block-boundary}
+    - {case: bins-above-blocks}
+    - {case: block-above-fraction}
+    - {case: stored-block-above-fraction}
+    - {case: fixed-part-above-limit}
+    - {case: optimization-needs-blocks}
+    - {case: optimization-on-blocked-checkpoint}
+    - {case: invalid-limit}
+    - {case: checkpoint-without-block-attributes}
+  - pytest_node: tests/test_jqmc_kernel/test_mcmc_block_history.py::test_estimators_refuse_what_a_blocked_history_cannot_represent
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]

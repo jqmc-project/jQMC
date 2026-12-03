@@ -2,28 +2,22 @@
 
 The native FAST chunk e_L applies a runtime AO screen (``NATIVE_AO_SCREEN_EXPONENT`` /
 ``FAST_AO_SCREEN_ABS_BOUND``: shell ``pz_val`` for the orbital value, ``pz_deriv`` for the
-kinetic gradient / Laplacian, shell + primitive ``pz_val`` on the ECP non-local mesh). The
-periodic force and stress kernels (``vmc_grad_e_L_pbc``, ``vmc_grad_e_L_eps_pbc``) apply the
-same screens to the AO derivative tables they contract, so they are the derivatives of that
-screened energy. The committed sphe fixtures do not take the screen (it keys on the
+kinetic gradient / Laplacian, shell + primitive ``pz_val`` on the ECP non-local mesh value).
+The periodic force and stress kernels (``vmc_grad_e_L_pbc``, ``vmc_grad_e_L_eps_pbc``) take
+the value screen on AO values and the derivative screen ``pz_deriv`` on every AO derivative
+table they contract. The committed sphe fixtures do not take the screen (it keys on the
 Cartesian force leaves), hence the Cartesian lithium cell here.
 
-References:
+References are central finite differences of the Python XLA local energy and
+the XLA autograd oracle. The analytic native kernels receive the guarded XLA
+geminal inverse at the unperturbed configuration.
 
-* ``jqmc_rs._e_L_fast_screened`` -- the screened FAST e_L built from scratch at a
-  configuration (screened orbital values -> determinant state + inverse, FAST kinetic tables,
-  ECP mesh cutoff). Central finite differences of it in the electron coordinates, the nuclear
-  positions and the affine strain are an independent reference for the analytic kernels.
-* The unscreened XLA autograd oracle, within the native-vs-XLA consistency tolerance the
-  sphe-pGTO force / stress parity tests use.
+The value screen drops only AO values below ``FAST_AO_SCREEN_ABS_BOUND``, and ``pz_deriv`` only
+shell images whose AO gradient components and Laplacian are all below it. On these inputs the
+screened-out contributions remain inside the existing finite-difference tolerance against the
+unscreened XLA energy.
 
-The screen moves an AO by at most ``FAST_AO_SCREEN_ABS_BOUND``, far below what a finite
-difference resolves, so these checks pin the kernels as derivatives of the screened energy
-to finite-difference accuracy; they do not resolve the screened-out contributions themselves.
-
-Mixed precision takes the same screens (the FAST e_L carries the screened fp32 ``ao_eval``
-orbital values, the derivative tables stay fp64), but the fp32 zones put the native e_L below
-the resolution of a finite difference; there only the XLA comparison applies.
+The Rust route computes in fp64 only, so these comparisons run in full precision.
 """
 
 # Copyright (C) 2024- Kosuke Nakano
@@ -60,7 +54,6 @@ the resolution of a finite difference; there only the XLA comparison applies.
 
 from __future__ import annotations
 
-import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -69,9 +62,10 @@ import jqmc_rs  # noqa: E402
 
 from jqmc._precision import is_mixed_precision_enabled  # noqa: E402
 from jqmc._setting import ATOL_FD_VS_ANALYTIC_TIGHT, RTOL_FD_VS_ANALYTIC_TIGHT  # noqa: E402
+from jqmc.hamiltonians import compute_local_energy  # noqa: E402
 from tests.test_rs_kernel._rs_fixtures import _build_ham_for_cell  # noqa: E402
 from tests.test_rs_kernel.test_gfmc_forces import _inject, _pbc_cfg  # noqa: E402
-from tests.test_rs_kernel.test_vmc_forces import _ATOL_PBC, _RTOL_PBC, _jax_ref  # noqa: E402
+from tests.test_rs_kernel.test_vmc_forces import _ATOL_PBC, _RTOL_PBC, _geminv, _jax_ref  # noqa: E402
 from tests.test_rs_kernel.test_vmc_stress import _GP, _W, _jax_stress  # noqa: E402
 
 pytestmark = [pytest.mark.with_chdir]
@@ -85,13 +79,8 @@ def _cart_ham(with_jastrow: bool):
     return _build_ham_for_cell("lithium_cart.h5", with_jastrow, None, "SD")
 
 
-def _host(ham):
-    # strained / injected Hamiltonians carry jax leaves; the native binding takes numpy
-    return jax.tree_util.tree_map(lambda x: np.asarray(x) if isinstance(x, jax.Array) else x, ham)
-
-
 def _e(ham, ru, rd):
-    return jqmc_rs._e_L_fast_screened(_host(ham), ru, rd, _W, _GP)[0]
+    return float(compute_local_energy(ham, jnp.asarray(ru), jnp.asarray(rd), jnp.eye(3)))
 
 
 def _assert_fd(analytic, fd, label):
@@ -102,13 +91,13 @@ def _assert_fd(analytic, fd, label):
 
 @pytest.mark.heavy
 @pytest.mark.parametrize("with_jastrow", [False, True], ids=["jnone", "j12"])
-def test_pbc_force_matches_fd_of_screened_e_L(with_jastrow):
-    """de_L/dr and de_L/dR of the native kernel vs central FD of the screened FAST e_L."""
+def test_pbc_force_matches_fd_of_xla_e_L(with_jastrow):
+    """de_L/dr and de_L/dR of the native kernel vs central FD of the XLA e_L."""
     ham = _cart_ham(with_jastrow)
     wf = ham.wavefunction_data
     gd, jd, cp = wf.geminal_data, wf.jastrow_data, ham.coulomb_potential_data
     ru, rd = _pbc_cfg(ham, 0)
-    _, ginv = jqmc_rs._e_L_fast_screened(ham, ru, rd, _W, _GP)
+    ginv = _geminv(ham, ru, rd)
     dR, du, dd = (np.asarray(x) for x in jqmc_rs.vmc_grad_e_L_pbc(gd, jd, cp, ru, rd, _W, _GP, np.asarray(ginv)))
     if not is_mixed_precision_enabled():
         _check_force_fd(ham, ru, rd, dR, du, dd)
@@ -146,13 +135,13 @@ def _check_force_fd(ham, ru, rd, dR, du, dd):
 
 @pytest.mark.heavy
 @pytest.mark.parametrize("with_jastrow", [False, True], ids=["jnone", "j12"])
-def test_pbc_stress_matches_fd_of_screened_e_L(with_jastrow):
-    """de_L/deps of the native kernel vs central FD of the affinely strained screened FAST e_L."""
+def test_pbc_stress_matches_fd_of_xla_e_L(with_jastrow):
+    """de_L/deps of the native kernel vs central FD of the affinely strained XLA e_L."""
     ham = _cart_ham(with_jastrow)
     wf = ham.wavefunction_data
     gd, jd, cp = wf.geminal_data, wf.jastrow_data, ham.coulomb_potential_data
     ru, rd = _pbc_cfg(ham, 1)
-    _, ginv = jqmc_rs._e_L_fast_screened(ham, ru, rd, _W, _GP)
+    ginv = _geminv(ham, ru, rd)
     sig = np.asarray(jqmc_rs.vmc_grad_e_L_eps_pbc(gd, jd, cp, ru, rd, _W, _GP, np.asarray(ginv), True))
     if not is_mixed_precision_enabled():
         h = _FD_STEP

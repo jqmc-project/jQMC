@@ -322,15 +322,12 @@ def _kato_min_image(ham, r):
     return (1.0 + Z[i] ** 2 * dist[i]) / (Z[i] ** 2 * (1.0 + dist[i]))
 
 
-_PBC_RATIO_KINDS = ("det_t_ratio", "r_ratio", "t_ratio")
-
-
 @pytest.mark.light
 @pytest.mark.parametrize("pattern", _PBC_PATTERNS)
 def test_single_move_pbc_lattice_translated_walkers_match_from_scratch_ratios(pattern):
     """Periodic ``_single_move`` is lattice-translation invariant and exact.
 
-    Full precision (correctness): with the up electrons shifted by 0, 1 and 3 lattice
+    With the up electrons shifted by 0, 1 and 3 lattice
     vectors (and the dn electrons by the opposite multiples of another vector),
     ``det_t_ratio`` must equal det G(new) / det G(old) with both geminals rebuilt from
     scratch by ``compute_geminal_all_elements``; ``r_ratio`` must equal
@@ -339,35 +336,9 @@ def test_single_move_pbc_lattice_translated_walkers_match_from_scratch_ratios(pa
     minimum-image distance; and the accept decision must be identical for every shift and
     equal to the one-move ``_mcmc_sweep`` decision. A native move that evaluates its
     determinant and AO-J3 AOs at the unwrapped coordinates gives det ratio 1.0 three cells out.
-
-    Mixed precision: correctness belongs to full, so mixed is judged on the same lattice
-    translation within its own precision (every shift against the mixed home-cell move,
-    strict zone policy of its fp32 zones), and its accept decisions (single move and
-    one-move sweep) must equal those of the move rebuilt independently in full precision
-    at the home cell (``tests._precision_fidelity.mixed_vs_full``; exact).
     """
-    from jqmc._precision import get_tolerance_min, is_mixed_precision_enabled
+    from jqmc._precision import get_tolerance_min
     from jqmc.jastrow_factor import compute_Jastrow_part
-
-    from tests._precision_fidelity import mixed_vs_full
-
-    if is_mixed_precision_enabled():
-        mixed, full = mixed_vs_full(
-            lambda: _pbc_case(pattern),
-            _pbc_native_moves,
-            configure_native=jqmc_rs.configure_native_precision,
-            native_policy_snapshot=jqmc_rs.native_precision_support,
-        )
-        atol, rtol = get_tolerance_min(("ao_eval", "det_ratio", "jastrow_ratio"), "strict")
-        for name in _PBC_RATIO_KINDS:
-            for s, shift in enumerate(_PBC_LATTICE_SHIFTS):
-                assert np.allclose(mixed[name][s], mixed[name][0], atol=atol, rtol=rtol), (
-                    f"{pattern}: mixed {name} at lattice shift {shift} vs mixed home cell: {mixed[name][s]} vs {mixed[name][0]}"
-                )
-        for s, shift in enumerate(_PBC_LATTICE_SHIFTS):
-            assert np.array_equal(mixed["accepted"][s], full["accepted"][0]), (pattern, shift)
-            assert np.array_equal(mixed["sweep_accepted"][s], full["sweep_accepted"][0]), (pattern, shift)
-        return
 
     case = _pbc_case(pattern)
     ham, base_up, base_dn = case

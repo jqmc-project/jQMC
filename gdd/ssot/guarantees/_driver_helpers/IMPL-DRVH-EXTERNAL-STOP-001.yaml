@@ -25,7 +25,7 @@ required_evidence:
     required_precision_modes: [full, mixed]
     required_parameter_cases: [{job_type: mcmc}, {job_type: lrdmc-bra}, {job_type: lrdmc-tau}, {job_type: vmc}]
   - pytest_node: tests/test_rs_kernel/test_external_stop_chunk.py::test_native_chunk_external_stop_checkpoint_continues
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases: [{}]
 - verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
   nodes:

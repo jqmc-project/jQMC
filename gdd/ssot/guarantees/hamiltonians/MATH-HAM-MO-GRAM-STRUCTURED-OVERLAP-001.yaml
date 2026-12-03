@@ -2,7 +2,7 @@ id: MATH-HAM-MO-GRAM-STRUCTURED-OVERLAP-001
 kind: mathematical
 name: The MO Gram matrix from a leaf's structured overlap equals the Gram matrix of its dense production overlap
 plain_language: >-
-  The MO orthonormality diagnostic forms M = conj(C) S C^T through the AO leaf's _overlap_gram. For a
+  The MO orthonormality check forms M = conj(C) S C^T through the AO leaf's _overlap_gram. For a
   complex plane-wave leaf this uses the closed form S = V I; for a real half-space plane-wave leaf the diagonal
   cos/sin overlap (V at G = 0, V/2 otherwise); for a periodic composite the sum of child blocks with the exact cross
   blocks; and for any other leaf the dense compute_overlap_matrix. On the committed H2 periodic Cartesian fixture at

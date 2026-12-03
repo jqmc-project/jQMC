@@ -70,10 +70,12 @@ from jqmc import derivatives
 from jqmc import jqmc_gfmc as implementation
 from jqmc._precision import get_tolerance_min
 from jqmc._setting import ATOL_REDUCTION_ORDER, RTOL_REDUCTION_ORDER
+from jqmc.derivatives import bridge
 from jqmc.derivatives import gfmc as gfmc_derivatives
 from jqmc.hamiltonians import Hamiltonian_data
 from jqmc.jastrow_factor import Jastrow_data, Jastrow_one_body_data, Jastrow_three_body_data, Jastrow_two_body_data
 from jqmc.jqmc_gfmc import GFMC_t
+from jqmc.jqmc_mcmc import _extract_active_positions_from_ham
 from jqmc.swct import evaluate_swct_domega, evaluate_swct_omega
 from jqmc.trexio_wrapper import read_trexio_file
 from jqmc.wavefunction import Wavefunction_data
@@ -102,7 +104,7 @@ _FORCE_ZONES = ("ao_eval", "ao_grad_lap", "jastrow_grad_lap", "det_eval", "coulo
 
 
 def _hamiltonian(trexio_file: str) -> Hamiltonian_data:
-    structure, _aos, mos, _mos_dn, geminal, coulomb = read_trexio_file(
+    structure, aos, _mos, _mos_dn, geminal, coulomb = read_trexio_file(
         trexio_file=os.path.join(_TREXIO_DIR, trexio_file), store_tuple=True
     )
     jastrow = Jastrow_data(
@@ -116,7 +118,7 @@ def _hamiltonian(trexio_file: str) -> Hamiltonian_data:
             jastrow_2b_param=1.0, jastrow_2b_type="pade", structure_data=structure
         ),
         jastrow_three_body_data=Jastrow_three_body_data.init_jastrow_three_body_data(
-            orb_data=mos, random_init=True, random_scale=1.0e-3, seed=123
+            orb_data=aos, random_init=True, random_scale=1.0e-3, seed=123
         ),
     )
     wavefunction = Wavefunction_data(jastrow_data=jastrow, geminal_data=geminal)
@@ -228,8 +230,6 @@ def test_gfmc_t_measurement_force_matches_public_entry_points(trexio_file, non_l
         non_local_move=non_local_move,
         comput_position_deriv=True,
     )
-    assert implementation._ANALYTIC_GRAD_ENABLED, "the declared driver force backend is the analytic one"
-
     baseline = GFMC_t(**settings, use_swct=True)
     baseline.run(num_mcmc_steps=num_steps)
 
@@ -389,16 +389,19 @@ def test_gfmc_t_public_force_keeps_mixed_fidelity_at_measurement_input(non_local
 
 
 @pytest.mark.heavy
-def test_gfmc_t_autograd_fallback_preserves_masked_position_forces(monkeypatch):
-    """Actual masked fallback storage agrees with independent same-input analytic forces.
+def test_gfmc_t_autograd_reference_preserves_masked_position_forces(monkeypatch):
+    """The masked automatic-differentiation force references agree with independent same-input analytic forces.
 
     Three real H2 measurement steps use all J1/J2/J3 channels and no SWCT,
     isolating nuclear derivatives from the electron-force correction. The
-    existing branching spy observes actual inputs without changing the walk;
-    reference kernels do not call with_param_grad_mask.
+    existing branching spy observes actual inputs without changing the walk.
+    At each recorded input the automatic-differentiation references
+    (``jqmc_gfmc._jit_vmap_grad_e_L_t_autograd`` for the HF force and the
+    ``_auto`` ln|Psi| route, ``analytic=False``, for the Pulay force) are
+    called explicitly; the analytic reference kernels do not call
+    with_param_grad_mask.
     """
     monkeypatch.setenv("JQMC_FLAG_RUST_ON_CPU", "0")
-    monkeypatch.setattr(implementation, "_ANALYTIC_GRAD_ENABLED", False)
     calls = []
     original_mask = Wavefunction_data.with_param_grad_mask
 
@@ -425,23 +428,38 @@ def test_gfmc_t_autograd_fallback_preserves_masked_position_forces(monkeypatch):
     driver.run(num_mcmc_steps=3)
     driver._branching_rng = spy._rng
     assert len(spy.records) == 3
+    # The automatic-differentiation references, called explicitly at the driver's
+    # inputs. The compiled programs are dropped first because the mask runs at trace time.
+    jax.clear_caches()
+    calls.clear()
+    base = driver._hamiltonian_data
+    active_positions = _extract_active_positions_from_ham(base)
+    autodiff_ln_psi = bridge.batched_grad_ln_Psi(wrt=("r", "R"), analytic=False)
+    autodiff = []
+    for row in spy.records:
+        up, dn, rt = jnp.asarray(row["r_up"]), jnp.asarray(row["r_dn"]), jnp.asarray(row["latest_RTs"])
+        force_hf, _, _ = implementation._jit_vmap_grad_e_L_t_autograd(
+            active_positions, base, up, dn, rt, row["non_local_move"], row["alat"]
+        )
+        force_pp, _, _ = autodiff_ln_psi(base, up, dn)
+        autodiff.append({"grad_e_L_R": np.asarray(force_hf["positions"]), "grad_ln_Psi_dR": np.asarray(force_pp)})
     assert any(
         all(flags.get(name) is False for name in ("opt_J1_param", "opt_J2_param", "opt_J3_param", "opt_geminal"))
         for flags in calls
-    ), "the actual position-gradient fallback must trace its frozen-parameter mask"
+    ), "the automatic-differentiation position-gradient reference must trace its frozen-parameter mask"
     atol, rtol = get_tolerance_min(_FORCE_ZONES, "strict")
     stored = {name: np.asarray(getattr(driver, name)) for name in _STORED}
-    for step, row in enumerate(spy.records):
+    for step, (row, reference_ad) in enumerate(zip(spy.records, autodiff, strict=True)):
         reference = _recompute(hamiltonian, row)
         energy = float(np.real(row["e_L_list"][0]))
         for key, name in (("grad_e_L_R", "_stored_force_HF"), ("grad_ln_Psi_dR", "_stored_force_PP")):
-            _assert_close(row[key][0], reference[key], atol, rtol, f"fallback step {step} raw {key}")
-            _assert_close(stored[name][step, 0], reference[key], atol, rtol, f"fallback step {step} stored {name}")
+            _assert_close(reference_ad[key][0], reference[key], atol, rtol, f"autodiff step {step} raw {key}")
+            _assert_close(stored[name][step, 0], reference[key], atol, rtol, f"step {step} stored {name}")
         _assert_close(
             stored["_stored_E_L_force_PP"][step, 0],
             energy * reference["grad_ln_Psi_dR"],
             atol,
             rtol,
-            f"fallback step {step} stored E_L*PP",
+            f"step {step} stored E_L*PP",
         )
     jax.clear_caches()

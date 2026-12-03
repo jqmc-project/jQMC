@@ -2,9 +2,9 @@ id: IMPL-JAS-PHASE-FREE-INPUT-001
 kind: implementation
 name: Explicit phase-bearing J3 is rejected rather than silently reinterpreted
 plain_language: >-
-  Explicit MO J3 inputs with nonzero Bloch momenta are invalid on Cartesian
-  and spherical pGTO, plane-wave, B-spline and composite bases. Construction
-  must reject them. This does not prohibit a twisted determinant combined
+  Explicit J3 inputs with nonzero Bloch momenta or stale Bloch image phases are
+  invalid on Cartesian and spherical pGTO bases. Construction must reject
+  them. This does not prohibit a twisted determinant combined
   with a valid shared phase-free Jastrow.
 verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001]
 required_evidence:
@@ -15,9 +15,6 @@ required_evidence:
     required_parameter_cases:
     - {kind: pgto-cartesian-complex}
     - {kind: pgto-spherical-complex}
-    - {kind: plane-wave-complex}
-    - {kind: bspline-complex}
-    - {kind: pgto-plane-wave-complex}
   - pytest_node: tests/test_jqmc_kernel/test_shared_jastrow_convention.py::test_every_j3_construction_path_rejects_phase_bearing_basis
     required_precision_modes: [full, mixed]
     required_parameter_cases:

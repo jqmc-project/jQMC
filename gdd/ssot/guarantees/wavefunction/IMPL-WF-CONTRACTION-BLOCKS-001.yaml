@@ -1,0 +1,14 @@
+id: IMPL-WF-CONTRACTION-BLOCKS-001
+kind: implementation
+name: The contraction scale is not a wave-function parameter
+plain_language: >-
+  The derivative of ln|Psi| along the scale of any contraction is zero per configuration, so the coefficient block
+  carries no information along it; and rescaling a shell while compensating the pairing matrix changes the wave
+  function.
+verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001]
+required_evidence:
+- verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_ao_unit_norm.py::test_contraction_scale_is_neither_a_parameter_nor_a_gauge
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]

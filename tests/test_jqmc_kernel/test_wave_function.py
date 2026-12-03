@@ -98,11 +98,13 @@ from jqmc.wavefunction import (
     compute_nodal_distance,
     evaluate_ln_wavefunction,
     evaluate_ln_wavefunction_fast,
+    evaluate_wavefunction,
     f_epsilon_PW,
 )
 
 from tests.test_jqmc_kernel.optimizer_metadata_helpers import make_test_block
 from tests._ecp_core_electrons import core_electrons_of
+from tests.canonical_wavefunction_fixtures import build_canonical_hamiltonian
 
 # JAX float64
 jax.config.update("jax_enable_x64", True)
@@ -330,10 +332,7 @@ class TestKineticEnergyFastUpdate:
     def test_compute_kinetic_energy_all_elements_fast_update_vs_debug(self, trexio_file: str):
         """Guardrail: compute_kinetic_energy_all_elements_fast_update == _debug.
 
-        Renamed from test_fast_update_kinetic_energy_all_elements so the
-        fast_update/_debug pair follows the discoverable ..._vs_debug naming
-        convention; the comparison against the standard analytic/_debug path is
-        unchanged.
+        The comparison is against the standard analytic/_debug path.
         """
         (
             structure_data,
@@ -732,6 +731,47 @@ class TestNodalDistance:
         # Sanity: nodal distance should be positive
         assert float(nd_analytic) > 0.0
         assert float(nd_debug) > 0.0
+
+    @pytest.mark.light
+    @pytest.mark.parametrize("pattern_id", ["WF-PATTERN-005", "WF-PATTERN-006", "WF-PATTERN-008"])
+    def test_nodal_distance_complex_twist_vs_finite_difference(self, pattern_id: str):
+        """At a complex twist the nodal distance is real and equals 1/|grad ln|Psi||.
+
+        The reference is a 4th-order central finite difference (h = 1e-3) of
+        log|evaluate_wavefunction| over every electron coordinate; it shares no
+        code with the analytic gradients or the autodiff debug twin.
+        """
+        wavefunction_data = build_canonical_hamiltonian(pattern_id).wavefunction_data
+        geminal_data = wavefunction_data.geminal_data
+        rng = np.random.default_rng(864)
+        r_up = rng.normal(scale=0.6, size=(geminal_data.num_electron_up, 3))
+        r_dn = rng.normal(scale=0.6, size=(geminal_data.num_electron_dn, 3))
+
+        def ln_abs_psi(r_up_carts, r_dn_carts):
+            psi = evaluate_wavefunction(wavefunction_data, jnp.asarray(r_up_carts), jnp.asarray(r_dn_carts))
+            return float(np.log(np.abs(complex(psi))))
+
+        h = 1.0e-3
+        grad_norm_sq = 0.0
+        for spin in ("up", "dn"):
+            r_spin = r_up if spin == "up" else r_dn
+            for i in range(r_spin.shape[0]):
+                for d in range(3):
+                    values = []
+                    for step in (2.0 * h, h, -h, -2.0 * h):
+                        r_shift = r_spin.copy()
+                        r_shift[i, d] += step
+                        values.append(ln_abs_psi(r_shift, r_dn) if spin == "up" else ln_abs_psi(r_up, r_shift))
+                    derivative = (-values[0] + 8.0 * values[1] - 8.0 * values[2] + values[3]) / (12.0 * h)
+                    grad_norm_sq += derivative**2
+        nd_reference = 1.0 / np.sqrt(grad_norm_sq)
+
+        nd = np.asarray(compute_nodal_distance(wavefunction_data, jnp.asarray(r_up), jnp.asarray(r_dn)))
+
+        assert np.isrealobj(nd), f"nodal distance must be real, got dtype {nd.dtype} ({pattern_id})"
+        atol, rtol = get_tolerance_min(("ao_eval", "jastrow_eval", "wf_kinetic"), "medium")
+        np.testing.assert_allclose(nd, nd_reference, atol=atol, rtol=rtol)
+        jax.clear_caches()
 
 
 class TestWavefunctionUtilities:

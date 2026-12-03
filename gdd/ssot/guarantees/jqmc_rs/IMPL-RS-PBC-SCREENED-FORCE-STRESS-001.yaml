@@ -1,31 +1,36 @@
 id: IMPL-RS-PBC-SCREENED-FORCE-STRESS-001
 kind: implementation
-name: Native periodic real-Gamma force and stress kernels differentiate the screened FAST local energy
+name: Native periodic real-Gamma force and stress kernels take the FAST local energy screens per output
 plain_language: >-
   For a periodic real-Gamma MO-GTO wavefunction on Cartesian leaves whose native FAST chunk local energy applies the
   runtime AO screen (NATIVE_AO_SCREEN_EXPONENT / FAST_AO_SCREEN_ABS_BOUND: shell pz_val on the orbital value, shell
-  pz_deriv on the kinetic gradient and Laplacian, shell plus primitive pz_val on the ECP non-local mesh), the native
-  force (vmc_grad_e_L_pbc) and stress (vmc_grad_e_L_eps_pbc) kernels apply the same screens to the AO derivative
-  tables they contract, so a screened-out shell image or primitive contributes zero to the value and to every
-  derivative of it. On the committed Cartesian lithium ccECP cell without a Jastrow and with J1+J2, the electron
-  and nuclear gradients and the strain derivative agree with central finite differences of the test-only screened
-  FAST local energy (_e_L_fast_screened: screened orbital values, determinant state and inverse from them, FAST
-  folded kinetic tables, ECP mesh AO cutoff) within ATOL/RTOL_FD_VS_ANALYTIC_TIGHT, and with the unscreened XLA
-  autograd oracle within the periodic force / stress parity tolerance. The screen moves an AO by at most
-  FAST_AO_SCREEN_ABS_BOUND, below finite-difference resolution, so the evidence pins the kernels as derivatives of
-  the screened energy to finite-difference accuracy. In mixed the FAST e_L and the derivative kernels take the same
-  screens (screened fp32 ao_eval orbital values, fp64 derivative tables), but the fp32 zones put the native e_L
-  below finite-difference resolution; there the XLA comparison alone applies. Full and mixed are judged separately.
+  pz_deriv on the kinetic gradient and Laplacian, shell plus primitive pz_val on the ECP non-local mesh value), the
+  native force (vmc_grad_e_L_pbc) and stress (vmc_grad_e_L_eps_pbc) kernels follow one rule: AO values take the
+  value screen, and every AO derivative table they contract (gradient, Hessian, gradient of the Laplacian, and the
+  atom and strain derivatives built from them) takes the derivative screen pz_deriv. Kernels that form values and
+  derivatives in one sweep split the screen per output. The value screen drops only AO values below
+  FAST_AO_SCREEN_ABS_BOUND; pz_deriv drops a shell image only where every gradient component and the Laplacian of
+  each of its AOs are below that bound (Shell::pz_deriv), and the Hessian and gradient-of-Laplacian entries of a
+  dropped image are not bounded by it. Rust unit tests compare the FAST and mesh gradient tables, the strain
+  gradient tables and the gradient term of the fused kinetic contraction with the unscreened kernel gradient masked
+  by pz_deriv per shell image, at points just beyond each shell's value cut where the value screen alone would drop
+  a resolvable gradient, and the fused contractions with the derivative kernel's tables under the same per-output
+  screens. On the committed Cartesian lithium ccECP cell without a Jastrow and with J1+J2, the electron and
+  nuclear gradients and the strain derivative agree with central finite differences of the unscreened Python XLA
+  local energy within ATOL/RTOL_FD_VS_ANALYTIC_TIGHT, and with the XLA autograd oracle within the periodic force /
+  stress parity tolerance. The analytic native kernels receive the guarded XLA geminal inverse at the unperturbed
+  configuration. The Rust route computes in fp64 only, so these comparisons are judged in full.
 native_evidence:
+- jqmc_rs::ao_cart_deriv::mesh_screen_tests::periodic_derivative_tables_take_the_derivative_screen
 - jqmc_rs::mesh_vgs::tests::kin_contract_matches_derivative_kernel_tables
 - jqmc_rs::mesh_vgs::tests::mesh_vgs_matches_derivative_kernel_tables
 verdict_methods: [VM-IMPL-BACKEND-PARITY-001]
 required_evidence:
 - verdict_method: VM-IMPL-BACKEND-PARITY-001
   nodes:
-  - pytest_node: tests/test_rs_kernel/test_pbc_screened_derivatives.py::test_pbc_force_matches_fd_of_screened_e_L
-    required_precision_modes: [full, mixed]
+  - pytest_node: tests/test_rs_kernel/test_pbc_screened_derivatives.py::test_pbc_force_matches_fd_of_xla_e_L
+    required_precision_modes: [full]
     required_parameter_cases: [{with_jastrow: false}, {with_jastrow: true}]
-  - pytest_node: tests/test_rs_kernel/test_pbc_screened_derivatives.py::test_pbc_stress_matches_fd_of_screened_e_L
-    required_precision_modes: [full, mixed]
+  - pytest_node: tests/test_rs_kernel/test_pbc_screened_derivatives.py::test_pbc_stress_matches_fd_of_xla_e_L
+    required_precision_modes: [full]
     required_parameter_cases: [{with_jastrow: false}, {with_jastrow: true}]

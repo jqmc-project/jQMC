@@ -54,7 +54,7 @@ from tests.test_jqmc_kernel.test_orbital_tiling_supercell import _source, _expan
 pytestmark = [pytest.mark.heavy, pytest.mark.without_chdir]
 
 
-@pytest.mark.parametrize("backend", ["pgto_cart", "pgto_sphe", "composite_cart", "composite_sphe"])
+@pytest.mark.parametrize("backend", ["pgto_cart", "pgto_sphe", "composite_cart", "composite_sphe", "composite_bspline"])
 @pytest.mark.parametrize("conjugate", [False, True])
 def test_independent_physical_atoms_and_strain_match_supercell(backend, conjugate):
     """Independently displaced atoms and all nine affine derivatives equal ordinary SC AOs."""
@@ -104,7 +104,9 @@ def test_independent_physical_atoms_and_strain_match_supercell(backend, conjugat
     )
 
 
-@pytest.mark.parametrize("backend", ["pw", "bspline3", "pgto_cart", "pgto_sphe", "composite_cart", "composite_sphe"])
+@pytest.mark.parametrize(
+    "backend", ["pw", "bspline3", "pgto_cart", "pgto_sphe", "composite_cart", "composite_sphe", "composite_bspline"]
+)
 @pytest.mark.parametrize("conjugate", [False, True])
 def test_physical_vgl_analytic_cotangents_equal_autograd(backend, conjugate):
     """Analytic VGL bars match AD for every physical atom, strain and electron component."""

@@ -98,7 +98,13 @@ def _oxygen_case(tmp_path, fixture_path, scale):
 
     gem = gem.replace(orb_data_up_spin=phased(gem.orb_data_up_spin), orb_data_dn_spin=phased(gem.orb_data_dn_spin))
     ham = ham.replace(wavefunction_data=wf.replace(geminal_data=gem, jastrow_data=Jastrow_data()))
-    ham.sanity_check()
+    if scale == 1.0:
+        ham.sanity_check()
+    else:
+        # A scaled MO set is not orthonormal, so it is refused as a stored
+        # wave function; the kernels below are still evaluated on it.
+        with pytest.raises(ValueError, match="MOs are not orthonormal in the AO overlap"):
+            ham.sanity_check()
     assert (gem.num_electron_up, gem.num_electron_dn) == (4, 2)
     rng = np.random.default_rng(13)
     centers = np.asarray(ham.structure_data.positions)

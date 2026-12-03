@@ -35,3 +35,23 @@ required_evidence:
           mixed:
             policy: CMP-MIXED-FULL-FIDELITY-001
             quantity_class: parameter_derivative
+  - pytest_node: tests/test_jqmc_kernel/test_composite_basis_jastrow_liveness.py::test_real_composite_contracted_lambda_basis_is_live_and_matches_autodiff
+    required_precision_modes:
+    - mixed
+    required_parameter_cases:
+    - quantity: ln_Psi
+    - quantity: e_L
+    executable_checks:
+      mixed-analytical-vs-full-analytical:
+        site: tests/test_jqmc_kernel/test_composite_basis_jastrow_liveness.py::_composite_jastrow_mixed_fidelity#helper-inequality-1
+        comparator: python.inequality
+        actual:
+          role: mixed-XLA-composite-basis-homogeneous-field
+          expression: mixed_block
+        reference:
+          role: full-XLA-composite-basis-same-physical-field
+          expression: full_block
+        precision:
+          mixed:
+            policy: CMP-MIXED-FULL-FIDELITY-001
+            quantity_class: parameter_derivative

@@ -104,7 +104,7 @@ copyright = f"{datetime.now().year}, {author}"
 
 # The release this manual describes; doc/overview.md and doc/install.md name
 # the same release in their text.
-release = "0.3.0a1"
+release = "0.3.0a2"
 # The short X.Y version.
 version = ".".join(release.split(".")[:2])
 

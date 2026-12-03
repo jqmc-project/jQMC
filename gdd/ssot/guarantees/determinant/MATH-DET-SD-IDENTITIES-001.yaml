@@ -11,7 +11,7 @@ required_evidence:
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_determinant.py::TestSDData::test_SD_data_direct_determinant_matches_independent_spin_determinant_product
     executable_checks:
-      d8-n-138:
+      pair-n-138:
         site: tests/test_jqmc_kernel/test_determinant.py::TestSDData.test_SD_data_direct_determinant_matches_independent_spin_determinant_product#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -23,13 +23,13 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
+            pair: TOL-PAIR-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
+            pair: TOL-PAIR-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
   - pytest_node: tests/test_jqmc_kernel/test_determinant.py::TestSDData::test_SD_data_direct_closed_shell_matches_debug_identity_geminal
     executable_checks:
-      d8-n-141:
+      pair-n-141:
         site: tests/test_jqmc_kernel/test_determinant.py::TestSDData.test_SD_data_direct_closed_shell_matches_debug_identity_geminal#comparison-3
         comparator: numpy.testing.assert_allclose
         actual:
@@ -41,10 +41,10 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
+            pair: TOL-PAIR-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
+            pair: TOL-PAIR-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
         iterations:
           variable: comparison_iteration
           required_values:
@@ -52,7 +52,7 @@ required_evidence:
           - '1'
           - '2'
           - '3'
-      d8-n-142:
+      pair-n-142:
         site: tests/test_jqmc_kernel/test_determinant.py::TestSDData.test_SD_data_direct_closed_shell_matches_debug_identity_geminal#comparison-4
         comparator: numpy.testing.assert_allclose
         actual:
@@ -64,10 +64,10 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
+            pair: TOL-PAIR-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
+            pair: TOL-PAIR-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
         iterations:
           variable: comparison_iteration
           required_values:
@@ -75,7 +75,7 @@ required_evidence:
           - '1'
           - '2'
           - '3'
-      d8-n-139:
+      pair-n-139:
         site: tests/test_jqmc_kernel/test_determinant.py::TestSDData.test_SD_data_direct_closed_shell_matches_debug_identity_geminal#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -87,11 +87,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
+            pair: TOL-PAIR-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
-      d8-n-140:
+            pair: TOL-PAIR-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
+      pair-n-140:
         site: tests/test_jqmc_kernel/test_determinant.py::TestSDData.test_SD_data_direct_closed_shell_matches_debug_identity_geminal#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -103,13 +103,13 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
+            pair: TOL-PAIR-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
+            pair: TOL-PAIR-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
   - pytest_node: tests/test_jqmc_kernel/test_determinant.py::TestSDData::test_SD_data_direct_complex_matches_identity_geminal
     executable_checks:
-      d8-n-145:
+      pair-n-145:
         site: tests/test_jqmc_kernel/test_determinant.py::TestSDData.test_SD_data_direct_complex_matches_identity_geminal#comparison-3
         comparator: numpy.testing.assert_allclose
         actual:
@@ -121,10 +121,10 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
+            pair: TOL-PAIR-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
+            pair: TOL-PAIR-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
         iterations:
           variable: comparison_iteration
           required_values:
@@ -132,7 +132,7 @@ required_evidence:
           - '1'
           - '2'
           - '3'
-      d8-n-146:
+      pair-n-146:
         site: tests/test_jqmc_kernel/test_determinant.py::TestSDData.test_SD_data_direct_complex_matches_identity_geminal#comparison-4
         comparator: numpy.testing.assert_allclose
         actual:
@@ -144,10 +144,10 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
+            pair: TOL-PAIR-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
+            pair: TOL-PAIR-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
         iterations:
           variable: comparison_iteration
           required_values:
@@ -155,7 +155,7 @@ required_evidence:
           - '1'
           - '2'
           - '3'
-      d8-n-143:
+      pair-n-143:
         site: tests/test_jqmc_kernel/test_determinant.py::TestSDData.test_SD_data_direct_complex_matches_identity_geminal#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -167,11 +167,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
+            pair: TOL-PAIR-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
-      d8-n-144:
+            pair: TOL-PAIR-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
+      pair-n-144:
         site: tests/test_jqmc_kernel/test_determinant.py::TestSDData.test_SD_data_direct_complex_matches_identity_geminal#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -183,13 +183,13 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
+            pair: TOL-PAIR-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
+            pair: TOL-PAIR-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
   - pytest_node: tests/test_jqmc_kernel/test_determinant.py::TestSDData::test_SD_data_direct_open_shell_matches_debug_selector
     executable_checks:
-      d8-n-148:
+      pair-n-148:
         site: tests/test_jqmc_kernel/test_determinant.py::TestSDData.test_SD_data_direct_open_shell_matches_debug_selector#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -201,10 +201,10 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
+            pair: TOL-PAIR-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
+            pair: TOL-PAIR-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
         iterations:
           variable: comparison_iteration
           required_values:
@@ -212,7 +212,7 @@ required_evidence:
           - '1'
           - '2'
           - '3'
-      d8-n-149:
+      pair-n-149:
         site: tests/test_jqmc_kernel/test_determinant.py::TestSDData.test_SD_data_direct_open_shell_matches_debug_selector#comparison-3
         comparator: numpy.testing.assert_allclose
         actual:
@@ -224,10 +224,10 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
+            pair: TOL-PAIR-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
+            pair: TOL-PAIR-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
         iterations:
           variable: comparison_iteration
           required_values:
@@ -235,7 +235,7 @@ required_evidence:
           - '1'
           - '2'
           - '3'
-      d8-n-147:
+      pair-n-147:
         site: tests/test_jqmc_kernel/test_determinant.py::TestSDData.test_SD_data_direct_open_shell_matches_debug_selector#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -247,10 +247,10 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
+            pair: TOL-PAIR-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
+            pair: TOL-PAIR-SD-DIRECT-FACTOR-ORACLE-R-SD-DIRECT-FACTOR-ORACLE-001
   - pytest_node: tests/test_jqmc_kernel/test_determinant.py::TestAGPnDataIntegration::test_smetric_polar_retraction_complex_overlap_invariant
     executable_checks:
       comparison-1:

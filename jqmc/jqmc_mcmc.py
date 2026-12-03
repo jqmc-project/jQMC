@@ -41,11 +41,10 @@ See :mod:`jqmc._precision` for details.
 # POSSIBILITY OF SUCH DAMAGE.
 
 import logging
-import os
 import time
 import uuid
 from collections import defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from functools import partial
 from logging import getLogger
 from typing import Any, Literal, TypeAlias, TypeVar
@@ -57,8 +56,29 @@ from jax import jit, lax, vmap
 from jax import numpy as jnp
 from mpi4py import MPI
 
+from ._block_history import (
+    HISTORY_BLOCK_LENGTH_ATTR,
+    HISTORY_PARTIAL_BLOCK_STEPS_ATTR,
+    JACKKNIFE_WEIGHT_PROBLEM,
+    BlockHistoryWriter,
+    RestartSizeTerms,
+    _force_jackknife_replicates,
+    _weighted_stress_bins,
+    gb_text,
+    history_layout_problems,
+    jackknife_input_problem,
+    merge_rows,
+    merge_weights,
+    missing_history_layout_message,
+    num_history_rows,
+    plan_mcmc_block_length,
+    restart_limit_nbytes,
+    warmup_rows,
+)
+from . import _output_json as jsonl
 from ._build_info import log_build_info_once
 from ._driver_helpers import (
+    SamplerStopReason,
     _check_mpi4py_jax_distribution_consistency,
     _initialize_jax_distributed,
     _generate_init_electron_configurations,
@@ -68,18 +88,18 @@ from ._driver_helpers import (
     _remove_external_control_file,
     _require,
     _raise_collective_nonfinite_observables,
+    _validate_epsilon_AS,
     _validate_num_mcmc_per_measurement,
     derive_rank_rng_streams,
+    rust_route_active,
 )
 from . import _complex_update
-from ._precision import precision_policy_snapshot
 from . import _setting as _setting_module
 from ._setting import (
-    ANALYTIC_GRAD_ENABLED,
+    MAX_RESTART_CHK_SIZE_GB,
     MPC_CUTOFF_HA,
     Nv_default,
     OPTIMIZER_DERIVATIVE_SAMPLE_BATCH,
-    flag_rust_on_CPU,
     get_eps,
     walker_map,
 )
@@ -96,7 +116,9 @@ from .determinant import (
     Det_ratio_streaming_state,
     SD_data,
     _advance_det_ratio_streaming_state,
+    _compute_det_ratio_from_slogdet_debug,
     _compute_dn_column_from_det_ratio_state,
+    _compute_slogdet_geminal_all_elements_debug,
     _compute_u_dn_move_from_det_ratio_state,
     _compute_up_row_from_det_ratio_state,
     _compute_v_up_move_from_det_ratio_state,
@@ -107,7 +129,6 @@ from .determinant import (
     _sherman_morrison_ratio_and_inverse,
     compute_AS_regularization_factor,
     compute_AS_regularization_factor_fast_update,
-    compute_det_geminal_all_elements,
     compute_geminal_all_elements,
 )
 from .hamiltonians import (
@@ -141,18 +162,131 @@ from .jastrow_factor import (
 from .mpc import build_mpc_data, compute_mpc_correction_ee
 
 
+def _folded_derivative(direct: np.ndarray | None, d_p: np.ndarray | None, d_pbar: np.ndarray | None) -> np.ndarray:
+    """The folded (public/debug) derivative of one block from its exact source components."""
+    if direct is not None:
+        values = np.real(direct)
+    elif d_pbar is None:
+        values = d_p
+    else:
+        values = d_p + np.conj(d_pbar)
+    return np.asarray(values)
+
+
 def _diagnostic_storage_derivatives(sources: Sequence[BlockDerivativeSource]) -> dict[str, np.ndarray]:
     """Materialize deprecated public/debug derivative arrays, never solver input."""
-    result: dict[str, np.ndarray] = {}
-    for source in sources:
-        if source.direct is not None:
-            values = np.real(source.direct)
-        elif source.d_pbar is None:
-            values = source.d_p
-        else:
-            values = source.d_p + np.conj(source.d_pbar)
-        result[source.name] = np.asarray(values)
-    return result
+    return {source.name: _folded_derivative(source.direct, source.d_p, source.d_pbar) for source in sources}
+
+
+class _SampleRows:
+    """Per-step sample rows of one derivative component in one contiguous buffer.
+
+    Sampling for the optimizer appends one row per measurement step. The rows
+    after the warmup are published as a read-only view of the buffer, so the
+    optimizer batch and the sampler share one copy. A published buffer is
+    never written again: a later append moves the rows to a new buffer.
+    Reading the store as an array (``np.asarray``) or row by row gives the
+    values a list of the appended rows would give.
+    """
+
+    def __init__(self, rows: Iterable[npt.ArrayLike] = ()) -> None:
+        self._initial: list[np.ndarray] | None = [np.asarray(row) for row in rows]
+        self._buffer: np.ndarray | None = None
+        self._count = 0
+        self._published = False
+
+    def _allocate(self, capacity: int, dtype: np.dtype, row_shape: tuple[int, ...]) -> None:
+        buffer = np.empty((capacity, *row_shape), dtype=dtype)
+        if self._buffer is not None:
+            buffer[: self._count] = self._buffer[: self._count]
+        self._buffer = buffer
+        self._published = False
+
+    def append(self, row: npt.ArrayLike, *, reserve: int = 1) -> None:
+        """Copy ``row`` into the next slot; ``reserve`` rows (this one included) are still expected."""
+        values = np.asarray(row)
+        expected = max(int(reserve), 1)
+        if self._buffer is None:
+            initial = self._initial or []
+            self._initial = None
+            dtype = np.result_type(*(earlier.dtype for earlier in initial), values.dtype)
+            self._allocate(len(initial) + expected, dtype, values.shape)
+            for index, earlier in enumerate(initial):
+                self._buffer[index] = earlier
+            self._count = len(initial)
+        dtype = np.result_type(self._buffer.dtype, values.dtype)
+        full = self._count == self._buffer.shape[0]
+        if self._published or full or dtype != self._buffer.dtype:
+            capacity = max(self._count + expected, 2 * self._count if full else self._buffer.shape[0])
+            self._allocate(capacity, dtype, self._buffer.shape[1:])
+        self._buffer[self._count] = values
+        self._count += 1
+
+    def published(self, start: int = 0) -> np.ndarray:
+        """Read-only view of the rows from ``start`` on; freezes the buffer."""
+        if self._buffer is None:
+            initial = self._initial or []
+            self._initial = None
+            self._buffer = np.array(initial)
+            self._count = len(initial)
+        self._buffer.setflags(write=False)
+        self._published = True
+        return self._buffer[start : self._count]
+
+    def __len__(self) -> int:
+        return self._count if self._buffer is not None else len(self._initial or [])
+
+    def __iter__(self) -> Iterator[np.ndarray]:
+        if self._buffer is None:
+            return iter(list(self._initial or []))
+        return iter(self._buffer[: self._count])
+
+    def __getitem__(self, index: int | slice) -> np.ndarray | list[np.ndarray]:
+        if isinstance(index, slice):
+            return list(self)[index]
+        if self._buffer is None:
+            return (self._initial or [])[index]
+        return self._buffer[: self._count][index]
+
+    def __array__(self, dtype: npt.DTypeLike | None = None, copy: bool | None = None) -> np.ndarray:
+        # A new array, as stacking a list of the rows gives.
+        stacked = np.array(self._initial or []) if self._buffer is None else np.array(self._buffer[: self._count])
+        return stacked if dtype is None else stacked.astype(dtype, copy=False)
+
+
+class _FoldedRows:
+    """Folded (public/debug) derivative rows of one block, derived from its exact sources.
+
+    ``initial`` holds rows that were stored before; every later row is the
+    folded value of the matching row of the block's source components and is
+    formed when it is read, so the sampler keeps no second copy of it.
+    """
+
+    def __init__(self, initial: Iterable[npt.ArrayLike], components: Mapping[str, _SampleRows]) -> None:
+        self._initial = [np.asarray(row) for row in initial]
+        self._components = components
+        # The source row appended in the current step is the first derived one.
+        self._source_start = self._num_source_rows() - 1
+
+    def _num_source_rows(self) -> int:
+        return len(next(iter(self._components.values())))
+
+    def __len__(self) -> int:
+        return len(self._initial) + self._num_source_rows() - self._source_start
+
+    def __iter__(self) -> Iterator[np.ndarray]:
+        yield from self._initial
+        rows = [self._components.get(name) for name in ("direct", "d_p", "d_pbar")]
+        for index in range(self._source_start, self._num_source_rows()):
+            yield _folded_derivative(*(None if component is None else component[index] for component in rows))
+
+    def __getitem__(self, index: int | slice) -> np.ndarray | list[np.ndarray]:
+        return list(self)[index]
+
+    def __array__(self, dtype: npt.DTypeLike | None = None, copy: bool | None = None) -> np.ndarray:
+        # A new array, as stacking a list of the folded rows gives.
+        stacked = np.array(list(self))
+        return stacked if dtype is None else stacked.astype(dtype, copy=False)
 
 
 @partial(jit, donate_argnums=(0, 1))
@@ -271,14 +405,11 @@ PytreeLeaf = TypeVar("PytreeLeaf")
 PytreeOwner = TypeVar("PytreeOwner")
 
 # Production parameter-gradient, force, and stress closures route through the
-# unified ``jqmc.derivatives`` interface with ``analytic=_ANALYTIC_GRAD_ENABLED``.
-# The default lives in ``jqmc._setting.ANALYTIC_GRAD_ENABLED`` (DEFAULT TRUE -- the analytic backend
-# is the production default; set it False there to revert production to the ``_auto`` autograd path).
-# The ``_MCMC_debug`` oracle driver uses the
-# SAME ``_ANALYTIC_GRAD_ENABLED`` backend flag as production, so debug and production share one
-# derivative backend (cross-backend parity caused fp32/complex trouble). The debug driver remains an
-# INDEPENDENT eager per-walker LOOP implementation; only the backend flag is unified.
-_ANALYTIC_GRAD_ENABLED = ANALYTIC_GRAD_ENABLED
+# unified ``jqmc.derivatives`` interface on its analytic route (the bridge default,
+# ``analytic=True``). The ``_auto`` automatic-differentiation functions
+# (``analytic=False``) are references (debug): no driver calls them; tests call them
+# explicitly. The ``_MCMC_debug`` oracle driver uses the same analytic derivative
+# backend as production and remains an INDEPENDENT eager per-walker LOOP implementation.
 
 
 # Bridge between the two parameter-block namespaces: the MCMC
@@ -302,41 +433,6 @@ _PARAM_BLOCK_TO_MASK_KW = {
     "j3_poly_beta": "opt_JDTN_chi_param",
     "j3_poly_gamma": "opt_JDTN_f_param",
 }
-
-
-class _NativeFreeKernels:
-    """``jqmc_rs`` free kernels evaluated under one explicit precision policy.
-
-    A free (context-less) kernel parses its Python data when it is called, and
-    the parsed leaves capture the thread's native construction policy. Production
-    never configures that standalone setting, so without a scope a mixed run would
-    silently evaluate these kernels in float64. Every call is wrapped in
-    ``jqmc_rs.NativeConstructionPrecision(policy)``; the process-wide standalone
-    setting is neither read nor changed.
-    """
-
-    def __init__(self, module: Any, precision_policy: dict[str, str]) -> None:
-        self._module = module
-        self._policy = dict(precision_policy)
-
-    def __getattr__(self, name: str) -> Any:
-        # ``__getattr__`` only runs for names not found normally.  Read the two
-        # instance fields through ``__dict__`` so that an introspection of a
-        # half-constructed instance (e.g. a tracer inside ``__init__``) gets an
-        # AttributeError instead of recursing into ``__getattr__('_module')``.
-        fields = self.__dict__
-        if "_module" not in fields or "_policy" not in fields:
-            raise AttributeError(name)
-        module, policy = fields["_module"], fields["_policy"]
-        kernel = getattr(module, name)
-        if not callable(kernel):
-            return kernel
-
-        def scoped(*args: Any, **kwargs: Any) -> Any:
-            with module.NativeConstructionPrecision(policy):
-                return kernel(*args, **kwargs)
-
-        return scoped
 
 
 # --- Native (Rust) variational-parameter gradient wiring --------------------------
@@ -384,11 +480,7 @@ class _RsComplexPdCtx:
     ) -> None:
         import jqmc_rs
 
-        # The free kernels run under the policy of the run's native context (the
-        # Python snapshot it was built with); a direct unit-test construction
-        # without a context uses the active Python policy.
-        policy = native_ctx.precision_policy() if native_ctx is not None else precision_policy_snapshot()
-        self._rs = _NativeFreeKernels(jqmc_rs, policy)
+        self._rs = jqmc_rs
         self._gem = geminal_data
         self._jas = jastrow_data
         self._cp = coulomb_potential_data
@@ -454,7 +546,7 @@ class _RsComplexPdCtx:
     def pd_el_j3(self, r_up: npt.ArrayLike, r_dn: npt.ArrayLike) -> NativeDerivative:
         if self._native_jastrow is not None:
             return self._native_jastrow.pd_el_j3_complex(r_up, r_dn)
-        return self._rs.grad_eL_wrt_jastrow_3b_jmatrix_complex(self._gem, self._jas, r_up, r_dn)
+        return self._rs.grad_eL_wrt_jastrow_3b_jmatrix_complex(self._gem, self._jas, r_up, r_dn, True)
 
     def pd_el_dtn(self, r_up: npt.ArrayLike, r_dn: npt.ArrayLike) -> NativeOptionalTriple:
         if self._native_ctx is not None:
@@ -514,7 +606,7 @@ class _RsComplexPdCtx:
         if self._native_jastrow is not None:
             return self._native_jastrow.pd_el_ecp_j3_complex(r_up, r_dn, weights, grid_points)
         return self._rs.grad_eL_ecp_wrt_jastrow_3b_jmatrix_complex(
-            self._gem, self._jas, self._cp, r_up, r_dn, weights, grid_points
+            self._gem, self._jas, self._cp, r_up, r_dn, weights, grid_points, True
         )
 
     def pd_el_ecp_dtn(
@@ -641,7 +733,7 @@ class _RsComplexPdCtx:
         )
 
     def pd_ok_basis(self, r_up: npt.ArrayLike, r_dn: npt.ArrayLike) -> NativeArrayPair:
-        return self._basis_cat(self._rs.grad_ln_det_wrt_radial_complex(self._gem, r_up, r_dn))
+        return self._basis_cat(self._rs.grad_ln_det_wrt_radial_complex(self._gem, r_up, r_dn, True))
 
     def pd_el_basis(self, r_up: npt.ArrayLike, r_dn: npt.ArrayLike) -> NativeArrayPair:
         return self._basis_cat(self._rs.grad_eL_wrt_radial_complex(self._gem, r_up, r_dn, self._jas, True))
@@ -662,7 +754,7 @@ class _RsComplexPdCtx:
         return self._rs.grad_ln_Psi_jastrow_3b_radial_complex(self._jas, r_up, r_dn)
 
     def pd_el_j3_basis(self, r_up: npt.ArrayLike, r_dn: npt.ArrayLike) -> NativeArrayPair:
-        return self._rs.grad_eL_wrt_jastrow_3b_radial_complex(self._gem, self._jas, r_up, r_dn)
+        return self._rs.grad_eL_wrt_jastrow_3b_radial_complex(self._gem, self._jas, r_up, r_dn, True)
 
     def pd_el_ecp_j3_basis(
         self,
@@ -679,6 +771,7 @@ class _RsComplexPdCtx:
             r_dn,
             weights,
             grid_points,
+            True,
         )
 
 
@@ -728,16 +821,11 @@ def _rs_j3_basis_layout(j3d: Jastrow_three_body_data) -> tuple[BasisBlockLayout,
     """Return the exact flat J3 radial block layout published by production.
 
     ``get_basis_variational_blocks`` is the same leaf protocol used by
-    ``Jastrow_data.collect_param_grads`` and ``Wavefunction_data``.  It therefore
-    covers both a simple GTO leaf (``j3_basis_*``) and GTO children of a composite
-    (``j3_child<i>_basis_*``), while a pure PW/B-spline returns an empty layout.
-    Sizes are retained so the single native concatenated radial vector can be split
-    back into the child-qualified blocks without guessing names or child order.
+    ``Jastrow_data.collect_param_grads`` and ``Wavefunction_data`` for the
+    GTO/pGTO J3 leaf (``j3_basis_*``). Sizes are retained so the native radial
+    vector can be split back into the named blocks.
     """
-    from .molecular_orbital import MOs_data
-
-    orb = j3d.orb_data
-    aos = orb.aos_data if isinstance(orb, MOs_data) else orb
+    aos = j3d.orb_data
     blocks = aos.get_basis_variational_blocks(
         opt_basis_exp=True,
         opt_basis_coeff=True,
@@ -905,7 +993,7 @@ def _rs_native_c_param_grads(
     returns validated :class:`BlockDerivativeSource` objects instead, retaining
     the two exact components of a complex time-reversal tie.
     """
-    from .determinant import AGPn_data, SD_data, _gto_leaves_of
+    from .determinant import AGPn_data, SD_data, _embed_time_reversal_down_rows, _gto_leaves_of
 
     wf = hamiltonian_data.wavefunction_data
     jas = wf.jastrow_data
@@ -988,10 +1076,8 @@ def _rs_native_c_param_grads(
 
         # ---- J3 ORBITAL AO radial basis-opt (``opt_J3_basis_{exp,coeff}``) ----
         # Mirrors ``Jastrow_data.collect_param_grads``:
-        # the ``j3_basis_exp`` / ``j3_basis_coeff`` blocks exist only when the J3
-        # orbital resolves to a GTO AO leaf (bare or MO-backed) -- a PW / B-spline /
-        # composite J3 orbital publishes none on either route, so the native branch
-        # must stay silent for it too or the block SETS diverge. Unlike the geminal
+        # the ``j3_basis_exp`` / ``j3_basis_coeff`` blocks of the GTO/pGTO J3 leaf.
+        # Unlike the geminal
         # ``lambda_basis_*`` pair there is ONE shared orbital, so the native method
         # returns a single shell-rank vector per block (up + dn summed in the kernel).
         # Same coordinate policy as ``j3_matrix`` above: pre-wrapped ``r_*_ao`` only
@@ -1093,6 +1179,10 @@ def _rs_native_c_param_grads(
                 else:
                     diag_s, unp_s = _pd_batch_base(ctx, "pd_ok_lambda_diag", r_up_ao, r_dn_ao)
             if bool(gem.time_reversal):
+                # The tied down-spin channel has N_dn <= N_up rows (an open-shell
+                # SD keeps only its occupied rows); embed its gradient in the
+                # up-spin row layout before folding, as the XLA bridge does (#1429).
+                gd_s = _embed_time_reversal_down_rows(gu_s, gd_s, xp=np)
                 tied_mo_sources = (gu_s, gd_s)
                 flat["mo_coefficients_up"] = gu_s + np.conj(gd_s)
             else:
@@ -1157,6 +1247,9 @@ logging.Logger.devel = _loglevel_devel
 # set logger
 logger = getLogger("jqmc").getChild(__name__)
 
+# The external stop file of this driver's sampling loop (``run``).
+_MCMC_CONTROL_FILE = "external_control_mcmc.toml"
+
 # JAX float64
 jax.config.update("jax_enable_x64", True)
 jax.config.update("jax_traceback_filtering", "off")
@@ -1171,8 +1264,8 @@ def _leaf_to_fp64(x: PytreeLeaf) -> PytreeLeaf:
     The Rust sweep's ``from_py`` extracts every floating dataclass leaf as
     ``PyReadonlyArray<f64>`` (and complex as ``Complex64``). Under a mixed-precision
     build zone the geminal / jastrow dataclasses carry float32 (/ complex64) leaves.
-    Native CPU dispatch supports both precision modes; its transport boundary
-    still requires widened arrays. Promote FLOATING -> float64 and COMPLEX ->
+    Native CPU dispatch computes in fp64 only, so its transport boundary
+    requires widened arrays. Promote FLOATING -> float64 and COMPLEX ->
     complex128 (so complex-twist leaves stay complex, never flattened to real); leave
     integer / bool / structural leaves untouched, and PRESERVE the array backend
     (numpy stays numpy, jax stays jax) so the Rust extract -- which reads some leaves
@@ -1308,6 +1401,26 @@ def allreduce_sum(comm: "MPI.Comm", local: npt.NDArray) -> npt.NDArray:
     return out
 
 
+def _same_tangent_tie(first: VariationalParameterBlock, second: VariationalParameterBlock) -> bool:
+    """Whether two variational blocks declare the same storage and the same linear tie.
+
+    Only a linear tie changes the stored derivative rows, so blocks without one
+    (Euclidean or MO-row tangents) are interchangeable here.
+    """
+    if first.field != second.field or tuple(first.shape) != tuple(second.shape):
+        return False
+    a, b = first.tangent_spec.linear_tie, second.tangent_spec.linear_tie
+    if a is None or b is None:
+        return a is None and b is None
+    return (
+        a.output_size == b.output_size
+        and a.coordinate_size == b.coordinate_size
+        and np.array_equal(a.output_indices, b.output_indices)
+        and np.array_equal(a.coordinate_indices, b.coordinate_indices)
+        and np.array_equal(a.coefficients, b.coefficients)
+    )
+
+
 class MCMC(OptimizationSampler):
     """Production VMC/MCMC driver with multiple walkers.
 
@@ -1316,6 +1429,16 @@ class MCMC(OptimizationSampler):
     and optimization. All public methods are part of the supported API; private helpers are
     internal and subject to change.
     """
+
+    # Block length of the stored history: one row holds the weight sum and the
+    # weighted means of this many consecutive measurement steps. A driver that
+    # has not sampled has one row per step; ``__init_attributes``, ``run`` and
+    # ``load_from_hdf5`` set the value explicitly.
+    __history_block_length = 1
+    # True only while ``sample``, the sampling entry of the optimizer, is inside ``run``:
+    # that run keeps one history row per measurement step and a single copy of the
+    # per-sample parameter derivatives.
+    __sampling_for_optimization = False
 
     def __init__(
         self,
@@ -1336,6 +1459,7 @@ class MCMC(OptimizationSampler):
         mpi_comm_in: MPI.Comm | None = None,
         world_comm_in: MPI.Comm | None = None,
         retain_derivative_sources: bool = True,
+        max_restart_chk_size_gb: float = MAX_RESTART_CHK_SIZE_GB,
     ) -> None:
         """Build an MCMC driver and initialize walker state.
 
@@ -1349,7 +1473,10 @@ class MCMC(OptimizationSampler):
             num_walkers (int, optional): Number of walkers on this rank. Defaults to 40.
             num_mcmc_per_measurement (int, optional): Proposals between observable evaluations. Defaults to 16.
             Dt (float, optional): Electron displacement scale (bohr). Defaults to 2.0.
-            epsilon_AS (float, optional): Regularization exponent for antisymmetric stabilization. Defaults to 1e-1.
+            epsilon_AS (float, optional): Attaccalite-Sorella regularization parameter: ``0`` samples
+                ``|Psi|^2`` directly, a positive value samples the regularized guiding distribution and
+                reweights the averages. A negative, NaN or infinite value raises ``ValueError``.
+                Defaults to 1e-1.
             comput_log_WF_param_deriv (bool, optional): Keep variational parameter derivatives (d ln Psi / dc). Defaults to False.
             comput_e_L_param_deriv (bool, optional): Keep local energy variational parameter derivatives (de_L / dc). Defaults to False.
             comput_position_deriv (bool, optional): Keep nuclear position derivatives. Defaults to False.
@@ -1381,7 +1508,15 @@ class MCMC(OptimizationSampler):
                 as its identical folded entry (``dln_Psi_dc`` / ``de_L_dc``), and rebuilds it from
                 there for ``optimization_batch``; complex ``d_p``/``d_pbar`` sources and blocks
                 without a folded entry are still kept. Every result is unchanged. The CLI
-                ``mcmc`` job uses ``False``. Defaults to True.
+                ``mcmc`` job uses ``False``. Defaults to True. Sampling started by
+                ``run_optimize`` keeps one copy in either case: the folded entries of a block
+                whose source is kept are formed from that source when they are read.
+            max_restart_chk_size_gb (float, optional): Upper limit, in GB (1 GB = 10^9 bytes), on the
+                restart checkpoint as a whole: the history plus the part that does not grow with the
+                steps, summed over all MPI processes and twists, counted in array bytes. At the start
+                of every :meth:`run` the history block length is chosen so that the checkpoint at the
+                end of that run fits (see ``history_block_length``). Defaults to
+                ``MAX_RESTART_CHK_SIZE_GB``.
 
         Notes:
             - Seeds are folded with MPI rank and walker index to avoid correlation.
@@ -1389,6 +1524,7 @@ class MCMC(OptimizationSampler):
             - Logger prints walker and Hamiltonian diagnostics during initialization.
         """
         _validate_num_mcmc_per_measurement(num_mcmc_per_measurement)
+        _validate_epsilon_AS(epsilon_AS)
         log_build_info_once(logger)  # Python API runs report their code version once (issue #183)
         # Per-instance communicator storage with
         # backward-compatible defaults. ``self._mpi_comm`` carries the per-
@@ -1411,6 +1547,10 @@ class MCMC(OptimizationSampler):
         self.__comput_log_WF_param_deriv = comput_log_WF_param_deriv
         self.__comput_e_L_param_deriv = comput_e_L_param_deriv
         self.__retain_derivative_sources = bool(retain_derivative_sources)
+        self.__restart_limit_nbytes = restart_limit_nbytes(max_restart_chk_size_gb)
+        # Size terms of the whole job, set by a twist-averaged driver; a
+        # single-twist run sums its own ranks at the start of run().
+        self.__job_restart_size_terms = None
         self.__comput_position_deriv = comput_position_deriv
         self.__comput_stress = comput_stress
         self.__random_discretized_mesh = random_discretized_mesh
@@ -1494,13 +1634,13 @@ class MCMC(OptimizationSampler):
 
         logger.debug(f"  initial r_up_carts= {self.__latest_r_up_carts}")
         logger.debug(f"  initial r_dn_carts = {self.__latest_r_dn_carts}")
-        logger.debug(f"  initial r_up_carts.shape = {self.__latest_r_up_carts.shape}")
-        logger.debug(f"  initial r_dn_carts.shape = {self.__latest_r_dn_carts.shape}")
+        logger.debug(jsonl.INITIAL_WALKER_SHAPE(name="up", value=self.__latest_r_up_carts.shape))
+        logger.debug(jsonl.INITIAL_WALKER_SHAPE(name="dn", value=self.__latest_r_dn_carts.shape))
         logger.debug("")
 
         # print out the number of walkers/MPI processes
-        logger.info(f"The number of MPI process = {self._mpi_size}.")
-        logger.info(f"The number of walkers assigned for each MPI process = {self.__num_walkers}.")
+        logger.info(jsonl.MPI_PROCESSES(num_mpi_processes=self._mpi_size))
+        logger.info(jsonl.WALKERS_PER_PROCESS(num_walkers_per_process=self.__num_walkers))
         logger.info("")
 
         # init_attributes: the ``hamiltonian_data`` setter already calls
@@ -1511,6 +1651,8 @@ class MCMC(OptimizationSampler):
     def __init_attributes(self) -> None:
         # mcmc counter
         self.__mcmc_counter = 0
+        # an empty history has one row per step
+        self.__history_block_length = 1
 
         # mcmc accepted/rejected moves
         self.__accepted_moves = 0
@@ -1607,6 +1749,11 @@ class MCMC(OptimizationSampler):
         self.__log_WF_sources_in_param_grads: set[str] = set()
         self.__e_L_sources_in_param_grads: set[str] = set()
 
+        # Block means of e_L * conj(P(O)) keyed by block name, P being the block's
+        # tie projection. They exist only with a block length above 1: with one
+        # row per step the product of the rows is the product.
+        self.__stored_e_L_conj_log_WF_param_grads: dict[str, list] = defaultdict(list)
+
     def __store_derivative_sources(
         self,
         storage: DerivativeSourceStorage,
@@ -1615,6 +1762,7 @@ class MCMC(OptimizationSampler):
         sources: Sequence[BlockDerivativeSource | DeviceBlockDerivativeSource],
         *,
         folded_stored: bool,
+        reserve: int | None = None,
     ) -> None:
         """Keep this step's exact sources, or refer to the identical folded entry.
 
@@ -1623,6 +1771,10 @@ class MCMC(OptimizationSampler):
         i.e. the same array, and ``_optimization_derivative_sources`` rebuilds
         ``direct`` from it. A step that cannot use the folded entry first
         restores the block's earlier steps into ``storage``.
+
+        ``reserve`` is given by sampling for the optimizer (the number of steps
+        still to store, this one included): the sources then go to row stores
+        (:class:`_SampleRows`) instead of lists.
         """
         retained = []
         for source in sources:
@@ -1644,18 +1796,29 @@ class MCMC(OptimizationSampler):
                 folded_names.discard(name)
                 storage[name] = {"direct": list(folded[name])}
             retained.append(source)
-        self.__append_derivative_sources(storage, retained)
+        self.__append_derivative_sources(storage, retained, reserve=reserve)
 
     @staticmethod
     def __append_derivative_sources(
         storage: DerivativeSourceStorage,
         sources: Sequence[BlockDerivativeSource | DeviceBlockDerivativeSource],
+        *,
+        reserve: int | None = None,
     ) -> None:
         for source in sources:
             components = storage.setdefault(source.name, {})
             for component_name in ("direct", "d_p", "d_pbar"):
                 values = getattr(source, component_name)
                 if values is not None:
+                    if reserve is not None:
+                        # Sampling for the optimizer: one row store per component,
+                        # published later as a view (earlier list rows move into it).
+                        # The store is host memory; a device source is copied to it.
+                        rows = components.get(component_name)
+                        if not isinstance(rows, _SampleRows):
+                            rows = components[component_name] = _SampleRows(rows or ())
+                        rows.append(values, reserve=reserve)
+                        continue
                     # A large MCMC executable already consumes most of GB200
                     # HBM.  Retaining O/D samples there leaves no workspace
                     # for any post-sampling JIT (H32 observed 135.10 GiB
@@ -1672,6 +1835,45 @@ class MCMC(OptimizationSampler):
                     else:
                         stored = np.array(values)
                     components.setdefault(component_name, []).append(stored)
+
+    @staticmethod
+    def __append_folded_row(
+        folded: dict[str, list],
+        storage: DerivativeSourceStorage,
+        folded_names: set[str],
+        name: str,
+        values: np.ndarray,
+        reserve: int,
+    ) -> None:
+        """Sampling for the optimizer: add this step's folded entry without a second copy.
+
+        A block whose exact source is kept only as its folded entry
+        (``folded_names``) stores the row itself, in a row store. Every other
+        block already stored its exact source in this step; its folded rows are
+        derived from that source when they are read (:class:`_FoldedRows`).
+        """
+        rows = folded[name]
+        if name in folded_names:
+            if not isinstance(rows, _SampleRows):
+                rows = folded[name] = _SampleRows(rows)
+            rows.append(values, reserve=reserve)
+        elif not isinstance(rows, _FoldedRows):
+            folded[name] = _FoldedRows(rows, storage[name])
+
+    def __restore_row_lists(self) -> None:
+        """Turn the row stores of optimizer sampling back into lists of rows.
+
+        Every other sampling appends to lists; the rows keep their values.
+        """
+        for folded in (self.__stored_log_WF_param_grads, self.__stored_e_L_param_grads):
+            for name, rows in folded.items():
+                if isinstance(rows, (_SampleRows, _FoldedRows)):
+                    folded[name] = [np.array(row) for row in rows]
+        for storage in (self.__stored_log_WF_derivative_sources, self.__stored_e_L_derivative_sources):
+            for components in storage.values():
+                for name, rows in components.items():
+                    if isinstance(rows, _SampleRows):
+                        components[name] = [np.array(row) for row in rows]
 
     def __device_optimizer_enabled(self) -> bool:
         self.__ensure_optimizer_runtime()
@@ -1692,20 +1894,261 @@ class MCMC(OptimizationSampler):
         for block in blocks:
             if block.name not in storage:
                 raise ValueError(f"stored derivative sources are missing variational block {block.name!r}.")
-            # Stack only the post-warmup steps into one new private buffer and
-            # freeze it, so build() and every later validation share it
-            # instead of copying it again.
+            # A row store publishes the post-warmup rows of its own frozen
+            # buffer. A list is stacked into one new private buffer, which is
+            # frozen. Either way build() and every later validation share the
+            # buffer instead of copying it again.
             components = {}
             for name, values in storage[block.name].items():
+                if isinstance(values, _SampleRows):
+                    components[name] = values.published(num_warmup_steps)
+                    continue
                 stacked = np.array(values[num_warmup_steps:])
                 stacked.setflags(write=False)
                 components[name] = stacked
             sources.append(BlockDerivativeSource.build(block=block, **components))
         return validate_derivative_sources(blocks, sources)
 
+    def _num_history_rows(self) -> int:
+        """Rows of the stored history: its complete blocks plus a trailing partial one."""
+        return num_history_rows(self.__mcmc_counter, self.__history_block_length)
+
+    def _history_window(self, num_mcmc_warmup_steps: int, num_mcmc_bin_blocks: int | None = None) -> int:
+        """First history row after the warmup.
+
+        The estimators call this and ``_num_history_rows`` through names that
+        need no class-private mangling, like every other attribute they use.
+
+        The warmup must be a multiple of the block length, and the number of
+        bins must not exceed the blocks after the warmup; a violation is a
+        ``ValueError`` that names the valid values. With one row per step this
+        is the warmup itself.
+        """
+        return warmup_rows(
+            num_mcmc_warmup_steps,
+            num_mcmc_bin_blocks,
+            num_steps=self.__mcmc_counter,
+            block_length=self.__history_block_length,
+            source="the stored history",
+        )
+
+    def _require_jackknife_inputs(
+        self, estimator: str, M_total: int, w_binned_global_sum: float, w_binned_local: npt.NDArray
+    ) -> None:
+        """Refuse an estimator whose delete-one jackknife is undefined, on every rank alike.
+
+        The jackknife needs ``M_total >= 2`` binned samples and a finite,
+        positive delete-one weight sum ``W - w_m`` for every bin ``m``; otherwise
+        the estimate is ``0/0`` (or a division by a non-positive weight) and is
+        refused rather than returned (:func:`jqmc._block_history.jackknife_input_problem`,
+        also used by ``jqmc-tool``). ``M_total`` is the same on every rank; the
+        weight condition is reduced so that all ranks raise together.
+
+        Raises:
+            ValueError: ``"MCMC.<estimator>: <reason>"`` on every rank.
+        """
+        problem = jackknife_input_problem(M_total, w_binned_global_sum - np.asarray(w_binned_local))
+        if M_total >= 2 and self._mpi_comm.allreduce(problem is not None, op=MPI.LOR):
+            problem = problem or JACKKNIFE_WEIGHT_PROBLEM
+        if problem is not None:
+            raise ValueError(f"MCMC.{estimator}: {problem}")
+
+    def __active_history_arrays(self) -> dict[str, np.ndarray]:
+        """The array-backed history stores this driver fills, by checkpoint name."""
+        arrays = {"e_L": self.__stored_e_L, "e_L2": self.__stored_e_L2, "w_L": self.__stored_w_L}
+        if self.__mpc:
+            arrays["mpc_dV"] = self.__stored_mpc_dV
+        if self.__comput_position_deriv:
+            arrays["force_HF"] = self.__stored_force_HF
+            arrays["force_PP"] = self.__stored_force_PP
+            arrays["E_L_force_PP"] = self.__stored_E_L_force_PP
+        if self.__comput_stress:
+            arrays["stress_HF"] = self.__stored_stress_HF
+            arrays["stress_PP"] = self.__stored_stress_PP
+            arrays["E_L_stress_PP"] = self.__stored_E_L_stress_PP
+        return arrays
+
+    def __rng_state_payload(self) -> dict[str, Any]:
+        """The ``rng_state`` group of this rank's checkpoint."""
+        return {
+            "jax_PRNG_key_list": np.asarray(self.__jax_PRNG_key_list),
+            "mpi_seed": self.__mpi_seed,
+            "np_seed_words": np.asarray(self.__np_seed_words, dtype=np.uint32),
+        }
+
+    def __walker_state_payload(self) -> dict[str, Any]:
+        """The ``walker_state`` group of this rank's checkpoint."""
+        return {
+            "latest_r_up_carts": np.asarray(self.__latest_r_up_carts),
+            "latest_r_dn_carts": np.asarray(self.__latest_r_dn_carts),
+        }
+
+    def __variational_blocks_by_name(self) -> dict[str, VariationalParameterBlock]:
+        """The variational blocks whose derivatives this driver samples, by name."""
+        blocks = self.__hamiltonian_data.wavefunction_data.get_variational_blocks(
+            state_token=self.wavefunction_state_token,
+            **self.__resolve_param_grad_mask_kwargs(),
+        )
+        return {block.name: block for block in blocks}
+
+    def __derivative_row_nbytes(self) -> tuple[int, int]:
+        """This rank's bytes per history row of the derivative stores.
+
+        Returns ``(row, product)``: the folded entries and kept source
+        components stored at any block length, and the ``e_L conj(O)`` rows
+        added once blocks are longer than one step. A real quantity counts 8
+        bytes per element and a complex one 16; a block publishes the
+        components of its derivative policy. ``run`` checks after the first
+        measurement that the rows actually stored do not exceed this count.
+        """
+        if not (self.__comput_log_WF_param_deriv or self.__comput_e_L_param_deriv):
+            return 0, 0
+        real_width = np.dtype(np.float64).itemsize
+        complex_width = np.dtype(np.complex128).itemsize
+        sample_width = complex_width if self._wf_is_complex else real_width
+        num_quantities = int(self.__comput_log_WF_param_deriv) + int(self.__comput_e_L_param_deriv)
+        row = product = 0
+        for block in self.__variational_blocks_by_name().values():
+            elements = self.__num_walkers * int(block.size)
+            folded = bool(self.__param_grad_flags.get(block.name, True))
+            if block.derivative_policy == "direct_real":
+                folded_width = real_width
+                # A real ``direct`` source is kept only as its folded entry.
+                only_folded = folded and not self.__retain_derivative_sources and not self._wf_is_complex
+                kept_width = 0 if only_folded else sample_width
+            else:
+                folded_width = complex_width
+                kept_width = complex_width * (2 if block.derivative_policy == "wirtinger_pair" else 1)
+            row += num_quantities * elements * ((folded_width if folded else 0) + kept_width)
+            if self.__comput_log_WF_param_deriv and folded:
+                product += elements * sample_width
+        return row, product
+
+    def _restart_size_terms(self, *, for_optimization: bool = False) -> RestartSizeTerms:
+        """Array bytes this rank contributes to the restart checkpoint.
+
+        The fixed part is the walker and random-number state of this rank,
+        plus the Hamiltonian on rank 0 of the sampling communicator (it is
+        written once per file). The row sizes cover every per-sample array
+        this driver writes; during optimizer sampling the derivative stores
+        are left out, because they are emptied before a checkpoint is written.
+        The terms of all ranks (and twists) are summed before use.
+        """
+        from ._checkpoint import arrays_nbytes, dataclass_array_nbytes
+
+        fixed = arrays_nbytes(self.__rng_state_payload()) + arrays_nbytes(self.__walker_state_payload())
+        if self._mpi_rank == 0:
+            fixed += dataclass_array_nbytes(self.__hamiltonian_data)
+        row = sum(
+            int(np.prod(array.shape[1:], dtype=np.int64)) * int(array.dtype.itemsize)
+            for array in self.__active_history_arrays().values()
+        )
+        derivative_row, product_row = (0, 0) if for_optimization else self.__derivative_row_nbytes()
+        return RestartSizeTerms(int(fixed), int(row + derivative_row), int(row + derivative_row + product_row))
+
+    def _set_job_restart_size_terms(self, terms: RestartSizeTerms) -> None:
+        """Give this driver the size terms of the whole job (a twist-averaged run: all twists)."""
+        self.__job_restart_size_terms = RestartSizeTerms(*(int(value) for value in terms))
+
+    def __stored_row_nbytes(self) -> int:
+        """Bytes of one stored history row of this rank, as the arrays and lists hold it now."""
+        total = sum(
+            int(np.prod(array.shape[1:], dtype=np.int64)) * int(array.dtype.itemsize)
+            for array in self.__active_history_arrays().values()
+        )
+        return total + sum(int(np.asarray(rows[-1]).nbytes) for rows in self.__history_row_lists() if len(rows))
+
+    @staticmethod
+    def __e_L_conj_log_WF_row(block: VariationalParameterBlock, e_L_row: npt.ArrayLike, o_row: npt.ArrayLike) -> np.ndarray:
+        """One step of ``e_L * conj(P(O))`` for a block, ``P`` being its tie projection.
+
+        This is the per-sample quantity of the generalized-force estimator.
+        The projection is applied before the product because, for a complex
+        tied block, it does not commute with a complex ``e_L``.
+        """
+        values = np.asarray(o_row)
+        flat = values.reshape(values.shape[0], -1)
+        if block.tangent_spec.kind == "linear_tie":
+            flat = _project_linear_tie_storage(flat, block.tangent_spec.linear_tie, field=block.field)
+        return (np.asarray(e_L_row)[:, None] * np.conj(flat)).reshape(values.shape)
+
+    def __merge_history(self, block_length: int) -> None:
+        """Merge the stored rows into blocks of ``block_length`` steps, a multiple of the current length."""
+        previous = self.__history_block_length
+        weights = self.__stored_w_L
+        num_rows = int(weights.shape[0])
+        if num_rows:
+            if previous == 1:
+                # Leaving one row per step: form the e_L conj(P(O)) rows from the steps.
+                blocks = self.__variational_blocks_by_name() if self.__stored_log_WF_param_grads else {}
+                for name, rows in self.__stored_log_WF_param_grads.items():
+                    if len(rows):
+                        self.__stored_e_L_conj_log_WF_param_grads[name] = [
+                            self.__e_L_conj_log_WF_row(blocks[name], self.__stored_e_L[index], rows[index])
+                            for index in range(num_rows)
+                        ]
+            factor = block_length // previous
+            for name, array in self.__active_history_arrays().items():
+                if name != "w_L":
+                    setattr(self, f"_MCMC__stored_{name}", merge_rows(array, weights, factor))
+            for rows in self.__history_row_lists():
+                rows[:] = merge_rows(list(rows), weights, factor)
+            self.__stored_w_L = merge_weights(weights, factor)
+            logger.info(f"Merged the stored history from block length {previous} to {block_length}.")
+        self.__history_block_length = block_length
+
+    def _e_L_conj_dln_WF(
+        self,
+        blocks: list[VariationalParameterBlock],
+        first_row: int,
+        chosen_param_index: Sequence[int] | None,
+    ) -> np.ndarray:
+        """Block means of ``e_L * conj(O)`` in the layout of :meth:`get_dln_WF` (block length above 1).
+
+        The stored rows carry the tie projection of the block that was sampled;
+        a passed block with another tie cannot use them.
+        """
+        own_blocks = self.__variational_blocks_by_name()
+        grad_map = self.dln_Psi_dc
+        parts = []
+        for block in blocks:
+            if block.name not in grad_map:
+                continue
+            rows = self.__stored_e_L_conj_log_WF_param_grads.get(block.name, [])
+            if len(rows) != self._num_history_rows():
+                raise ValueError(
+                    f"The block history holds {len(rows)} rows of e_L conj(O) for variational block {block.name!r}, "
+                    f"not {self._num_history_rows()}."
+                )
+            own = own_blocks.get(block.name)
+            if own is None or not _same_tangent_tie(block, own):
+                raise ValueError(
+                    f"Variational block {block.name!r} does not carry the linear tie of the sampled block. The history "
+                    f"has block length L = {self.__history_block_length} and stores e_L conj(O) with the sampled "
+                    "block's tie applied; pass the blocks of this driver's wavefunction."
+                )
+            stacked = np.asarray(rows)
+            parts.append(stacked.reshape(stacked.shape[0], stacked.shape[1], -1))
+        if not parts:
+            return np.empty((self._num_history_rows() - first_row, self.num_walkers, 0))
+        matrix = np.concatenate(parts, axis=2)[first_row:]
+        return matrix if chosen_param_index is None else matrix[:, :, chosen_param_index]
+
+    def __history_row_lists(self) -> list[list]:
+        """Every list-backed history store (one entry per row)."""
+        lists = [
+            *self.__stored_log_WF_param_grads.values(),
+            *self.__stored_e_L_param_grads.values(),
+            *self.__stored_e_L_conj_log_WF_param_grads.values(),
+        ]
+        for storage in (self.__stored_log_WF_derivative_sources, self.__stored_e_L_derivative_sources):
+            for components in storage.values():
+                lists.extend(components.values())
+        return lists
+
     def __validate_stored_shapes(self) -> None:
         """Assert that all stored observable arrays have consistent shapes."""
-        ns = self.__mcmc_counter  # expected number of stored steps
+        ns = self._num_history_rows()  # expected number of stored rows
         nw = self.__num_walkers
         n_atoms = self.__hamiltonian_data.structure_data.natom
 
@@ -1839,6 +2282,7 @@ class MCMC(OptimizationSampler):
         rng: dict[str, Any],
         ws: dict[str, Any],
         obs: dict[str, Any],
+        obs_attrs: dict[str, Any],
         opt: dict[str, Any] | None,
         hamiltonian_data: Hamiltonian_data,
         filepath: str,
@@ -1861,12 +2305,33 @@ class MCMC(OptimizationSampler):
                 num_electron_dn=geminal.num_electron_dn,
                 filepath=filepath,
             )
+        # The block attributes say what a history row is; a checkpoint without
+        # them holds one row per step and is not read.
+        layout_keys = (HISTORY_BLOCK_LENGTH_ATTR, HISTORY_PARTIAL_BLOCK_STEPS_ATTR)
+        has_layout = all(key in obs_attrs for key in layout_keys)
+        if not has_layout:
+            errors.append(("observables", missing_history_layout_message(filepath)))
         counter = cfg.get("mcmc_counter")
         if counter is not None:
             if type(counter) is not int or counter < 0:
                 errors.append(("driver_config/mcmc_counter", f"must be a non-negative integer, got {counter!r}"))
-            else:
-                errors += history_length_errors(obs, ("e_L", "e_L2", "w_L"), counter, counter)
+            elif has_layout:
+                block_length, partial_steps = (obs_attrs[key] for key in layout_keys)
+                layout_problems = history_layout_problems(block_length, partial_steps, counter)
+                errors += [("observables", problem) for problem in layout_problems]
+                if not layout_problems:
+                    num_rows = num_history_rows(counter, block_length)
+                    errors += history_length_errors(obs, ("e_L", "e_L2", "w_L"), num_rows, counter)
+                    if block_length > 1:
+                        # A blocked history carries e_L conj(O) for every block with a folded derivative.
+                        products = obs.get("e_L_conj_param_grads", {})
+                        lacking = sorted(
+                            name
+                            for name, rows in obs.get("param_grads", {}).items()
+                            if np.shape(products.get(name, ()))[:1] != np.shape(rows)[:1]
+                        )
+                        if lacking:
+                            errors.append(("observables/e_L_conj_param_grads", f"lacks the rows of blocks {lacking}"))
         # Folded derivative-source blocks must carry their folded derivatives.
         for prefix, obs_key in (
             ("log_derivative_source_in_param_grads_", "param_grads"),
@@ -1878,6 +2343,7 @@ class MCMC(OptimizationSampler):
             if lacking:
                 errors.append((f"observables/{obs_key}", f"lacks the folded derivatives of source blocks {lacking}"))
         agreed = {key: value for key, value in cfg.items() if key not in cls._RESTART_PER_RANK_CONFIG_KEYS}
+        agreed.update({f"observables/{key}": obs_attrs[key] for key in layout_keys if key in obs_attrs})
         agreed["optimizer_state"] = "absent" if opt is None else "present"
         if opt is not None:
             # An optimizer_state group always carries its lineage id and revision.
@@ -1989,7 +2455,15 @@ class MCMC(OptimizationSampler):
         self.__set_param_gradient_flags(**flags)
 
     def sample(self, *, num_steps: int, max_time: int) -> None:
-        self.run(num_mcmc_steps=num_steps, max_time=max_time)
+        # The optimizer needs one history row per measurement step and reads the
+        # samples through one batch: while the flag is set, ``run`` plans its block
+        # length under that requirement and keeps a single copy of the per-sample
+        # parameter derivatives.
+        self.__sampling_for_optimization = True
+        try:
+            self.run(num_mcmc_steps=num_steps, max_time=max_time)
+        finally:
+            self.__sampling_for_optimization = False
 
     def estimate_energy(self, *, num_warmup_steps: int, num_bin_blocks: int) -> EnergyEstimate:
         values = self.get_E(
@@ -2045,16 +2519,16 @@ class MCMC(OptimizationSampler):
     ) -> JackknifeBlockMoments:
         trailing_axes = len(block.shape)
         expansion = (...,) + (None,) * trailing_axes
-        weight_factor = weights[expansion]
-        energy_factor = local_energies[expansion]
-
-        def _bin_sums(weighted: np.ndarray) -> np.ndarray:
-            splits = np.array_split(weighted, num_bin_blocks, axis=0)
-            return np.concatenate([np.sum(part, axis=0) for part in splits], axis=0)
+        # The step blocks of every bin. Each bin forms its own products and
+        # sums, with the operands and order of the whole-array expressions
+        # ``w * O`` and ``(w * conj(O)) * e_L``, so no workspace of the size of
+        # all samples is needed.
+        weight_bins = np.array_split(weights, num_bin_blocks, axis=0)
+        energy_bins = np.array_split(local_energies, num_bin_blocks, axis=0)
 
         def _multiply_owned(left: npt.ArrayLike, right: npt.ArrayLike, *, out: np.ndarray) -> np.ndarray:
             # Same operands and order as ``left * right``; reuse the private
-            # sample-sized workspace ``out`` when the result dtype allows.
+            # bin-sized workspace ``out`` when the result dtype allows.
             if np.result_type(left, right) == out.dtype:
                 return np.multiply(left, right, out=out)
             return np.multiply(left, right)
@@ -2064,21 +2538,28 @@ class MCMC(OptimizationSampler):
         for name in ("direct", "d_p", "d_pbar"):
             values = getattr(source, name)
             if values is not None:
-                component = np.asarray(values)
-                weighted = weight_factor * component
-                sums[name] = _bin_sums(weighted)
-                if np.iscomplexobj(component):
-                    # (w * conj(O)) * e_L in one conjugated workspace.
-                    del weighted
-                    conjugated = np.conj(component)
-                    conjugated = _multiply_owned(weight_factor, conjugated, out=conjugated)
-                else:
-                    # conj is the identity on a real source: w * conj(O) is
-                    # the w * O workspace itself (same operands, same bits).
-                    conjugated = weighted
-                conjugated = _multiply_owned(conjugated, energy_factor, out=conjugated)
-                conjugate_energy_sums[name] = _bin_sums(conjugated)
-                del conjugated
+                component_bins = np.array_split(np.asarray(values), num_bin_blocks, axis=0)
+                source_bin_sums = []
+                conjugate_energy_bin_sums = []
+                for component, bin_weights, bin_energies in zip(component_bins, weight_bins, energy_bins, strict=True):
+                    weight_factor = bin_weights[expansion]
+                    energy_factor = bin_energies[expansion]
+                    weighted = weight_factor * component
+                    source_bin_sums.append(np.sum(weighted, axis=0))
+                    if np.iscomplexobj(component):
+                        # (w * conj(O)) * e_L in one conjugated workspace.
+                        del weighted
+                        conjugated = np.conj(component)
+                        conjugated = _multiply_owned(weight_factor, conjugated, out=conjugated)
+                    else:
+                        # conj is the identity on a real source: w * conj(O) is
+                        # the w * O workspace itself (same operands, same bits).
+                        conjugated = weighted
+                    conjugated = _multiply_owned(conjugated, energy_factor, out=conjugated)
+                    conjugate_energy_bin_sums.append(np.sum(conjugated, axis=0))
+                    del conjugated
+                sums[name] = np.concatenate(source_bin_sums, axis=0)
+                conjugate_energy_sums[name] = np.concatenate(conjugate_energy_bin_sums, axis=0)
         return JackknifeBlockMoments.build(
             block=block,
             source_sum=BlockDerivativeSource.build(block=block, **sums),
@@ -2107,6 +2588,11 @@ class MCMC(OptimizationSampler):
         blocks: list[VariationalParameterBlock],
         need_local_energy_derivatives: bool,
     ) -> OptimizationBatch | DeviceOptimizationBatch:
+        if self.__history_block_length != 1:
+            raise ValueError(
+                "The optimization batch needs one history row per measurement step; "
+                f"the history has block length L = {self.__history_block_length}."
+            )
         if self.__device_optimizer_enabled():
             return self.__device_optimization_batch(
                 num_warmup_steps=num_warmup_steps,
@@ -2226,11 +2712,16 @@ class MCMC(OptimizationSampler):
         for block in blocks:
             if block.name not in storage:
                 raise ValueError(f"stored derivative sources are missing variational block {block.name!r}.")
+            # The row store of each component stays the sampler's copy and
+            # publishes the post-warmup rows of its own frozen host buffer, as
+            # on the host path. Rows that a sampling outside the optimizer left
+            # in a list move into a row store first.
             components = {}
-            for name, values in storage[block.name].items():
-                stacked_host = np.stack(values[num_warmup_steps:], axis=0)
-                values.clear()
-                components[name] = stacked_host
+            stored_components = storage[block.name]
+            for name, values in stored_components.items():
+                if not isinstance(values, _SampleRows):
+                    values = stored_components[name] = _SampleRows(values)
+                components[name] = values.published(num_warmup_steps)
             # Both O and D remain host-staged.  Production moves only bounded
             # O chunks to the device while constructing resident SR chunks;
             # reduced LM already follows the same bounded transfer contract.
@@ -2339,13 +2830,9 @@ class MCMC(OptimizationSampler):
             local_energy_derivative_sources=flatten_sources(energy_sources_grid),
             jackknife_bin_metadata=metadata,
         )
-        # The stacked publication owns the production source payload.
-        # Drop the per-step device references immediately so XLA can reuse
-        # their buffers during coordinate transformation and SR centering.
-        self.__stored_log_WF_derivative_sources = {}
-        self.__stored_e_L_derivative_sources = {}
-        self.__log_WF_sources_in_param_grads = set()
-        self.__e_L_sources_in_param_grads = set()
+        # The sampler keeps the published rows: they belong to the stored
+        # energies and weights until the wavefunction is replaced, so a step
+        # that ends without an update leaves a complete sample history.
         return batch
 
     def _optimization_derivative_sources(
@@ -2371,33 +2858,96 @@ class MCMC(OptimizationSampler):
 
     # ======================== end OptimizationSampler ===================== #
 
-    def run(self, num_mcmc_steps: int = 0, max_time: int = 86400) -> None:
+    def run(
+        self,
+        num_mcmc_steps: int = 0,
+        max_time: int = 86400,
+        *,
+        num_mcmc_warmup_steps: int | None = None,
+        num_mcmc_bin_blocks: int | None = None,
+        _manage_external_control: bool = True,
+    ) -> SamplerStopReason | None:
         """Execute Metropolis-Hastings sampling for all walkers.
 
         Args:
             num_mcmc_steps (int, optional): Metropolis updates per walker; values <= 0 are no-ops. Defaults to 0.
             max_time (int, optional): Wall-clock budget in seconds. Defaults to 86400.
+            num_mcmc_warmup_steps (int | None, optional): The warmup the results of this run will be
+                analysed with. When given, it is checked before sampling against the history block
+                length of this run. Defaults to None.
+            num_mcmc_bin_blocks (int | None, optional): The number of bins of that analysis, checked
+                together with the warmup. Defaults to None.
+
+        Returns:
+            ``"max_time"`` or ``"stop_flag"`` (``stop = true`` in ``external_control_mcmc.toml``)
+            when that check left the loop, else ``None``. Every rank of the run's communicator
+            returns the same value; a stop at the last requested step still names its reason.
+
+        Raises:
+            ValueError: Before any sampling, if the restart checkpoint at the end of this run cannot
+                fit ``max_restart_chk_size_gb`` with an admissible history block length, or if the
+                given warmup or number of bins does not fit that block length.
 
         Notes:
-            - Creates ``external_control_mcmc.toml`` to allow external stop requests.
+            - The history block length is fixed here, once per call: the smallest of 1, 2, 10, 20,
+              100, ... that is not below the stored one and for which the checkpoint at the end of
+              this run fits the limit. A stored history is merged to it before sampling.
+            - Creates ``external_control_mcmc.toml`` to allow external stop requests and
+              removes it at the end. With ``_manage_external_control=False`` the caller
+              owns that file: this run only reads it. The twist-averaged driver uses it to
+              keep one file alive until every twist has finished.
             - Accumulates energies, weights, forces, and wavefunction gradients into public buffers (``w_L``, ``e_L``, ``dln_Psi_*`` etc.).
             - Logs timing statistics and acceptance ratios at the end of the run.
         """
         _check_mpi4py_jax_distribution_consistency()
 
+        # --- restart-checkpoint size limit: fix the block length of this run ---
+        # Decided before anything is compiled or sampled, from integers that are
+        # identical on every rank, so every rank takes the same decision and a
+        # refusal is raised by all of them.
+        _for_optimization = self.__sampling_for_optimization
+        # Sampling for the optimizer (host and device path) keeps the per-sample
+        # parameter derivatives once, in row stores; every other sampling uses
+        # lists. The lists are restored before the stored history can be merged below.
+        _derivative_row_stores = _for_optimization
+        if not _derivative_row_stores:
+            self.__restore_row_lists()
+        _local_size_terms = self._restart_size_terms(for_optimization=_for_optimization)
+        _job_size_terms = self.__job_restart_size_terms
+        if _job_size_terms is None:
+            _summed = self._mpi_comm.allreduce(np.asarray(_local_size_terms, dtype=np.int64), op=MPI.SUM)
+            _job_size_terms = RestartSizeTerms(*(int(value) for value in _summed))
+        _block_length = plan_mcmc_block_length(
+            limit_nbytes=self.__restart_limit_nbytes,
+            terms=_job_size_terms,
+            num_stored_steps=self.__mcmc_counter,
+            num_requested_steps=max(int(num_mcmc_steps), 0),
+            current_block_length=self.__history_block_length,
+            for_optimization=_for_optimization,
+            num_warmup_steps=num_mcmc_warmup_steps,
+            num_bin_blocks=num_mcmc_bin_blocks,
+        )
+        if _block_length != self.__history_block_length:
+            self.__merge_history(_block_length)
+        if _block_length > 1:
+            logger.info(
+                f"History block length = {_block_length} measurement steps "
+                f"(max_restart_chk_size_gb = {gb_text(self.__restart_limit_nbytes)}). "
+                f"num_mcmc_warmup_steps must be a multiple of {_block_length}."
+            )
+        # e_L conj(O) is stored as its own array once a row is more than one step.
+        _store_e_L_conj = _block_length > 1 and self.__comput_log_WF_param_deriv
+        # The derivative rows are accounted by declared widths; verify them on the first step.
+        _verify_row_nbytes = not _for_optimization and (self.__comput_log_WF_param_deriv or self.__comput_e_L_param_deriv)
+
         # --- flag_rust_on_CPU dispatch -----------------------------------------
-        # Resolve INLINE: the env override (if set) wins over the module flag;
-        # the native sweep is used on CPU in both full and mixed precision once
-        # ``jqmc_rs`` imports. GPU stays on the JAX vmap kernels. If the flag + CPU hold
-        # but the extension is missing, raise rather than silently falling back
-        # to JAX. Only the production ``MCMC`` branches; ``_MCMC_debug``
+        # ``rust_route_active`` resolves the route (the env override, if set, wins
+        # over the module flag; CPU backend) and refuses mixed precision on it before
+        # any step: Rust computes in fp64 only. GPU stays on the JAX vmap kernels. If
+        # the route is active but the extension is missing, raise rather than silently
+        # falling back to JAX. Only the production ``MCMC`` branches; ``_MCMC_debug``
         # is untouched, so the prod-vs-debug equivalence tests validate the port.
-        _env_rust = os.environ.get("JQMC_FLAG_RUST_ON_CPU")
-        if _env_rust is not None:
-            _flag_rust = _env_rust.strip().lower() not in ("0", "false", "no", "off", "")
-        else:
-            _flag_rust = flag_rust_on_CPU
-        rust_active = _flag_rust and jax.default_backend() == "cpu"
+        rust_active = rust_route_active()
         if rust_active:
             try:
                 import jqmc_rs
@@ -2422,7 +2972,7 @@ class MCMC(OptimizationSampler):
 
         # The c-axis (variational
         # parameter) grads route through the unified ``jqmc.derivatives``
-        # interface (``analytic=False`` selects masked autograd). The
+        # interface (analytic route). The
         # resolved ``opt_flags`` are the whole gradient whitelist -- passed to
         # the interface, which applies the mask / stop_gradient internally. The
         # driver keeps only the per-walker jit(vmap) wrapper + block-name
@@ -2444,24 +2994,23 @@ class MCMC(OptimizationSampler):
                 state_token=self.wavefunction_state_token,
                 **_c_mask_kwargs,
             )
+            _source_blocks_by_name = {block.name: block for block in _source_blocks}
             if self.__comput_log_WF_param_deriv:
                 _grad_ln_psi_c = _batched_c_source(
                     "ln_Psi",
                     mask=_c_mask_kwargs,
                     with_geminal_inv=True,
-                    analytic=_ANALYTIC_GRAD_ENABLED,
                 )
             if self.__comput_e_L_param_deriv:
                 _grad_e_L_c = _batched_c_source(
                     "e_L",
                     mask=_c_mask_kwargs,
                     with_geminal_inv=True,
-                    analytic=_ANALYTIC_GRAD_ENABLED,
                 )
         # The position (r/R) and strain (eps)
         # grads route through the same interface. Each closure is the per-walker
-        # jit(vmap) wrapper of the single-walker ``compute_grad_*(..., analytic
-        # =False)[axis]``; the r+R axes are bundled (one trace emits the fused
+        # jit(vmap) wrapper of the single-walker ``compute_grad_*(...,
+        # analytic=True)[axis]``; the r+R axes are bundled (one trace emits the fused
         # ``(dR, dr_up, dr_dn)`` tuple). Built directly from ``bridge`` so
         # run_optimize's repeated run() calls hit the bridge ``_build`` LRU (SAME
         # compiled inner-jit object, no per-step recompile).
@@ -2470,21 +3019,19 @@ class MCMC(OptimizationSampler):
         )
         _vmc_fused_stash: dict[str, jax.Array] = {}
         if self.__comput_position_deriv:
-            _grad_e_L_rR = batched_grad_e_L(wrt=("r", "R"), with_geminal_inv=True, analytic=_ANALYTIC_GRAD_ENABLED)
-            _grad_ln_psi_rR = batched_grad_ln_Psi(wrt=("r", "R"), with_geminal_inv=True, analytic=_ANALYTIC_GRAD_ENABLED)
+            _grad_e_L_rR = batched_grad_e_L(wrt=("r", "R"), with_geminal_inv=True)
+            _grad_ln_psi_rR = batched_grad_ln_Psi(wrt=("r", "R"), with_geminal_inv=True)
         if self.__comput_stress:
-            _grad_e_L_eps = batched_grad_e_L(wrt="eps", with_geminal_inv=True, analytic=_ANALYTIC_GRAD_ENABLED)
-            _grad_ln_psi_eps = batched_grad_ln_Psi(wrt="eps", with_geminal_inv=True, analytic=_ANALYTIC_GRAD_ENABLED)
+            _grad_e_L_eps = batched_grad_e_L(wrt="eps", with_geminal_inv=True)
+            _grad_ln_psi_eps = batched_grad_ln_Psi(wrt="eps", with_geminal_inv=True)
         if _vmc_fuse:
             # On PBC force+stress runs the r/R and eps axes are
             # consumed in the SAME measurement step, so ONE fused program lets XLA CSE the
             # shared ECP non-local primal (_ecp_nl_common base/ratio/drift) between the R and
             # eps subgraphs.  The force site stashes the eps block for the same-step stress
             # consumer; closures are LRU-built (no compile until first call).
-            _grad_e_L_rReps = batched_grad_e_L(wrt=("r", "R", "eps"), with_geminal_inv=True, analytic=_ANALYTIC_GRAD_ENABLED)
-            _grad_ln_psi_rReps = batched_grad_ln_Psi(
-                wrt=("r", "R", "eps"), with_geminal_inv=True, analytic=_ANALYTIC_GRAD_ENABLED
-            )
+            _grad_e_L_rReps = batched_grad_e_L(wrt=("r", "R", "eps"), with_geminal_inv=True)
+            _grad_ln_psi_rReps = batched_grad_ln_Psi(wrt=("r", "R", "eps"), with_geminal_inv=True)
 
         # timer_counter
         timer_mcmc_total = 0.0
@@ -2503,11 +3050,14 @@ class MCMC(OptimizationSampler):
         mcmc_total_start = time.perf_counter()
 
         # toml(control) filename
-        toml_filename = "external_control_mcmc.toml"
+        toml_filename = _MCMC_CONTROL_FILE
+        # Why the loop below was left early (decided on the root, broadcast): returned to the caller.
+        stop_reason: SamplerStopReason | None = None
 
         # create the single per-invocation control file (world root owns it;
         # see _init_external_control_file for the twist-average rationale).
-        _init_external_control_file(toml_filename, self._world_comm)
+        if _manage_external_control:
+            _init_external_control_file(toml_filename, self._world_comm)
         self._mpi_comm.Barrier()
 
         # MCMC electron position update function
@@ -2844,38 +3394,38 @@ class MCMC(OptimizationSampler):
         num_mcmc_done = 0
         mcmc_interval = max(1, int(num_mcmc_steps / 100))  # %
 
-        # -- Extend stored arrays with zero-padding for new steps --
+        # -- Extend stored arrays with zero-padding for the rows of the new steps --
+        # One row holds ``__history_block_length`` consecutive steps (the weight
+        # sum and the weighted means); with block length 1 a row is a step.
+        _hist = BlockHistoryWriter(block_length=self.__history_block_length, num_stored_steps=self.__mcmc_counter)
+        _new_rows = _hist.num_new_rows(num_mcmc_steps)
         nw = self.__num_walkers
         n_atoms = self.__hamiltonian_data.structure_data.natom
 
         # Preserve the e_L storage dtype across
         # resizes (``complex128`` at non-Gamma twists, ``float64`` otherwise).
         _e_L_dtype_run = self.__stored_e_L.dtype
-        self.__stored_e_L = np.concatenate([self.__stored_e_L, np.zeros((num_mcmc_steps, nw), dtype=_e_L_dtype_run)])
-        self.__stored_e_L2 = np.concatenate([self.__stored_e_L2, np.zeros((num_mcmc_steps, nw), dtype=dtype_np)])
-        self.__stored_w_L = np.concatenate([self.__stored_w_L, np.zeros((num_mcmc_steps, nw), dtype=dtype_np)])
+        self.__stored_e_L = np.concatenate([self.__stored_e_L, np.zeros((_new_rows, nw), dtype=_e_L_dtype_run)])
+        self.__stored_e_L2 = np.concatenate([self.__stored_e_L2, np.zeros((_new_rows, nw), dtype=dtype_np)])
+        self.__stored_w_L = np.concatenate([self.__stored_w_L, np.zeros((_new_rows, nw), dtype=dtype_np)])
         _finite_check_done = 0
         if self.__mpc:
-            self.__stored_mpc_dV = np.concatenate([self.__stored_mpc_dV, np.zeros((num_mcmc_steps, nw), dtype=dtype_np)])
+            self.__stored_mpc_dV = np.concatenate([self.__stored_mpc_dV, np.zeros((_new_rows, nw), dtype=dtype_np)])
         if self.__comput_position_deriv:
             self.__stored_force_HF = np.concatenate(
-                [self.__stored_force_HF, np.zeros((num_mcmc_steps, nw, n_atoms, 3), dtype=dtype_np)]
+                [self.__stored_force_HF, np.zeros((_new_rows, nw, n_atoms, 3), dtype=dtype_np)]
             )
             self.__stored_force_PP = np.concatenate(
-                [self.__stored_force_PP, np.zeros((num_mcmc_steps, nw, n_atoms, 3), dtype=dtype_np)]
+                [self.__stored_force_PP, np.zeros((_new_rows, nw, n_atoms, 3), dtype=dtype_np)]
             )
             self.__stored_E_L_force_PP = np.concatenate(
-                [self.__stored_E_L_force_PP, np.zeros((num_mcmc_steps, nw, n_atoms, 3), dtype=self.__stored_E_L_force_PP.dtype)]
+                [self.__stored_E_L_force_PP, np.zeros((_new_rows, nw, n_atoms, 3), dtype=self.__stored_E_L_force_PP.dtype)]
             )
         if self.__comput_stress:
-            self.__stored_stress_HF = np.concatenate(
-                [self.__stored_stress_HF, np.zeros((num_mcmc_steps, nw, 3, 3), dtype=dtype_np)]
-            )
-            self.__stored_stress_PP = np.concatenate(
-                [self.__stored_stress_PP, np.zeros((num_mcmc_steps, nw, 3, 3), dtype=dtype_np)]
-            )
+            self.__stored_stress_HF = np.concatenate([self.__stored_stress_HF, np.zeros((_new_rows, nw, 3, 3), dtype=dtype_np)])
+            self.__stored_stress_PP = np.concatenate([self.__stored_stress_PP, np.zeros((_new_rows, nw, 3, 3), dtype=dtype_np)])
             self.__stored_E_L_stress_PP = np.concatenate(
-                [self.__stored_E_L_stress_PP, np.zeros((num_mcmc_steps, nw, 3, 3), dtype=self.__stored_E_L_stress_PP.dtype)]
+                [self.__stored_E_L_stress_PP, np.zeros((_new_rows, nw, 3, 3), dtype=self.__stored_E_L_stress_PP.dtype)]
             )
 
         # The chain starts at exactly the same coordinates used above. Reuse
@@ -3032,10 +3582,7 @@ class MCMC(OptimizationSampler):
             #   value/drift kernels; the RAW Euclidean displacement gives ~7e-1 in
             #   the far jdtn HF force).
             #
-            #   Periodic real-Gamma genuinely-MO-wrapped J3 (num_mo !=
-            #   num_ao, e.g. production lithium 1<-26) is native too -- ``j3_pbc_ctx_owned``
-            #   lowers it to its exact AO-equivalent (``lower_j3_to_ao``: raw-AO orbital +
-            #   ``M_ao = C^T M_mo C``), matching the molecular Pulay/HF path. Complex leaves:
+            #   Complex leaves:
             #   complex-twist non-pGTO leaves (pure PW / pure bspline / pgto(+)pw / pgto(+)bspline)
             #   carry the complex PW + B-spline electron-axis kinetic-force term
             #   (``complex_det_kinetic_grads`` + ``AosBsplineComplexData::det_egrad_fields``),
@@ -3156,46 +3703,23 @@ class MCMC(OptimizationSampler):
             # existing energy/force/stress callers untouched (mirrors ``want_gfmc``).
             # ``_rs_want_param_deriv`` (== ``_rs_okc_wanted or _rs_elc_wanted``) is
             # likewise resolved once above.
-            # Cross-run() cache: reuse the once-built ctx when the SAME ham object drives
-            # a repeat run() (same requested observables). The optimizer swaps in a NEW
-            # hamiltonian_data on a param update -> ``is`` fails -> rebuilt (invalidation
-            # is automatic; a stale ctx cannot survive a param change). We hold a
-            # reference to the ham so its id() cannot be recycled under us.
-            _rs_precision_policy = precision_policy_snapshot()
-            _rs_ctx_flags = (
+            # The context is built once per run() from the current Hamiltonian; it is
+            # not cached across run() calls (an identity-keyed cache goes stale when a
+            # NumPy leaf is edited in place).
+            _rs_obs_ctx = jqmc_rs.build_obs_ctx(
+                _rs_gem_data_f,
+                _rs_jas_data_f,
+                _rs_cp_data_f,
                 _rs_complex,
                 _rs_pbc,
-                _rs_want_force,
                 _rs_want_stress,
+                _rs_want_force,
+                False,
+                # The real path builds ParamDerivArgs.  The complex path builds the
+                # shared-geminal DTN subset; the adapter below keeps serving the other
+                # complex families through their parity-pinned free kernels.
                 _rs_want_param_deriv,
-                tuple(_rs_precision_policy.items()),
             )
-            _rs_cached_ctx = getattr(self, "_MCMC__rs_run_ctx", None)
-            if (
-                _rs_cached_ctx is not None
-                and getattr(self, "_MCMC__rs_run_ctx_ham", None) is self.__hamiltonian_data
-                and getattr(self, "_MCMC__rs_run_ctx_flags", None) == _rs_ctx_flags
-            ):
-                _rs_obs_ctx = _rs_cached_ctx
-            else:
-                _rs_obs_ctx = jqmc_rs.build_obs_ctx(
-                    _rs_gem_data_f,
-                    _rs_jas_data_f,
-                    _rs_cp_data_f,
-                    _rs_complex,
-                    _rs_pbc,
-                    _rs_want_stress,
-                    _rs_want_force,
-                    False,
-                    # The real path builds ParamDerivArgs.  The complex path builds the
-                    # shared-geminal DTN subset; the adapter below keeps serving the other
-                    # complex families through their parity-pinned free kernels.
-                    _rs_want_param_deriv,
-                    precision_policy=_rs_precision_policy,
-                )
-                self.__rs_run_ctx = _rs_obs_ctx
-                self.__rs_run_ctx_ham = self.__hamiltonian_data
-                self.__rs_run_ctx_flags = _rs_ctx_flags
 
             # c-axis param-deriv context: the native ObsCtx on the real path, the complex
             # adapter (shared native DTN + free kernels for other families) at a twist.
@@ -3383,7 +3907,12 @@ class MCMC(OptimizationSampler):
                 progress = (_chunk_step0 + self.__mcmc_counter) / (num_mcmc_steps + self.__mcmc_counter) * 100.0
                 mcmc_total_current = time.perf_counter()
                 logger.info(
-                    f"  Progress: MCMC step = {_chunk_step0 + self.__mcmc_counter}/{num_mcmc_steps + self.__mcmc_counter}: {progress:.1f} %. Elapsed time = {(mcmc_total_current - mcmc_loop_start):.1f} sec."
+                    jsonl.MCMC_PROGRESS(
+                        mcmc_counter=_chunk_step0 + self.__mcmc_counter,
+                        mcmc_counter_target=num_mcmc_steps + self.__mcmc_counter,
+                        _progress=progress,
+                        _elapsed=mcmc_total_current - mcmc_loop_start,
+                    )
                 )
                 _clen = int(min(_rs_chunk_interval, num_mcmc_steps - _chunk_step0))
 
@@ -3494,11 +4023,11 @@ class MCMC(OptimizationSampler):
 
                 # --- observable storage (byte-identical to the per-step path) --------
                 start = time.perf_counter()
-                _dst = self.__mcmc_counter + num_mcmc_done
-                self.__stored_e_L[_dst : _dst + _clen] = _eL_ck
-                self.__stored_e_L2[_dst : _dst + _clen] = _eL2_ck
+                _hist.begin_steps(_wL_ck, self.__stored_w_L)
+                _hist.write_steps(self.__stored_e_L, _eL_ck)
+                _hist.write_steps(self.__stored_e_L2, _eL2_ck)
 
-                self.__stored_w_L[_dst : _dst + _clen] = _wL_ck
+                _hist.write_weights(self.__stored_w_L, _wL_ck)
                 # Complex-twist returns a complex final configuration; preserve it even
                 # though the complex sweep reconstructs it from positions next chunk.
                 _gfin_dtype = jnp.complex128 if _rs_complex else dtype_jnp
@@ -3527,7 +4056,7 @@ class MCMC(OptimizationSampler):
                         _mpc_dV_ck[_i] = jqmc_rs._compute_mpc_correction_ee_batch(
                             self.__mpc_data, _mpc_ewald_data, _mpc_rus[_i], _mpc_rds[_i]
                         )
-                    self.__stored_mpc_dV[_dst : _dst + _clen] = _mpc_dV_ck
+                    _hist.write_steps(self.__stored_mpc_dV, _mpc_dV_ck)
 
                 # --- Position-derivative assembly (SWCT drift + host einsums) ---------
                 # The chunk returned the raw per-step HF / Pulay grad buffers (and periodic
@@ -3580,9 +4109,9 @@ class MCMC(OptimizationSampler):
                     # E_L weight matches the per-step ``np.einsum("w,wjk->wjk", e_L, ...)`` (real
                     # for the real-Gamma chunk; the complex family never rides this path).
                     _eL_w = _eL_ck[:, :, None, None]  # (clen, nw, 1, 1)
-                    self.__stored_force_HF[_dst : _dst + _clen] = _force_HF
-                    self.__stored_force_PP[_dst : _dst + _clen] = _force_PP
-                    self.__stored_E_L_force_PP[_dst : _dst + _clen] = _eL_w * _force_PP
+                    _hist.write_steps(self.__stored_force_HF, _force_HF)
+                    _hist.write_steps(self.__stored_force_PP, _force_PP)
+                    _hist.write_steps(self.__stored_E_L_force_PP, _eL_w * _force_PP)
                     end = time.perf_counter()
                     timer_de_L_dR_dr += end - start
 
@@ -3591,9 +4120,9 @@ class MCMC(OptimizationSampler):
                     _eL_w = _eL_ck[:, :, None, None]
                     _stress_HF = np.stack(_sHF_l, axis=1)  # (clen, nw, 3, 3)
                     _stress_PP = np.stack(_sPP_l, axis=1)
-                    self.__stored_stress_HF[_dst : _dst + _clen] = _stress_HF
-                    self.__stored_stress_PP[_dst : _dst + _clen] = _stress_PP
-                    self.__stored_E_L_stress_PP[_dst : _dst + _clen] = _eL_w * _stress_PP
+                    _hist.write_steps(self.__stored_stress_HF, _stress_HF)
+                    _hist.write_steps(self.__stored_stress_PP, _stress_PP)
+                    _hist.write_steps(self.__stored_E_L_stress_PP, _eL_w * _stress_PP)
                     end = time.perf_counter()
                     timer_de_L_dR_dr += end - start
 
@@ -3616,6 +4145,7 @@ class MCMC(OptimizationSampler):
                 self.__accepted_moves = self.__accepted_moves + _acc_ck
                 self.__rejected_moves = self.__rejected_moves + (_total_moves_ck - _acc_ck)
 
+                _hist.end_steps()
                 num_mcmc_done += _clen
                 _chunk_step0 += _clen
 
@@ -3624,13 +4154,15 @@ class MCMC(OptimizationSampler):
                 should_stop = bool(max_time < mcmc_current - mcmc_total_start) if self._mpi_rank == 0 else False
                 should_stop = self._mpi_comm.bcast(should_stop, root=0)
                 if should_stop:
-                    logger.info(f"  Stopping... max_time = {max_time} sec. exceeds.")
+                    logger.info(jsonl.MCMC_STOP_MAX_TIME(_max_time=max_time))
                     logger.info("  Break the mcmc loop.")
+                    stop_reason = "max_time"
                     break
                 stop_flag = _read_external_stop_flag(toml_filename, self._mpi_comm)
                 if stop_flag:
-                    logger.info(f"  Stopping... stop_flag in {toml_filename} is true.")
+                    logger.info(jsonl.MCMC_STOP_FLAG(_file=toml_filename))
                     logger.info("  Break the mcmc loop.")
+                    stop_reason = "stop_flag"
                     break
 
         for i_mcmc_step in range(0) if _rs_energy_chunk else range(num_mcmc_steps):
@@ -3638,7 +4170,12 @@ class MCMC(OptimizationSampler):
                 progress = (i_mcmc_step + self.__mcmc_counter) / (num_mcmc_steps + self.__mcmc_counter) * 100.0
                 mcmc_total_current = time.perf_counter()
                 logger.info(
-                    f"  Progress: MCMC step = {i_mcmc_step + self.__mcmc_counter}/{num_mcmc_steps + self.__mcmc_counter}: {progress:.1f} %. Elapsed time = {(mcmc_total_current - mcmc_loop_start):.1f} sec."
+                    jsonl.MCMC_PROGRESS(
+                        mcmc_counter=i_mcmc_step + self.__mcmc_counter,
+                        mcmc_counter_target=num_mcmc_steps + self.__mcmc_counter,
+                        _progress=progress,
+                        _elapsed=mcmc_total_current - mcmc_loop_start,
+                    )
                 )
 
             # electron positions are goint to be updated!
@@ -3849,11 +4386,19 @@ class MCMC(OptimizationSampler):
             end = time.perf_counter()
             timer_e_L += end - start
 
-            self.__stored_e_L[self.__mcmc_counter + num_mcmc_done] = np.array(e_L_step)
+            # AS weights. They depend only on the geminal state of this
+            # measurement and are needed before the first store of the step,
+            # because every stored quantity is a weighted block mean.
+            R_AS_step = _jit_vmap_as_reg_fast(geminal, geminal_inv)
+            w_L_step = _as_walker_weight(R_AS_step, self.__epsilon_AS)
+            _w_L_np = np.array(w_L_step)
+            _hist.begin_steps(_w_L_np[None], self.__stored_w_L)
+
+            _hist.write_steps(self.__stored_e_L, np.array(e_L_step)[None])
             # The variance buffer stores ``|e_L|^2``
             # (real, non-negative). ``np.abs(e_L)**2 == e_L**2`` for a real
             # ``e_L`` so the Gamma real-energy path is byte-identical.
-            self.__stored_e_L2[self.__mcmc_counter + num_mcmc_done] = np.array(np.abs(e_L_step) ** 2)
+            _hist.write_steps(self.__stored_e_L2, np.array(np.abs(e_L_step) ** 2)[None])
 
             # MPC (physical = no): passive observable evaluated on the SAME
             # configurations that were just propagated under Ewald. It is not
@@ -3880,13 +4425,9 @@ class MCMC(OptimizationSampler):
                         self.__latest_r_up_carts,
                         self.__latest_r_dn_carts,
                     )
-                self.__stored_mpc_dV[self.__mcmc_counter + num_mcmc_done] = np.array(mpc_dV_step)
+                _hist.write_steps(self.__stored_mpc_dV, np.array(mpc_dV_step)[None])
 
-            # AS weights
-            R_AS_step = _jit_vmap_as_reg_fast(geminal, geminal_inv)
-            w_L_step = _as_walker_weight(R_AS_step, self.__epsilon_AS)
-
-            self.__stored_w_L[self.__mcmc_counter + num_mcmc_done] = np.array(w_L_step)
+            _hist.write_weights(self.__stored_w_L, _w_L_np[None])
 
             # Inspect at the existing one-percent progress cadence instead of
             # adding one MPI collective to every measurement. A bad value is
@@ -3897,15 +4438,16 @@ class MCMC(OptimizationSampler):
             if _completed_steps % mcmc_interval == 0 or _completed_steps == num_mcmc_steps:
                 _check_start = self.__mcmc_counter + _finite_check_done
                 _check_stop = self.__mcmc_counter + _completed_steps
+                _check_rows = _hist.row_slice(_check_start, _check_stop)
                 _raise_collective_nonfinite_observables(
                     self._mpi_comm,
                     driver="MCMC",
                     stage="measurement",
                     first_step=_check_start,
                     observables={
-                        "e_L": self.__stored_e_L[_check_start:_check_stop],
-                        "e_L2": self.__stored_e_L2[_check_start:_check_stop],
-                        "w_L": self.__stored_w_L[_check_start:_check_stop],
+                        "e_L": self.__stored_e_L[_check_rows],
+                        "e_L2": self.__stored_e_L2[_check_rows],
+                        "w_L": self.__stored_w_L[_check_rows],
                     },
                     r_up_carts=self.__latest_r_up_carts,
                     r_dn_carts=self.__latest_r_dn_carts,
@@ -3917,7 +4459,7 @@ class MCMC(OptimizationSampler):
                 start = time.perf_counter()
                 # de_L/dr_up, de_L/dr_dn (drift), and
                 # de_L/dR (Hellmann-Feynman force) via the derivatives interface
-                # (analytic=False), fused into one jit(vmap) trace. The "r" axis
+                # (analytic route), fused into one jit(vmap) trace. The "r" axis
                 # differentiates w.r.t. r_up/r_dn only (so the ECP wf-ratio param
                 # tape is not built); the "R" axis returns the per-atom (n_atom,
                 # 3) force already summed by accumulate_position_grad inside the
@@ -4000,7 +4542,7 @@ class MCMC(OptimizationSampler):
                 logger.devel("    Evaluating dln_Psi/dR and dln_Psi/dr ...")
                 # dln|Psi|/dR (Pulay, per-atom
                 # accumulate) + dln|Psi|/dr drift via the derivatives interface
-                # (analytic=False), fused into one trace (dR, dr_up, dr_dn).
+                # (analytic route), fused into one trace (dR, dr_up, dr_dn).
                 if rust_active:
                     # Native VMC Pulay wavefunction-gradient
                     # core per walker -- (dln|Psi|/dR (n_atom,3), dln|Psi|/dr_up
@@ -4010,8 +4552,7 @@ class MCMC(OptimizationSampler):
                     # discretization here -- verified bit-exact vs JAX, unlike the HF
                     # e_L force which needed a VMC-specific aggregate). Reuses the sweep
                     # SM ``geminal_inv`` for the determinant Pulay + drift (the Jastrow
-                    # J1/J2/J3/DTN pieces are inverse-free; the AO-basis J3 kernel
-                    # already handles a production MO-wrapped J3 -- no as_raw_ao). The
+                    # J1/J2/J3/DTN pieces are inverse-free). The
                     # Pulay force has no ECP/mesh dependence (pure WF derivative), so AE
                     # and ECP share this one call. Periodic/twist Pulay stays JAX (later
                     # phase). Positions stay unwrapped.
@@ -4121,9 +4662,9 @@ class MCMC(OptimizationSampler):
                 _e_L_np = np.array(e_L_step)  # (nw,)
                 _E_L_force_PP = np.einsum("w,wjk->wjk", _e_L_np, _force_PP)  # (nw, n_atoms, 3)
 
-                self.__stored_force_HF[self.__mcmc_counter + num_mcmc_done] = _force_HF
-                self.__stored_force_PP[self.__mcmc_counter + num_mcmc_done] = _force_PP
-                self.__stored_E_L_force_PP[self.__mcmc_counter + num_mcmc_done] = _E_L_force_PP
+                _hist.write_steps(self.__stored_force_HF, np.asarray(_force_HF)[None])
+                _hist.write_steps(self.__stored_force_PP, np.asarray(_force_PP)[None])
+                _hist.write_steps(self.__stored_E_L_force_PP, np.asarray(_E_L_force_PP)[None])
 
             # Per-walker Hellmann-Feynman and Pulay stress tensors are
             # independent of the atomic-force request.
@@ -4178,11 +4719,9 @@ class MCMC(OptimizationSampler):
                     _stress_PP_np = np.asarray(_stress_PP_step)
 
                 _e_L_np = np.array(e_L_step)
-                self.__stored_stress_HF[self.__mcmc_counter + num_mcmc_done] = _stress_HF_np
-                self.__stored_stress_PP[self.__mcmc_counter + num_mcmc_done] = _stress_PP_np
-                self.__stored_E_L_stress_PP[self.__mcmc_counter + num_mcmc_done] = np.einsum(
-                    "w,wij->wij", _e_L_np, _stress_PP_np
-                )
+                _hist.write_steps(self.__stored_stress_HF, np.asarray(_stress_HF_np)[None])
+                _hist.write_steps(self.__stored_stress_PP, np.asarray(_stress_PP_np)[None])
+                _hist.write_steps(self.__stored_E_L_stress_PP, np.einsum("w,wij->wij", _e_L_np, _stress_PP_np)[None])
                 end = time.perf_counter()
                 timer_stress += end - start
 
@@ -4217,12 +4756,14 @@ class MCMC(OptimizationSampler):
                         _c_mask_kwargs,
                         device=self.__device_optimizer_enabled(),
                     )
+                _rows_reserve = num_mcmc_steps - num_mcmc_done if _derivative_row_stores else None
                 self.__store_derivative_sources(
                     self.__stored_log_WF_derivative_sources,
                     self.__log_WF_sources_in_param_grads,
                     self.__stored_log_WF_param_grads,
                     derivative_sources,
                     folded_stored=not self.__device_optimizer_enabled(),
+                    reserve=_rows_reserve,
                 )
                 if not self.__device_optimizer_enabled():
                     flat_param_grads = _diagnostic_storage_derivatives(derivative_sources)
@@ -4231,7 +4772,25 @@ class MCMC(OptimizationSampler):
                             continue
                         if hasattr(grad_val, "block_until_ready"):
                             grad_val.block_until_ready()
-                        self.__stored_log_WF_param_grads[name].append(np.array(grad_val))
+                        if _rows_reserve is not None:
+                            self.__append_folded_row(
+                                self.__stored_log_WF_param_grads,
+                                self.__stored_log_WF_derivative_sources,
+                                self.__log_WF_sources_in_param_grads,
+                                name,
+                                grad_val,
+                                _rows_reserve,
+                            )
+                        else:
+                            self.__stored_log_WF_param_grads[name].append(np.array(grad_val))
+                        if _store_e_L_conj:
+                            self.__stored_e_L_conj_log_WF_param_grads[name].append(
+                                self.__e_L_conj_log_WF_row(
+                                    _source_blocks_by_name[name],
+                                    np.array(e_L_step),
+                                    self.__stored_log_WF_param_grads[name][-1],
+                                )
+                            )
 
                 end = time.perf_counter()
                 timer_dln_Psi_dc += end - start
@@ -4241,7 +4800,7 @@ class MCMC(OptimizationSampler):
                 # Gradient flows through full compute_local_energy including
                 # ECP wf-ratio Psi(r')/Psi(r), so d(V_ECP_NL)/dc is included.
                 # Routed through the derivatives interface.
-                # (analytic=False); mask / stop_gradient are internal to it.
+                # (analytic route); mask / stop_gradient are internal to it.
 
                 # Diagnostics: check walker positions and RTs before grad call
                 _r_up = np.asarray(self.__latest_r_up_carts)
@@ -4308,12 +4867,14 @@ class MCMC(OptimizationSampler):
                         _c_mask_kwargs,
                         device=self.__device_optimizer_enabled(),
                     )
+                _rows_reserve = num_mcmc_steps - num_mcmc_done if _derivative_row_stores else None
                 self.__store_derivative_sources(
                     self.__stored_e_L_derivative_sources,
                     self.__e_L_sources_in_param_grads,
                     self.__stored_e_L_param_grads,
                     derivative_sources,
                     folded_stored=not self.__device_optimizer_enabled(),
+                    reserve=_rows_reserve,
                 )
                 if not self.__device_optimizer_enabled():
                     flat_param2_grads = _diagnostic_storage_derivatives(derivative_sources)
@@ -4329,11 +4890,29 @@ class MCMC(OptimizationSampler):
                             continue
                         if hasattr(grad_val, "block_until_ready"):
                             grad_val.block_until_ready()
-                        self.__stored_e_L_param_grads[name].append(np.array(grad_val))
+                        if _rows_reserve is not None:
+                            self.__append_folded_row(
+                                self.__stored_e_L_param_grads,
+                                self.__stored_e_L_derivative_sources,
+                                self.__e_L_sources_in_param_grads,
+                                name,
+                                grad_val,
+                                _rows_reserve,
+                            )
+                        else:
+                            self.__stored_e_L_param_grads[name].append(np.array(grad_val))
 
                 end = time.perf_counter()
                 timer_de_L_dc += end - start
 
+            _hist.end_steps(self.__history_row_lists())
+            if _verify_row_nbytes and num_mcmc_done == 0:
+                _accounted = _local_size_terms.row_nbytes if _block_length == 1 else _local_size_terms.blocked_row_nbytes
+                _require(
+                    self.__stored_row_nbytes() <= _accounted,
+                    f"one stored history row holds {self.__stored_row_nbytes()} bytes on this rank, "
+                    f"above the {_accounted} bytes accounted for the restart-checkpoint size limit",
+                )
             num_mcmc_done += 1
 
             # check max time
@@ -4344,35 +4923,44 @@ class MCMC(OptimizationSampler):
             should_stop = bool(max_time < mcmc_current - mcmc_total_start) if self._mpi_rank == 0 else False
             should_stop = self._mpi_comm.bcast(should_stop, root=0)
             if should_stop:
-                logger.info(f"  Stopping... max_time = {max_time} sec. exceeds.")
+                logger.info(jsonl.MCMC_STOP_MAX_TIME(_max_time=max_time))
                 logger.info("  Break the mcmc loop.")
+                stop_reason = "max_time"
                 break
 
-            # check the control file (stop flag); shared across all ranks / twists
+            # check the control file (stop flag); every rank of this run's communicator
+            # gets the decision of its root
             stop_flag = _read_external_stop_flag(toml_filename, self._mpi_comm)
             if stop_flag:
-                logger.info(f"  Stopping... stop_flag in {toml_filename} is true.")
+                logger.info(jsonl.MCMC_STOP_FLAG(_file=toml_filename))
                 logger.info("  Break the mcmc loop.")
+                stop_reason = "stop_flag"
                 break
 
         progress = (num_mcmc_done + self.__mcmc_counter) / (num_mcmc_steps + self.__mcmc_counter) * 100.0
         mcmc_total_current = time.perf_counter()
         logger.info(
-            f"  Progress: MCMC step = {num_mcmc_done + self.__mcmc_counter}/{num_mcmc_steps + self.__mcmc_counter}: {progress:.1f} %. Elapsed time = {(mcmc_total_current - mcmc_loop_start):.1f} sec."
+            jsonl.MCMC_PROGRESS(
+                mcmc_counter=num_mcmc_done + self.__mcmc_counter,
+                mcmc_counter_target=num_mcmc_steps + self.__mcmc_counter,
+                _progress=progress,
+                _elapsed=mcmc_total_current - mcmc_loop_start,
+            )
         )
 
         if not _rs_energy_chunk and _finite_check_done < num_mcmc_done:
             _check_start = self.__mcmc_counter + _finite_check_done
             _check_stop = self.__mcmc_counter + num_mcmc_done
+            _check_rows = _hist.row_slice(_check_start, _check_stop)
             _raise_collective_nonfinite_observables(
                 self._mpi_comm,
                 driver="MCMC",
                 stage="measurement",
                 first_step=_check_start,
                 observables={
-                    "e_L": self.__stored_e_L[_check_start:_check_stop],
-                    "e_L2": self.__stored_e_L2[_check_start:_check_stop],
-                    "w_L": self.__stored_w_L[_check_start:_check_stop],
+                    "e_L": self.__stored_e_L[_check_rows],
+                    "e_L2": self.__stored_e_L2[_check_rows],
+                    "w_L": self.__stored_w_L[_check_rows],
                 },
                 r_up_carts=self.__latest_r_up_carts,
                 r_dn_carts=self.__latest_r_dn_carts,
@@ -4392,20 +4980,21 @@ class MCMC(OptimizationSampler):
         # count up mcmc_counter
         self.__mcmc_counter += num_mcmc_done
 
-        # -- Truncate stored arrays to actual number of steps completed --
-        self.__stored_e_L = self.__stored_e_L[: self.__mcmc_counter]
-        self.__stored_e_L2 = self.__stored_e_L2[: self.__mcmc_counter]
-        self.__stored_w_L = self.__stored_w_L[: self.__mcmc_counter]
+        # -- Truncate stored arrays to the rows of the steps completed --
+        _num_rows = self._num_history_rows()
+        self.__stored_e_L = self.__stored_e_L[:_num_rows]
+        self.__stored_e_L2 = self.__stored_e_L2[:_num_rows]
+        self.__stored_w_L = self.__stored_w_L[:_num_rows]
         if self.__mpc:
-            self.__stored_mpc_dV = self.__stored_mpc_dV[: self.__mcmc_counter]
+            self.__stored_mpc_dV = self.__stored_mpc_dV[:_num_rows]
         if self.__comput_position_deriv:
-            self.__stored_force_HF = self.__stored_force_HF[: self.__mcmc_counter]
-            self.__stored_force_PP = self.__stored_force_PP[: self.__mcmc_counter]
-            self.__stored_E_L_force_PP = self.__stored_E_L_force_PP[: self.__mcmc_counter]
+            self.__stored_force_HF = self.__stored_force_HF[:_num_rows]
+            self.__stored_force_PP = self.__stored_force_PP[:_num_rows]
+            self.__stored_E_L_force_PP = self.__stored_E_L_force_PP[:_num_rows]
         if self.__comput_stress:
-            self.__stored_stress_HF = self.__stored_stress_HF[: self.__mcmc_counter]
-            self.__stored_stress_PP = self.__stored_stress_PP[: self.__mcmc_counter]
-            self.__stored_E_L_stress_PP = self.__stored_E_L_stress_PP[: self.__mcmc_counter]
+            self.__stored_stress_HF = self.__stored_stress_HF[:_num_rows]
+            self.__stored_stress_PP = self.__stored_stress_PP[:_num_rows]
+            self.__stored_E_L_stress_PP = self.__stored_E_L_stress_PP[:_num_rows]
 
         # test the shapes of stored arrays are consistent with the number of MCMC steps done and the number of walkers
         self.__validate_stored_shapes()
@@ -4426,7 +5015,8 @@ class MCMC(OptimizationSampler):
 
         # remove the control file (world root owns it; EAFP-guarded)
         self._mpi_comm.Barrier()
-        _remove_external_control_file(toml_filename, self._world_comm)
+        if _manage_external_control:
+            _remove_external_control_file(toml_filename, self._world_comm)
 
         # net MCMC time
         timer_net_mcmc_total = timer_mcmc_total - timer_mcmc_update_init
@@ -4455,33 +5045,35 @@ class MCMC(OptimizationSampler):
             ave_timer_stress = 0.0
             ave_timer_MPI_barrier = 0.0
             ave_timer_misc = 0.0
-        ave_stored_w_L = self._mpi_comm.allreduce(np.mean(self.__stored_w_L), op=MPI.SUM) / self._mpi_size
+        # A row of w_L holds the weight sum of its block: rows / steps turns the row
+        # mean into the mean per step, and is exactly 1 with one row per step.
+        _rows_per_step = _num_rows / self.__mcmc_counter if self.__mcmc_counter else 1.0
+        ave_stored_w_L = self._mpi_comm.allreduce(np.mean(self.__stored_w_L) * _rows_per_step, op=MPI.SUM) / self._mpi_size
         sum_accepted_moves = self._mpi_comm.allreduce(int(self.__accepted_moves), op=MPI.SUM)
         sum_rejected_moves = self._mpi_comm.allreduce(int(self.__rejected_moves), op=MPI.SUM)
 
-        logger.info(f"Total elapsed time for MCMC {num_mcmc_done} steps. = {ave_timer_mcmc_total:.2f} sec.")
-        logger.info(f"Pre-compilation time for MCMC = {ave_timer_mcmc_update_init:.2f} sec.")
-        logger.info(f"Net total time for MCMC = {ave_timer_net_mcmc_total:.2f} sec.")
+        logger.info(jsonl.MCMC_TOTAL_TIME(_steps=num_mcmc_done, total_time_sec=ave_timer_mcmc_total))
+        logger.info(jsonl.MCMC_PRECOMPILATION_TIME(precompilation_time_sec=ave_timer_mcmc_update_init))
+        logger.info(jsonl.MCMC_NET_TIME(net_time_sec=ave_timer_net_mcmc_total))
         logger.info(f"Elapsed times per MCMC step, averaged over {num_mcmc_done} steps.")
-        logger.info(f"  Time for MCMC update = {ave_timer_mcmc_update * 10**3:.2f} msec.")
-        logger.info(f"  Time for computing e_L = {ave_timer_e_L * 10**3:.2f} msec.")
-        logger.info(f"  Time for computing de_L/dR and de_L/dr = {ave_timer_de_L_dR_dr * 10**3:.2f} msec.")
-        logger.info(f"  Time for computing dln_Psi/dR and dln_Psi/dr = {ave_timer_dln_Psi_dR_dr * 10**3:.2f} msec.")
-        logger.info(f"  Time for computing dln_Psi/dc = {ave_timer_dln_Psi_dc * 10**3:.2f} msec.")
-        logger.info(f"  Time for computing de_L/dc = {ave_timer_de_L_dc * 10**3:.2f} msec.")
-        logger.info(f"  Time for computing de_L/deps and dln_Psi/deps = {ave_timer_stress * 10**3:.2f} msec.")
-        logger.info(f"  Time for MPI barrier after MCMC update = {ave_timer_MPI_barrier * 10**3:.2f} msec.")
-        logger.info(f"  Time for misc. (others) = {ave_timer_misc * 10**3:.2f} msec.")
-        logger.info(f"Average of walker weights is {ave_stored_w_L:.3f}. Ideal is ~ 0.800. Adjust epsilon_AS.")
+        logger.info(jsonl.MCMC_TIME_UPDATE(mcmc_update=ave_timer_mcmc_update * 10**3))
+        logger.info(jsonl.MCMC_TIME_E_L(e_L=ave_timer_e_L * 10**3))
+        logger.info(jsonl.MCMC_TIME_DE_L_DR(de_L_dR_dr=ave_timer_de_L_dR_dr * 10**3))
+        logger.info(jsonl.MCMC_TIME_DLN_PSI_DR(dln_Psi_dR_dr=ave_timer_dln_Psi_dR_dr * 10**3))
+        logger.info(jsonl.MCMC_TIME_DLN_PSI_DC(dln_Psi_dc=ave_timer_dln_Psi_dc * 10**3))
+        logger.info(jsonl.MCMC_TIME_DE_L_DC(de_L_dc=ave_timer_de_L_dc * 10**3))
+        logger.info(jsonl.MCMC_TIME_STRESS(stress=ave_timer_stress * 10**3))
+        logger.info(jsonl.MCMC_TIME_MPI_BARRIER(mpi_barrier=ave_timer_MPI_barrier * 10**3))
+        logger.info(jsonl.MCMC_TIME_MISC(misc=ave_timer_misc * 10**3))
+        logger.info(jsonl.AVG_WALKER_WEIGHT(avg_walker_weight=ave_stored_w_L))
         if sum_accepted_moves + sum_rejected_moves > 0:
-            logger.info(
-                f"Acceptance ratio is {sum_accepted_moves / (sum_accepted_moves + sum_rejected_moves) * 100:.2f} %.  Ideal is ~ 50.00%. Adjust Dt."
-            )
+            logger.info(jsonl.ACCEPTANCE_RATIO(acceptance_ratio=sum_accepted_moves / (sum_accepted_moves + sum_rejected_moves)))
         else:
             logger.info("Acceptance ratio is N/A (no moves performed).")
         logger.info("")
 
         _log_memory_usage("mcmc_post_run", comm=self._mpi_comm)
+        return stop_reason
 
     def get_E(
         self,
@@ -4501,15 +5093,18 @@ class MCMC(OptimizationSampler):
             tuple[float, float, float, float]: ``(E_mean, E_std, Var_mean, Var_std)`` aggregated across MPI ranks.
 
         Raises:
-            ValueError: If there are insufficient post-warmup samples to form the requested blocks.
+            ValueError: If there are insufficient post-warmup samples to form the requested blocks, or if the
+                delete-one jackknife is undefined: fewer than 2 binned samples (bins x walkers x ranks) or a
+                delete-one weight sum that is zero, negative or non-finite.
 
         Notes:
             The warmup and block counts are the caller's choice: no minimum is enforced beyond the post-warmup
-            samples needed to form the blocks. All reductions are MPI-aware.
+            samples needed to form the blocks and the 2 binned samples the jackknife needs. All reductions are
+            MPI-aware.
         """
         # num_branching, num_gmfc_warmup_steps, num_gmfc_bin_blocks, num_gfmc_bin_collect
         if self.mcmc_counter < num_mcmc_warmup_steps:
-            logger.error("mcmc_counter should be larger than num_mcmc_warmup_steps")
+            logger.error(jsonl.WARNING_MCMC_COUNTER())
             raise ValueError
         if self.mcmc_counter - num_mcmc_warmup_steps < num_mcmc_bin_blocks:
             logger.error("(mcmc_counter - num_mcmc_warmup_steps) should be larger than num_mcmc_bin_blocks.")
@@ -4518,12 +5113,13 @@ class MCMC(OptimizationSampler):
         # ``_observable`` (private) substitutes the per-step local quantity while
         # keeping the SAME weights and binning, so a derived ratio estimator such
         # as ``e_L + dV_MPC`` inherits this jackknife exactly.
-        e_L = (self.e_L if _observable is None else _observable)[num_mcmc_warmup_steps:]
-        e_L2 = self.e_L2[num_mcmc_warmup_steps:]
-        w_L = self.w_L[num_mcmc_warmup_steps:]
+        first_row = self._history_window(num_mcmc_warmup_steps, num_mcmc_bin_blocks)
+        e_L = (self.e_L if _observable is None else _observable)[first_row:]
+        e_L2 = self.e_L2[first_row:]
+        w_L = self.w_L[first_row:]
 
         # Shape assertions: (M, nw) from mcmc_counter and num_walkers
-        M = self.mcmc_counter - num_mcmc_warmup_steps
+        M = self._num_history_rows() - first_row
         nw = self.num_walkers
         _require(w_L.shape == (M, nw), f"w_L shape {w_L.shape} != ({M}, {nw})")
         _require(e_L.shape == (M, nw), f"e_L shape {e_L.shape} != ({M}, {nw})")
@@ -4570,6 +5166,7 @@ class MCMC(OptimizationSampler):
         ## jackknie binned samples
         M_local = w_L_binned_local.size
         M_total = self._mpi_comm.allreduce(M_local, op=MPI.SUM)
+        self._require_jackknife_inputs("get_E", M_total, w_L_binned_global_sum, w_L_binned_local)
 
         E_jackknife_binned_local = np.array(
             [
@@ -4683,17 +5280,18 @@ class MCMC(OptimizationSampler):
             raise ValueError("get_dE_mpc requires the MPC observable to be enabled: construct the MCMC with mpc=True.")
 
         if self.mcmc_counter < num_mcmc_warmup_steps:
-            logger.error("mcmc_counter should be larger than num_mcmc_warmup_steps")
+            logger.error(jsonl.WARNING_MCMC_COUNTER())
             raise ValueError
         if self.mcmc_counter - num_mcmc_warmup_steps < num_mcmc_bin_blocks:
             logger.error("(mcmc_counter - num_mcmc_warmup_steps) should be larger than num_mcmc_bin_blocks.")
             raise ValueError
 
-        mpc_dV = self.mpc_dV[num_mcmc_warmup_steps:]
-        w_L = self.w_L[num_mcmc_warmup_steps:]
+        first_row = self._history_window(num_mcmc_warmup_steps, num_mcmc_bin_blocks)
+        mpc_dV = self.mpc_dV[first_row:]
+        w_L = self.w_L[first_row:]
 
         # Shape assertions: (M, nw) from mcmc_counter and num_walkers
-        M = self.mcmc_counter - num_mcmc_warmup_steps
+        M = self._num_history_rows() - first_row
         nw = self.num_walkers
         _require(w_L.shape == (M, nw), f"w_L shape {w_L.shape} != ({M}, {nw})")
         _require(mpc_dV.shape == (M, nw), f"mpc_dV shape {mpc_dV.shape} != ({M}, {nw})")
@@ -4726,6 +5324,7 @@ class MCMC(OptimizationSampler):
         ## jackknie binned samples
         M_local = w_L_binned_local.size
         M_total = self._mpi_comm.allreduce(M_local, op=MPI.SUM)
+        self._require_jackknife_inputs("get_dE_mpc", M_total, w_L_binned_global_sum, w_L_binned_local)
 
         dE_jackknife_binned_local = np.array(
             [
@@ -4758,8 +5357,7 @@ class MCMC(OptimizationSampler):
 
         ``E_MPC = <e_L> + <dV_MPC>`` where both averages are weighted ratios over
         the SAME walkers and weights, so they are correlated and combining their
-        separate error bars in quadrature is wrong (measured 0.0422 vs the
-        correct 0.0190 on a regression fixture). Because the two estimators share
+        separate error bars in quadrature is wrong. Because the two estimators share
         the denominator, their joint jackknife is exactly the jackknife of the
         summed numerator, so this delegates to the standard estimator with the
         substituted observable ``e_L + dV_MPC``.
@@ -4801,14 +5399,15 @@ class MCMC(OptimizationSampler):
         Notes:
             Uses stored per-walker weights, energies, and pre-computed force products accumulated during :meth:`run`; reductions are MPI-aware.
         """
-        w_L = self.w_L[num_mcmc_warmup_steps:]
-        e_L = self.e_L[num_mcmc_warmup_steps:]
-        force_HF = self.__stored_force_HF[num_mcmc_warmup_steps:]
-        force_PP = self.__stored_force_PP[num_mcmc_warmup_steps:]
-        E_L_force_PP = self.__stored_E_L_force_PP[num_mcmc_warmup_steps:]
+        first_row = self._history_window(num_mcmc_warmup_steps, num_mcmc_bin_blocks)
+        w_L = self.w_L[first_row:]
+        e_L = self.e_L[first_row:]
+        force_HF = self.__stored_force_HF[first_row:]
+        force_PP = self.__stored_force_PP[first_row:]
+        E_L_force_PP = self.__stored_E_L_force_PP[first_row:]
 
         # Shape assertions: (M, nw) for scalars; (M, nw, n_atoms, 3) for forces
-        M = self.mcmc_counter - num_mcmc_warmup_steps
+        M = self._num_history_rows() - first_row
         nw = self.num_walkers
         n_atoms = self.__hamiltonian_data.structure_data.natom
         _require(w_L.shape == (M, nw), f"w_L shape {w_L.shape} != ({M}, {nw})")
@@ -4909,28 +5508,19 @@ class MCMC(OptimizationSampler):
         ## jackknie binned samples
         M_local = w_L_binned_local.size
         M_total = self._mpi_comm.allreduce(M_local, op=MPI.SUM)
+        self._require_jackknife_inputs("get_aF", M_total, w_L_binned_global_sum, w_L_binned_local)
 
-        force_HF_jn_local = -1.0 * np.array(
-            [
-                (w_L_force_HF_binned_global_sum - w_L_force_HF_binned_local[j]) / (w_L_binned_global_sum - w_L_binned_local[j])
-                for j in range(M_local)
-            ]
-        )
-
-        force_Pulay_jn_local = -2.0 * np.array(
-            [
-                (
-                    (w_L_E_L_force_PP_binned_global_sum - w_L_E_L_force_PP_binned_local[j])
-                    / (w_L_binned_global_sum - w_L_binned_local[j])
-                    - (
-                        (w_L_e_L_binned_global_sum - w_L_e_L_binned_local[j])
-                        / (w_L_binned_global_sum - w_L_binned_local[j])
-                        * (w_L_force_PP_binned_global_sum - w_L_force_PP_binned_local[j])
-                        / (w_L_binned_global_sum - w_L_binned_local[j])
-                    )
-                )
-                for j in range(M_local)
-            ]
+        force_HF_jn_local, force_Pulay_jn_local = _force_jackknife_replicates(
+            weight_bins=w_L_binned_local,
+            weighted_energy_bins=w_L_e_L_binned_local,
+            weighted_hf_bins=w_L_force_HF_binned_local,
+            weighted_pulay_bins=w_L_force_PP_binned_local,
+            weighted_energy_pulay_bins=w_L_E_L_force_PP_binned_local,
+            weight_sum=w_L_binned_global_sum,
+            weighted_energy_sum=w_L_e_L_binned_global_sum,
+            weighted_hf_sum=w_L_force_HF_binned_global_sum,
+            weighted_pulay_sum=w_L_force_PP_binned_global_sum,
+            weighted_energy_pulay_sum=w_L_E_L_force_PP_binned_global_sum,
         )
 
         _require(
@@ -5029,13 +5619,14 @@ class MCMC(OptimizationSampler):
             zeros = (np.zeros((3, 3)), np.zeros((3, 3)))
             return (*zeros, 0.0, 0.0) if _return_hydrostatic else zeros
 
-        w_L = self.w_L[num_mcmc_warmup_steps:]
-        e_L = self.e_L[num_mcmc_warmup_steps:]
-        stress_HF = self.__stored_stress_HF[num_mcmc_warmup_steps:]
-        stress_PP = self.__stored_stress_PP[num_mcmc_warmup_steps:]
-        E_L_stress_PP = self.__stored_E_L_stress_PP[num_mcmc_warmup_steps:]
+        first_row = self._history_window(num_mcmc_warmup_steps, num_mcmc_bin_blocks)
+        w_L = self.w_L[first_row:]
+        e_L = self.e_L[first_row:]
+        stress_HF = self.__stored_stress_HF[first_row:]
+        stress_PP = self.__stored_stress_PP[first_row:]
+        E_L_stress_PP = self.__stored_E_L_stress_PP[first_row:]
 
-        M = self.mcmc_counter - num_mcmc_warmup_steps
+        M = self._num_history_rows() - first_row
         nw = self.num_walkers
         _require(w_L.shape == (M, nw), "")
         _require(e_L.shape == (M, nw), "")
@@ -5043,29 +5634,20 @@ class MCMC(OptimizationSampler):
         _require(stress_PP.shape == (M, nw, 3, 3), "")
         _require(E_L_stress_PP.shape == (M, nw, 3, 3), "")
 
-        # Weighted bin split (mirror ``get_aF`` structure with (3, 3) leaf).
-        w_L_split = np.array_split(w_L, num_mcmc_bin_blocks, axis=0)
-        w_L_e_L_split = np.array_split(w_L * e_L, num_mcmc_bin_blocks, axis=0)
-        w_L_stress_HF_split = np.array_split(np.einsum("iw,iwjk->iwjk", w_L, stress_HF), num_mcmc_bin_blocks, axis=0)
-        w_L_stress_PP_split = np.array_split(np.einsum("iw,iwjk->iwjk", w_L, stress_PP), num_mcmc_bin_blocks, axis=0)
-        w_L_E_L_stress_PP_split = np.array_split(np.einsum("iw,iwjk->iwjk", w_L, E_L_stress_PP), num_mcmc_bin_blocks, axis=0)
-
-        w_L_binned = list(np.ravel([np.sum(arr, axis=0) for arr in w_L_split]))
-        w_L_e_L_binned = list(np.ravel([np.sum(arr, axis=0) for arr in w_L_e_L_split]))
-
-        def _bin_tensor(splits: Sequence[npt.NDArray]) -> list[np.ndarray]:
-            tensor_sum = np.array([np.sum(arr, axis=0) for arr in splits])
-            return list(tensor_sum.reshape(tensor_sum.shape[0] * tensor_sum.shape[1], 3, 3))
-
-        w_L_stress_HF_binned = _bin_tensor(w_L_stress_HF_split)
-        w_L_stress_PP_binned = _bin_tensor(w_L_stress_PP_split)
-        w_L_E_L_stress_PP_binned = _bin_tensor(w_L_E_L_stress_PP_split)
-
-        w_L_binned_local = np.array(w_L_binned)
-        w_L_e_L_binned_local = np.array(w_L_e_L_binned)
-        w_L_stress_HF_binned_local = np.array(w_L_stress_HF_binned)
-        w_L_stress_PP_binned_local = np.array(w_L_stress_PP_binned)
-        w_L_E_L_stress_PP_binned_local = np.array(w_L_E_L_stress_PP_binned)
+        (
+            w_L_binned_local,
+            w_L_e_L_binned_local,
+            w_L_stress_HF_binned_local,
+            w_L_stress_PP_binned_local,
+            w_L_E_L_stress_PP_binned_local,
+        ) = _weighted_stress_bins(
+            weights=w_L,
+            energy=e_L,
+            stress_hf=stress_HF,
+            stress_pulay=stress_PP,
+            energy_stress_pulay=E_L_stress_PP,
+            num_bins=num_mcmc_bin_blocks,
+        )
 
         ## Local + global sums
         w_L_binned_local_sum = np.sum(w_L_binned_local)
@@ -5098,6 +5680,7 @@ class MCMC(OptimizationSampler):
         ## Jackknife per block (delete-one).
         M_local = w_L_binned_local.size
         M_total = self._mpi_comm.allreduce(M_local, op=MPI.SUM)
+        self._require_jackknife_inputs("get_aT", M_total, w_L_binned_global_sum, w_L_binned_local)
 
         sigma_HF_jn_local = np.array(
             [
@@ -5240,6 +5823,7 @@ class MCMC(OptimizationSampler):
         Notes:
             Validates the concatenated gradient size against block metadata and uses gradients stored during :meth:`run`.
         """
+        first_row = self._history_window(num_mcmc_warmup_steps)
         grad_map = self.dln_Psi_dc
 
         # Collect gradients in the order of the provided variational blocks.
@@ -5259,7 +5843,7 @@ class MCMC(OptimizationSampler):
             _O_dtype = np.result_type(*[a.dtype for a in dln_Psi_dc_list])
         else:
             _O_dtype = np.float64
-        O_matrix = np.empty((self.mcmc_counter, self.num_walkers, 0), dtype=_O_dtype)
+        O_matrix = np.empty((self._num_history_rows(), self.num_walkers, 0), dtype=_O_dtype)
 
         for dln_Psi_dc, _ in zip(dln_Psi_dc_list, matched_blocks):
             logger.devel(f"dln_Psi_dc.shape={dln_Psi_dc.shape}.")
@@ -5312,9 +5896,9 @@ class MCMC(OptimizationSampler):
 
         logger.devel(f"O_matrix.shape = {O_matrix.shape}")
         if chosen_param_index is None:
-            O_matrix_chosen = O_matrix[num_mcmc_warmup_steps:]
+            O_matrix_chosen = O_matrix[first_row:]
         else:
-            O_matrix_chosen = O_matrix[num_mcmc_warmup_steps:, :, chosen_param_index]
+            O_matrix_chosen = O_matrix[first_row:, :, chosen_param_index]
         logger.devel(f"O_matrix_chosen.shape = {O_matrix_chosen.shape}")
 
         # ------------------------------------------------------------------
@@ -5380,14 +5964,15 @@ class MCMC(OptimizationSampler):
         Notes:
             Reuses :meth:`get_dln_WF` after warmup and applies jackknife statistics across MPI ranks.
         """
-        w_L = self.w_L[num_mcmc_warmup_steps:]
+        first_row = self._history_window(num_mcmc_warmup_steps, num_mcmc_bin_blocks)
+        w_L = self.w_L[first_row:]
         w_L_split = np.array_split(w_L, num_mcmc_bin_blocks, axis=0)
         w_L_binned = list(np.ravel([np.sum(arr, axis=0) for arr in w_L_split]))
 
-        e_L = self.e_L[num_mcmc_warmup_steps:]
+        e_L = self.e_L[first_row:]
 
         # Shape assertions: (M, nw) from mcmc_counter and num_walkers
-        M = self.mcmc_counter - num_mcmc_warmup_steps
+        M = self._num_history_rows() - first_row
         nw = self.num_walkers
         _require(w_L.shape == (M, nw), f"w_L shape {w_L.shape} != ({M}, {nw})")
         _require(e_L.shape == (M, nw), f"e_L shape {e_L.shape} != ({M}, {nw})")
@@ -5417,7 +6002,12 @@ class MCMC(OptimizationSampler):
         # formula ``f_k = -2 Re<conj(O_k) (e_L - <e_L>)>`` requires ``conj`` on
         # the ``O`` factor inside the ``<e_L * O>`` accumulator. Bit-identical
         # on the real path (``conj`` of float64 is the identity).
-        e_L_O_matrix = np.einsum("iw,iwj->iwj", e_L, np.conj(O_matrix))
+        # With one row per step the rows give the product; with longer blocks
+        # the block mean of the product is its own stored array.
+        if self.history_block_length == 1:
+            e_L_O_matrix = np.einsum("iw,iwj->iwj", e_L, np.conj(O_matrix))
+        else:
+            e_L_O_matrix = self._e_L_conj_dln_WF(blocks, first_row, chosen_param_index)
         w_L_e_L_O_matrix_split = np.array_split(np.einsum("iw,iwj->iwj", w_L, e_L_O_matrix), num_mcmc_bin_blocks, axis=0)
         w_L_e_L_O_matrix_sum = np.array([np.sum(arr, axis=0) for arr in w_L_e_L_O_matrix_split])
         w_L_e_L_O_matrix_binned_shape = (
@@ -5474,6 +6064,7 @@ class MCMC(OptimizationSampler):
         ## jackknie binned samples
         M_local = w_L_binned_local.size
         M_total = self._mpi_comm.allreduce(M_local, op=MPI.SUM)
+        self._require_jackknife_inputs("get_gF", M_total, w_L_binned_global_sum, w_L_binned_local)
 
         eL_O_jn_local = np.array(
             [
@@ -5755,14 +6346,18 @@ class MCMC(OptimizationSampler):
         **LM mode** (``return_matrices=True``):
 
         Builds the full S, K, B matrices and force vector f for
-        the Linear Method generalized eigenvalue problem.
-        ``g`` is ignored.
+        the Linear Method generalized eigenvalue problem. The pencil columns
+        are the ``chosen_param_index`` parameters in that order; when ``g`` is
+        given, the SR collective variable ``(O - <O>) . g`` is prepended as the
+        first column.
 
         Returns ``(H_0, f_vec, S_matrix, K_matrix, B_matrix, bra_row)``.
 
         Args:
             g (npt.NDArray | None): Natural gradient vector :math:`g = S^{-1}f`.
-                Required when ``return_matrices=False``. Ignored when ``return_matrices=True``.
+                Required when ``return_matrices=False`` (subspace width when ``chosen_param_index``
+                is given). Optional when ``return_matrices=True``; it then has the full parameter
+                width and adds the collective-variable column.
             blocks (list): Ordered variational blocks (same ordering as used for ``g``).
             num_mcmc_warmup_steps (int, optional): Samples to discard as warmup. Defaults to 50.
             chosen_param_index (list | None, optional): Optional subset of flattened parameter indices. Defaults to None.
@@ -5784,6 +6379,11 @@ class MCMC(OptimizationSampler):
             raise RuntimeError("get_aH requires compute_log_WF_param_deriv=True.")
         if not self.__comput_e_L_param_deriv:
             raise RuntimeError("get_aH requires comput_e_L_param_deriv=True (for B matrix / de_L/dc).")
+        if self.__history_block_length != 1:
+            raise ValueError(
+                "get_aH needs one history row per measurement step (it forms products between parameters); "
+                f"the history has block length L = {self.__history_block_length}."
+            )
 
         # Diagnostic output at entry
         logger.devel("[get_aH] ENTRY (return_matrices=%s)", return_matrices)
@@ -6127,8 +6727,10 @@ class MCMC(OptimizationSampler):
                 # Extended space: the CV column's mean derivative is the
                 # UNCENTERED <de_L/dc> . g (dE_bar and g are full-width in both
                 # collective branches); parameter columns use the subspace
-                # slice matching ddE above.
-                dE_bar_sub = dE_bar if dE_bar.shape[0] == K - 1 else dE_bar[chosen_param_index]
+                # slice matching ddE above. Select by ``chosen_param_index``
+                # itself, not by width: a full-length permutation has the
+                # full width but reorders the columns.
+                dE_bar_sub = dE_bar if chosen_param_index is None else dE_bar[chosen_param_index]
                 D_vec = np.concatenate([np.atleast_1d(dE_bar @ g), dE_bar_sub])
             else:
                 D_vec = dE_bar if dE_bar.shape[0] == K else dE_bar[chosen_param_index]
@@ -6328,11 +6930,13 @@ class MCMC(OptimizationSampler):
             r_up_carts=r_up,
             r_dn_carts=r_dn,
         )
-        env_rust = os.environ.get("JQMC_FLAG_RUST_ON_CPU")
-        use_rust = flag_rust_on_CPU if env_rust is None else env_rust.strip().lower() not in ("0", "false", "no", "off", "")
-        if use_rust and jax.default_backend() == "cpu":
+        if rust_route_active():
             import jqmc_rs
 
+            # A save before the first run() is this process's first native
+            # parallel call; rayon builds its global pool only once, so apply
+            # the JQMC_RS_NUM_THREADS width here as run() does.
+            jqmc_rs.configure_threads(None)
             ham = jax.tree_util.tree_map(_leaf_to_fp64, self.__hamiltonian_data)
             ctx = jqmc_rs.build_obs_ctx(
                 ham.wavefunction_data.geminal_data,
@@ -6342,7 +6946,6 @@ class MCMC(OptimizationSampler):
                 bool(ham.structure_data.pbc_flag),
                 False,
                 want_force=False,
-                precision_policy=precision_policy_snapshot(),
             )
             if self._wf_is_complex:
                 fresh_geminal = np.asarray(ctx.sweep_seed_geminal_complex_batch(r_up, r_dn))
@@ -6401,18 +7004,9 @@ class MCMC(OptimizationSampler):
         for k in sorted(self.__e_L_sources_in_param_grads):
             driver_config[f"e_L_derivative_source_in_param_grads_{k}"] = True
 
-        # -- rng_state --
-        rng_state: dict[str, Any] = {
-            "jax_PRNG_key_list": np.asarray(self.__jax_PRNG_key_list),
-            "mpi_seed": self.__mpi_seed,
-            "np_seed_words": np.asarray(self.__np_seed_words, dtype=np.uint32),
-        }
-
-        # -- walker_state --
-        walker_state: dict[str, Any] = {
-            "latest_r_up_carts": np.asarray(self.__latest_r_up_carts),
-            "latest_r_dn_carts": np.asarray(self.__latest_r_dn_carts),
-        }
+        # -- rng_state / walker_state (the builders the size accounting uses) --
+        rng_state = self.__rng_state_payload()
+        walker_state = self.__walker_state_payload()
 
         # -- observables --
         observables: dict[str, Any] = {}
@@ -6446,6 +7040,13 @@ class MCMC(OptimizationSampler):
                 e_L_param_grads[name] = np.asarray(val_list)
         observables["e_L_param_grads"] = e_L_param_grads
 
+        # e_L conj(O) rows exist only with a block length above 1.
+        e_L_conj_param_grads = {
+            name: np.asarray(rows) for name, rows in self.__stored_e_L_conj_log_WF_param_grads.items() if len(rows) > 0
+        }
+        if e_L_conj_param_grads:
+            observables["e_L_conj_param_grads"] = e_L_conj_param_grads
+
         def _flatten_source_storage(storage: dict[str, dict[str, list]]) -> dict[str, np.ndarray]:
             flattened: dict[str, np.ndarray] = {}
             for name, components in storage.items():
@@ -6469,6 +7070,10 @@ class MCMC(OptimizationSampler):
             walker_state=walker_state,
             observables=observables,
             optimizer_state=optimizer_state,
+            observable_attrs={
+                HISTORY_BLOCK_LENGTH_ATTR: self.__history_block_length,
+                HISTORY_PARTIAL_BLOCK_STEPS_ATTR: self.__mcmc_counter % self.__history_block_length,
+            },
         )
 
     @classmethod
@@ -6480,6 +7085,7 @@ class MCMC(OptimizationSampler):
         mpi_comm_in: MPI.Comm | None = None,
         world_comm_in: MPI.Comm | None = None,
         require_local_energy_derivatives: bool = False,
+        max_restart_chk_size_gb: float = MAX_RESTART_CHK_SIZE_GB,
     ) -> "MCMC":
         """Restore an MCMC instance from a merged HDF5 checkpoint.
 
@@ -6501,6 +7107,10 @@ class MCMC(OptimizationSampler):
             require_local_energy_derivatives: Enable their collection for
                 VMC's linear method. Every rank must be able to supply
                 derivatives for its retained samples.
+            max_restart_chk_size_gb: Upper limit in GB (1 GB = 10^9 bytes) on
+                the restart checkpoint, as in ``__init__``. It is not stored in
+                the checkpoint: a lower value than before merges the history
+                further at the next ``run``; a higher one never splits blocks.
 
         Returns:
             A fully restored :class:`MCMC` instance.
@@ -6533,8 +7143,9 @@ class MCMC(OptimizationSampler):
             rng = data["rng_state"]
             ws = data["walker_state"]
             obs = data["observables"]
+            obs_attrs = data["observable_attrs"]
             opt = data["optimizer_state"]
-            problems = cls._MCMC__restart_state_problems(cfg, rng, ws, obs, opt, hamiltonian_data, filepath)
+            problems = cls._MCMC__restart_state_problems(cfg, rng, ws, obs, obs_attrs, opt, hamiltonian_data, filepath)
 
         # Every rank checks its own group against the keys the writer always
         # writes and against its peers BEFORE any restored value gates a
@@ -6544,6 +7155,8 @@ class MCMC(OptimizationSampler):
         restart_records = raise_on_restart_inconsistency(
             _mpi_comm, context=f"MCMC restart from {filepath!r}", rank=rank, **problems
         )
+        # Every rank now holds the key; its domain is checked collectively.
+        _validate_epsilon_AS(cfg["epsilon_AS"], comm=_mpi_comm)
         saved_e_L_param_deriv = bool(cfg["comput_e_L_param_deriv"])
         if require_local_energy_derivatives:
             # All ranks must reject together before entering sampling collectives.
@@ -6559,6 +7172,8 @@ class MCMC(OptimizationSampler):
         # Create an empty instance without calling __init__
         obj = cls.__new__(cls)
         log_build_info_once(logger)  # a restart-only Python API run also reports its code version (PR #184)
+        obj._MCMC__restart_limit_nbytes = restart_limit_nbytes(max_restart_chk_size_gb)
+        obj._MCMC__job_restart_size_terms = None
 
         # -- Per-instance comms (parallel of __init__ lines 535-538;
         # MCMC.run / get_E / twist-decomposed get_aH read these). Without them
@@ -6605,6 +7220,7 @@ class MCMC(OptimizationSampler):
 
         # -- Overwrite __init_attributes results with loaded state --
         obj._MCMC__mcmc_counter = cfg["mcmc_counter"]
+        obj._MCMC__history_block_length = int(obs_attrs[HISTORY_BLOCK_LENGTH_ATTR])
         obj._MCMC__accepted_moves = cfg["accepted_moves"]
         obj._MCMC__rejected_moves = cfg["rejected_moves"]
 
@@ -6673,6 +7289,11 @@ class MCMC(OptimizationSampler):
                 stored_epg[name] = _to_list(arr)
         obj._MCMC__stored_e_L_param_grads = stored_epg
 
+        stored_products: dict[str, list] = defaultdict(list)
+        for name, arr in obs.get("e_L_conj_param_grads", {}).items():
+            stored_products[name] = _to_list(arr)
+        obj._MCMC__stored_e_L_conj_log_WF_param_grads = stored_products
+
         def _restore_source_storage(payload: dict[str, npt.ArrayLike]) -> DerivativeSourceStorage:
             restored: dict[str, dict[str, list]] = {}
             if not isinstance(payload, dict):
@@ -6729,8 +7350,18 @@ class MCMC(OptimizationSampler):
     # dimensions of observables
     @property
     def mcmc_counter(self) -> int:
-        """Number of Metropolis steps accumulated (rows in stored observables)."""
+        """Number of measurement steps accumulated (``history_block_length`` of them per stored row)."""
         return self.__mcmc_counter
+
+    @property
+    def history_block_length(self) -> int:
+        """Measurement steps per row of the stored history.
+
+        A row holds the weight sum (``w_L``) and the weighted means (every
+        other array) of this many consecutive steps; the last row can be a
+        partial block. The warmup of every estimator must be a multiple of it.
+        """
+        return self.__history_block_length
 
     @property
     def num_walkers(self) -> int:
@@ -6752,8 +7383,9 @@ class MCMC(OptimizationSampler):
 
         The globally MPI-reduced ratio is what the run logs as
         ``Acceptance ratio is X.XX %``; for single-rank runs the two coincide.
-        The workflow-side Dt calibration reads that log line via
-        :mod:`jqmc_workflow.output_parser` (``_RE_ACCEPTANCE``), so this
+        The workflow-side Dt calibration reads that value, the
+        ``acceptance_ratio`` of the run in ``jqmc_output.jsonl``, via
+        :func:`jqmc_workflow.output_parser.parse_mcmc_output`, so this
         property is primarily for direct/programmatic use and tests.
         """
         total = self.__accepted_moves + self.__rejected_moves
@@ -7134,8 +7766,7 @@ def _refresh_observable_geminal_inv(
     running inverse actually inverts: the one implied by the streaming caches
     (no orbital evaluation), or the geminal rebuilt from the positions when no
     cache is available. Triggered walkers are replaced by the pseudo-inverse of
-    the geminal rebuilt at these positions -- exactly the inverse the
-    ``GFMC_T_OBS_FRESH_INV`` fresh route threads -- so the rebuild runs only on
+    the geminal rebuilt at these positions, so the rebuild runs only on
     steps where a walker drifted.
     """
     if threshold is None:
@@ -7189,6 +7820,70 @@ def _as_walker_weight(R_AS: jax.Array, epsilon_AS: float | jax.Array) -> jax.Arr
     R_AS_eps = jnp.maximum(R_AS, epsilon_AS)
     weight = (R_AS / jnp.where(R_AS_eps > 0.0, R_AS_eps, 1.0)) ** 2
     return jnp.where(epsilon_AS > 0.0, weight, jnp.ones_like(weight))
+
+
+def _propose_electron_position(
+    hamiltonian_data: Hamiltonian_data,
+    old_r_cart: jax.Array,
+    Dt: float,
+    jax_PRNG_key: jax.Array,
+    dtype_jnp: npt.DTypeLike,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Draw one axis displacement with the minimum-image Kato proposal width.
+
+    Both production spin routes call this after selecting the electron. The
+    coordinate has shape (3,) in Bohr. Consume exactly two key splits: one
+    scalar normal draw, then the Cartesian-axis draw. Return the advanced key,
+    proposed coordinate, forward width factor and per-nucleus effective
+    charges; callers use the latter two for the reverse transition density.
+    Inputs are not mutated. Keep this inside the callers' existing JIT/loop
+    boundaries so their six-split stream and carried-state policies stay local.
+    """
+    # choose the nearest atom index
+    nearest_atom_index = _find_nearest_index_jnp(hamiltonian_data.structure_data, old_r_cart)
+
+    # charges
+    if hamiltonian_data.coulomb_potential_data.ecp_flag:
+        charges = jnp.array(hamiltonian_data.structure_data.atomic_numbers) - jnp.array(
+            hamiltonian_data.coulomb_potential_data.z_cores
+        )
+    else:
+        charges = jnp.array(hamiltonian_data.structure_data.atomic_numbers)
+
+    # PBC fix: use the minimum-image displacement so the proposal step
+    # size ``sigma = f_l(|r - R_nearest_image|) * Dt`` collapses near
+    # nuclei (Kato cusp protection) even when the nearest nucleus image
+    # lies outside the home cell. Using ``coords[i]`` directly here
+    # would compute ``|r - R_home_cell|`` which can be much larger than
+    # the true min-image distance (e.g. electron near a corner of a
+    # cubic cell with the nearest atom image one lattice translation
+    # away), inflating sigma and crippling acceptance / autocorrelation
+    # near image cusps. Molecular cells short-circuit min-image inside
+    # the helper, so this is a no-op for ``pbc_flag=False``.
+    Z = charges[nearest_atom_index]
+    rel_R_min = _get_min_dist_rel_R_cart_jnp(
+        structure_data=hamiltonian_data.structure_data,
+        r_cart=old_r_cart,
+        i_atom=nearest_atom_index,
+        dtype=dtype_jnp,
+    )
+    norm_r_R = jnp.linalg.norm(rel_R_min)
+    f_l = 1 / Z**2 * (1 + Z**2 * norm_r_R) / (1 + norm_r_R)
+
+    sigma = f_l * Dt
+    jax_PRNG_key, subkey = jax.random.split(jax_PRNG_key)
+    g = jax.random.normal(subkey, shape=()) * sigma
+
+    # choose x,y,or,z
+    jax_PRNG_key, subkey = jax.random.split(jax_PRNG_key)
+    random_index = jax.random.randint(subkey, shape=(), minval=0, maxval=3)
+
+    # plug g into g_vector
+    g_vector = jnp.zeros(3, dtype=dtype_jnp)
+    g_vector = g_vector.at[random_index].set(g)
+
+    new_r_cart = old_r_cart + g_vector
+    return jax_PRNG_key, new_r_cart, f_l, charges
 
 
 @partial(jit, static_argnums=3)
@@ -7286,50 +7981,9 @@ def _update_electron_positions(
         # choose an up or dn electron from old_r_cart
         old_r_cart = jnp.where(is_up, r_up_carts[selected_electron_index], r_dn_carts[selected_electron_index])
 
-        # choose the nearest atom index
-        nearest_atom_index = _find_nearest_index_jnp(hamiltonian_data.structure_data, old_r_cart)
-
-        # charges
-        if hamiltonian_data.coulomb_potential_data.ecp_flag:
-            charges = jnp.array(hamiltonian_data.structure_data.atomic_numbers) - jnp.array(
-                hamiltonian_data.coulomb_potential_data.z_cores
-            )
-        else:
-            charges = jnp.array(hamiltonian_data.structure_data.atomic_numbers)
-
-        # PBC fix: use the minimum-image displacement so the proposal step
-        # size ``sigma = f_l(|r - R_nearest_image|) * Dt`` collapses near
-        # nuclei (Kato cusp protection) even when the nearest nucleus image
-        # lies outside the home cell. Using ``coords[i]`` directly here
-        # would compute ``|r - R_home_cell|`` which can be much larger than
-        # the true min-image distance (e.g. electron near a corner of a
-        # cubic cell with the nearest atom image one lattice translation
-        # away), inflating sigma and crippling acceptance / autocorrelation
-        # near image cusps. Molecular cells short-circuit min-image inside
-        # the helper, so this is a no-op for ``pbc_flag=False``.
-        Z = charges[nearest_atom_index]
-        rel_R_min = _get_min_dist_rel_R_cart_jnp(
-            structure_data=hamiltonian_data.structure_data,
-            r_cart=old_r_cart,
-            i_atom=nearest_atom_index,
-            dtype=dtype_jnp,
+        jax_PRNG_key, new_r_cart, f_l, charges = _propose_electron_position(
+            hamiltonian_data, old_r_cart, Dt, jax_PRNG_key, dtype_jnp
         )
-        norm_r_R = jnp.linalg.norm(rel_R_min)
-        f_l = 1 / Z**2 * (1 + Z**2 * norm_r_R) / (1 + norm_r_R)
-
-        sigma = f_l * Dt
-        jax_PRNG_key, subkey = jax.random.split(jax_PRNG_key)
-        g = jax.random.normal(subkey, shape=()) * sigma
-
-        # choose x,y,or,z
-        jax_PRNG_key, subkey = jax.random.split(jax_PRNG_key)
-        random_index = jax.random.randint(subkey, shape=(), minval=0, maxval=3)
-
-        # plug g into g_vector
-        g_vector = jnp.zeros(3, dtype=dtype_jnp)
-        g_vector = g_vector.at[random_index].set(g)
-
-        new_r_cart = old_r_cart + g_vector
 
         # set proposed r_up_carts and r_dn_carts.
         proposed_r_up_carts = lax.cond(
@@ -7386,15 +8040,15 @@ def _update_electron_positions(
         # The v / u construction reuses the cached AO + paired matrices in
         # ``det_ratio_state`` so the bulk-side AO eval and ``lambda @ ao_dn``
         # GEMM are skipped.
-        # Consumer-side explicit cast: cast both lax.cond branches to the
-        # local float64 dtype so the branches agree under mixed precision
+        # Consumer-side explicit cast: cast both moves' vectors to the
+        # local float64 dtype so the two moves agree under mixed precision
         # (one_hot defaults to fp32, slim helpers return det_ratio zone).
         # The rank-one update vectors
         # ``v`` / ``u`` go complex at a non-Gamma Bloch geminal because
         # ``_compute_v_up`` / ``_compute_u_dn`` carry the complex paired-
         # dn / paired-up-lambda contraction. Promote ``dtype_vu`` against
         # the geminal lambda dtype AND the streaming-state paired buffer
-        # dtype so the lax.cond branches agree on the widest dtype
+        # dtype so the two moves agree on the widest dtype
         # (complex128 at non-Gamma, float64 at Gamma) even when lambda is
         # real (RHF singlet) but the AO leaves are complex.
         dtype_vu = jnp.result_type(
@@ -7403,41 +8057,36 @@ def _update_electron_positions(
             det_ratio_state.paired_dn.dtype,
             det_ratio_state.paired_up_lambda.dtype,
         )
-        v = lax.cond(
-            is_up,
-            lambda _: jnp.asarray(
-                _compute_v_up_move_from_det_ratio_state(
-                    geminal_data=hamiltonian_data.wavefunction_data.geminal_data,
-                    state=det_ratio_state,
-                    moved_index=selected_electron_index,
-                    r_up_carts_proposed=proposed_r_up_carts,
-                )[:, None],
-                dtype=dtype_vu,
-            ),
-            lambda _: jnp.asarray(
-                jax.nn.one_hot(selected_electron_index, num_up_electrons)[:, None],
-                dtype=dtype_vu,
-            ),
-            operand=None,
+        # jnp.where over both moves instead of lax.cond (issue #1279): under the
+        # walker vmap the predicate is batched, so a cond becomes a select that
+        # evaluates both branches anyway, but its batching rule also broadcasts
+        # every closed-over operand -- including the wavefunction parameters --
+        # to the walker axis. The parameter-only AO work (primitive
+        # normalization) then runs on [nw, ...] operands inside the sweep loop,
+        # which the GPU while-loop invariant code motion does not hoist. With
+        # jnp.where the parameters stay unbatched and loop-invariant; the
+        # selected values are the same.
+        e_moved = jnp.asarray(jax.nn.one_hot(selected_electron_index, num_up_electrons)[:, None], dtype=dtype_vu)  # (N_up, 1)
+        v_up_move = jnp.asarray(
+            _compute_v_up_move_from_det_ratio_state(
+                geminal_data=hamiltonian_data.wavefunction_data.geminal_data,
+                state=det_ratio_state,
+                moved_index=selected_electron_index,
+                r_up_carts_proposed=proposed_r_up_carts,
+            )[:, None],
+            dtype=dtype_vu,
         )
-
-        u = lax.cond(
-            is_up,
-            lambda _: jnp.asarray(
-                jax.nn.one_hot(selected_electron_index, num_up_electrons)[:, None],  # (N_up, 1)
-                dtype=dtype_vu,
-            ),
-            lambda _: jnp.asarray(
-                _compute_u_dn_move_from_det_ratio_state(
-                    geminal_data=hamiltonian_data.wavefunction_data.geminal_data,
-                    state=det_ratio_state,
-                    moved_index=selected_electron_index,
-                    r_dn_carts_proposed=proposed_r_dn_carts,
-                )[:, None],
-                dtype=dtype_vu,
-            ),
-            operand=None,
+        u_dn_move = jnp.asarray(
+            _compute_u_dn_move_from_det_ratio_state(
+                geminal_data=hamiltonian_data.wavefunction_data.geminal_data,
+                state=det_ratio_state,
+                moved_index=selected_electron_index,
+                r_dn_carts_proposed=proposed_r_dn_carts,
+            )[:, None],
+            dtype=dtype_vu,
         )
+        v = jnp.where(is_up, v_up_move, e_moved)
+        u = jnp.where(is_up, e_moved, u_dn_move)
 
         # Determinant ratio and rank-1 inverse update:
         # det(A+uv^T)/det(A) = 1 + v^T A^{-1} u
@@ -7460,50 +8109,48 @@ def _update_electron_positions(
         # for a tiny ratio) and the moved inverse column / row in its exact
         # Sherman-Morrison form. The carried geminal_new / geminal_inv_new are
         # unchanged.
-        geminal_new_AS, geminal_inv_new_AS = lax.cond(
-            is_up,
-            lambda _: (
-                _complex_update.at_set(
-                    geminal_new,
-                    jnp.s_[selected_electron_index, :],
-                    jnp.asarray(
-                        _compute_up_row_from_det_ratio_state(
-                            geminal_data=hamiltonian_data.wavefunction_data.geminal_data,
-                            state=det_ratio_state,
-                            moved_index=selected_electron_index,
-                            r_up_carts_proposed=proposed_r_up_carts,
-                        ),
-                        dtype=geminal_new.dtype,
+        # Both moves are evaluated and selected with jnp.where, as for v / u above.
+        AS_up_move = (
+            _complex_update.at_set(
+                geminal_new,
+                jnp.s_[selected_electron_index, :],
+                jnp.asarray(
+                    _compute_up_row_from_det_ratio_state(
+                        geminal_data=hamiltonian_data.wavefunction_data.geminal_data,
+                        state=det_ratio_state,
+                        moved_index=selected_electron_index,
+                        r_up_carts_proposed=proposed_r_up_carts,
                     ),
-                ),
-                _complex_update.at_set(
-                    geminal_inv_new,
-                    jnp.s_[:, selected_electron_index],
-                    jnp.asarray(geminal_inv[:, selected_electron_index] / Det_T_ratio, dtype=geminal_inv_new.dtype),
+                    dtype=geminal_new.dtype,
                 ),
             ),
-            lambda _: (
-                _complex_update.at_set(
-                    geminal_new,
-                    jnp.s_[:, selected_electron_index],
-                    jnp.asarray(
-                        _compute_dn_column_from_det_ratio_state(
-                            geminal_data=hamiltonian_data.wavefunction_data.geminal_data,
-                            state=det_ratio_state,
-                            moved_index=selected_electron_index,
-                            r_dn_carts_proposed=proposed_r_dn_carts,
-                        ),
-                        dtype=geminal_new.dtype,
-                    ),
-                ),
-                _complex_update.at_set(
-                    geminal_inv_new,
-                    jnp.s_[selected_electron_index, :],
-                    jnp.asarray(geminal_inv[selected_electron_index, :] / Det_T_ratio, dtype=geminal_inv_new.dtype),
-                ),
+            _complex_update.at_set(
+                geminal_inv_new,
+                jnp.s_[:, selected_electron_index],
+                jnp.asarray(geminal_inv[:, selected_electron_index] / Det_T_ratio, dtype=geminal_inv_new.dtype),
             ),
-            operand=None,
         )
+        AS_dn_move = (
+            _complex_update.at_set(
+                geminal_new,
+                jnp.s_[:, selected_electron_index],
+                jnp.asarray(
+                    _compute_dn_column_from_det_ratio_state(
+                        geminal_data=hamiltonian_data.wavefunction_data.geminal_data,
+                        state=det_ratio_state,
+                        moved_index=selected_electron_index,
+                        r_dn_carts_proposed=proposed_r_dn_carts,
+                    ),
+                    dtype=geminal_new.dtype,
+                ),
+            ),
+            _complex_update.at_set(
+                geminal_inv_new,
+                jnp.s_[selected_electron_index, :],
+                jnp.asarray(geminal_inv[selected_electron_index, :] / Det_T_ratio, dtype=geminal_inv_new.dtype),
+            ),
+        )
+        geminal_new_AS, geminal_inv_new_AS = jax.tree_util.tree_map(lambda a, b: jnp.where(is_up, a, b), AS_up_move, AS_dn_move)
         # compute AS regularization factors (issue #131: robust to tiny rows)
         R_AS_p = compute_AS_regularization_factor_fast_update(geminal_new_AS, geminal_inv_new_AS)
         R_AS_o = compute_AS_regularization_factor_fast_update(geminal, geminal_inv)
@@ -7721,45 +8368,9 @@ def _update_electron_positions_only_up_electron(
         # choose an up or dn electron from old_r_cart
         old_r_cart = r_up_carts[selected_electron_index]
 
-        # choose the nearest atom index
-        nearest_atom_index = _find_nearest_index_jnp(hamiltonian_data.structure_data, old_r_cart)
-
-        # charges
-        if hamiltonian_data.coulomb_potential_data.ecp_flag:
-            charges = jnp.array(hamiltonian_data.structure_data.atomic_numbers) - jnp.array(
-                hamiltonian_data.coulomb_potential_data.z_cores
-            )
-        else:
-            charges = jnp.array(hamiltonian_data.structure_data.atomic_numbers)
-
-        # PBC fix (see the rank-1 sibling for full rationale): use the
-        # minimum-image displacement so the cusp-protection step size is
-        # correct even when the nearest nucleus image lies outside the
-        # home cell. Molecular cells short-circuit min-image inside the
-        # helper, so this is a no-op for ``pbc_flag=False``.
-        Z = charges[nearest_atom_index]
-        rel_R_min = _get_min_dist_rel_R_cart_jnp(
-            structure_data=hamiltonian_data.structure_data,
-            r_cart=old_r_cart,
-            i_atom=nearest_atom_index,
-            dtype=dtype_jnp,
+        jax_PRNG_key, new_r_cart, f_l, charges = _propose_electron_position(
+            hamiltonian_data, old_r_cart, Dt, jax_PRNG_key, dtype_jnp
         )
-        norm_r_R = jnp.linalg.norm(rel_R_min)
-        f_l = 1 / Z**2 * (1 + Z**2 * norm_r_R) / (1 + norm_r_R)
-
-        sigma = f_l * Dt
-        jax_PRNG_key, subkey = jax.random.split(jax_PRNG_key)
-        g = jax.random.normal(subkey, shape=()) * sigma
-
-        # choose x,y,or,z
-        jax_PRNG_key, subkey = jax.random.split(jax_PRNG_key)
-        random_index = jax.random.randint(subkey, shape=(), minval=0, maxval=3)
-
-        # plug g into g_vector
-        g_vector = jnp.zeros(3, dtype=dtype_jnp)
-        g_vector = g_vector.at[random_index].set(g)
-
-        new_r_cart = old_r_cart + g_vector
 
         # set proposed r_up_carts and r_dn_carts.
         proposed_r_up_carts = r_up_carts.at[selected_electron_index].set(new_r_cart)
@@ -8120,8 +8731,8 @@ _jit_vmap_swct_domega = jit(vmap(evaluate_swct_domega, in_axes=(None, 0)))
 # ---------------------------------------------------------------------------
 # The c-axis (variational
 # parameter) gradients O_k = d ln|Psi| / dc and de_L/dc route through the
-# unified ``jqmc.derivatives`` interface with ``analytic=False`` (the autograd
-# twin, numerically the masked autograd). ``stop_gradient`` /
+# unified ``jqmc.derivatives`` interface on its analytic route (the bridge
+# default). ``stop_gradient`` /
 # ``with_param_grad_mask`` are encapsulated inside ``derivatives`` (the caller
 # passes only the resolved ``opt_flags``); the driver keeps the per-walker
 # jit(vmap) wrapper and the block-name reducer below.
@@ -8301,6 +8912,7 @@ class _MCMC_debug:
         world_comm_in: MPI.Comm | None = None,
     ) -> None:
         """Initialize a MCMC class, creating list holding results."""
+        _validate_epsilon_AS(epsilon_AS)
         # Mirror the production communicator ownership:
         # production MCMC comm injection on the debug sibling so the
         # production-vs-debug dual-path stays uniform under twist driving.
@@ -8463,9 +9075,8 @@ class _MCMC_debug:
         # The independent-loop debug
         # driver routes every gradient (position r, force R, stress eps, and the
         # c-axis param grads) through the SAME unified ``jqmc.derivatives``
-        # interface. The backend is
-        # ``analytic=_ANALYTIC_GRAD_ENABLED`` -- the SAME flag production uses --
-        # so debug and production always agree on the derivative backend. The
+        # interface. The backend is the analytic route (``analytic=True``), the
+        # same backend production uses. The
         # mask / ``stop_gradient`` is fully encapsulated inside ``derivatives``; it
         # does not execute on the debug run path. The driver keeps only its
         # per-walker wrapper --
@@ -8618,13 +9229,13 @@ class _MCMC_debug:
                         r_dn_carts=r_dn_carts,
                     )
 
-                    Det_T_p = compute_det_geminal_all_elements(
+                    slogdet_T_p = _compute_slogdet_geminal_all_elements_debug(
                         geminal_data=hamiltonian_data.wavefunction_data.geminal_data,
                         r_up_carts=proposed_r_up_carts,
                         r_dn_carts=proposed_r_dn_carts,
                     )
 
-                    Det_T_o = compute_det_geminal_all_elements(
+                    slogdet_T_o = _compute_slogdet_geminal_all_elements_debug(
                         geminal_data=hamiltonian_data.wavefunction_data.geminal_data,
                         r_up_carts=r_up_carts,
                         r_dn_carts=r_dn_carts,
@@ -8644,7 +9255,9 @@ class _MCMC_debug:
 
                     # modified trial WFs (issues #131/#134: same guiding factor as the kernels)
                     R_AS_ratio = _as_guiding_ratio(R_AS_p, R_AS_o, epsilon_AS)
-                    WF_ratio = np.exp(Jastrow_T_p - Jastrow_T_o) * (Det_T_p / Det_T_o)
+                    WF_ratio = np.exp(Jastrow_T_p - Jastrow_T_o) * _compute_det_ratio_from_slogdet_debug(
+                        slogdet_T_p, slogdet_T_o
+                    )
 
                     # compute R_ratio (|.|^2 via (r * conj(r)).real; bit-identical for
                     # real r, keeps the Metropolis ratio real-positive when complex)
@@ -8718,9 +9331,26 @@ class _MCMC_debug:
             self.__stored_w_L.append(w_L)
 
             if self.__comput_position_deriv:
+                # Reference geminal inverse: the fresh SVD pseudo-inverse of each walker's geminal at
+                # the current positions (``determinant.fresh_geminal_inverse``), the inverse the derivative
+                # kernels below would otherwise compute inside their own programs. It is independent of the
+                # sweep's carried inverse, so the reference values are those of the kernels' own fresh
+                # inverse, and it is computed by a separate compiled program, so the derivative programs
+                # contain no LAPACK custom call (``lapack_dgesdd_ffi`` can be unregistered on some
+                # multi-process host backends).
+                from .determinant import fresh_geminal_inverse_program
+
+                _ref_geminal_inv = [
+                    fresh_geminal_inverse_program(
+                        self.__hamiltonian_data.wavefunction_data.geminal_data,
+                        self.__latest_r_up_carts[i],
+                        self.__latest_r_dn_carts[i],
+                    )
+                    for i in range(self.__num_walkers)
+                ]
                 # de_L/dr (drift) and de_L/dR
                 # (Hellmann-Feynman force) via the derivatives interface
-                # (analytic=_ANALYTIC_GRAD_ENABLED), looped per walker. The "r" axis returns the
+                # (analytic route), looped per walker. The "r" axis returns the
                 # ``(grad_r_up, grad_r_dn)`` drift pair; the "R" axis returns the
                 # per-atom force already summed by ``accumulate_position_grad``
                 # inside the interface (bit-identical to applying it host-side to
@@ -8732,7 +9362,8 @@ class _MCMC_debug:
                         self.__latest_r_dn_carts[i],
                         RTs[i],
                         _pos_flags,
-                        analytic=_ANALYTIC_GRAD_ENABLED,
+                        analytic=True,
+                        geminal_inv=_ref_geminal_inv[i],
                     )
                     for i in range(self.__num_walkers)
                 ]
@@ -8746,7 +9377,7 @@ class _MCMC_debug:
                 self.__stored_grad_e_L_dR.append(grad_e_L_R)
 
                 # dln|Psi|/dr (drift) and dln|Psi|/dR
-                # (Pulay) via the derivatives interface (analytic=_ANALYTIC_GRAD_ENABLED),
+                # (Pulay) via the derivatives interface (analytic route),
                 # looped per walker. Same axis contract as the e_L path above.
                 _grad_ln_psi_results = [
                     derivatives.compute_grad_ln_Psi(
@@ -8754,7 +9385,8 @@ class _MCMC_debug:
                         self.__latest_r_up_carts[i],
                         self.__latest_r_dn_carts[i],
                         _pos_flags,
-                        analytic=_ANALYTIC_GRAD_ENABLED,
+                        analytic=True,
+                        geminal_inv=_ref_geminal_inv[i],
                     )
                     for i in range(self.__num_walkers)
                 ]
@@ -8812,7 +9444,7 @@ class _MCMC_debug:
                 # Debug per-walker Hellmann-Feynman and Pulay
                 # stress tensors (sigma_HF = d e_L / d eps, sigma_PP =
                 # d ln|Psi| / d eps, both at eps = 0), routed through the
-                # derivatives interface (analytic=_ANALYTIC_GRAD_ENABLED), looped per walker. Its
+                # derivatives interface (analytic route), looped per walker. Its
                 # "eps" axis REUSES this module's ``_real_local_energy_strained`` /
                 # ``_local_log_psi_strained`` strained-forward helpers via the same
                 # jacrev, so the 3x3 tensors retain the original values.
@@ -8828,7 +9460,8 @@ class _MCMC_debug:
                                 self.__latest_r_dn_carts[i],
                                 RTs[i],
                                 _eps_flags,
-                                analytic=_ANALYTIC_GRAD_ENABLED,
+                                analytic=True,
+                                geminal_inv=_ref_geminal_inv[i],
                             )["eps"]
                             for i in range(self.__num_walkers)
                         ]
@@ -8840,7 +9473,8 @@ class _MCMC_debug:
                                 self.__latest_r_up_carts[i],
                                 self.__latest_r_dn_carts[i],
                                 _eps_flags,
-                                analytic=_ANALYTIC_GRAD_ENABLED,
+                                analytic=True,
+                                geminal_inv=_ref_geminal_inv[i],
                             )["eps"]
                             for i in range(self.__num_walkers)
                         ]
@@ -8867,7 +9501,7 @@ class _MCMC_debug:
 
             if self.__comput_log_WF_param_deriv:
                 # O_k = d ln|Psi| / dc via the
-                # derivatives interface (analytic=_ANALYTIC_GRAD_ENABLED), looped per walker. The
+                # derivatives interface (analytic route), looped per walker. The
                 # all-block c-axis mask is the identity, equivalent to the unmasked
                 # ``grad(evaluate_ln_wavefunction, argnums=0)``), so each call
                 # returns the RAW ``Wavefunction_data``-shaped grad; the debug's
@@ -8879,7 +9513,7 @@ class _MCMC_debug:
                         self.__latest_r_up_carts[i],
                         self.__latest_r_dn_carts[i],
                         _c_all_param_flags,
-                        analytic=_ANALYTIC_GRAD_ENABLED,
+                        analytic=True,
                         geminal_inv=_gem_inv_b[i],
                     )["c"]
                     for i in range(self.__num_walkers)
@@ -8900,7 +9534,7 @@ class _MCMC_debug:
 
             if self.__comput_e_L_param_deriv:
                 # de_L/dc via the derivatives
-                # interface (analytic=_ANALYTIC_GRAD_ENABLED), looped per walker. The all-block
+                # interface (analytic route), looped per walker. The all-block
                 # c-axis mask is the identity, equivalent to the unmasked gradient of
                 # ``_e_L_fn(ham.replace(wavefunction_data=wf), ...)`` wrt wf), so
                 # each call returns the RAW ``Wavefunction_data``-shaped grad; the
@@ -8912,7 +9546,7 @@ class _MCMC_debug:
                         self.__latest_r_dn_carts[i],
                         RTs[i],
                         _c_all_param_flags,
-                        analytic=_ANALYTIC_GRAD_ENABLED,
+                        analytic=True,
                         geminal_inv=_gem_inv_b[i],
                     )["c"]
                     for i in range(self.__num_walkers)

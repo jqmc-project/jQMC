@@ -44,25 +44,41 @@ use pyo3::prelude::*;
 use crate::atomic_orbital::AosGtoData;
 use crate::complex_ao::compute_aos_vgl_complex;
 
-/// One complex orbital leaf: real Gaussian AO kernel + per-image Bloch phase +
-/// (optional) complex MO coefficients `(num_mo, num_ao)`.
-pub struct ComplexOrb {
-    pub(crate) precision_policy: crate::PrecisionPolicy,
+/// One periodic Gaussian child of a complex AO basis.
+pub struct ComplexGtoLeaf {
     pub aos: AosGtoData,
     pub image_phase: Vec<Complex64>,
-    pub mo: Option<Array2<Complex64>>,
-    /// Plane-wave child of a pgto(+)pw composite (`None` for pure-pGTO). `gto_first`
-    /// = the gto AO block precedes the pw block in the (pre-MO) AO ordering.
-    pub pw: Option<crate::complex_ao::ComplexPwData>,
-    pub gto_first: bool,
-    /// Periodic wrap+restore for the gto block (`None` = molecular / Gamma; the
-    /// unwrapped sum already suffices there). PW is never wrapped.
     pub wrap: Option<crate::complex_ao::WrapCtx>,
-    /// Complex B-spline child of a pgto(+)bspline composite, or a pure complex
-    /// B-spline leaf (then `aos` is the 0-AO placeholder). Mutually exclusive with
-    /// `pw`; concatenates with the gto block in `gto_first` order (the Bloch phase
-    /// is applied inside the spline kernel, so no `wrap` is needed for it).
-    pub bspline: Option<crate::bspline::AosBsplineComplexData>,
+}
+
+/// One child of a complex AO basis.
+pub enum ComplexAoLeaf {
+    Gto(Box<ComplexGtoLeaf>),
+    Pw(crate::complex_ao::ComplexPwData),
+    Bspline(Box<crate::bspline::AosBsplineComplexData>),
+}
+
+impl ComplexAoLeaf {
+    #[inline]
+    pub(crate) fn num_ao(&self) -> usize {
+        match self {
+            Self::Gto(gto) => gto.aos.num_ao,
+            Self::Pw(pw) => pw.num_ao,
+            Self::Bspline(bspline) => bspline.num_ao,
+        }
+    }
+}
+
+/// One child and its first row on the composite AO axis.
+pub struct ComplexAoChild {
+    pub offset: usize,
+    pub leaf: ComplexAoLeaf,
+}
+
+/// One complex orbital basis, with AO children retained in Python order.
+pub struct ComplexOrb {
+    pub children: Vec<ComplexAoChild>,
+    pub mo: Option<Array2<Complex64>>,
     pub tiled: Option<Box<crate::orbital_tiling::TiledOrbitalSet>>,
 }
 
@@ -89,15 +105,6 @@ pub(crate) fn inv_3x3(m: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
     ]
 }
 
-/// Stack two `(m,N)` complex AO blocks `a`(top)/`b`(bottom) -> `(m_a+m_b, N)`.
-fn vstack_c(a: &Array2<Complex64>, b: &Array2<Complex64>) -> Array2<Complex64> {
-    let (ma, mb, n) = (a.nrows(), b.nrows(), a.ncols());
-    let mut out = Array2::<Complex64>::zeros((ma + mb, n));
-    out.slice_mut(numpy::ndarray::s![0..ma, ..]).assign(a);
-    out.slice_mut(numpy::ndarray::s![ma.., ..]).assign(b);
-    out
-}
-
 impl ComplexOrb {
     /// Read a complex pgto orbital leaf (`MOs_data` over a complex AO leaf, or a
     /// bare complex AO leaf) from Python.
@@ -114,15 +121,14 @@ impl ComplexOrb {
         let py = orb_data.py();
         let np = py.import("numpy")?;
         if orb_data.get_type().name()? == "TiledOrbitalSet_data" {
+            if tr_source.is_some_and(|source| source.tiled.is_none()) {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "time-reversal orbitals must have the same child kind sequence",
+                ));
+            }
             return Ok(Self {
-                precision_policy: crate::construction_precision_policy(),
-                aos: AosGtoData::empty(),
-                image_phase: Vec::new(),
+                children: Vec::new(),
                 mo: None,
-                pw: None,
-                gto_first: true,
-                wrap: None,
-                bspline: None,
                 tiled: Some(Box::new(
                     crate::orbital_tiling::TiledOrbitalSet::from_py_with_source(
                         orb_data,
@@ -140,9 +146,9 @@ impl ComplexOrb {
             if identity {
                 (aos_py, None)
             } else {
-                // Coerce to complex128: the twist geminal MO is genuinely complex, but an
-                // identity-MO-wrapped J3 composite carries a REAL (float64) eye -> astype
-                // makes both paths read uniformly as Complex64.
+                // Coerce to complex128: the twist geminal MO is genuinely complex, but a
+                // real-valued (float64) MO matrix is accepted too -> astype makes both read
+                // uniformly as Complex64.
                 let c: numpy::PyReadonlyArray2<Complex64> = np
                     .call_method1("asarray", (orb_data.getattr("mo_coefficients")?,))?
                     .call_method1("astype", (np.getattr("complex128")?,))?
@@ -152,128 +158,90 @@ impl ComplexOrb {
         } else {
             (orb_data.clone(), None)
         };
-        // Composite pgto(+){pw,bspline}: `aos_data.children` = (gto_leaf, extra_leaf)
-        // in some order. The gto child carries `_image_phase_factors`; the extra child
-        // is either a complex plane-wave (`AOs_plane_wave_complex_data`) or a complex
-        // B-spline (`AOs_bspline_complex_data`, has `spline_coefficients`). `pw` and
-        // `bspline` are mutually exclusive. A bare complex pgto leaf has no children; a
-        // pure complex B-spline leaf has `spline_coefficients` and no gto block.
-        let mut pw: Option<crate::complex_ao::ComplexPwData> = None;
-        let mut bspline: Option<crate::bspline::AosBsplineComplexData> = None;
-        let source_bspline = tr_source.and_then(|orb| orb.bspline.as_ref());
-        let mut gto_first = true;
-        let is_pw = |c: &Bound<'_, PyAny>| -> PyResult<bool> {
-            Ok(c.get_type().name()?.to_string().contains("plane_wave"))
+        let child_objects = if aos_py.hasattr("children")? {
+            let py_children = aos_py.getattr("children")?;
+            (0..py_children.len()?)
+                .map(|index| py_children.get_item(index))
+                .collect::<PyResult<Vec<_>>>()?
+        } else {
+            vec![aos_py.clone()]
         };
-        let gto_py: Option<Bound<'_, PyAny>> = if aos_py.hasattr("children")? {
-            let children = aos_py.getattr("children")?;
-            // Only children 0 and 1 are read below, as one gto + one extra block. Refuse
-            // every other composite (issue #165) instead of dropping children or parsing
-            // a gto child as a plane wave.
-            let n_children: usize = children.len()?;
-            if n_children != 2 {
-                return Err(crate::determinant::unsupported_composite_err(
-                    "complex",
-                    &format!("{n_children} children"),
+        if let Some(source) = tr_source {
+            if source.tiled.is_some() || source.children.len() != child_objects.len() {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "time-reversal orbitals must have the same child count and kind sequence",
                 ));
             }
-            let c0 = children.get_item(0)?;
-            let c1 = children.get_item(1)?;
-            // The gto child is the one that is neither a B-spline nor a plane-wave.
-            let c0_extra = c0.hasattr("spline_coefficients")? || is_pw(&c0)?;
-            let c1_extra = c1.hasattr("spline_coefficients")? || is_pw(&c1)?;
-            if c0_extra == c1_extra {
-                return Err(crate::determinant::unsupported_composite_err(
-                    "complex",
-                    if c0_extra {
-                        "two plane-wave/B-spline children"
-                    } else {
-                        "two GTO/pGTO children"
-                    },
-                ));
+        }
+        let mut children = Vec::with_capacity(child_objects.len());
+        let mut offset = 0usize;
+        for (index, child_py) in child_objects.into_iter().enumerate() {
+            let type_name = child_py.get_type().name()?.to_string();
+            let is_bspline = child_py.hasattr("spline_coefficients")?;
+            let is_pw = type_name.contains("plane_wave");
+            if let Some(source) = tr_source {
+                let same_kind = match &source.children[index].leaf {
+                    ComplexAoLeaf::Bspline(_) => is_bspline,
+                    ComplexAoLeaf::Pw(_) => !is_bspline && is_pw,
+                    ComplexAoLeaf::Gto(_) => !is_bspline && !is_pw,
+                };
+                if !same_kind {
+                    return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                        "time-reversal orbital child {index} has a different AO kind",
+                    )));
+                }
             }
-            let (gto_c, extra_c, gf) = if c0_extra {
-                (c1, c0, false)
-            } else {
-                (c0, c1, true)
-            };
-            gto_first = gf;
-            if extra_c.hasattr("spline_coefficients")? {
-                bspline = Some(match source_bspline {
+            let source_bspline = tr_source.and_then(|source| {
+                source
+                    .children
+                    .get(index)
+                    .and_then(|child| match &child.leaf {
+                        ComplexAoLeaf::Bspline(bspline) => Some(bspline),
+                        _ => None,
+                    })
+            });
+            let leaf = if is_bspline {
+                ComplexAoLeaf::Bspline(Box::new(match source_bspline {
                     Some(source) => {
                         crate::bspline::AosBsplineComplexData::from_py_with_conjugated_coefficients(
-                            &extra_c, source,
+                            &child_py, source,
                         )?
                     }
-                    None => crate::bspline::AosBsplineComplexData::from_py(&extra_c)?,
-                });
+                    None => crate::bspline::AosBsplineComplexData::from_py(&child_py)?,
+                }))
+            } else if is_pw {
+                ComplexAoLeaf::Pw(crate::complex_ao::ComplexPwData::from_py(&child_py)?)
             } else {
-                pw = Some(crate::complex_ao::ComplexPwData::from_py(&extra_c)?);
-            }
-            Some(gto_c)
-        } else if aos_py.hasattr("spline_coefficients")? {
-            bspline = Some(match source_bspline {
-                Some(source) => {
-                    crate::bspline::AosBsplineComplexData::from_py_with_conjugated_coefficients(
-                        &aos_py, source,
-                    )?
-                }
-                None => crate::bspline::AosBsplineComplexData::from_py(&aos_py)?,
-            });
-            None
-        } else if is_pw(&aos_py)? {
-            // Pure complex plane-wave leaf (`AOs_plane_wave_complex_data`): no gto
-            // primitives. Route to the complex PW kernel with a 0-AO gto placeholder --
-            // the mirror of the REAL `OrbData::from_py` pure `AOs_plane_wave_data` path
-            // (and of the complex PW *child* branch above). Skips `_num_ao_kernel`, which
-            // this leaf does not carry (it exposes `_gk_vectors_jnp` / `_g_vectors_jnp`).
-            pw = Some(crate::complex_ao::ComplexPwData::from_py(&aos_py)?);
-            None
-        } else {
-            Some(aos_py.clone())
-        };
-        // gto block (`None` for a pure complex B-spline / plane-wave leaf -> 0-AO placeholder).
-        let (aos, image_phase, wrap) = match &gto_py {
-            None => (AosGtoData::empty(), Vec::new(), None),
-            Some(gto_py) => {
-                let aos = AosGtoData::from_py(gto_py)?;
-                // Twist (`_ComplexBlochPGTOMixin`) leaf carries `_image_phase_factors` =
-                // e^{ik*T} per kernel-AO. A REAL-Gamma pgto child (k = 0) lacks it; at
-                // k = 0 every phase is 1, so fall back to ones and the complex fold
-                // reduces to the plain real sum.
-                let image_phase: Vec<Complex64> = match gto_py.getattr("_image_phase_factors") {
-                    Ok(a) => {
-                        let ipf: numpy::PyReadonlyArray1<Complex64> =
-                            np.call_method1("asarray", (a,))?.extract()?;
-                        ipf.as_array().to_vec()
+                let aos = AosGtoData::from_py(&child_py)?;
+                let image_phase = match child_py.getattr("_image_phase_factors") {
+                    Ok(value) => {
+                        let phases: numpy::PyReadonlyArray1<Complex64> =
+                            np.call_method1("asarray", (value,))?.extract()?;
+                        phases.as_array().to_vec()
                     }
                     Err(_) => vec![Complex64::new(1.0, 0.0); aos.num_ao_kernel],
                 };
-                let wrap = Self::wrap_from_py(&np, gto_py, &aos)?;
-                (aos, image_phase, wrap)
-            }
-        };
-        let extra_rows = pw
-            .as_ref()
-            .map(|p| p.num_ao)
-            .or_else(|| bspline.as_ref().map(|b| b.num_ao))
-            .unwrap_or(0);
+                let wrap = Self::wrap_from_py(&np, &child_py, &aos)?;
+                ComplexAoLeaf::Gto(Box::new(ComplexGtoLeaf {
+                    aos,
+                    image_phase,
+                    wrap,
+                }))
+            };
+            let num_ao = leaf.num_ao();
+            children.push(ComplexAoChild { offset, leaf });
+            offset += num_ao;
+        }
         crate::determinant::check_native_ao_rank(
             "complex",
             &aos_py,
-            aos.num_ao + extra_rows,
+            offset,
             0,
             mo.as_ref().map(|c| c.ncols()),
         )?;
         Ok(ComplexOrb {
-            precision_policy: crate::construction_precision_policy(),
-            aos,
-            image_phase,
+            children,
             mo,
-            pw,
-            gto_first,
-            wrap,
-            bspline,
             tiled: None,
         })
     }
@@ -319,30 +287,14 @@ impl ComplexOrb {
         }
     }
 
-    /// gto AO values with periodic wrap+restore (jqmc convention). `None` wrap ->
-    /// evaluate at raw r (molecular / Gamma).
-    fn gto_value(&self, r: &ArrayView2<f64>) -> Array2<Complex64> {
-        let f32_arithmetic = self.precision_policy.is_f32(self.aos.value_zone);
-        match &self.wrap {
-            None => crate::complex_ao::compute_aos_complex_with_policy(
-                &self.aos,
-                &self.image_phase,
-                r,
-                f32_arithmetic,
-            ),
+    fn gto_value(gto: &ComplexGtoLeaf, r: &ArrayView2<f64>) -> Array2<Complex64> {
+        match &gto.wrap {
+            None => crate::complex_ao::compute_aos_complex(&gto.aos, &gto.image_phase, r),
             Some(w) => {
                 let (rw, restore) = w.wrap(r);
-                let mut v = crate::complex_ao::compute_aos_complex_with_policy(
-                    &self.aos,
-                    &self.image_phase,
-                    &rw.view(),
-                    f32_arithmetic,
-                );
-                if f32_arithmetic {
-                    crate::complex_ao::apply_restore_f32(&mut v, &restore);
-                } else {
-                    crate::complex_ao::apply_restore(&mut v, &restore);
-                }
+                let mut v =
+                    crate::complex_ao::compute_aos_complex(&gto.aos, &gto.image_phase, &rw.view());
+                crate::complex_ao::apply_restore(&mut v, &restore);
                 v
             }
         }
@@ -352,7 +304,7 @@ impl ComplexOrb {
     /// per-electron factor -- locally constant in r, so it multiplies val/grad/lap).
     #[allow(clippy::type_complexity)]
     fn gto_vgl(
-        &self,
+        gto: &ComplexGtoLeaf,
         r: &ArrayView2<f64>,
     ) -> (
         Array2<Complex64>,
@@ -361,28 +313,13 @@ impl ComplexOrb {
         Array2<Complex64>,
         Array2<Complex64>,
     ) {
-        let value_f32 = self.precision_policy.is_f32(self.aos.value_zone);
-        match &self.wrap {
-            None => crate::complex_ao::compute_aos_vgl_complex_with_policy(
-                &self.aos,
-                &self.image_phase,
-                r,
-                value_f32,
-            ),
+        match &gto.wrap {
+            None => compute_aos_vgl_complex(&gto.aos, &gto.image_phase, r),
             Some(w) => {
                 let (rw, restore) = w.wrap(r);
                 let (mut v, mut gx, mut gy, mut gz, mut l) =
-                    crate::complex_ao::compute_aos_vgl_complex_with_policy(
-                        &self.aos,
-                        &self.image_phase,
-                        &rw.view(),
-                        value_f32,
-                    );
-                if value_f32 {
-                    crate::complex_ao::apply_restore_f32(&mut v, &restore);
-                } else {
-                    crate::complex_ao::apply_restore(&mut v, &restore);
-                }
+                    compute_aos_vgl_complex(&gto.aos, &gto.image_phase, &rw.view());
+                crate::complex_ao::apply_restore(&mut v, &restore);
                 for a in [&mut gx, &mut gy, &mut gz, &mut l] {
                     crate::complex_ao::apply_restore(a, &restore);
                 }
@@ -391,91 +328,133 @@ impl ComplexOrb {
         }
     }
 
-    /// Full complex AO block (gto (+) pw or gto (+) bspline in the composite
-    /// ordering), pre-MO. The B-spline block carries its own Bloch phase.
+    fn stack_blocks(blocks: &[Array2<Complex64>], ncols: usize) -> Array2<Complex64> {
+        let nrows = blocks.iter().map(Array2::nrows).sum();
+        let mut out = Array2::<Complex64>::zeros((nrows, ncols));
+        let mut offset = 0usize;
+        for block in blocks {
+            out.slice_mut(numpy::ndarray::s![offset..offset + block.nrows(), ..])
+                .assign(block);
+            offset += block.nrows();
+        }
+        out
+    }
+
     fn ao_full(&self, r: &ArrayView2<f64>) -> Array2<Complex64> {
         if let Some(tiled) = &self.tiled {
             return tiled.value(r);
         }
-        let ao_f32 = self.precision_policy.is_f32("ao_eval");
-        if let Some(bs) = &self.bspline {
-            let bv = crate::timed!("corb.ao_bspline", bs.value_with_policy(r, ao_f32));
-            if self.aos.num_ao == 0 {
-                return bv;
-            }
-            let gto = crate::timed!("corb.ao_gto", self.gto_value(r));
-            return if self.gto_first {
-                vstack_c(&gto, &bv)
-            } else {
-                vstack_c(&bv, &gto)
-            };
-        }
-        let gto = crate::timed!("corb.ao_gto", self.gto_value(r));
-        match &self.pw {
-            None => gto,
-            Some(pw) => {
-                let pwv = crate::timed!(
-                    "corb.ao_pw",
-                    crate::complex_ao::compute_pw_complex_with_policy(pw, r, ao_f32)
-                );
-                if self.gto_first {
-                    vstack_c(&gto, &pwv)
-                } else {
-                    vstack_c(&pwv, &gto)
+        let blocks: Vec<Array2<Complex64>> = self
+            .children
+            .iter()
+            .map(|child| match &child.leaf {
+                ComplexAoLeaf::Gto(gto) => {
+                    crate::timed!("corb.ao_gto", Self::gto_value(gto, r))
                 }
-            }
-        }
+                ComplexAoLeaf::Pw(pw) => {
+                    crate::timed!("corb.ao_pw", crate::complex_ao::compute_pw_complex(pw, r))
+                }
+                ComplexAoLeaf::Bspline(bspline) => {
+                    crate::timed!("corb.ao_bspline", bspline.value(r))
+                }
+            })
+            .collect();
+        Self::stack_blocks(&blocks, r.nrows())
     }
 
-    /// Complex AO values `(num_ao, N)` (before the MO transform; gto(+)pw composite).
+    /// Complex AO values `(num_ao, N)` before the MO transform, in Python child order.
     pub fn ao(&self, r: &ArrayView2<f64>) -> Array2<Complex64> {
         self.ao_full(r)
     }
 
     /// Complex AO gradient `[dx,dy,dz]` at num_ao rank (before MO; gto wrap+restore).
     pub fn ao_grad(&self, r: &ArrayView2<f64>) -> [Array2<Complex64>; 3] {
-        let (_, gx, gy, gz, _) = self.gto_vgl(r);
-        [gx, gy, gz]
+        let blocks: Vec<[Array2<Complex64>; 3]> = self
+            .gto_children()
+            .map(|(_, gto)| {
+                let (_, gx, gy, gz, _) = Self::gto_vgl(gto, r);
+                [gx, gy, gz]
+            })
+            .collect();
+        std::array::from_fn(|axis| {
+            Self::stack_blocks(
+                &blocks
+                    .iter()
+                    .map(|block| block[axis].clone())
+                    .collect::<Vec<_>>(),
+                r.nrows(),
+            )
+        })
     }
 
     /// Complex AO `grad(grad^2AO)` `[dx,dy,dz]` at num_ao rank (sphe leaf; gto wrap+restore).
     pub fn ao_gradlap(&self, r: &ArrayView2<f64>) -> [Array2<Complex64>; 3] {
-        match &self.wrap {
-            None => crate::complex_ao::compute_aos_gradlap_complex(&self.aos, &self.image_phase, r),
-            Some(w) => {
-                let (rw, restore) = w.wrap(r);
-                let mut g = crate::complex_ao::compute_aos_gradlap_complex(
-                    &self.aos,
-                    &self.image_phase,
-                    &rw.view(),
-                );
-                for a in g.iter_mut() {
-                    crate::complex_ao::apply_restore(a, &restore);
+        let blocks: Vec<[Array2<Complex64>; 3]> = self
+            .gto_children()
+            .map(|(_, gto)| match &gto.wrap {
+                None => {
+                    crate::complex_ao::compute_aos_gradlap_complex(&gto.aos, &gto.image_phase, r)
                 }
-                g
-            }
-        }
+                Some(w) => {
+                    let (rw, restore) = w.wrap(r);
+                    let mut values = crate::complex_ao::compute_aos_gradlap_complex(
+                        &gto.aos,
+                        &gto.image_phase,
+                        &rw.view(),
+                    );
+                    for value in &mut values {
+                        crate::complex_ao::apply_restore(value, &restore);
+                    }
+                    values
+                }
+            })
+            .collect();
+        std::array::from_fn(|axis| {
+            Self::stack_blocks(
+                &blocks
+                    .iter()
+                    .map(|block| block[axis].clone())
+                    .collect::<Vec<_>>(),
+                r.nrows(),
+            )
+        })
     }
 
     /// Complex AO Hessian `grad_agrad_b AO` (3x3) at num_ao rank (sphe leaf; wrap+restore).
     pub fn ao_hessian(&self, r: &ArrayView2<f64>) -> [[Array2<Complex64>; 3]; 3] {
-        match &self.wrap {
-            None => crate::complex_ao::compute_aos_hessian_complex(&self.aos, &self.image_phase, r),
-            Some(w) => {
-                let (rw, restore) = w.wrap(r);
-                let mut h = crate::complex_ao::compute_aos_hessian_complex(
-                    &self.aos,
-                    &self.image_phase,
-                    &rw.view(),
-                );
-                for row in h.iter_mut() {
-                    for a in row.iter_mut() {
-                        crate::complex_ao::apply_restore(a, &restore);
-                    }
+        let blocks: Vec<[[Array2<Complex64>; 3]; 3]> = self
+            .gto_children()
+            .map(|(_, gto)| match &gto.wrap {
+                None => {
+                    crate::complex_ao::compute_aos_hessian_complex(&gto.aos, &gto.image_phase, r)
                 }
-                h
-            }
-        }
+                Some(w) => {
+                    let (rw, restore) = w.wrap(r);
+                    let mut values = crate::complex_ao::compute_aos_hessian_complex(
+                        &gto.aos,
+                        &gto.image_phase,
+                        &rw.view(),
+                    );
+                    for row in &mut values {
+                        for value in row {
+                            crate::complex_ao::apply_restore(value, &restore);
+                        }
+                    }
+                    values
+                }
+            })
+            .collect();
+        std::array::from_fn(|a| {
+            std::array::from_fn(|b| {
+                Self::stack_blocks(
+                    &blocks
+                        .iter()
+                        .map(|block| block[a][b].clone())
+                        .collect::<Vec<_>>(),
+                    r.nrows(),
+                )
+            })
+        })
     }
 
     /// Complex orbital values `(num_orb, N)`.
@@ -497,70 +476,88 @@ impl ComplexOrb {
             let [v, gx, gy, gz, lap] = tiled.value_grad_lap(r);
             return (v, [gx, gy, gz], lap);
         }
-        let cat = |a: &Array2<Complex64>, b: &Array2<Complex64>| {
-            if self.gto_first {
-                vstack_c(a, b)
-            } else {
-                vstack_c(b, a)
-            }
-        };
-        let (v, gx, gy, gz, l) = if let Some(bs) = &self.bspline {
-            let (bv, bg, bl) = bs.value_grad_lap(r);
-            if self.aos.num_ao == 0 {
-                (bv, bg[0].clone(), bg[1].clone(), bg[2].clone(), bl)
-            } else {
-                let (gv, ggx, ggy, ggz, gl) = self.gto_vgl(r);
-                (
-                    cat(&gv, &bv),
-                    cat(&ggx, &bg[0]),
-                    cat(&ggy, &bg[1]),
-                    cat(&ggz, &bg[2]),
-                    cat(&gl, &bl),
-                )
-            }
-        } else {
-            let (gv, ggx, ggy, ggz, gl) = self.gto_vgl(r);
-            match &self.pw {
-                None => (gv, ggx, ggy, ggz, gl),
-                Some(pw) => {
-                    let (pv, pg, pl) = crate::complex_ao::compute_pw_vgl_complex(pw, r);
-                    (
-                        cat(&gv, &pv),
-                        cat(&ggx, &pg[0]),
-                        cat(&ggy, &pg[1]),
-                        cat(&ggz, &pg[2]),
-                        cat(&gl, &pl),
-                    )
-                }
-            }
-        };
+        let (v, [gx, gy, gz], l) = self.ao_value_grad_lap(r);
         match &self.mo {
             Some(c) => (c.dot(&v), [c.dot(&gx), c.dot(&gy), c.dot(&gz)], c.dot(&l)),
             None => (v, [gx, gy, gz], l),
         }
     }
 
-    /// Full pre-MO AO rank (gto block + plane-wave / B-spline child).
+    #[allow(clippy::type_complexity)]
+    fn ao_value_grad_lap(
+        &self,
+        r: &ArrayView2<f64>,
+    ) -> (Array2<Complex64>, [Array2<Complex64>; 3], Array2<Complex64>) {
+        let blocks: Vec<(Array2<Complex64>, [Array2<Complex64>; 3], Array2<Complex64>)> = self
+            .children
+            .iter()
+            .map(|child| match &child.leaf {
+                ComplexAoLeaf::Gto(gto) => {
+                    let (v, gx, gy, gz, lap) = Self::gto_vgl(gto, r);
+                    (v, [gx, gy, gz], lap)
+                }
+                ComplexAoLeaf::Pw(pw) => crate::complex_ao::compute_pw_vgl_complex(pw, r),
+                ComplexAoLeaf::Bspline(bspline) => bspline.value_grad_lap(r),
+            })
+            .collect();
+        let v = Self::stack_blocks(
+            &blocks
+                .iter()
+                .map(|block| block.0.clone())
+                .collect::<Vec<_>>(),
+            r.nrows(),
+        );
+        let gx = Self::stack_blocks(
+            &blocks
+                .iter()
+                .map(|block| block.1[0].clone())
+                .collect::<Vec<_>>(),
+            r.nrows(),
+        );
+        let gy = Self::stack_blocks(
+            &blocks
+                .iter()
+                .map(|block| block.1[1].clone())
+                .collect::<Vec<_>>(),
+            r.nrows(),
+        );
+        let gz = Self::stack_blocks(
+            &blocks
+                .iter()
+                .map(|block| block.1[2].clone())
+                .collect::<Vec<_>>(),
+            r.nrows(),
+        );
+        let l = Self::stack_blocks(
+            &blocks
+                .iter()
+                .map(|block| block.2.clone())
+                .collect::<Vec<_>>(),
+            r.nrows(),
+        );
+        (v, [gx, gy, gz], l)
+    }
+
     pub(crate) fn num_ao_total(&self) -> usize {
-        self.aos.num_ao + self.num_extra_ao()
+        self.children
+            .last()
+            .map_or(0, |child| child.offset + child.leaf.num_ao())
     }
 
     /// Gate of the FAST ECP mesh AO-space contraction [`Self::mesh_wdot_into`]:
-    /// a gto block evaluated in an fp64 value zone (`aos.value_zone`: the Bloch
-    /// `ao_bloch_eval` zone is fp64 in both precision modes; an fp32 gto zone would
-    /// round AO values the fp64 Bloch dot never forms), a non-empty AO block, a gto
-    /// block that the screened Bloch dot covers (`atomic_orbital::bloch_mesh_dot_ok`),
-    /// at most one extra child, and an MO layer (when present) of AO rank. An fp32
-    /// `ao_eval` zone is covered: the plane-wave / B-spline child is then contracted
-    /// from its zone-local fp32 values (see [`Self::mesh_wdot_into`]). Decline keeps
+    /// a non-empty AO basis, GTO children covered by the screened Bloch dot
+    /// (`atomic_orbital::bloch_mesh_dot_ok`), and an MO layer (when present) of AO rank. Decline keeps
     /// the orbital-rank candidate table (`complex_candidate_batch`).
     pub(crate) fn mesh_wdot_ok(&self) -> bool {
-        (self.aos.num_ao == 0 || !self.precision_policy.is_f32(self.aos.value_zone))
+        self.tiled.is_none()
             && self.num_ao_total() > 0
-            && !(self.pw.is_some() && self.bspline.is_some())
-            && (self.aos.num_ao == 0
-                || (crate::atomic_orbital::bloch_mesh_dot_ok(&self.aos)
-                    && self.image_phase.len() == self.aos.num_ao_kernel))
+            && self.children.iter().all(|child| match &child.leaf {
+                ComplexAoLeaf::Gto(gto) => {
+                    crate::atomic_orbital::bloch_mesh_dot_ok(&gto.aos)
+                        && gto.image_phase.len() == gto.aos.num_ao_kernel
+                }
+                ComplexAoLeaf::Pw(_) | ComplexAoLeaf::Bspline(_) => true,
+            })
             && self
                 .mo
                 .as_ref()
@@ -568,20 +565,17 @@ impl ComplexOrb {
     }
 
     /// FAST ECP mesh AO-space contraction: `out[v] = Sum_mu w_mu AO_mu(pts[v])` over
-    /// the full pre-MO complex AO block (gto (+) pw / B-spline in `gto_first` order),
+    /// the full pre-MO complex AO basis in Python child order,
     /// `w = w_re + i w_im` of length [`Self::num_ao_total`]. The orbital value is
     /// `C AO`, so with `w = q C` this equals `q . value(pts[v])` -- the candidate
     /// table's affine det-ratio term -- without forming the AO or MO mesh. Same
-    /// conventions as [`Self::ao`]: the gto block is evaluated at the home-cell
+    /// conventions as [`Self::ao`]: each GTO child is evaluated at the home-cell
     /// wrapped point times the wrap-restore phase (`WrapCtx`), as the screened
     /// Bloch dot `atomic_orbital::dot_aos_multi_cutoff_bloch` (FAST value screens,
-    /// absolute bound 1e-12 per dropped AO value); the plane waves and the B-spline
-    /// child at the RAW point. Twist plane waves use the same vectorized `sincos`
-    /// as `compute_pw_complex_with_policy`; the Gamma real cos/sin child the
-    /// scalar `cos` of its value kernel. Under an fp32 `ao_eval` zone the child is
-    /// contracted from its zone-local fp32 values instead (the batch
-    /// `compute_pw_complex_with_policy(.., true)` / B-spline `value_with_policy(.., true)`
-    /// of the candidate route's [`Self::ao`]), in fp64. fp-reassociated relative to
+    /// absolute bound 1e-12 per dropped AO value); plane-wave and B-spline children
+    /// at the RAW point. Twist plane waves use the same vectorized `sincos`
+    /// as `compute_pw_complex`; the Gamma real cos/sin child the
+    /// scalar `cos` of its value kernel. fp-reassociated relative to
     /// `q . value(pts)`: FAST route only, caller-gated by [`Self::mesh_wdot_ok`].
     pub(crate) fn mesh_wdot_into(
         &self,
@@ -595,126 +589,87 @@ impl ComplexOrb {
         debug_assert_eq!(w_re.len(), self.num_ao_total());
         debug_assert_eq!(w_im.len(), self.num_ao_total());
         debug_assert_eq!(out.len(), nv);
-        let n_gto = self.aos.num_ao;
-        let n_extra = self.num_extra_ao();
-        let (gto_off, extra_off) = if self.gto_first {
-            (0, n_gto)
-        } else {
-            (n_extra, 0)
-        };
-        let zero = Complex64::new(0.0, 0.0);
-        out.fill(zero);
-        if n_gto > 0 {
-            let sc = &mut *scratch;
-            sc.pts.clear();
-            sc.restore.clear();
-            match &self.wrap {
-                None => sc.pts.extend_from_slice(pts),
-                Some(w) => {
-                    for &p in pts {
-                        let (rw, ph) = w.wrap_point(p);
-                        sc.pts.push(rw);
-                        sc.restore.push(ph);
-                    }
-                }
-            }
-            sc.g_re.resize(nv, 0.0);
-            sc.g_im.resize(nv, 0.0);
-            crate::atomic_orbital::dot_aos_multi_cutoff_bloch(
-                &self.aos,
-                &sc.pts,
-                &w_re[gto_off..gto_off + n_gto],
-                &w_im[gto_off..gto_off + n_gto],
-                &self.image_phase,
-                &mut sc.g_re[..nv],
-                &mut sc.g_im[..nv],
-            );
-            for (v, out_v) in out[..nv].iter_mut().enumerate() {
-                let g = Complex64::new(sc.g_re[v], sc.g_im[v]);
-                *out_v = if self.wrap.is_some() {
-                    g * sc.restore[v]
-                } else {
-                    g
-                };
-            }
-        }
-        self.extra_wdot_add(
-            &w_re[extra_off..extra_off + n_extra],
-            &w_im[extra_off..extra_off + n_extra],
-            pts,
-            scratch,
-            out,
-        );
-    }
-
-    /// Plane-wave / B-spline child part of [`Self::mesh_wdot_into`], added to `out`.
-    fn extra_wdot_add(
-        &self,
-        w_re: &[f64],
-        w_im: &[f64],
-        pts: &[[f64; 3]],
-        sc: &mut MeshWdotScratch,
-        out: &mut [Complex64],
-    ) {
-        if self.precision_policy.is_f32("ao_eval") && (self.pw.is_some() || self.bspline.is_some())
-        {
-            // fp32 `ao_eval` zone: the child's zone-local fp32 values, exactly as the
-            // candidate route's `ao_full` evaluates them, contracted with `w` in fp64.
-            let r = Array2::from_shape_fn((pts.len(), 3), |(v, c)| pts[v][c]);
-            let vals = if let Some(pw) = &self.pw {
-                crate::complex_ao::compute_pw_complex_with_policy(pw, &r.view(), true)
-            } else if let Some(bs) = &self.bspline {
-                bs.value_with_policy(&r.view(), true)
-            } else {
-                return;
-            };
-            for (v, o) in out.iter_mut().enumerate() {
-                let mut acc = Complex64::new(0.0, 0.0);
-                for k in 0..vals.nrows() {
-                    acc += Complex64::new(w_re[k], w_im[k]) * vals[[k, v]];
-                }
-                *o += acc;
-            }
-            return;
-        }
-        if let Some(pw) = &self.pw {
-            let n = pw.num_ao;
-            sc.th.resize(n, 0.0);
-            sc.sn.resize(n, 0.0);
-            sc.cs.resize(n, 0.0);
-            for (v, p) in pts.iter().enumerate() {
-                for k in 0..n {
-                    let g = pw.gk[k];
-                    sc.th[k] = g[0] * p[0] + g[1] * p[1] + g[2] * p[2];
-                }
-                let (mut acc_re, mut acc_im) = (0.0_f64, 0.0_f64);
-                match &pw.phase_is_sin {
-                    None => {
-                        crate::atomic_orbital::sincos_pd_into(
-                            &sc.th[..n],
-                            &mut sc.sn[..n],
-                            &mut sc.cs[..n],
-                        );
-                        for k in 0..n {
-                            acc_re += w_re[k] * sc.cs[k] - w_im[k] * sc.sn[k];
-                            acc_im += w_re[k] * sc.sn[k] + w_im[k] * sc.cs[k];
+        out.fill(Complex64::new(0.0, 0.0));
+        for child in &self.children {
+            let n = child.leaf.num_ao();
+            let wr = &w_re[child.offset..child.offset + n];
+            let wi = &w_im[child.offset..child.offset + n];
+            match &child.leaf {
+                ComplexAoLeaf::Gto(gto) => {
+                    scratch.pts.clear();
+                    scratch.restore.clear();
+                    match &gto.wrap {
+                        None => scratch.pts.extend_from_slice(pts),
+                        Some(w) => {
+                            for &point in pts {
+                                let (wrapped, phase) = w.wrap_point(point);
+                                scratch.pts.push(wrapped);
+                                scratch.restore.push(phase);
+                            }
                         }
                     }
-                    Some(s) => {
-                        for k in 0..n {
-                            let c = (sc.th[k] - s[k] * std::f64::consts::FRAC_PI_2).cos();
-                            acc_re += w_re[k] * c;
-                            acc_im += w_im[k] * c;
-                        }
+                    scratch.g_re.resize(nv, 0.0);
+                    scratch.g_im.resize(nv, 0.0);
+                    crate::atomic_orbital::dot_aos_multi_cutoff_bloch(
+                        &gto.aos,
+                        &scratch.pts,
+                        wr,
+                        wi,
+                        &gto.image_phase,
+                        &mut scratch.g_re[..nv],
+                        &mut scratch.g_im[..nv],
+                    );
+                    for (v, out_value) in out.iter_mut().enumerate().take(nv) {
+                        let value = Complex64::new(scratch.g_re[v], scratch.g_im[v]);
+                        *out_value += if gto.wrap.is_some() {
+                            value * scratch.restore[v]
+                        } else {
+                            value
+                        };
                     }
                 }
-                out[v] += Complex64::new(acc_re, acc_im);
-            }
-        } else if let Some(bs) = &self.bspline {
-            sc.b_re.resize(bs.num_ao, 0.0);
-            sc.b_im.resize(bs.num_ao, 0.0);
-            for (v, &p) in pts.iter().enumerate() {
-                out[v] += bs.wdot_single(p, w_re, w_im, &mut sc.b_re, &mut sc.b_im);
+                ComplexAoLeaf::Pw(pw) => {
+                    let n = pw.num_ao;
+                    scratch.th.resize(n, 0.0);
+                    scratch.sn.resize(n, 0.0);
+                    scratch.cs.resize(n, 0.0);
+                    for (v, p) in pts.iter().enumerate() {
+                        for k in 0..n {
+                            let g = pw.gk[k];
+                            scratch.th[k] = g[0] * p[0] + g[1] * p[1] + g[2] * p[2];
+                        }
+                        let (mut acc_re, mut acc_im) = (0.0_f64, 0.0_f64);
+                        match &pw.phase_is_sin {
+                            None => {
+                                crate::atomic_orbital::sincos_pd_into(
+                                    &scratch.th[..n],
+                                    &mut scratch.sn[..n],
+                                    &mut scratch.cs[..n],
+                                );
+                                for k in 0..n {
+                                    acc_re += wr[k] * scratch.cs[k] - wi[k] * scratch.sn[k];
+                                    acc_im += wr[k] * scratch.sn[k] + wi[k] * scratch.cs[k];
+                                }
+                            }
+                            Some(s) => {
+                                for k in 0..n {
+                                    let c =
+                                        (scratch.th[k] - s[k] * std::f64::consts::FRAC_PI_2).cos();
+                                    acc_re += wr[k] * c;
+                                    acc_im += wi[k] * c;
+                                }
+                            }
+                        }
+                        out[v] += Complex64::new(acc_re, acc_im);
+                    }
+                }
+                ComplexAoLeaf::Bspline(bs) => {
+                    scratch.b_re.resize(bs.num_ao, 0.0);
+                    scratch.b_im.resize(bs.num_ao, 0.0);
+                    for (v, &p) in pts.iter().enumerate() {
+                        out[v] += bs.wdot_single(p, wr, wi, &mut scratch.b_re, &mut scratch.b_im);
+                    }
+                }
             }
         }
     }
@@ -726,7 +681,7 @@ impl ComplexOrb {
         }
         match &self.mo {
             Some(c) => c.nrows(),
-            None => self.aos.num_ao + self.num_extra_ao(),
+            None => self.num_ao_total(),
         }
     }
 
@@ -744,45 +699,38 @@ impl ComplexOrb {
         Ok(())
     }
 
-    /// AO count of the non-gto child (plane-wave or B-spline), 0 for a single leaf.
-    pub(crate) fn num_extra_ao(&self) -> usize {
-        self.pw
-            .as_ref()
-            .map(|p| p.num_ao)
-            .or_else(|| self.bspline.as_ref().map(|b| b.num_ao))
-            .unwrap_or(0)
+    pub(crate) fn gto_children(&self) -> impl Iterator<Item = (&ComplexAoChild, &ComplexGtoLeaf)> {
+        self.children.iter().filter_map(|child| match &child.leaf {
+            ComplexAoLeaf::Gto(gto) => Some((child, gto.as_ref())),
+            _ => None,
+        })
     }
 
-    /// Row offset of the gto block in the (pre-MO) AO ordering.
-    pub(crate) fn gto_ao_offset(&self) -> usize {
-        if self.gto_first {
-            0
-        } else {
-            self.num_extra_ao()
-        }
+    pub(crate) fn pw_children(
+        &self,
+    ) -> impl Iterator<Item = (&ComplexAoChild, &crate::complex_ao::ComplexPwData)> {
+        self.children.iter().filter_map(|child| match &child.leaf {
+            ComplexAoLeaf::Pw(pw) => Some((child, pw)),
+            _ => None,
+        })
     }
 
-    /// True when the J3 kernels must work at ORBITAL rank (`value_grad_lap`, MO
-    /// applied before `Re`) and MO-project their real cotangents back to AO rank
-    /// (`mo_project_t`), instead of the AO-rank shortcut that equates orbital and
-    /// AO rows. The MO criterion is the one the forward orbital evaluators
-    /// (`value` / `value_grad_lap`) use: an MO layer is present. The shortcut is
-    /// valid only for a bare (MO-free) gto / gto(+)PW basis; deciding by the MO
-    /// SHAPE would send a square non-identity MO to it and silently drop `C`
-    /// (issue #119). An identity MO takes the orbital-rank path too, where `C = I`
-    /// reproduces the AO-rank fields. A B-spline child's rows are never carried by
-    /// the AO-rank shortcut either (issues #88/#89).
-    pub(crate) fn j3_orbital_rank(&self) -> bool {
-        self.bspline.is_some() || self.mo.is_some()
+    pub(crate) fn bspline_children(
+        &self,
+    ) -> impl Iterator<Item = (&ComplexAoChild, &crate::bspline::AosBsplineComplexData)> {
+        self.children.iter().filter_map(|child| match &child.leaf {
+            ComplexAoLeaf::Bspline(bspline) => Some((child, bspline.as_ref())),
+            _ => None,
+        })
     }
 
-    /// `C^T bar` (AO rank, complex) for a real orbital-rank cotangent `bar`; `bar`
-    /// itself when there is no MO layer.
-    pub(crate) fn mo_project_t(&self, bar: &Array2<f64>) -> Array2<Complex64> {
-        let barc = bar.mapv(|x| Complex64::new(x, 0.0));
-        match &self.mo {
-            Some(c) => c.t().dot(&barc),
-            None => barc,
+    pub(crate) fn sole_gto(&self) -> Option<&ComplexGtoLeaf> {
+        match self.children.as_slice() {
+            [ComplexAoChild {
+                leaf: ComplexAoLeaf::Gto(gto),
+                ..
+            }] => Some(gto),
+            _ => None,
         }
     }
 }
@@ -852,7 +800,7 @@ impl ComplexGeminal {
     pub(crate) fn bspline_coefficient_storage_count(&self) -> usize {
         let mut ptrs = std::collections::HashSet::<usize>::new();
         for orb in [&self.orb_up, &self.orb_dn] {
-            if let Some(bspline) = orb.bspline.as_ref() {
+            for (_, bspline) in orb.bspline_children() {
                 ptrs.extend(bspline.coefficient_storage_ptrs());
             }
         }
@@ -1024,20 +972,16 @@ pub fn compute_ln_det_complex(
 /// pure-pgto orb. `ao_grad`/`ao_gradlap`/`ao_hessian` are GTO-only, so cm (which
 /// spans gto+pw after `moT*bar`) must be trimmed to match.
 pub(crate) fn gto_slice_cm(orb: &ComplexOrb, cm: Array2<Complex64>) -> Array2<Complex64> {
-    // Keep only the atom-centered GTO rows (the extra PW / B-spline block carries no
-    // nuclear force -- dAO/dR = 0). Pure PW / pure B-spline => 0 GTO rows.
-    let num_extra = orb
-        .pw
-        .as_ref()
-        .map(|p| p.num_ao)
-        .or_else(|| orb.bspline.as_ref().map(|b| b.num_ao))
-        .unwrap_or(0);
-    if num_extra == 0 {
-        return cm;
+    let num_gto: usize = orb.gto_children().map(|(_, gto)| gto.aos.num_ao).sum();
+    let mut out = Array2::<Complex64>::zeros((num_gto, cm.ncols()));
+    let mut target = 0usize;
+    for (child, gto) in orb.gto_children() {
+        let count = gto.aos.num_ao;
+        out.slice_mut(numpy::ndarray::s![target..target + count, ..])
+            .assign(&cm.slice(numpy::ndarray::s![child.offset..child.offset + count, ..]));
+        target += count;
     }
-    let g0 = if orb.gto_first { 0 } else { num_extra };
-    cm.slice(numpy::ndarray::s![g0..g0 + (cm.nrows() - num_extra), ..])
-        .to_owned()
+    out
 }
 
 pub fn pbc_det_pulay_force_complex(
@@ -1254,20 +1198,12 @@ pub fn grad_t_wrt_r_complex_withj(
         // Composite pgto(+)pw: cm spans gto (image-tiled) + pw; ao_grad/gradlap/
         // hessian are GTO-only, and the PW has no atom force (R-independent) ->
         // slice cm to the GTO rows.
-        let (gto0, num_gto) = match &orb.pw {
-            Some(pw) => (
-                if orb.gto_first { 0 } else { pw.num_ao },
-                cm_orb0.nrows() - pw.num_ao,
-            ),
-            None => (0, cm_orb0.nrows()),
-        };
-        let gsl = |cm: &Array2<Complex64>| {
-            cm.slice(numpy::ndarray::s![gto0..gto0 + num_gto, ..])
-                .to_owned()
-        };
-        let cm_orb = gsl(&cm_orb0);
-        let cm_lap = gsl(&cm_lap0);
-        let cm_gou: Vec<Array2<Complex64>> = cm_gou0.iter().map(gsl).collect();
+        let cm_orb = gto_slice_cm(orb, cm_orb0);
+        let cm_lap = gto_slice_cm(orb, cm_lap0);
+        let cm_gou: Vec<Array2<Complex64>> = cm_gou0
+            .into_iter()
+            .map(|cm| gto_slice_cm(orb, cm))
+            .collect();
         let g = orb.ao_grad(r);
         let gl = orb.ao_gradlap(r);
         let h = orb.ao_hessian(r);
@@ -1307,7 +1243,7 @@ pub fn grad_t_wrt_r_complex_withj(
     );
     // Jastrow side: bar_gj = -(gJ + Re gD) (J1/J3 derivs real -> only Re(gD) survives).
     if jastrow.is_some() {
-        let (gd_up, gd_dn, _, _) = grads_and_laplacian_ln_det_complex(gem, r_up, r_dn);
+        let (gd_up, gd_dn, _, _) = grads_and_laplacian_ratio_det_complex(gem, r_up, r_dn);
         let n_up = r_up.nrows();
         let n_e = n_up + r_dn.nrows();
         let bar_gj = |e: usize, d: usize| -> f64 {
@@ -1842,36 +1778,155 @@ pub fn complex_det_kinetic_grads(
         // (BOTH axes -- nuclear force via the translation identity + electron kinetic force)
         // and `num_extra` PW/B-spline rows (electron axis ONLY -- dAO/dR = 0). `gto_first`
         // fixes the row order. Pure PW / pure B-spline => num_gto = 0 (empty gto block).
-        let num_extra = orb
-            .pw
-            .as_ref()
-            .map(|p| p.num_ao)
-            .or_else(|| orb.bspline.as_ref().map(|b| b.num_ao))
-            .unwrap_or(0);
-        let total = cm_orb0.nrows();
-        let num_gto = total - num_extra;
-        let gto0 = if orb.gto_first { 0 } else { num_extra };
-        let extra0 = if orb.gto_first { num_gto } else { 0 };
+        let num_gto: usize = orb.gto_children().map(|(_, gto)| gto.aos.num_ao).sum();
         let sl = |cm: &Array2<Complex64>, off: usize, len: usize| {
             cm.slice(numpy::ndarray::s![off..off + len, ..]).to_owned()
         };
+        let mut legacy_gtos = orb.gto_children();
+        let legacy_gto = legacy_gtos.next();
+        let one_gto = legacy_gtos.next().is_none();
+        let mut legacy_extras = orb
+            .children
+            .iter()
+            .filter(|child| !matches!(child.leaf, ComplexAoLeaf::Gto(_)));
+        let legacy_extra = legacy_extras.next();
+        let one_extra = legacy_extras.next().is_none();
+        if one_gto && one_extra {
+            // Keep the pre-general-composite force path intact for old inputs.  Its GTO then
+            // extra sequencing is part of the bitwise compatibility contract; child.offset is
+            // the only replacement for the old gto_first-derived offsets.
+            if let Some((gto_child, gto)) = legacy_gto {
+                let num_gto = gto.aos.num_ao;
+                let cm_orb = sl(&cm_orb0, gto_child.offset, num_gto);
+                let cm_lap = sl(&cm_lap0, gto_child.offset, num_gto);
+                let cm_gou: Vec<Array2<Complex64>> = cm_gou0
+                    .iter()
+                    .map(|c| sl(c, gto_child.offset, num_gto))
+                    .collect();
+                let fused = crate::mesh_vgs::ShellGeom::new(&gto.aos, nuc, None).and_then(|geom| {
+                    crate::complex_stress::fused_complex_kin_force(
+                        orb,
+                        r,
+                        &cm_orb,
+                        Some(&cm_lap),
+                        Some([&cm_gou[0], &cm_gou[1], &cm_gou[2]]),
+                        &geom,
+                        d_r.nrows(),
+                    )
+                });
+                if let Some((elec, atom)) = fused {
+                    *d_r -= &atom;
+                    let mut target =
+                        d_re.slice_mut(numpy::ndarray::s![e_off..e_off + r.nrows(), ..]);
+                    target += &elec;
+                } else {
+                    let g = orb.ao_grad(r);
+                    let gl = orb.ao_gradlap(r);
+                    let h = orb.ao_hessian(r);
+                    let n = cm_orb.ncols();
+                    for a in 0..num_gto {
+                        let ia = nuc[a];
+                        for k in 0..n {
+                            for c in 0..3 {
+                                let mut acc = Complex64::new(0.0, 0.0);
+                                acc +=
+                                    cm_orb[[a, k]] * g[c][[a, k]] + cm_lap[[a, k]] * gl[c][[a, k]];
+                                for e in 0..3 {
+                                    acc += cm_gou[e][[a, k]] * h[c][e][[a, k]];
+                                }
+                                d_r[[ia, c]] -= acc.re;
+                                d_re[[e_off + k, c]] += acc.re;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(child) = legacy_extra {
+                match &child.leaf {
+                    ComplexAoLeaf::Pw(pw) => {
+                        let num_extra = pw.num_ao;
+                        let cm_orb = sl(&cm_orb0, child.offset, num_extra);
+                        let cm_lap = sl(&cm_lap0, child.offset, num_extra);
+                        let cm_gou: Vec<Array2<Complex64>> = cm_gou0
+                            .iter()
+                            .map(|c| sl(c, child.offset, num_extra))
+                            .collect();
+                        let (_v, grad, _lap) = crate::complex_ao::compute_pw_vgl_complex(pw, r);
+                        let hpw = crate::complex_ao::compute_pw_hessian_complex(pw, r);
+                        let n = cm_orb.ncols();
+                        for a in 0..num_extra {
+                            let gk = pw.gk[a];
+                            let g2 = gk[0] * gk[0] + gk[1] * gk[1] + gk[2] * gk[2];
+                            for k in 0..n {
+                                for c in 0..3 {
+                                    let gc = grad[c][[a, k]];
+                                    let mut acc = cm_orb[[a, k]] * gc + cm_lap[[a, k]] * (-g2 * gc);
+                                    for e in 0..3 {
+                                        acc += cm_gou[e][[a, k]] * hpw[c][e][[a, k]];
+                                    }
+                                    d_re[[e_off + k, c]] += acc.re;
+                                }
+                            }
+                        }
+                    }
+                    ComplexAoLeaf::Bspline(bs) => {
+                        let num_extra = bs.num_ao;
+                        let cm_orb = sl(&cm_orb0, child.offset, num_extra);
+                        let cm_lap = sl(&cm_lap0, child.offset, num_extra);
+                        let cm_gou: Vec<Array2<Complex64>> = cm_gou0
+                            .iter()
+                            .map(|c| sl(c, child.offset, num_extra))
+                            .collect();
+                        let (ga, gl, h) = bs.det_egrad_fields(r);
+                        let n = cm_orb.ncols();
+                        for a in 0..num_extra {
+                            for k in 0..n {
+                                for c in 0..3 {
+                                    let mut acc = cm_orb[[a, k]] * ga[c][[a, k]]
+                                        + cm_lap[[a, k]] * gl[c][[a, k]];
+                                    for e in 0..3 {
+                                        acc += cm_gou[e][[a, k]] * h[c][e][[a, k]];
+                                    }
+                                    d_re[[e_off + k, c]] += acc.re;
+                                }
+                            }
+                        }
+                    }
+                    ComplexAoLeaf::Gto(_) => unreachable!(),
+                }
+            }
+            return;
+        }
         // --- GTO rows: both axes (nuclear force + electron kinetic force) ---
         if num_gto > 0 {
-            let cm_orb = sl(&cm_orb0, gto0, num_gto);
-            let cm_lap = sl(&cm_lap0, gto0, num_gto);
-            let cm_gou: Vec<Array2<Complex64>> =
-                cm_gou0.iter().map(|c| sl(c, gto0, num_gto)).collect();
+            let cm_orb = gto_slice_cm(orb, cm_orb0.clone());
+            let cm_lap = gto_slice_cm(orb, cm_lap0.clone());
+            let cm_gou: Vec<Array2<Complex64>> = cm_gou0
+                .iter()
+                .map(|cm| gto_slice_cm(orb, cm.clone()))
+                .collect();
             // Fused contraction (no kernel-rank derivative tables) when the leaf is covered.
-            let fused = crate::mesh_vgs::ShellGeom::new(&orb.aos, nuc, None).and_then(|geom| {
-                crate::complex_stress::fused_complex_kin_force(
-                    orb,
-                    r,
-                    &cm_orb,
-                    Some(&cm_lap),
-                    Some([&cm_gou[0], &cm_gou[1], &cm_gou[2]]),
-                    &geom,
-                    d_r.nrows(),
-                )
+            let single_gto = {
+                let mut gtos = orb.gto_children();
+                let first = gtos.next().map(|(_, gto)| gto);
+                if gtos.next().is_none() {
+                    first
+                } else {
+                    None
+                }
+            };
+            let fused = single_gto.and_then(|gto| {
+                crate::mesh_vgs::ShellGeom::new(&gto.aos, nuc, None).and_then(|geom| {
+                    crate::complex_stress::fused_complex_kin_force(
+                        orb,
+                        r,
+                        &cm_orb,
+                        Some(&cm_lap),
+                        Some([&cm_gou[0], &cm_gou[1], &cm_gou[2]]),
+                        &geom,
+                        d_r.nrows(),
+                    )
+                })
             });
             if let Some((elec, atom)) = fused {
                 *d_r -= &atom;
@@ -1903,15 +1958,18 @@ pub fn complex_det_kinetic_grads(
         // --- PW rows: ELECTRON axis only (R-independent basis -> dAO/dR = 0). The complex
         // analog of the real `pw_det_egrad_side`: phi = e^{i gk.r} (twist) / cos(gk.r) (Gamma),
         // d(value)/dr_c = grad_c, d(lap)/dr_c = -g2*grad_c, d(grad_e)/dr_c = Hess[c][e]. ---
-        if let Some(pw) = &orb.pw {
-            let cm_orb = sl(&cm_orb0, extra0, num_extra);
-            let cm_lap = sl(&cm_lap0, extra0, num_extra);
-            let cm_gou: Vec<Array2<Complex64>> =
-                cm_gou0.iter().map(|c| sl(c, extra0, num_extra)).collect();
+        for (child, pw) in orb.pw_children() {
+            let num_ao = pw.num_ao;
+            let cm_orb = sl(&cm_orb0, child.offset, num_ao);
+            let cm_lap = sl(&cm_lap0, child.offset, num_ao);
+            let cm_gou: Vec<Array2<Complex64>> = cm_gou0
+                .iter()
+                .map(|c| sl(c, child.offset, num_ao))
+                .collect();
             let (_v, grad, _lap) = crate::complex_ao::compute_pw_vgl_complex(pw, r);
             let hpw = crate::complex_ao::compute_pw_hessian_complex(pw, r);
             let n = cm_orb.ncols();
-            for a in 0..num_extra {
+            for a in 0..num_ao {
                 let gk = pw.gk[a];
                 let g2 = gk[0] * gk[0] + gk[1] * gk[1] + gk[2] * gk[2];
                 for k in 0..n {
@@ -1928,14 +1986,17 @@ pub fn complex_det_kinetic_grads(
         }
         // --- B-spline rows: ELECTRON axis only (fixed grid -> dAO/dR = 0). Complex analog of
         // the real `bspline_det_egrad_side`, via the complex `det_egrad_fields` (ga/gl/h). ---
-        if let Some(bs) = &orb.bspline {
-            let cm_orb = sl(&cm_orb0, extra0, num_extra);
-            let cm_lap = sl(&cm_lap0, extra0, num_extra);
-            let cm_gou: Vec<Array2<Complex64>> =
-                cm_gou0.iter().map(|c| sl(c, extra0, num_extra)).collect();
+        for (child, bs) in orb.bspline_children() {
+            let num_ao = bs.num_ao;
+            let cm_orb = sl(&cm_orb0, child.offset, num_ao);
+            let cm_lap = sl(&cm_lap0, child.offset, num_ao);
+            let cm_gou: Vec<Array2<Complex64>> = cm_gou0
+                .iter()
+                .map(|c| sl(c, child.offset, num_ao))
+                .collect();
             let (ga, gl, h) = bs.det_egrad_fields(r);
             let n = cm_orb.ncols();
-            for a in 0..num_extra {
+            for a in 0..num_ao {
                 for k in 0..n {
                     for c in 0..3 {
                         let mut acc =
@@ -2075,42 +2136,7 @@ fn compute_aos_vgl_tuple(
     orb: &ComplexOrb,
     r: &ArrayView2<f64>,
 ) -> (Array2<Complex64>, [Array2<Complex64>; 3], Array2<Complex64>) {
-    // dT/dMO contracts with the raw AO (not MO-transformed): the MO IS the variable.
-    // Mirror of `ComplexOrb::value_grad_lap` MINUS the MO transform: the raw AO stack
-    // is (gto[+]{pw,bspline}) in `gto_first` child order. `pw` and `bspline` are
-    // mutually exclusive; a pure complex plane_wave / bspline leaf has a 0-AO gto block.
-    let cat = |a: &Array2<Complex64>, b: &Array2<Complex64>| {
-        if orb.gto_first {
-            vstack_c(a, b)
-        } else {
-            vstack_c(b, a)
-        }
-    };
-    if let Some(bs) = &orb.bspline {
-        let (bv, bg, bl) = bs.value_grad_lap(r);
-        if orb.aos.num_ao == 0 {
-            return (bv, [bg[0].clone(), bg[1].clone(), bg[2].clone()], bl);
-        }
-        let (gv, ggx, ggy, ggz, gl) = orb.gto_vgl(r);
-        return (
-            cat(&gv, &bv),
-            [cat(&ggx, &bg[0]), cat(&ggy, &bg[1]), cat(&ggz, &bg[2])],
-            cat(&gl, &bl),
-        );
-    }
-    let (gv, ggx, ggy, ggz, gl) = orb.gto_vgl(r);
-    // Composite pgto(+)pw: append the pw block in the orbital ordering.
-    match &orb.pw {
-        None => (gv, [ggx, ggy, ggz], gl),
-        Some(pw) => {
-            let (pv, pg, pl) = crate::complex_ao::compute_pw_vgl_complex(pw, r);
-            (
-                cat(&gv, &pv),
-                [cat(&ggx, &pg[0]), cat(&ggy, &pg[1]), cat(&ggz, &pg[2])],
-                cat(&gl, &pl),
-            )
-        }
-    }
+    orb.ao_value_grad_lap(r)
 }
 
 /// Complex `O_k = dln det/dMO` for up/dn (holomorphic; jax.grad of ln|det| wrt the
@@ -2781,11 +2807,28 @@ pub fn det_ratio_complex(numerator: (Complex64, f64), denominator: (Complex64, f
         * (numerator.1 - denominator.1).exp()
 }
 
-/// Complex `(gradlnPsi, grad^2lnPsi)` det field per electron, mirror of the real
-/// `compute_grads_and_laplacian_ln_det`. `grad^2lndet = tr - (gradlndet)^2` (complex
-/// square). Returns `(grad_up, grad_dn, lap_up, lap_dn)`.
+/// `grad^2_i ln det = grad^2_i det / det - grad_i ln det . grad_i ln det` per
+/// electron (complex algebraic square), from the gradients and Laplacian ratios
+/// of [`grads_and_laplacian_ratio_det_complex`] and its siblings -- the complex
+/// twin of `crate::determinant::ln_det_laplacian_from_ratio`, for the callers
+/// that return that quantity. The kinetic energy is never assembled from it
+/// (issue #1384).
+pub fn ln_det_laplacian_from_ratio_complex(
+    grad: &Array2<Complex64>,
+    lap_ratio: &numpy::ndarray::Array1<Complex64>,
+) -> numpy::ndarray::Array1<Complex64> {
+    numpy::ndarray::Array1::from_shape_fn(lap_ratio.len(), |i| {
+        let (g0, g1, g2) = (grad[[i, 0]], grad[[i, 1]], grad[[i, 2]]);
+        lap_ratio[i] - (g0 * g0 + g1 * g1 + g2 * g2)
+    })
+}
+
+/// Complex det field per electron, mirror of the real
+/// `compute_grads_and_laplacian_ratio_det`: `grad ln det = tr(G^-1 grad G)` and
+/// the Laplacian ratio `grad^2 det / det = tr(G^-1 grad^2 G)`. Returns
+/// `(grad_up, grad_dn, lap_ratio_up, lap_ratio_dn)`.
 #[allow(clippy::type_complexity)]
-pub fn grads_and_laplacian_ln_det_complex(
+pub fn grads_and_laplacian_ratio_det_complex(
     gem: &ComplexGeminal,
     r_up: &ArrayView2<f64>,
     r_dn: &ArrayView2<f64>,
@@ -2795,30 +2838,28 @@ pub fn grads_and_laplacian_ln_det_complex(
     numpy::ndarray::Array1<Complex64>,
     numpy::ndarray::Array1<Complex64>,
 ) {
-    // Fresh-inverse entry (1:1 the real `compute_grads_and_laplacian_ln_det`):
+    // Fresh-inverse entry (1:1 the real `compute_grads_and_laplacian_ratio_det`):
     // build the complex G and invert it here, then delegate to the shared body.
     //
-    // G comes from the FUSED-VALUE tables (`value_grad_lap`, whose gto_vgl body
-    // runs in the fp64 `ao_grad_lap` zone and rounds only the completed value),
-    // NOT from `ComplexOrb::value`, whose `ao_full` performs zone-local fp32
-    // arithmetic under a mixed `ao_eval` policy. Same rule as the real entry:
-    // a full-f32-arithmetic G fed into `inverse_complex` makes the mixed-precision
-    // kinetic deviate from fp64 far more than XLA, whose kinetic builds G from
-    // the fp64-bodied fused tables (determinant.py; the deviation bisects to the
-    // ao_eval zone). Bit-for-bit neutral in full precision, where both value
+    // G comes from the FUSED-VALUE tables (`value_grad_lap`), not from
+    // `ComplexOrb::value`. Same rule as the real entry: XLA's kinetic builds G from
+    // the fused tables (determinant.py). Bit-for-bit neutral, where both value
     // kernels share one fp64 body. Grad tables computed here are discarded and
     // recomputed by the shared body; this fresh entry is off the per-move sweep.
+    // The inverse is the guarded seed inverse (equilibrated LU, SVD pseudo-inverse
+    // when the LU fails its guard), so an exactly singular G gives a finite
+    // inverse instead of the Gauss-Jordan inf/NaN (#1391).
     let (od, _gd, _ld) = gem.orb_dn.value_grad_lap(r_dn);
     let (ou, _gu, _lu) = gem.orb_up.value_grad_lap(r_up);
     let w = gem.w_from_dn(&od, r_up.nrows());
     let g = ou.t().dot(&w);
-    let g_inv = inverse_complex(&g);
-    grads_and_laplacian_ln_det_complex_with_inv(gem, r_up, r_dn, &g_inv.view())
+    let g_inv = geminal_inverse_guarded_complex(&g.view());
+    grads_and_laplacian_ratio_det_complex_with_inv(gem, r_up, r_dn, &g_inv.view())
 }
 
-/// Complex det grad/laplacian reusing a CALLER-supplied complex geminal inverse
-/// `g_inv == G(r_up, r_dn)^-1` -- the complex sibling of the real
-/// `compute_grads_and_laplacian_ln_det_with_inv`. Skips
+/// Complex det gradients and Laplacian ratios reusing a CALLER-supplied complex
+/// geminal inverse `g_inv == G(r_up, r_dn)^-1` -- the complex sibling of the real
+/// `compute_grads_and_laplacian_ratio_det_with_inv`. Skips
 /// the fresh LU so the complex-twist OBSERVABLE e_L reuses the running complex SM
 /// inverse the MCMC path carries (the fresh `inverse_complex` NaNs at a
 /// near-singular geminal; the AS-regularized reused inverse is stable). No
@@ -2828,7 +2869,7 @@ pub fn grads_and_laplacian_ln_det_complex(
 /// built from, JAX `compute_geminal_all_elements`) and the AO grad/laplacian are
 /// the SAME full-image convention -- verified far-from-home vs JAX kinetic.
 #[allow(clippy::type_complexity)]
-pub fn grads_and_laplacian_ln_det_complex_with_inv(
+pub fn grads_and_laplacian_ratio_det_complex_with_inv(
     gem: &ComplexGeminal,
     r_up: &ArrayView2<f64>,
     r_dn: &ArrayView2<f64>,
@@ -2874,7 +2915,7 @@ pub fn grads_and_laplacian_ln_det_complex_with_inv(
         for c in 0..3 {
             grad_up[[i, c]] = gc[c];
         }
-        lap_up[i] = tr - (gc[0] * gc[0] + gc[1] * gc[1] + gc[2] * gc[2]);
+        lap_up[i] = tr;
     }
     let mut grad_dn = Array2::<Complex64>::zeros((n_dn, 3));
     let mut lap_dn = Array1::<Complex64>::zeros(n_dn);
@@ -2891,48 +2932,19 @@ pub fn grads_and_laplacian_ln_det_complex_with_inv(
         for c in 0..3 {
             grad_dn[[i, c]] = gc[c];
         }
-        lap_dn[i] = tr - (gc[0] * gc[0] + gc[1] * gc[1] + gc[2] * gc[2]);
+        lap_dn[i] = tr;
     }
     (grad_up, grad_dn, lap_up, lap_dn)
 }
 
-/// Stack two `(m,N)` real AO blocks vertically (a on top of b) -> `(m_a+m_b, N)`.
-fn vstack_r(a: &Array2<f64>, b: &Array2<f64>) -> Array2<f64> {
-    let (ma, mb, n) = (a.nrows(), b.nrows(), a.ncols());
-    let mut out = Array2::<f64>::zeros((ma + mb, n));
-    out.slice_mut(numpy::ndarray::s![0..ma, ..]).assign(a);
-    out.slice_mut(numpy::ndarray::s![ma.., ..]).assign(b);
-    out
-}
-
-/// Stack the GTO block over the PW block in `gto_first` order.
-fn vstack_r_o(gto: &Array2<f64>, pw: &Array2<f64>, gto_first: bool) -> Array2<f64> {
-    if gto_first {
-        vstack_r(gto, pw)
-    } else {
-        vstack_r(pw, gto)
-    }
-}
-
-/// `A = Re(complex composite J3 AO)` = `Re(gto) (+) Re(pw)` in `gto_first` order,
-/// mirroring the verified determinant `ComplexOrb::ao_full`. `pw = None` (every
-/// shipped J3 fixture, pure sphe-GTO) -> GTO-only.
-/// The pw branch is structurally identical to the determinant PW concat (no
-/// pgtopw+J3 fixture exists to exercise it directly).
+/// `A = Re(J3 orbital value)` at `r` (`(n_orb, N)`).
 pub(crate) fn j3_ao_re(j3: &ComplexOrb, r: &ArrayView2<f64>) -> Array2<f64> {
-    // ORBITAL rank (`ComplexOrb::value`), then `Re` per element -- jqmc's
-    // `jnp.real(compute_orb(orb_data, r))`. `value` owns every J3 leaf: single complex
-    // pGTO, composite pGTO(+)PW / pGTO(+)B-spline, PURE complex plane-wave / B-spline
-    // (0-AO gto placeholder), and the MO projection on top -- applied BEFORE `Re`, since
-    // `Re(C)Re(AO) != Re(C*AO)`. An AO-rank form would drop the MO layer and the
-    // B-spline block entirely, so a pure MO-wrapped complex B-spline J3 leaf would give a
-    // 0-row `A` and the `(orb, orb+1)` j_matrix contraction would index out of bounds.
+    // `Re` per element of the orbital value -- jqmc's `jnp.real(compute_orb(orb_data, r))`.
     j3.value(r).mapv(|x| x.re)
 }
 
-/// One column of [`j3_ao_re`] at a single position (n_orb_j3,). The J3 leaf convention
-/// (NO MO transform, pw appended in `gto_first` order) is the one
-/// [`jastrow_value_complex`] consumes, so the rank-1 J3 ratio built from these columns
+/// One column of [`j3_ao_re`] at a single position (n_orb_j3,). This is the J3 leaf
+/// convention [`jastrow_value_complex`] consumes, so the rank-1 J3 ratio built from these columns
 /// reproduces `exp(J3(r') - J3(r))` of the reference exactly.
 pub(crate) fn j3_ao_re_single(j3: &ComplexOrb, pos: [f64; 3]) -> Vec<f64> {
     let r = Array2::from_shape_vec((1, 3), pos.to_vec()).unwrap();
@@ -2952,21 +2964,7 @@ pub fn jastrow_value_complex(
     dtn: Option<&crate::dtn::JastrowDtnData>,
 ) -> f64 {
     let mut v = 0.0;
-    let f32_arithmetic = j1
-        .map(|j| j.precision_policy.is_f32("jastrow_eval"))
-        .or_else(|| j2.map(|j| j.precision_policy.is_f32("jastrow_eval")))
-        .or_else(|| j3c.map(|j| j.precision_policy.is_f32("jastrow_eval")))
-        .or_else(|| dtn.map(|d| d.precision_policy.is_f32("jastrow_eval")))
-        // No Jastrow term at all: nothing is accumulated, so the policy is moot.
-        // The process-wide standalone setting is never consulted.
-        .unwrap_or(false);
-    let add = |acc: f64, x: f64| -> f64 {
-        if f32_arithmetic {
-            ((acc as f32) + (x as f32)) as f64
-        } else {
-            acc + x
-        }
-    };
+    let add = |acc: f64, x: f64| -> f64 { acc + x };
     if let Some(j1) = j1 {
         v = add(
             v,
@@ -2987,12 +2985,7 @@ pub fn jastrow_value_complex(
         let ad = j3_ao_re(j3, r_dn);
         v = add(
             v,
-            crate::jastrow_factor::compute_jastrow_three_body_value_with_policy(
-                jm,
-                &au.view(),
-                &ad.view(),
-                f32_arithmetic,
-            ),
+            crate::jastrow_factor::compute_jastrow_three_body_value(jm, &au.view(), &ad.view()),
         );
     }
     // DTN is a real distance-based Jastrow -- it factors out of the complex twist
@@ -3022,12 +3015,13 @@ pub fn j3_side_complex(
     out: &mut Array2<f64>,
 ) {
     use numpy::ndarray::{s, Axis};
+    let gto = j3.sole_gto().expect("complex J3 requires one GTO child");
     // J3 uses a phase-free periodic reference, independently of the determinant
     // twist. Its finite image stencil is valid in the home cell only. Normalize
     // once before ALL value/gradient/Hessian fields; wrapping only the value
     // leaves nuclear forces inconsistent with the electron derivatives.
-    let wrapped_up = j3.wrap.as_ref().map(|ctx| ctx.wrap(r_up).0);
-    let wrapped_dn = j3.wrap.as_ref().map(|ctx| ctx.wrap(r_dn).0);
+    let wrapped_up = gto.wrap.as_ref().map(|ctx| ctx.wrap(r_up).0);
+    let wrapped_dn = gto.wrap.as_ref().map(|ctx| ctx.wrap(r_dn).0);
     let r_up = &wrapped_up
         .as_ref()
         .map_or_else(|| r_up.view(), |r| r.view());
@@ -3036,46 +3030,14 @@ pub fn j3_side_complex(
         .map_or_else(|| r_dn.view(), |r| r.view());
     let re = |m: &Array2<Complex64>| m.mapv(|x| x.re);
     let re3 = |m: &[Array2<Complex64>; 3]| [re(&m[0]), re(&m[1]), re(&m[2])];
-    // ORBITAL-rank path (any MO layer and/or a B-spline child): every cotangent below is built at
-    // orbital rank and MO-projected to the AO rank at the nuclear scatter.
-    let orbital_rank = j3.j3_orbital_rank();
-    // COMPOSITE pgto(+)pw J3: append the PW child's Re(value/grad/lap) to the AO basis in
-    // gto_first order (j_matrix couples all rows), but the PW child is NOT atom-centered
-    // -> zero nuclear force, so only the pGTO rows are scattered (translation identity).
-    // Hessian/gradlap stay GTO-only (num_gto rows). `pw = None` => byte-identical single leaf.
-    let num_pw = j3.pw.as_ref().map_or(0, |p| p.num_ao);
-    let gto0 = if j3.gto_first { 0 } else { num_pw };
     let aos_re = |r: &ArrayView2<f64>| {
-        if orbital_rank {
-            let (v, g, l) = j3.value_grad_lap(r);
-            return (re(&v), re3(&g), re(&l));
-        }
-        let (v, gx, gy, gz, l) = compute_aos_vgl_complex(&j3.aos, &j3.image_phase, r);
+        let (v, gx, gy, gz, l) = compute_aos_vgl_complex(&gto.aos, &gto.image_phase, r);
         let (vg, gxg, gyg, gzg, lg) = (re(&v), re(&gx), re(&gy), re(&gz), re(&l));
-        match &j3.pw {
-            None => (vg, [gxg, gyg, gzg], lg),
-            Some(pw) => {
-                let (pv, pg, pl) = crate::complex_ao::compute_pw_vgl_complex(pw, r);
-                let (pv, pgx, pgy, pgz, pl) =
-                    (re(&pv), re(&pg[0]), re(&pg[1]), re(&pg[2]), re(&pl));
-                let gf = j3.gto_first;
-                (
-                    vstack_r_o(&vg, &pv, gf),
-                    [
-                        vstack_r_o(&gxg, &pgx, gf),
-                        vstack_r_o(&gyg, &pgy, gf),
-                        vstack_r_o(&gzg, &pgz, gf),
-                    ],
-                    vstack_r_o(&lg, &pl, gf),
-                )
-            }
-        }
+        (vg, [gxg, gyg, gzg], lg)
     };
     let (a_up, go_u, lo_u) = aos_re(r_up);
     let (a_dn, go_d, lo_d) = aos_re(r_dn);
-    // AO-rank path only (orbital rank scatters via `j3.aos.num_ao`); saturate so a dense MO
-    // (n_orb < num_pw) cannot underflow.
-    let num_gto = a_up.nrows().saturating_sub(num_pw);
+    let num_gto = a_up.nrows();
     let orb_n = a_up.nrows();
     let (n_up, n_dn) = (a_up.ncols(), a_dn.ncols());
     let ku = crate::stress_pbc::k_strict_lower(n_up);
@@ -3146,8 +3108,6 @@ pub fn j3_side_complex(
     };
     let bar_a_up = bar_a(&bcoef_u, &ku, &m.dot(&bcoef_d_sum), n_up);
     let bar_a_dn = bar_a(&bcoef_d, &kd, &m.t().dot(&bcoef_u_sum), n_dn);
-    // Scatter only the pGTO rows (local `ag`, global `gto0+ag`): cotangents (ba/bgo/blo/go)
-    // index the FULL composite row; H/GL are GTO-only. PW rows have dAO/dR = 0.
     let force_side = |ba: &Array2<f64>,
                       bgo: &[Array2<f64>; 3],
                       blo: &Array2<f64>,
@@ -3157,7 +3117,7 @@ pub fn j3_side_complex(
                       out: &mut Array2<f64>| {
         let nc = ba.ncols();
         for ag in 0..num_gto {
-            let g = gto0 + ag;
+            let g = ag;
             let ia = nuc[ag];
             for d in 0..3 {
                 let mut acc = 0.0;
@@ -3172,62 +3132,25 @@ pub fn j3_side_complex(
             }
         }
     };
-    if orbital_rank {
-        // MO-project the real orbital-rank cotangents to AO rank (`C^T bar`, complex) and scatter
-        // the gto rows [g0, g0+num_ao) against the complex gto fields, `Re` LAST (`A = Re(C AO)`
-        // => `bar . dA/dR = Re((C^T bar) . dAO/dR)`). The PW / B-spline rows carry no R dependence.
-        let g0 = j3.gto_ao_offset();
-        let mut force_side_mo =
-            |ba: &Array2<f64>, bgo: &[Array2<f64>; 3], blo: &Array2<f64>, r: &ArrayView2<f64>| {
-                if j3.aos.num_ao == 0 {
-                    return;
-                }
-                let (_v, gx, gy, gz, _l) = j3.gto_vgl(r);
-                let go = [gx, gy, gz];
-                let h = j3.ao_hessian(r);
-                let gl = j3.ao_gradlap(r);
-                let pba = j3.mo_project_t(ba);
-                let pbgo = [
-                    j3.mo_project_t(&bgo[0]),
-                    j3.mo_project_t(&bgo[1]),
-                    j3.mo_project_t(&bgo[2]),
-                ];
-                let pblo = j3.mo_project_t(blo);
-                for a in 0..j3.aos.num_ao {
-                    let row = g0 + a;
-                    let ia = nuc[a];
-                    for d in 0..3 {
-                        let mut acc = Complex64::new(0.0, 0.0);
-                        for k in 0..ba.ncols() {
-                            acc += pba[[row, k]] * go[d][[a, k]];
-                            for e in 0..3 {
-                                acc += pbgo[e][[row, k]] * h[d][e][[a, k]];
-                            }
-                            acc += pblo[[row, k]] * gl[d][[a, k]];
-                        }
-                        out[[ia, d]] -= acc.re;
-                    }
-                }
-            };
-        force_side_mo(&bar_a_up, &bgo_u, &blo_u, r_up);
-        force_side_mo(&bar_a_dn, &bgo_d, &blo_d, r_dn);
-    } else {
+    {
         let hu = {
-            let h = crate::complex_ao::compute_aos_hessian_complex(&j3.aos, &j3.image_phase, r_up);
+            let h =
+                crate::complex_ao::compute_aos_hessian_complex(&gto.aos, &gto.image_phase, r_up);
             [re3(&h[0]), re3(&h[1]), re3(&h[2])]
         };
         let hd = {
-            let h = crate::complex_ao::compute_aos_hessian_complex(&j3.aos, &j3.image_phase, r_dn);
+            let h =
+                crate::complex_ao::compute_aos_hessian_complex(&gto.aos, &gto.image_phase, r_dn);
             [re3(&h[0]), re3(&h[1]), re3(&h[2])]
         };
         let glu = re3(&crate::complex_ao::compute_aos_gradlap_complex(
-            &j3.aos,
-            &j3.image_phase,
+            &gto.aos,
+            &gto.image_phase,
             r_up,
         ));
         let gld = re3(&crate::complex_ao::compute_aos_gradlap_complex(
-            &j3.aos,
-            &j3.image_phase,
+            &gto.aos,
+            &gto.image_phase,
             r_dn,
         ));
         force_side(&bar_a_up, &bgo_u, &blo_u, &go_u, &hu, &glu, out);
@@ -3252,16 +3175,11 @@ pub fn j3_egrad_side_complex(
     dt: &mut Array2<f64>,
 ) {
     use numpy::ndarray::{s, Axis};
-    // ORBITAL-rank J3 (any MO layer and/or a B-spline child): the leaf-owning orbital-rank reverse
-    // covers the gto block too (MO-projected cotangents, every child's fields, `Re` last).
-    if j3.j3_orbital_rank() {
-        j3_leaf_egrad_side_complex(j3, j_matrix, r_up, r_dn, cot, w, dt);
-        return;
-    }
+    let gto = j3.sole_gto().expect("complex J3 requires one GTO child");
     // Match the nuclear J3 reverse and the wrapped forward orbital evaluator.
     // The shared phase-free J3 basis has unit Bloch restore factors.
-    let wrapped_up = j3.wrap.as_ref().map(|ctx| ctx.wrap(r_up).0);
-    let wrapped_dn = j3.wrap.as_ref().map(|ctx| ctx.wrap(r_dn).0);
+    let wrapped_up = gto.wrap.as_ref().map(|ctx| ctx.wrap(r_up).0);
+    let wrapped_dn = gto.wrap.as_ref().map(|ctx| ctx.wrap(r_dn).0);
     let r_up = &wrapped_up
         .as_ref()
         .map_or_else(|| r_up.view(), |r| r.view());
@@ -3270,32 +3188,10 @@ pub fn j3_egrad_side_complex(
         .map_or_else(|| r_dn.view(), |r| r.view());
     let re = |m: &Array2<Complex64>| m.mapv(|x| x.re);
     let re3 = |m: &[Array2<Complex64>; 3]| [re(&m[0]), re(&m[1]), re(&m[2])];
-    let re3x3 = |h: &[[Array2<Complex64>; 3]; 3]| [re3(&h[0]), re3(&h[1]), re3(&h[2])];
-    // COMPOSITE pgto(+)pw J3 (twist): the AO value/grad/lap concatenate the PW child in
-    // `gto_first` order (j_matrix couples ALL rows), mirroring `j3_side_complex`. `pw = None`
-    // (single complex-pGTO leaf) => byte-identical GTO-only.
-    let num_pw = j3.pw.as_ref().map_or(0, |p| p.num_ao);
     let aos_re = |r: &ArrayView2<f64>| {
-        let (v, gx, gy, gz, l) = compute_aos_vgl_complex(&j3.aos, &j3.image_phase, r);
+        let (v, gx, gy, gz, l) = compute_aos_vgl_complex(&gto.aos, &gto.image_phase, r);
         let (vg, gxg, gyg, gzg, lg) = (re(&v), re(&gx), re(&gy), re(&gz), re(&l));
-        match &j3.pw {
-            None => (vg, [gxg, gyg, gzg], lg),
-            Some(pw) => {
-                let (pv, pg, pl) = crate::complex_ao::compute_pw_vgl_complex(pw, r);
-                let (pv, pgx, pgy, pgz, pl) =
-                    (re(&pv), re(&pg[0]), re(&pg[1]), re(&pg[2]), re(&pl));
-                let gf = j3.gto_first;
-                (
-                    vstack_r_o(&vg, &pv, gf),
-                    [
-                        vstack_r_o(&gxg, &pgx, gf),
-                        vstack_r_o(&gyg, &pgy, gf),
-                        vstack_r_o(&gzg, &pgz, gf),
-                    ],
-                    vstack_r_o(&lg, &pl, gf),
-                )
-            }
-        }
+        (vg, [gxg, gyg, gzg], lg)
     };
     let hess_gto = |r: &ArrayView2<f64>| {
         let h = j3.ao_hessian(r);
@@ -3305,23 +3201,18 @@ pub fn j3_egrad_side_complex(
     let (a_up, go_u, lo_u) = aos_re(r_up);
     let (a_dn, go_d, lo_d) = aos_re(r_dn);
     let orb_n = a_up.nrows();
-    let num_gto = orb_n - num_pw;
-    let gto0 = if j3.gto_first { 0 } else { num_pw };
-    let pw0 = if j3.gto_first { num_gto } else { 0 };
-    // FULL-rank (orb_n) second-derivative fields: GTO rows carry the pGTO Hessian / gradlap; PW
-    // rows carry the PW Hessian and the PW gradlap `d(grad^2 phi)/dr = -g2 * grad phi` (phi =
-    // cos(G*r - phase)). The value-gradient (dAO/dr) is `go` for BOTH children (already concat).
+    let num_gto = orb_n;
+    // Second-derivative fields: the pGTO Hessian / gradlap.
     let build_fields = |hgto: &[[Array2<f64>; 3]; 3],
                         glgto: &[Array2<f64>; 3],
-                        go: &[Array2<f64>; 3],
-                        r: &ArrayView2<f64>|
+                        go: &[Array2<f64>; 3]|
      -> ([[Array2<f64>; 3]; 3], [Array2<f64>; 3]) {
         let nc = go[0].ncols();
         let z = || Array2::<f64>::zeros((orb_n, nc));
         let mut hf = [[z(), z(), z()], [z(), z(), z()], [z(), z(), z()]];
         let mut glf = [z(), z(), z()];
         for ag in 0..num_gto {
-            let a = gto0 + ag;
+            let a = ag;
             for c in 0..3 {
                 for e in 0..nc {
                     glf[c][[a, e]] = glgto[c][[ag, e]];
@@ -3331,26 +3222,10 @@ pub fn j3_egrad_side_complex(
                 }
             }
         }
-        if let Some(pw) = &j3.pw {
-            let hpw = re3x3(&crate::complex_ao::compute_pw_hessian_complex(pw, r));
-            for ap in 0..num_pw {
-                let a = pw0 + ap;
-                let gk = pw.gk[ap];
-                let g2 = gk[0] * gk[0] + gk[1] * gk[1] + gk[2] * gk[2];
-                for c in 0..3 {
-                    for e in 0..nc {
-                        glf[c][[a, e]] = -g2 * go[c][[a, e]];
-                        for d in 0..3 {
-                            hf[c][d][[a, e]] = hpw[c][d][[ap, e]];
-                        }
-                    }
-                }
-            }
-        }
         (hf, glf)
     };
-    let (hu, glu) = build_fields(&hess_gto(r_up), &gradlap_gto(r_up), &go_u, r_up);
-    let (hd, gld) = build_fields(&hess_gto(r_dn), &gradlap_gto(r_dn), &go_d, r_dn);
+    let (hu, glu) = build_fields(&hess_gto(r_up), &gradlap_gto(r_up), &go_u);
+    let (hd, gld) = build_fields(&hess_gto(r_dn), &gradlap_gto(r_dn), &go_d);
     let (n_up, n_dn) = (a_up.ncols(), a_dn.ncols());
     let ku = crate::stress_pbc::k_strict_lower(n_up);
     let kd = crate::stress_pbc::k_strict_lower(n_dn);
@@ -3451,190 +3326,6 @@ pub fn j3_egrad_side_complex(
     }
 }
 
-/// Complex-twist J3 kinetic ELECTRON-force SELF term at ORBITAL rank: a PURE (MO-wrapped)
-/// plane-wave / B-spline complex J3 leaf, and (via [`j3_egrad_side_complex`]) every J3 whose
-/// orbital index is not its AO index (any MO layer or B-spline child, issues #89/#119), whose
-/// gto block is contracted here too -- for a pure leaf -- the complex twin of the real
-/// [`crate::gfmc_forces::j3_leaf_egrad_side`], and the leaf-owning analog of
-/// [`j3_egrad_side_complex`] (which covers only the atom-centered GTO AO block `j3.aos`).
-///
-/// The J3 bilinear cotangents (`bcoef`=value / `bgo`=grad / `blo`=lap, plus the `mk`
-/// M-contraction + cross-spin `bar_s`) are LEAF-INDEPENDENT: they are built from the Re-projected
-/// ORBITAL-rank value/grad/lap ([`ComplexOrb::value_grad_lap`], the SAME evaluator the J3 drift
-/// [`j3_grads_lap_complex`] uses -- MO-wrapping aware) and the full drift `cot = gJ + Re(gD)`,
-/// arithmetic identical to `j3_egrad_side_complex`. The value/lap/grad orbital cotangents are then
-/// MO-projected to AO rank (`mo^T`) and contracted with the leaf's complex second-derivative
-/// fields (grad AO, grad(grad^2 AO), Hessian) supplied by the SAME `det_egrad_fields` /
-/// complex-PW branch the complex determinant kinetic force ([`complex_det_kinetic_grads`]) uses --
-/// `Re` taken LAST (the J3 cotangents are REAL, so `Re(cm * field) = Re(mo^T bar) . Re(field)`
-/// holds and no Re(A)Re(B) cross term is dropped). The NUCLEAR (dR) side is 0 for these
-/// atom-center-free leaves (dAO/dR = 0); the J3 dR contribution rides the J1/J2/det cross terms
-/// via the full drift `cot` in the caller.
-#[allow(clippy::too_many_arguments)]
-pub fn j3_leaf_egrad_side_complex(
-    j3: &ComplexOrb,
-    j_matrix: &ArrayView2<f64>,
-    r_up: &ArrayView2<f64>,
-    r_dn: &ArrayView2<f64>,
-    cot: &Array2<f64>,
-    w: Option<&[f64]>,
-    dt: &mut Array2<f64>,
-) {
-    use numpy::ndarray::{s, Array1, Axis};
-    let re = |m: &Array2<Complex64>| m.mapv(|x| x.re);
-    // ORBITAL-rank value/grad/lap (Re), MO-wrapping aware -- 1:1 `j3_grads_lap_complex`.
-    let vgl_re = |r: &ArrayView2<f64>| {
-        let (v, g, l) = j3.value_grad_lap(r);
-        (re(&v), [re(&g[0]), re(&g[1]), re(&g[2])], re(&l))
-    };
-    let (a_up, go_u, lo_u) = vgl_re(r_up);
-    let (a_dn, go_d, lo_d) = vgl_re(r_dn);
-    let orb_n = a_up.nrows();
-    let (n_up, n_dn) = (a_up.ncols(), a_dn.ncols());
-    let ku = crate::stress_pbc::k_strict_lower(n_up);
-    let kd = crate::stress_pbc::k_strict_lower(n_dn);
-    let m = j_matrix.slice(s![.., 0..orb_n]).to_owned();
-    let j1col = j_matrix.column(orb_n).to_owned();
-    let s_up = a_up.sum_axis(Axis(1));
-    let s_dn = a_dn.sum_axis(Axis(1));
-    let m_s_dn = m.dot(&s_dn);
-    let mt_s_up = m.t().dot(&s_up);
-    let mk = |a: &Array2<f64>, k: &Array2<f64>, cross: &Array1<f64>| -> Array2<f64> {
-        let mut g = m.dot(a).dot(k) + m.t().dot(a).dot(&k.t());
-        let nc = a.ncols();
-        for p in 0..orb_n {
-            for c in 0..nc {
-                g[[p, c]] += j1col[p] + cross[p];
-            }
-        }
-        g
-    };
-    let coef_up = mk(&a_up, &ku, &m_s_dn);
-    let coef_dn = mk(&a_dn, &kd, &mt_s_up);
-    let side = |coef: &Array2<f64>,
-                go: &[Array2<f64>; 3],
-                lo: &Array2<f64>,
-                off: usize|
-     -> (Array2<f64>, [Array2<f64>; 3], Array2<f64>) {
-        let nc = coef.ncols();
-        let mut bcoef = Array2::<f64>::zeros((orb_n, nc));
-        let mut bgo = [
-            Array2::<f64>::zeros((orb_n, nc)),
-            Array2::<f64>::zeros((orb_n, nc)),
-            Array2::<f64>::zeros((orb_n, nc)),
-        ];
-        let mut blo = Array2::<f64>::zeros((orb_n, nc));
-        for a in 0..orb_n {
-            for k in 0..nc {
-                let wk = w.map_or(1.0, |w| w[off + k]);
-                let mut acc = 0.0;
-                for d in 0..3 {
-                    acc += cot[[off + k, d]] * go[d][[a, k]];
-                    bgo[d][[a, k]] = -wk * cot[[off + k, d]] * coef[[a, k]];
-                }
-                bcoef[[a, k]] = wk * (-0.5 * lo[[a, k]] - acc);
-                blo[[a, k]] = -0.5 * wk * coef[[a, k]];
-            }
-        }
-        (bcoef, bgo, blo)
-    };
-    let (bcoef_u, bgo_u, blo_u) = side(&coef_up, &go_u, &lo_u, 0);
-    let (bcoef_d, bgo_d, blo_d) = side(&coef_dn, &go_d, &lo_d, n_up);
-    // bar_orb (value-cotangent, M-contracted) + cross-spin row-sum bar_s, both at ORBITAL rank.
-    let mut bar_orb_u = m.t().dot(&bcoef_u).dot(&ku.t()) + m.dot(&bcoef_u).dot(&ku);
-    let mut bar_orb_d = m.t().dot(&bcoef_d).dot(&kd.t()) + m.dot(&bcoef_d).dot(&kd);
-    let bar_s_dn = m.t().dot(&bcoef_u.sum_axis(Axis(1))); // up bcoef -> dn electrons
-    let bar_s_up = m.dot(&bcoef_d.sum_axis(Axis(1))); // dn bcoef -> up electrons
-    for a in 0..orb_n {
-        for k in 0..n_up {
-            bar_orb_u[[a, k]] += bar_s_up[a];
-        }
-        for k in 0..n_dn {
-            bar_orb_d[[a, k]] += bar_s_dn[a];
-        }
-    }
-    // MO-project the (real) orbital-rank cotangents to AO rank (complex), then contract the leaf's
-    // complex second-derivative fields (Re last). `mo == None` => AO rank == orbital rank.
-    let cmz = |bar: &Array2<f64>| -> Array2<Complex64> { j3.mo_project_t(bar) };
-    // AO-rank row offsets of the gto block and of the extra (PW / B-spline) child. A pure leaf
-    // has a 0-AO gto block, so its extra child starts at row 0.
-    let g0 = j3.gto_ao_offset();
-    let e0 = if j3.gto_first { j3.aos.num_ao } else { 0 };
-    let contract = |bar_orb: &Array2<f64>,
-                    blo: &Array2<f64>,
-                    bgo: &[Array2<f64>; 3],
-                    r: &ArrayView2<f64>,
-                    off: usize,
-                    dt: &mut Array2<f64>| {
-        let cm_orb = cmz(bar_orb);
-        let cm_lap = cmz(blo);
-        let cm_gou = [cmz(&bgo[0]), cmz(&bgo[1]), cmz(&bgo[2])];
-        let nc = cm_orb.ncols();
-        // gto block of an MO-wrapped or B-spline composite J3: the complex gto fields with the
-        // same wrap+restore as the forward `value_grad_lap` (grad, grad(grad^2), Hessian).
-        if j3.aos.num_ao > 0 {
-            let (_v, gx, gy, gz, _l) = j3.gto_vgl(r);
-            let ga = [gx, gy, gz];
-            let gl = j3.ao_gradlap(r);
-            let h = j3.ao_hessian(r);
-            for a in 0..j3.aos.num_ao {
-                let row = g0 + a;
-                for k in 0..nc {
-                    for c in 0..3 {
-                        let mut acc =
-                            cm_orb[[row, k]] * ga[c][[a, k]] + cm_lap[[row, k]] * gl[c][[a, k]];
-                        for d in 0..3 {
-                            acc += cm_gou[d][[row, k]] * h[c][d][[a, k]];
-                        }
-                        dt[[off + k, c]] += acc.re;
-                    }
-                }
-            }
-        }
-        // B-spline child / leaf: fields via the complex Bloch `det_egrad_fields` (ga=grad,
-        // gl=gradlap, h=Hessian), exactly as the determinant kinetic force's B-spline block.
-        if let Some(bs) = &j3.bspline {
-            let (ga, gl, h) = bs.det_egrad_fields(r);
-            for a in 0..bs.num_ao {
-                let row = e0 + a;
-                for k in 0..nc {
-                    for c in 0..3 {
-                        let mut acc =
-                            cm_orb[[row, k]] * ga[c][[a, k]] + cm_lap[[row, k]] * gl[c][[a, k]];
-                        for d in 0..3 {
-                            acc += cm_gou[d][[row, k]] * h[c][d][[a, k]];
-                        }
-                        dt[[off + k, c]] += acc.re;
-                    }
-                }
-            }
-        }
-        // PW leaf: value grad = `grad`, lap-field = `-g2*grad`, grad-field = Hessian (the complex
-        // analog the determinant kinetic force's PW block uses).
-        if let Some(pw) = &j3.pw {
-            let (_v, grad, _l) = crate::complex_ao::compute_pw_vgl_complex(pw, r);
-            let hpw = crate::complex_ao::compute_pw_hessian_complex(pw, r);
-            for a in 0..pw.num_ao {
-                let row = e0 + a;
-                let gk = pw.gk[a];
-                let g2 = gk[0] * gk[0] + gk[1] * gk[1] + gk[2] * gk[2];
-                for k in 0..nc {
-                    for c in 0..3 {
-                        let gc = grad[c][[a, k]];
-                        let mut acc = cm_orb[[row, k]] * gc + cm_lap[[row, k]] * (-g2 * gc);
-                        for d in 0..3 {
-                            acc += cm_gou[d][[row, k]] * hpw[c][d][[a, k]];
-                        }
-                        dt[[off + k, c]] += acc.re;
-                    }
-                }
-            }
-        }
-    };
-    contract(&bar_orb_u, &blo_u, &bgo_u, r_up, 0, dt);
-    contract(&bar_orb_d, &blo_d, &bgo_d, r_dn, n_up, dt);
-}
-
 /// Complex Bloch-sphe J3 drift/Laplacian (per electron, REAL). The J3 AO basis is
 /// `A=Re(complex sphe AO)` (the Jastrow is real); coefA `g[o,n]` (j1 + triangular
 /// suffix/prefix + cross-spin row-sum) is the SAME as the real three-body; drift =
@@ -3653,14 +3344,8 @@ pub fn j3_grads_lap_complex(
 ) {
     use numpy::ndarray::{s, Array1};
     let re = |m: &Array2<Complex64>| m.mapv(|x| x.re);
-    // ORBITAL-rank value/grad/laplacian, then `Re` per element -- exactly jqmc's
-    // `map(jnp.real, compute_orb_vgl(orb_data, r))` (`jastrow_factor.py`), whose orbital
-    // layer is `compute_MOs_*` when the J3 leaf is MO-wrapped. `ComplexOrb::value_grad_lap`
-    // owns the whole leaf taxonomy in one place: single complex pGTO, the composite
-    // pGTO(+)PW / pGTO(+)B-spline concatenation in `gto_first` order, a PURE complex
-    // plane-wave or B-spline leaf (0-AO gto placeholder), and the MO projection on top.
-    // Re is taken AFTER the (holomorphic) MO contraction, never before -- projecting the
-    // AO block first would compute Re(C)Re(AO) != Re(C*AO) for a genuinely complex MO.
+    // Value/grad/laplacian, then `Re` per element -- exactly jqmc's
+    // `map(jnp.real, compute_orb_vgl(orb_data, r))` (`jastrow_factor.py`).
     // The gto block is home-cell wrapped (jqmc `_wrap_into_cell_if_pbc` inside `compute_AOs`).
     let vgl_re = |r: &ArrayView2<f64>| {
         let (v, g, l) = j3.value_grad_lap(r);
@@ -3732,7 +3417,8 @@ pub fn j3_grads_lap_complex(
 }
 
 /// Complex kinetic energy WITH Jastrow `T = 1/2(-Sum(grad^2lnPsi_det+grad^2J) - Sum(gradlnPsi_det+gradJ)^2)`
-/// (complex). Det field complex (`grads_and_laplacian_ln_det_complex`), Jastrow grad/lap
+/// (complex), assembled directly ([`kinetic_complex_from_fields`]). Det field
+/// complex (`grads_and_laplacian_ratio_det_complex`), Jastrow grad/lap
 /// REAL (electrons + params real). j3 optional. 1:1 the real `compute_kinetic_energy`.
 pub fn compute_kinetic_withj_complex(
     gem: &ComplexGeminal,
@@ -3741,7 +3427,7 @@ pub fn compute_kinetic_withj_complex(
     r_up: &ArrayView2<f64>,
     r_dn: &ArrayView2<f64>,
 ) -> Complex64 {
-    let (gd_up, gd_dn, ld_up, ld_dn) = grads_and_laplacian_ln_det_complex(gem, r_up, r_dn);
+    let (gd_up, gd_dn, ld_up, ld_dn) = grads_and_laplacian_ratio_det_complex(gem, r_up, r_dn);
     // Fresh-inverse reference path (FD-validated near configs): J3 at the RAW
     // coordinate (`wrap_j3 = false`) keeps it bit-identical to the verified kernel.
     kinetic_withj_complex_assemble(
@@ -3767,14 +3453,14 @@ pub fn compute_kinetic_withj_complex_with_inv(
     g_inv: &ArrayView2<Complex64>,
 ) -> Complex64 {
     let (gd_up, gd_dn, ld_up, ld_dn) =
-        grads_and_laplacian_ln_det_complex_with_inv(gem, r_up, r_dn, g_inv);
+        grads_and_laplacian_ratio_det_complex_with_inv(gem, r_up, r_dn, g_inv);
     kinetic_withj_complex_assemble(
         &gd_up, &gd_dn, &ld_up, &ld_dn, jastrow, j3, r_up, r_dn, true,
     )
 }
 
-/// Shared complex kinetic assembly `0.5*(-Sum lap - Sum (grad_det + grad_J)^2)`
-/// (complex square) from the complex determinant grad/laplacian fields + the REAL
+/// Shared complex kinetic assembly ([`kinetic_complex_from_fields`]) from the
+/// complex determinant gradient / Laplacian-ratio fields + the REAL
 /// Jastrow grad/laplacian (J1/J2 + optional J3). `wrap_j3` home-cell-wraps the J3
 /// coordinate for the OBSERVABLE (reused-inverse) path; the fresh-inverse path
 /// passes it RAW so it stays bit-identical to the FD-validated kernel.
@@ -3795,10 +3481,11 @@ fn kinetic_withj_complex_assemble(
         compute_grads_and_laplacian_jastrow_part(jastrow, r_up, r_dn);
     if let Some((orb, jm)) = j3 {
         let (rwu, rwd) = if wrap_j3 {
-            (
-                crate::atomic_orbital::wrap_r(&orb.aos, r_up),
-                crate::atomic_orbital::wrap_r(&orb.aos, r_dn),
-            )
+            let gto = orb.sole_gto().expect("complex J3 requires one GTO child");
+            match &gto.wrap {
+                Some(wrap) => (wrap.wrap(r_up).0, wrap.wrap(r_dn).0),
+                None => (r_up.to_owned(), r_dn.to_owned()),
+            }
         } else {
             (r_up.to_owned(), r_dn.to_owned())
         };
@@ -3812,8 +3499,12 @@ fn kinetic_withj_complex_assemble(
 }
 
 /// The summation tail of the complex kinetic assembly,
-/// `0.5*(-Sum (lap_det + lap_J) - Sum (grad_det + grad_J)^2)` (complex square), from
-/// the complex determinant fields and the REAL total Jastrow fields. Shared by
+/// `0.5*(-Sum (ld + lap_J) - Sum gJ . (gJ + 2 gd))` (algebraic products), from
+/// the complex determinant gradient `gd = grad ln det` and Laplacian ratio
+/// `ld = grad^2 det / det` and the REAL total Jastrow fields. It equals
+/// `0.5*(-Sum (lap ln det + lap_J) - Sum (gd + gJ)^2)` but never subtracts and
+/// re-adds `gd . gd ~ 1/sigma^2` near a node, where the kinetic energy is only
+/// `~ 1/sigma` (issue #1384). Shared by
 /// [`kinetic_withj_complex_assemble`] (fresh fields) and the FAST chunk's carried
 /// kinetic tables (`gfmc::ComplexChunkKinCarry`), so both sum in one order.
 #[allow(clippy::too_many_arguments)]
@@ -3835,43 +3526,36 @@ pub(crate) fn kinetic_complex_from_fields(
     for i in 0..n_dn {
         sum_lap += ld_dn[i] + lj_dn[i];
     }
-    let mut sum_g2 = Complex64::new(0.0, 0.0);
+    let mut sum_cross = Complex64::new(0.0, 0.0);
     for i in 0..n_up {
         for c in 0..3 {
-            let v = gd_up[[i, c]] + gj_up[[i, c]];
-            sum_g2 += v * v;
+            let gj = Complex64::new(gj_up[[i, c]], 0.0);
+            sum_cross += gj * (gj + 2.0 * gd_up[[i, c]]);
         }
     }
     for i in 0..n_dn {
         for c in 0..3 {
-            let v = gd_dn[[i, c]] + gj_dn[[i, c]];
-            sum_g2 += v * v;
+            let gj = Complex64::new(gj_dn[[i, c]], 0.0);
+            sum_cross += gj * (gj + 2.0 * gd_dn[[i, c]]);
         }
     }
-    Complex64::new(0.5, 0.0) * (-sum_lap - sum_g2)
+    Complex64::new(0.5, 0.0) * (-sum_lap - sum_cross)
 }
 
 /// Complex determinant kinetic energy (jnone) `T = 1/2(-Sumgrad^2lnPsi - Sum(gradlnPsi)^2)`
-/// (complex). 1:1 the real `compute_kinetic_energy` with gJ=0, complex square.
+/// (complex). 1:1 the real `compute_kinetic_energy` with gJ=0: assembled directly
+/// as `T = -1/2 Sum grad^2 det / det` (issue #1384).
 pub fn compute_kinetic_det_complex(
     gem: &ComplexGeminal,
     r_up: &ArrayView2<f64>,
     r_dn: &ArrayView2<f64>,
 ) -> Complex64 {
-    let (gu, gd, lu, ld) = grads_and_laplacian_ln_det_complex(gem, r_up, r_dn);
+    let (_gu, _gd, lu, ld) = grads_and_laplacian_ratio_det_complex(gem, r_up, r_dn);
     let mut sum_lap = Complex64::new(0.0, 0.0);
     for v in lu.iter().chain(ld.iter()) {
         sum_lap += *v;
     }
-    let mut sum_g2 = Complex64::new(0.0, 0.0);
-    for grad in [&gu, &gd] {
-        for i in 0..grad.nrows() {
-            for c in 0..3 {
-                sum_g2 += grad[[i, c]] * grad[[i, c]];
-            }
-        }
-    }
-    Complex64::new(0.5, 0.0) * (-sum_lap - sum_g2)
+    Complex64::new(0.5, 0.0) * (-sum_lap)
 }
 
 // ============================================================================
@@ -4164,6 +3848,48 @@ pub fn sm_ratio_complex(
     ratio
 }
 
+/// Complex twin of [`crate::determinant::moved_numerator_base`]: the base complex geminal
+/// and its inverse (the supplied base inverse, or the guarded inverse of `G`, the inverse the
+/// fresh complex determinant fields form, when none is supplied).
+pub(crate) fn moved_numerator_base_c(
+    gem: &ComplexGeminal,
+    r_up: &ArrayView2<f64>,
+    r_dn: &ArrayView2<f64>,
+    gi: Option<&ArrayView2<Complex64>>,
+) -> (Array2<Complex64>, Array2<Complex64>) {
+    let g = compute_geminal_complex(gem, r_up, r_dn);
+    let x = match gi {
+        Some(v) => v.to_owned(),
+        None => geminal_inverse_guarded_complex(&g.view()),
+    };
+    (g, x)
+}
+
+/// Complex twin of [`crate::determinant::moved_ratio_weighted_inverse`]: `(R, R G'^{-1})` of
+/// the configuration in which electron `li` moved, off the base of [`moved_numerator_base_c`]
+/// (plain transposes; issue #1332, D3).
+pub(crate) fn moved_ratio_weighted_inverse_c(
+    gem: &ComplexGeminal,
+    base: &(Array2<Complex64>, Array2<Complex64>),
+    mu: &ArrayView2<f64>,
+    md: &ArrayView2<f64>,
+    is_up: bool,
+    li: usize,
+) -> (Complex64, Array2<Complex64>) {
+    let (g, x) = base;
+    let g_new = compute_geminal_complex(gem, mu, md);
+    let change: Vec<Complex64> = if is_up {
+        (0..g.ncols())
+            .map(|j| g_new[[li, j]] - g[[li, j]])
+            .collect()
+    } else {
+        (0..g.nrows())
+            .map(|i| g_new[[i, li]] - g[[i, li]])
+            .collect()
+    };
+    crate::determinant::ratio_weighted_inverse(&x.view(), li, &change, is_up)
+}
+
 /// Apply the accepted complex rank-1 update IN PLACE (complex `sm_apply_inplace`).
 #[allow(clippy::too_many_arguments)]
 pub fn sm_apply_inplace_complex(
@@ -4253,23 +3979,20 @@ pub fn advance_det_ratio_state_complex(
 // Complex64 twin of determinant.rs `DetGradLapCache`. Seeded ONCE per
 // projection interval, advanced per hop (one fused single-point column + one
 // rank-1 SM update), contracted per sub-step -- replacing the per-sub-step
-// `grads_and_laplacian_ln_det_complex` full rebuild (fresh G + LU + two batch
+// `grads_and_laplacian_ratio_det_complex` full rebuild (fresh G + LU + two batch
 // value_grad_lap sweeps) in the complex GFMC e_L kernels.
 //
-// SEEDING CONVENTION (mixed-precision policy -- see the doc
-// comment in `grads_and_laplacian_ln_det_complex`): EVERY table in this cache
+// SEEDING CONVENTION (see the doc comment in
+// `grads_and_laplacian_ratio_det_complex`): EVERY table in this cache
 // (the derivative tables, the value tables of `kin_state`, and the G that
 // `kin_ginv` inverts) comes from the fused fp64 `ComplexOrb::value_grad_lap`
 // family, exactly the evaluation family the FRESH kinetic entry uses. It does
-// NOT touch -- and must never be fed from -- the carried `MeshFastStateC`
-// value/ginv chain, whose base is the `ao_eval`-zone `ComplexOrb::value`
-// single-point path (fp32 zone arithmetic under a mixed policy). Contracting
-// fp64-fused derivative tables against that value-chain inverse would reopen
-// the exact mixed-lane kinetic seam this convention closes, so the cache
-// carries its OWN `kin_ginv` (seeded by inverting the fused-value G, advanced
-// by the same conj-free rank-1 SM algebra) and its own fused-value
-// `kin_state`. In full precision both value kernels share one fp64 body, so
-// the duplication costs memory, not parity.
+// NOT touch the carried `MeshFastStateC` value/ginv chain, whose base is the
+// `ComplexOrb::value` single-point path, so the cache carries its OWN
+// `kin_ginv` (seeded by inverting the fused-value G, advanced by the same
+// conj-free rank-1 SM algebra) and its own fused-value `kin_state`. Both
+// value kernels share one fp64 body, so the duplication costs memory, not
+// parity.
 // ============================================================================
 
 /// Complex det derivative cache: fused-family orbital-rank grad/lap tables
@@ -4328,9 +4051,10 @@ fn det_grad_lap_m_complex(gem: &ComplexGeminal, st: &DetRatioStateC) -> Array2<C
 /// Build the complex derivative cache at the interval's base configuration.
 /// Bit-path note: at build time the contraction
 /// [`contract_det_grad_lap_cache_complex`] reproduces the fresh
-/// `grads_and_laplacian_ln_det_complex` output exactly (same batch
-/// `value_grad_lap` tables, same `w_from_dn`/`inverse_complex` G-inverse, same
-/// contraction loops); later sub-steps differ from a fresh rebuild only through
+/// `grads_and_laplacian_ratio_det_complex` output exactly (same batch
+/// `value_grad_lap` tables, same `w_from_dn` G and the same guarded seed inverse
+/// [`geminal_inverse_guarded_complex`] (finite at an exactly singular G, #1391),
+/// same contraction loops); later sub-steps differ from a fresh rebuild only through
 /// the SM-advanced `kin_ginv` and the batch(1)-refreshed columns -- the
 /// documented fast-chain fp-floor class.
 pub fn init_det_grad_lap_cache_complex(
@@ -4340,11 +4064,11 @@ pub fn init_det_grad_lap_cache_complex(
 ) -> DetGradLapCacheC {
     let (ou, [gux, guy, guz], oul) = gem.orb_up.value_grad_lap(r_up);
     let (od, [gdx, gdy, gdz], odl) = gem.orb_dn.value_grad_lap(r_dn);
-    // G from the fused fp64 value tables (the mixed-precision seeding
+    // G from the fused fp64 value tables (the seeding
     // convention), inverted once per interval.
     let w = gem.w_from_dn(&od, r_up.nrows());
     let g = ou.t().dot(&w);
-    let kin_ginv = inverse_complex(&g);
+    let kin_ginv = geminal_inverse_guarded_complex(&g.view());
     let pdn_x = gem.paired_times(&gdx);
     let pdn_y = gem.paired_times(&gdy);
     let pdn_z = gem.paired_times(&gdz);
@@ -4524,8 +4248,9 @@ pub fn update_det_grad_lap_cache_complex(
 }
 
 /// Contract the cached derivative tables with the up/dn contraction weights
-/// (`mg = m kin_ginv`, `gu = O_up kin_ginv^T`) -- loop-for-loop the body of
-/// [`grads_and_laplacian_ln_det_complex_with_inv`].
+/// (`mg = m kin_ginv`, `gu = O_up kin_ginv^T`) into the gradients and Laplacian
+/// ratios -- loop-for-loop the body of
+/// [`grads_and_laplacian_ratio_det_complex_with_inv`].
 #[allow(clippy::type_complexity)]
 fn contract_det_grad_lap_weights_complex(
     cache: &DetGradLapCacheC,
@@ -4557,7 +4282,7 @@ fn contract_det_grad_lap_weights_complex(
         for c in 0..3 {
             grad_up[[i, c]] = gc[c];
         }
-        lap_up[i] = tr - (gc[0] * gc[0] + gc[1] * gc[1] + gc[2] * gc[2]);
+        lap_up[i] = tr;
     }
     let mut grad_dn = Array2::<Complex64>::zeros((n_dn, 3));
     let mut lap_dn = Array1::<Complex64>::zeros(n_dn);
@@ -4574,7 +4299,7 @@ fn contract_det_grad_lap_weights_complex(
         for c in 0..3 {
             grad_dn[[i, c]] = gc[c];
         }
-        lap_dn[i] = tr - (gc[0] * gc[0] + gc[1] * gc[1] + gc[2] * gc[2]);
+        lap_dn[i] = tr;
     }
     (grad_up, grad_dn, lap_up, lap_dn)
 }
@@ -4592,8 +4317,7 @@ pub fn det_grad_lap_cache_inverse_residual_complex(
 
 /// Contract the cached tables into the per-electron complex det grad/lap with
 /// the CARRIED contraction weights (`mg`, `gu`): O(M N) per sub-step, no
-/// matrix product. [`contract_det_grad_lap_cache_complex_matmul`] is the
-/// matrix-product reference for the same cache.
+/// matrix product.
 #[allow(clippy::type_complexity)]
 pub fn contract_det_grad_lap_cache_complex(
     gem: &ComplexGeminal,
@@ -4606,25 +4330,6 @@ pub fn contract_det_grad_lap_cache_complex(
 ) {
     debug_assert_eq!(cache.pdn_x.nrows(), gem.orb_num_up());
     contract_det_grad_lap_weights_complex(cache, &cache.mg, &cache.gu)
-}
-
-/// Matrix-product reference of [`contract_det_grad_lap_cache_complex`]: forms
-/// `m kin_ginv` and `O_up kin_ginv^T` from the cache's current value state and
-/// inverse (the per-sub-step matrix-product route). Used by the carried-weight
-/// test probe; not on the production path.
-#[allow(clippy::type_complexity)]
-pub fn contract_det_grad_lap_cache_complex_matmul(
-    gem: &ComplexGeminal,
-    cache: &DetGradLapCacheC,
-) -> (
-    Array2<Complex64>,
-    Array2<Complex64>,
-    numpy::ndarray::Array1<Complex64>,
-    numpy::ndarray::Array1<Complex64>,
-) {
-    let mg = det_grad_lap_m_complex(gem, &cache.kin_state).dot(&cache.kin_ginv);
-    let gu = cache.kin_state.ao_up.dot(&cache.kin_ginv.t());
-    contract_det_grad_lap_weights_complex(cache, &mg, &gu)
 }
 
 // ============================================================================
@@ -4667,12 +4372,7 @@ pub fn init_j3_grad_lap_cache_complex(
     let (ad, adx, ady, adz, adl) = vgl(r_dn);
     // fp64 policy (`false`): the kinetic weights mirror the fresh fused chain,
     // NOT the ratio chain's `jastrow_ratio` zone policy.
-    let kin_state = crate::jastrow_factor::init_j3_ratio_state_with_policy(
-        j_matrix,
-        &au.view(),
-        &ad.view(),
-        false,
-    );
+    let kin_state = crate::jastrow_factor::init_j3_ratio_state(j_matrix, &au.view(), &ad.view());
     let t = |m: &Array2<f64>| m.t().as_standard_layout().to_owned();
     let cache = crate::jastrow_factor::j3_grad_lap_cache_from_tables(
         t(&aux),
@@ -4804,15 +4504,9 @@ mod mesh_wdot_tests {
         wrap_k: Option<[f64; 3]>,
         n_mo: Option<usize>,
     ) -> ComplexOrb {
-        let aos = match gto {
-            Some((kind, n_image)) => {
-                crate::atomic_orbital::tests::vgl_test_data_l(kind, n_image, 9.0, true)
-            }
-            None => AosGtoData::empty(),
-        };
-        let image_phase: Vec<Complex64> = (0..aos.num_ao_kernel)
-            .map(|k| unit(0.41 * k as f64 - 0.2))
-            .collect();
+        let aos = gto.map(|(kind, n_image)| {
+            crate::atomic_orbital::tests::vgl_test_data_l(kind, n_image, 9.0, true)
+        });
         let wrap = wrap_k.map(|k_frac| {
             let cell = [[9.0, 0.0, 0.0], [0.4, 7.0, 0.0], [0.0, 0.3, 8.0]];
             crate::complex_ao::WrapCtx {
@@ -4821,7 +4515,7 @@ mod mesh_wdot_tests {
                 k_frac,
             }
         });
-        let (pw, bspline) = match extra {
+        let extra_leaf = match extra {
             "pw-twist" | "pw-gamma" => {
                 let gk: Vec<[f64; 3]> = (0..9)
                     .map(|g| {
@@ -4835,45 +4529,60 @@ mod mesh_wdot_tests {
                     .collect();
                 let phase_is_sin =
                     (extra == "pw-gamma").then(|| (0..9).map(|g| (g % 2) as f64).collect());
-                (
-                    Some(crate::complex_ao::ComplexPwData {
-                        num_ao: gk.len(),
-                        gk,
-                        phase_is_sin,
-                        precision_policy: crate::PrecisionPolicy::full(),
-                    }),
-                    None,
-                )
+                Some(ComplexAoLeaf::Pw(crate::complex_ao::ComplexPwData {
+                    num_ao: gk.len(),
+                    gk,
+                    phase_is_sin,
+                }))
             }
-            "bspline" => (
-                None,
-                Some(crate::bspline::synthetic_complex_bspline_for_tests(
+            "bspline" => Some(ComplexAoLeaf::Bspline(Box::new(
+                crate::bspline::synthetic_complex_bspline_for_tests(
                     6,
                     0x005e_ed77,
                     [0.21, -0.13, 0.08],
                     false,
-                )),
-            ),
-            "bspline-conj" => (
-                None,
-                Some(crate::bspline::synthetic_complex_bspline_for_tests(
+                ),
+            ))),
+            "bspline-conj" => Some(ComplexAoLeaf::Bspline(Box::new(
+                crate::bspline::synthetic_complex_bspline_for_tests(
                     6,
                     0x005e_ed78,
                     [0.21, -0.13, 0.08],
                     true,
-                )),
-            ),
-            _ => (None, None),
+                ),
+            ))),
+            _ => None,
         };
+        let gto_leaf = aos.map(|aos| {
+            let image_phase = (0..aos.num_ao_kernel)
+                .map(|k| unit(0.41 * k as f64 - 0.2))
+                .collect();
+            ComplexAoLeaf::Gto(Box::new(ComplexGtoLeaf {
+                aos,
+                image_phase,
+                wrap,
+            }))
+        });
+        let mut leaves = Vec::new();
+        match (gto_leaf, extra_leaf, gto_first) {
+            (Some(gto), Some(extra), true) => leaves.extend([gto, extra]),
+            (Some(gto), Some(extra), false) => leaves.extend([extra, gto]),
+            (Some(gto), None, _) => leaves.push(gto),
+            (None, Some(extra), _) => leaves.push(extra),
+            (None, None, _) => {}
+        }
+        let mut offset = 0usize;
+        let children = leaves
+            .into_iter()
+            .map(|leaf| {
+                let child = ComplexAoChild { offset, leaf };
+                offset += child.leaf.num_ao();
+                child
+            })
+            .collect();
         let mut orb = ComplexOrb {
-            precision_policy: crate::PrecisionPolicy::full(),
-            aos,
-            image_phase,
+            children,
             mo: None,
-            pw,
-            gto_first,
-            wrap,
-            bspline,
             tiled: None,
         };
         let n_ao = orb.num_ao_total();
@@ -4896,197 +4605,171 @@ mod mesh_wdot_tests {
         // absolute-term sum of the bilinear form.
         let bound = crate::central_setting_f64("FAST_AO_SCREEN_ABS_BOUND");
         let rtol = crate::central_setting_f64("RTOL_REDUCTION_ORDER");
-        // Mixed precision: fp32 `ao_eval` (plane-wave / B-spline child values) with the
-        // Bloch gto block in its fp64 `ao_bloch_eval` zone, as the production complex
-        // pGTO leaves are built. The candidate table then carries the zone-local fp32
-        // child values and the w-dot must contract those same values.
-        let mixed = crate::PrecisionPolicy {
-            dtypes: crate::PRECISION_ZONES.map(|zone| match zone {
-                "ao_eval" | "jastrow_eval" | "jastrow_grad_lap" => crate::RealDType::F32,
-                _ => crate::RealDType::F64,
-            }),
-        };
-        for (mode, policy) in [("full", crate::PrecisionPolicy::full()), ("mixed", mixed)] {
-            let with_policy = |mut orb: ComplexOrb| {
-                orb.precision_policy = policy;
-                orb.aos.precision_policy = policy;
-                if orb.aos.num_ao > 0 {
-                    orb.aos.value_zone = "ao_bloch_eval";
-                }
-                if let Some(pw) = orb.pw.as_mut() {
-                    pw.precision_policy = policy;
-                }
-                orb
-            };
-            let cases: Vec<(&str, ComplexOrb)> = vec![
-                (
-                    "sphe+pw-twist",
-                    leaf(
-                        Some((AoKind::Sphe, 6)),
-                        "pw-twist",
-                        true,
-                        Some([0.25, 0.1, -0.2]),
-                        Some(5),
-                    ),
+        let cases: Vec<(&str, ComplexOrb)> = vec![
+            (
+                "sphe+pw-twist",
+                leaf(
+                    Some((AoKind::Sphe, 6)),
+                    "pw-twist",
+                    true,
+                    Some([0.25, 0.1, -0.2]),
+                    Some(5),
                 ),
-                (
-                    "pw-gamma+cart",
-                    leaf(
-                        Some((AoKind::Cart, 6)),
-                        "pw-gamma",
-                        false,
-                        Some([0.0, 0.0, 0.0]),
-                        Some(5),
-                    ),
+            ),
+            (
+                "pw-gamma+cart",
+                leaf(
+                    Some((AoKind::Cart, 6)),
+                    "pw-gamma",
+                    false,
+                    Some([0.0, 0.0, 0.0]),
+                    Some(5),
                 ),
-                (
-                    "cart-bare",
-                    leaf(Some((AoKind::Cart, 1)), "", true, None, None),
+            ),
+            (
+                "cart-bare",
+                leaf(Some((AoKind::Cart, 1)), "", true, None, None),
+            ),
+            (
+                "sphe+bspline",
+                leaf(
+                    Some((AoKind::Sphe, 6)),
+                    "bspline",
+                    true,
+                    Some([0.25, 0.1, -0.2]),
+                    Some(4),
                 ),
-                (
-                    "sphe+bspline",
-                    leaf(
-                        Some((AoKind::Sphe, 6)),
-                        "bspline",
-                        true,
-                        Some([0.25, 0.1, -0.2]),
-                        Some(4),
-                    ),
+            ),
+            (
+                "bspline-conj+cart",
+                leaf(
+                    Some((AoKind::Cart, 6)),
+                    "bspline-conj",
+                    false,
+                    Some([0.1, 0.0, 0.3]),
+                    Some(4),
                 ),
-                (
-                    "bspline-conj+cart",
-                    leaf(
-                        Some((AoKind::Cart, 6)),
-                        "bspline-conj",
-                        false,
-                        Some([0.1, 0.0, 0.3]),
-                        Some(4),
-                    ),
-                ),
-                ("bspline-pure", leaf(None, "bspline", true, None, None)),
-                ("pw-pure", leaf(None, "pw-twist", true, None, Some(3))),
-            ]
-            .into_iter()
-            .map(|(name, orb)| (name, with_policy(orb)))
-            .collect();
-            for (name, orb) in &cases {
-                assert!(
-                    orb.mesh_wdot_ok(),
-                    "{mode} {name}: w-dot route must cover the leaf"
+            ),
+            ("bspline-pure", leaf(None, "bspline", true, None, None)),
+            ("pw-pure", leaf(None, "pw-twist", true, None, Some(3))),
+        ];
+        for (name, orb) in &cases {
+            assert!(
+                orb.mesh_wdot_ok(),
+                "{name}: w-dot route must cover the leaf"
+            );
+            let m = orb.num_orb();
+            let n_rows = 3;
+            let q = Array2::from_shape_fn((n_rows, m), |(i, a)| {
+                Complex64::new(
+                    0.3 * (((i * 5 + a * 3) % 7) as f64 - 3.0),
+                    0.2 * (((i + 2 * a) % 5) as f64 - 2.0),
+                )
+            });
+            let (w_re, w_im) = mesh_wdot_weights(orb, &q.view(), n_rows);
+            // 40 points (two kernel blocks) on spheres around the atoms, some shifted
+            // out of the home cell so the wrap-restore phase is exercised.
+            let pts: Vec<[f64; 3]> = (0..40)
+                .map(|v| {
+                    let (th, ph) = (0.3 + 0.17 * v as f64, 0.9 * v as f64);
+                    let rad = 0.4 + 0.08 * (v % 11) as f64;
+                    let shift = [
+                        9.0 * ((v % 3) as f64 - 1.0),
+                        0.0,
+                        -8.0 * ((v % 4 == 0) as i32 as f64),
+                    ];
+                    let c = if v % 2 == 0 {
+                        [0.1, -0.2, 0.3]
+                    } else {
+                        [1.4, 0.9, -0.7]
+                    };
+                    [
+                        c[0] + rad * th.sin() * ph.cos() + shift[0],
+                        c[1] + rad * th.sin() * ph.sin() + shift[1],
+                        c[2] + rad * th.cos() + shift[2],
+                    ]
+                })
+                .collect();
+            let table = complex_candidate_batch(orb, &pts);
+            let ra = Array2::from_shape_fn((pts.len(), 3), |(v, k)| pts[v][k]);
+            let ao = orb.ao(&ra.view()); // (n_ao_total, npts), for the error scale
+            let mut scratch = MeshWdotScratch::default();
+            let mut got = vec![Complex64::new(0.0, 0.0); pts.len()];
+            let (mut n_restored, mut n_dropped) = (0usize, 0usize);
+            for i in 0..n_rows {
+                orb.mesh_wdot_into(
+                    w_re.row(i).as_slice().unwrap(),
+                    w_im.row(i).as_slice().unwrap(),
+                    &pts,
+                    &mut scratch,
+                    &mut got,
                 );
-                let m = orb.num_orb();
-                let n_rows = 3;
-                let q = Array2::from_shape_fn((n_rows, m), |(i, a)| {
-                    Complex64::new(
-                        0.3 * (((i * 5 + a * 3) % 7) as f64 - 3.0),
-                        0.2 * (((i + 2 * a) % 5) as f64 - 2.0),
-                    )
-                });
-                let (w_re, w_im) = mesh_wdot_weights(orb, &q.view(), n_rows);
-                // 40 points (two kernel blocks) on spheres around the atoms, some shifted
-                // out of the home cell so the wrap-restore phase is exercised.
-                let pts: Vec<[f64; 3]> = (0..40)
-                    .map(|v| {
-                        let (th, ph) = (0.3 + 0.17 * v as f64, 0.9 * v as f64);
-                        let rad = 0.4 + 0.08 * (v % 11) as f64;
-                        let shift = [
-                            9.0 * ((v % 3) as f64 - 1.0),
-                            0.0,
-                            -8.0 * ((v % 4 == 0) as i32 as f64),
-                        ];
-                        let c = if v % 2 == 0 {
-                            [0.1, -0.2, 0.3]
-                        } else {
-                            [1.4, 0.9, -0.7]
-                        };
-                        [
-                            c[0] + rad * th.sin() * ph.cos() + shift[0],
-                            c[1] + rad * th.sin() * ph.sin() + shift[1],
-                            c[2] + rad * th.cos() + shift[2],
-                        ]
+                let wsum: f64 = orb
+                    .gto_children()
+                    .map(|(child, gto)| {
+                        (0..gto.aos.num_ao_kernel)
+                            .map(|k| {
+                                Complex64::new(
+                                    w_re[[i, child.offset + gto.aos.kernel_to_home[k]]],
+                                    w_im[[i, child.offset + gto.aos.kernel_to_home[k]]],
+                                )
+                                .norm()
+                            })
+                            .sum::<f64>()
                     })
-                    .collect();
-                let table = complex_candidate_batch(orb, &pts);
-                let ra = Array2::from_shape_fn((pts.len(), 3), |(v, k)| pts[v][k]);
-                let ao = orb.ao(&ra.view()); // (n_ao_total, npts), for the error scale
-                let mut scratch = MeshWdotScratch::default();
-                let mut got = vec![Complex64::new(0.0, 0.0); pts.len()];
-                let (mut n_restored, mut n_dropped) = (0usize, 0usize);
-                for i in 0..n_rows {
-                    orb.mesh_wdot_into(
-                        w_re.row(i).as_slice().unwrap(),
-                        w_im.row(i).as_slice().unwrap(),
-                        &pts,
-                        &mut scratch,
-                        &mut got,
-                    );
-                    let gto_off = orb.gto_ao_offset();
-                    let n_gto = orb.aos.num_ao;
-                    let wsum: f64 = (0..orb.aos.num_ao_kernel)
-                        .map(|k| {
-                            Complex64::new(
-                                w_re[[i, gto_off + orb.aos.kernel_to_home[k]]],
-                                w_im[[i, gto_off + orb.aos.kernel_to_home[k]]],
-                            )
-                            .norm()
+                    .sum();
+                for (v, p) in pts.iter().enumerate() {
+                    let want: Complex64 = (0..m).map(|a| q[[i, a]] * table[[v, a]]).sum();
+                    let scale: f64 = (0..orb.num_ao_total())
+                        .map(|mu| {
+                            let cq: f64 = match &orb.mo {
+                                Some(mo_c) => (0..m)
+                                    .map(|orb_ix| q[[i, orb_ix]].norm() * mo_c[[orb_ix, mu]].norm())
+                                    .sum(),
+                                None => q[[i, mu]].norm(),
+                            };
+                            cq * ao[[mu, v]].norm()
                         })
                         .sum();
-                    for (v, p) in pts.iter().enumerate() {
-                        let want: Complex64 = (0..m).map(|a| q[[i, a]] * table[[v, a]]).sum();
-                        let scale: f64 = (0..orb.num_ao_total())
-                            .map(|mu| {
-                                let cq: f64 = match &orb.mo {
-                                    Some(mo_c) => (0..m)
-                                        .map(|orb_ix| {
-                                            q[[i, orb_ix]].norm() * mo_c[[orb_ix, mu]].norm()
-                                        })
-                                        .sum(),
-                                    None => q[[i, mu]].norm(),
-                                };
-                                cq * ao[[mu, v]].norm()
-                            })
-                            .sum();
-                        let tol = bound * wsum + rtol * scale;
-                        assert!(
-                            (got[v] - want).norm() <= tol,
-                            "{mode} {name} row {i} v {v}: {} vs {want} tol {tol}",
-                            got[v]
-                        );
-                        if n_gto > 0 {
-                            let pw = match &orb.wrap {
-                                Some(w) => {
-                                    let (rw, ph) = w.wrap_point(*p);
-                                    n_restored += usize::from(
-                                        (ph - Complex64::new(1.0, 0.0)).norm() > 1.0e-3,
-                                    );
-                                    rw
-                                }
-                                None => *p,
-                            };
-                            for sh in &orb.aos.shells {
-                                let r2: f64 = (0..3).map(|c| (pw[c] - sh.center[c]).powi(2)).sum();
-                                n_dropped +=
-                                    usize::from(sh.pz_val * r2 > crate::atomic_orbital::LEPSBAS);
+                    let tol = bound * wsum + rtol * scale;
+                    assert!(
+                        (got[v] - want).norm() <= tol,
+                        "{name} row {i} v {v}: {} vs {want} tol {tol}",
+                        got[v]
+                    );
+                    for (_, gto) in orb.gto_children() {
+                        let pw = match &gto.wrap {
+                            Some(wrap) => {
+                                let (rw, ph) = wrap.wrap_point(*p);
+                                n_restored +=
+                                    usize::from((ph - Complex64::new(1.0, 0.0)).norm() > 1.0e-3);
+                                rw
                             }
+                            None => *p,
+                        };
+                        for sh in &gto.aos.shells {
+                            let r2: f64 = (0..3).map(|c| (pw[c] - sh.center[c]).powi(2)).sum();
+                            n_dropped +=
+                                usize::from(sh.pz_val * r2 > crate::atomic_orbital::LEPSBAS);
                         }
                     }
-                    // Non-vacuity: the affine term is not negligible.
-                    let max = got.iter().map(|z| z.norm()).fold(0.0_f64, f64::max);
-                    assert!(
-                        max > 1.0e-2,
-                        "{name} row {i}: vacuous contraction (max {max})"
-                    );
                 }
-                if orb.aos.num_ao > 0 {
-                    assert!(n_dropped > 0, "{name}: the value screen must drop shells");
-                }
-                if orb
-                    .wrap
+                // Non-vacuity: the affine term is not negligible.
+                let max = got.iter().map(|z| z.norm()).fold(0.0_f64, f64::max);
+                assert!(
+                    max > 1.0e-2,
+                    "{name} row {i}: vacuous contraction (max {max})"
+                );
+            }
+            if orb.gto_children().next().is_some() {
+                assert!(n_dropped > 0, "{name}: the value screen must drop shells");
+            }
+            if orb.gto_children().any(|(_, gto)| {
+                gto.wrap
                     .as_ref()
                     .is_some_and(|w| w.k_frac.iter().any(|&k| k != 0.0))
-                {
-                    assert!(n_restored > 0, "{name}: points must leave the home cell");
-                }
+            }) {
+                assert!(n_restored > 0, "{name}: points must leave the home cell");
             }
         }
     }

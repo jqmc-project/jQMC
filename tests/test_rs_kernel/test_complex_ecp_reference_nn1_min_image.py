@@ -1,13 +1,9 @@
-"""Reference complex ECP fallback of the native VMC e_L picks the minimum-image nearest nucleus (issue #171).
+"""Production complex ECP of the native VMC e_L picks the minimum-image nearest nucleus (issue #171).
 
 ``jqmc_rs.compute_local_energy_fast_complex`` evaluates the ECP non-local term
-with the fast rank-1 kernel unless the fast state is unavailable; it then
-falls back to the reference kernel ``complex_ecp::compute_ecp_nonlocal_withj_complex``
-with ``nn = 1``, whose ``nearest_set`` ranks the ECP nuclei by their
-minimum-image distance. The fallback runs when the debug/validation env
-``JQMC_RS_ECP_COMPLEX_REFERENCE`` is set, or when the fast-state coverage gate
-rejects a J3 ``j_matrix`` that is not in standard (C) layout, e.g. a
-Fortran-ordered one. No other test reaches that ``nn = 1`` branch.
+with the rank-1 production kernel at ``nn = 1``. Its nearest-nucleus filter
+ranks the ECP nuclei by minimum-image distance. The Rust result is compared
+with the straightforward Python ECP oracle on the same configurations.
 
 Witness: the committed lithium_k025 ccECP twist cell (Li bcc, two ECP nuclei,
 k != Gamma), one up and one down electron. The home-cell copy ``Xw`` puts each
@@ -18,14 +14,13 @@ Cartesian distance ranks the other nucleus first.
 Independent references (each precision mode on its own, precision policy
 of #163: mixed-vs-full is required only for analytical-vs-AD comparisons):
 (1) lattice-translation invariance of E_L for a Bloch twist wavefunction
-(``Psi(r + L) = exp(i k.L) Psi(r)``): the fallback e_L at ``X`` equals the
-fallback e_L at ``Xw``, where the raw and the minimum-image rankings agree;
+(``Psi(r + L) = exp(i k.L) Psi(r)``): the production e_L at ``X`` equals the
+production e_L at ``Xw``, where the raw and the minimum-image rankings agree;
 (2) the brute-force image search of ``tests/_ecp_min_image_reference.py``
 establishes the input validity (the minimum-image nearest nucleus at ``X`` is
-the one at ``Xw`` and differs from the raw nearest one); (3) the fallback e_L
-at ``X`` equals the default fast route at ``X`` (the fast rank-1 selection is
-pinned separately). In mixed precision the same comparisons run mixed-vs-mixed
-at the existing zone tolerances of the active policy.
+the one at ``Xw`` and differs from the raw nearest one); (3) the production e_L
+equals the Python debug at both ``X`` and ``Xw``. In mixed precision the same
+comparisons run mixed-vs-mixed at the existing zone tolerances of the active policy.
 """
 
 # Copyright (C) 2024- Kosuke Nakano
@@ -65,14 +60,18 @@ import pytest
 import jqmc_rs
 
 from jqmc._precision import get_tolerance_min
-from jqmc.coulomb_potential import icosahedron_sym_mesh_Nv12
+from jqmc.coulomb_potential import (
+    _compute_ecp_non_local_parts_nearest_neighbors_debug,
+    compute_ecp_non_local_parts_nearest_neighbors_holomorphic,
+    icosahedron_sym_mesh_Nv12,
+)
 from jqmc.determinant import compute_geminal_all_elements
+from jqmc.hamiltonians import compute_local_energy
 from tests._ecp_min_image_reference import min_image_distances
 from tests.test_rs_kernel._rs_fixtures import rs_ham
 
 pytestmark = [pytest.mark.light, pytest.mark.without_chdir]
 
-_REFERENCE_ENV = "JQMC_RS_ECP_COMPLEX_REFERENCE"
 # Zones of the native complex local energy; local so the static tolerance
 # resolver sees the exact budget.
 _ZONES = (
@@ -94,11 +93,10 @@ _SHIFTS = {
     "shift2": ((-1, 1, 1), (0, -2, 1)),
     "shift3": ((2, -1, 3), (-3, 1, 0)),
 }
-# (fixture pattern, fallback trigger)
+# Production fixture patterns.
 _ROUTES = {
-    "jnone_env": ("twist_sphepgto_jnone", "env"),
-    "j123_env": ("twist_sphepgto_j123", "env"),
-    "j123_fortran_j_matrix": ("twist_sphepgto_j123", "fortran_j_matrix"),
+    "jnone": "twist_sphepgto_jnone",
+    "j123": "twist_sphepgto_j123",
 }
 
 
@@ -107,16 +105,6 @@ def _mesh():
         np.asarray(icosahedron_sym_mesh_Nv12.weights, dtype=np.float64),
         np.asarray(icosahedron_sym_mesh_Nv12.grid_points, dtype=np.float64),
     )
-
-
-def _fortran_j3(ham):
-    """``ham`` with its J3 ``j_matrix`` stored in Fortran order (fails the fast-state layout gate)."""
-    wf = ham.wavefunction_data
-    j3 = wf.jastrow_data.jastrow_three_body_data
-    jm = np.asfortranarray(np.asarray(j3.j_matrix, dtype=np.float64))
-    j3f = j3.replace(j_matrix=jm)
-    jd = wf.jastrow_data.replace(jastrow_three_body_data=j3f)
-    return ham.replace(wavefunction_data=wf.replace(jastrow_data=jd))
 
 
 def _configurations(ham, shift):
@@ -150,39 +138,40 @@ def _e_L(ham, up, dn):
     return complex(*jqmc_rs.compute_local_energy_fast_complex(ham, up, dn, w, gp, inv))
 
 
-def _energies(ham, trigger, x, xw, monkeypatch):
-    """Fallback e_L at X and Xw (reference kernel, nn = 1) and the default fast e_L at X."""
-    with monkeypatch.context() as m:
-        m.delenv(_REFERENCE_ENV, raising=False)
-        fast_x = _e_L(ham, *x)
-        if trigger == "env":
-            m.setenv(_REFERENCE_ENV, "1")
-            fallback_ham = ham
-        else:
-            fallback_ham = _fortran_j3(ham)
-            jm = fallback_ham.wavefunction_data.jastrow_data.jastrow_three_body_data.j_matrix
-            assert jm.flags.f_contiguous and not jm.flags.c_contiguous
-        return {
-            "fallback_X": _e_L(fallback_ham, *x),
-            "fallback_Xw": _e_L(fallback_ham, *xw),
-            "fast_X": fast_x,
-        }
+def _debug_e_L(ham, up, dn):
+    """XLA local energy with its ECP term replaced by the straightforward Python oracle."""
+    wf, cp = ham.wavefunction_data, ham.coulomb_potential_data
+    production_ecp = complex(
+        compute_ecp_non_local_parts_nearest_neighbors_holomorphic(cp, wf, up, dn, np.eye(3), NN=1, Nv=12)[3]
+    )
+    debug_ecp = complex(_compute_ecp_non_local_parts_nearest_neighbors_debug(cp, wf, up, dn, np.eye(3), NN=1, Nv=12)[3])
+    return complex(compute_local_energy(ham, up, dn, np.eye(3))) - production_ecp + debug_ecp
+
+
+def _energies(ham, x, xw):
+    return {
+        "production_X": _e_L(ham, *x),
+        "production_Xw": _e_L(ham, *xw),
+        "debug_X": _debug_e_L(ham, *x),
+        "debug_Xw": _debug_e_L(ham, *xw),
+    }
 
 
 @pytest.mark.parametrize("shift", sorted(_SHIFTS))
 @pytest.mark.parametrize("route", sorted(_ROUTES))
-def test_native_complex_vmc_e_L_reference_ecp_fallback_selects_min_image_nearest_nucleus(route, shift, monkeypatch):
-    """The nn = 1 reference ECP fallback e_L is lattice-translation invariant and equals the fast route."""
-    pattern, trigger = _ROUTES[route]
+def test_native_complex_vmc_e_L_production_ecp_selects_min_image_nearest_nucleus(route, shift):
+    """The nn = 1 production ECP e_L is translation invariant and equals the Python debug."""
+    pattern = _ROUTES[route]
     base = rs_ham(pattern)
     assert base.structure_data.pbc_flag and base.coulomb_potential_data.ecp_flag
     x, xw = _configurations(base, shift)
     _assert_input_valid(base, x, xw)
 
-    got = _energies(base, trigger, x, xw, monkeypatch)
+    got = _energies(base, x, xw)
     for key, value in got.items():
         assert np.isfinite(value), f"{key} = {value} is not finite"
     atol, rtol = get_tolerance_min(_ZONES, "strict")
     # Complex comparisons: |a - b| <= atol + rtol |b| on the complex modulus (Re and Im together).
-    np.testing.assert_allclose(got["fallback_X"], got["fallback_Xw"], atol=atol, rtol=rtol, err_msg="lattice translation")
-    np.testing.assert_allclose(got["fallback_X"], got["fast_X"], atol=atol, rtol=rtol, err_msg="fallback vs fast route")
+    np.testing.assert_allclose(got["production_X"], got["production_Xw"], atol=atol, rtol=rtol, err_msg="lattice translation")
+    np.testing.assert_allclose(got["production_X"], got["debug_X"], atol=atol, rtol=rtol, err_msg="production vs debug at X")
+    np.testing.assert_allclose(got["production_Xw"], got["debug_Xw"], atol=atol, rtol=rtol, err_msg="production vs debug at Xw")

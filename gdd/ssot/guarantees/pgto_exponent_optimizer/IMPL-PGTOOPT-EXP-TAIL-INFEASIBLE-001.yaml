@@ -39,3 +39,17 @@ required_evidence:
     - mixed
     required_parameter_cases:
     - {}
+  - pytest_node: tests/test_jqmc_kernel/test_pgto_exponent_tail_bound.py::test_auto_cutoff_skips_infeasible_exponent_candidate
+    required_precision_modes:
+    - full
+    - mixed
+    required_parameter_cases:
+    - twist_average: false
+    - twist_average: true
+  - pytest_node: tests/test_jqmc_kernel/test_pgto_exponent_tail_bound.py::test_auto_cutoff_user_fixed_alpha_min_propagates_infeasible_exponent_bounds
+    required_precision_modes:
+    - full
+    - mixed
+    required_parameter_cases:
+    - twist_average: false
+    - twist_average: true

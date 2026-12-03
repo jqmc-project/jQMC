@@ -40,10 +40,11 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from jqmc._precision import get_dtype_np
+from jqmc._precision import get_dtype_np, get_tolerance
 from jqmc._setting import get_tol_hdf5_roundtrip
 from jqmc.hamiltonians import Hamiltonian_data
 from jqmc.wavefunction import evaluate_ln_wavefunction
+from tests._pairing_matrix_norm import orbital_gram, pair_norm
 from tests.canonical_wavefunction_fixtures import CANONICAL_PATTERN_IDS, build_canonical_hamiltonian, canonical_signature
 
 
@@ -154,7 +155,33 @@ def test_hdf5_load_aligns_declared_fields_without_losing_values(tmp_path, patter
             assert stored.dtype != target
     assert expected, "Every canonical fixture must exercise aligned or preserved array fields"
     assert exercised_zones == required_zones
-    loaded = Hamiltonian_data.load_from_hdf5(str(checkpoint))
+    if signature["determinant"]["kind"] == "AGP":
+        # An AGP pairing matrix rounded to the opposite width may no longer be normalized
+        # (<G|G> = N_pairs), and an open-shell one leaves the open-shell canonical form,
+        # which is checked first. The alignment is read with the loader minus its final
+        # refusals; the load route refuses the file exactly when the independently
+        # measured <G|G> of the re-rounded wave function is off by more than the bound.
+        loaded = Hamiltonian_data._load_for_canonicalization(str(checkpoint))
+        geminal = loaded.wavefunction_data.geminal_data
+        deviation = abs(
+            pair_norm(
+                np.asarray(geminal.lambda_matrix)[:, : geminal.orb_num_dn],
+                orbital_gram(geminal.orb_data_up_spin),
+                orbital_gram(geminal.orb_data_dn_spin),
+            )
+            / int(geminal.num_electron_dn)
+            - 1.0
+        )
+        if geminal.num_electron_up != geminal.num_electron_dn:
+            with pytest.raises(ValueError, match="not in the open-shell canonical form"):
+                Hamiltonian_data.load_from_hdf5(str(checkpoint))
+        elif deviation > get_tolerance("det_eval", "strict")[0]:
+            with pytest.raises(ValueError, match="pairing matrix is not normalized"):
+                Hamiltonian_data.load_from_hdf5(str(checkpoint))
+        else:
+            Hamiltonian_data.load_from_hdf5(str(checkpoint))
+    else:
+        loaded = Hamiltonian_data.load_from_hdf5(str(checkpoint))
     for path, reference in expected.items():
         actual = _loaded_checkpoint_field(loaded, path)
         np.testing.assert_equal(actual.dtype.str, reference.dtype.str, err_msg=path)

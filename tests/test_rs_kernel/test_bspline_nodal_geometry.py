@@ -36,7 +36,7 @@ import numpy as np
 import pytest
 
 import jqmc_rs
-from jqmc._precision import get_tolerance, precision_policy_snapshot
+from jqmc._precision import get_tolerance
 from jqmc.determinant import AGP_data
 from tests._bspline_nodal_fixture import nodal_spline_case
 
@@ -48,7 +48,7 @@ def test_native_real_spline_half_cell_nodal_planes(cell_case):
     """An identity unpaired block exposes standalone AO values without inversion.
 
     The VGL export evaluates in the derivative zone and cannot exercise the
-    fp32 standalone path. With zero down electrons and identity unpaired
+    standalone value path. With zero down electrons and identity unpaired
     columns, this native geminal is exactly the transposed AO value table.
     """
     aos, nodes, off_nodes = nodal_spline_case(cell_case)
@@ -59,7 +59,6 @@ def test_native_real_spline_half_cell_nodal_planes(cell_case):
         orb_data_dn_spin=aos,
         lambda_matrix=np.column_stack((np.zeros((3, 3)), np.eye(3))),
     )
-    jqmc_rs.configure_native_precision(precision_policy_snapshot())
     atol, rtol = get_tolerance("ao_eval", "strict")
 
     def selected_values(points):

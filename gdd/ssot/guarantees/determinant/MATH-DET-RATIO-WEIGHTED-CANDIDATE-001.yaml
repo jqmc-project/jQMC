@@ -1,0 +1,95 @@
+id: MATH-DET-RATIO-WEIGHTED-CANDIDATE-001
+kind: mathematical
+name: A recomputed one-electron candidate takes its determinant fields from the ratio-weighted inverse, exact on and near a node
+plain_language: >-
+  A force or stress kernel that recomputes a one-electron move candidate (an ECP quadrature point) takes the
+  candidate's determinant fields from the ratio-weighted inverse N' = R G'^-1 = adj(G') / det G, formed from the
+  base inverse and the moved row (up move) or column (down move) without an inverse of G' (native
+  determinant::moved_ratio_weighted_inverse and its complex twin; XLA one_move_mesh.ratio_weighted_inverse_aux and
+  ratio_weighted_inverse_one), and weights the resulting numerators (R times each field) by the mesh weight without
+  the ratio. N' and R are polynomials in the matrix entries, so a candidate on or near a node of G' contributes its
+  exact finite value. Evidence: the ratio and the determinant drift numerators R d ln det G' / dr of every electron,
+  native (_det_moved_candidate_drift_numerator, the production chain of the native kernels) and XLA (the rank-one
+  mesh state's N' supplied to the determinant drift field), against the exact rational det G' / det G and
+  (d det G' / dr) / det G of the fp64 geminal tables, with the derivative rows of G' by JAX forward differentiation,
+  for an up and a down move of electron 0 placed exactly on another same-spin electron (two identical rows or
+  columns) and placed by bisection at ratios 1e-12, 1e-8 and 1e-4, on water ccECP (molecular SD), H4 (periodic SD),
+  H4 at a twist (complex) and N all-electron AGPn, base configuration PCG64(1332) at the nuclei + 0.6 N(0, 1).
+  The native ratio is judged at the determinant strict atol and the numerators normwise at the strict pair of the
+  determinant zones (the XLA numerators also cross ao_eval); no tolerance scales with a condition number. The XLA
+  ratio is the rank-one mesh state's and is not judged here. Full and mixed are judged separately; the native
+  kernels run in full only.
+verdict_methods: [VM-MATH-REFERENCE-001]
+required_evidence:
+- verdict_method: VM-MATH-REFERENCE-001
+  nodes:
+  - pytest_node: tests/test_rs_kernel/test_mesh_candidate_numerator_reference.py::test_recomputed_candidate_drift_numerators_match_exact_reference
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {fixture: h4_pbc, spin: up, target: coincident}
+    - {fixture: h4_pbc, spin: up, target: 1.0e-12}
+    - {fixture: h4_pbc, spin: up, target: 1.0e-08}
+    - {fixture: h4_pbc, spin: up, target: 0.0001}
+    - {fixture: h4_pbc, spin: dn, target: coincident}
+    - {fixture: h4_pbc, spin: dn, target: 1.0e-12}
+    - {fixture: h4_pbc, spin: dn, target: 1.0e-08}
+    - {fixture: h4_pbc, spin: dn, target: 0.0001}
+    - {fixture: h4_twist, spin: up, target: coincident}
+    - {fixture: h4_twist, spin: up, target: 1.0e-12}
+    - {fixture: h4_twist, spin: up, target: 1.0e-08}
+    - {fixture: h4_twist, spin: up, target: 0.0001}
+    - {fixture: h4_twist, spin: dn, target: coincident}
+    - {fixture: h4_twist, spin: dn, target: 1.0e-12}
+    - {fixture: h4_twist, spin: dn, target: 1.0e-08}
+    - {fixture: h4_twist, spin: dn, target: 0.0001}
+    - {fixture: n_agpn, spin: up, target: coincident}
+    - {fixture: n_agpn, spin: up, target: 1.0e-12}
+    - {fixture: n_agpn, spin: up, target: 1.0e-08}
+    - {fixture: n_agpn, spin: up, target: 0.0001}
+    - {fixture: n_agpn, spin: dn, target: coincident}
+    - {fixture: n_agpn, spin: dn, target: 1.0e-12}
+    - {fixture: n_agpn, spin: dn, target: 1.0e-08}
+    - {fixture: n_agpn, spin: dn, target: 0.0001}
+    - {fixture: water_ccecp, spin: up, target: coincident}
+    - {fixture: water_ccecp, spin: up, target: 1.0e-12}
+    - {fixture: water_ccecp, spin: up, target: 1.0e-08}
+    - {fixture: water_ccecp, spin: up, target: 0.0001}
+    - {fixture: water_ccecp, spin: dn, target: coincident}
+    - {fixture: water_ccecp, spin: dn, target: 1.0e-12}
+    - {fixture: water_ccecp, spin: dn, target: 1.0e-08}
+    - {fixture: water_ccecp, spin: dn, target: 0.0001}
+  - pytest_node: tests/test_jqmc_kernel/test_mesh_candidate_numerator_reference.py::test_recomputed_candidate_drift_numerators_match_exact_reference
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {fixture: h4_pbc, spin: up, target: coincident}
+    - {fixture: h4_pbc, spin: up, target: 1.0e-12}
+    - {fixture: h4_pbc, spin: up, target: 1.0e-08}
+    - {fixture: h4_pbc, spin: up, target: 0.0001}
+    - {fixture: h4_pbc, spin: dn, target: coincident}
+    - {fixture: h4_pbc, spin: dn, target: 1.0e-12}
+    - {fixture: h4_pbc, spin: dn, target: 1.0e-08}
+    - {fixture: h4_pbc, spin: dn, target: 0.0001}
+    - {fixture: h4_twist, spin: up, target: coincident}
+    - {fixture: h4_twist, spin: up, target: 1.0e-12}
+    - {fixture: h4_twist, spin: up, target: 1.0e-08}
+    - {fixture: h4_twist, spin: up, target: 0.0001}
+    - {fixture: h4_twist, spin: dn, target: coincident}
+    - {fixture: h4_twist, spin: dn, target: 1.0e-12}
+    - {fixture: h4_twist, spin: dn, target: 1.0e-08}
+    - {fixture: h4_twist, spin: dn, target: 0.0001}
+    - {fixture: n_agpn, spin: up, target: coincident}
+    - {fixture: n_agpn, spin: up, target: 1.0e-12}
+    - {fixture: n_agpn, spin: up, target: 1.0e-08}
+    - {fixture: n_agpn, spin: up, target: 0.0001}
+    - {fixture: n_agpn, spin: dn, target: coincident}
+    - {fixture: n_agpn, spin: dn, target: 1.0e-12}
+    - {fixture: n_agpn, spin: dn, target: 1.0e-08}
+    - {fixture: n_agpn, spin: dn, target: 0.0001}
+    - {fixture: water_ccecp, spin: up, target: coincident}
+    - {fixture: water_ccecp, spin: up, target: 1.0e-12}
+    - {fixture: water_ccecp, spin: up, target: 1.0e-08}
+    - {fixture: water_ccecp, spin: up, target: 0.0001}
+    - {fixture: water_ccecp, spin: dn, target: coincident}
+    - {fixture: water_ccecp, spin: dn, target: 1.0e-12}
+    - {fixture: water_ccecp, spin: dn, target: 1.0e-08}
+    - {fixture: water_ccecp, spin: dn, target: 0.0001}

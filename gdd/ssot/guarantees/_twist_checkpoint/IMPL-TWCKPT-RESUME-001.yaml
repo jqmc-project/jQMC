@@ -11,6 +11,7 @@ required_evidence:
 - verdict_method: VM-IMPL-ROUTE-PARITY-001
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_twist_partial_resume_mpi.py::test_partial_twist_resume_matches_uninterrupted_values
+    required_execution_profiles: [{name: mpi, world_size: 2}]
     required_precision_modes: [full, mixed]
     required_parameter_cases: [{cached_index: 0}, {cached_index: 1}]
     executable_checks:
@@ -48,6 +49,7 @@ required_evidence:
           full: {policy: CMP-EXACT-VALUES-001}
           mixed: {policy: CMP-EXACT-VALUES-001}
   - pytest_node: tests/test_jqmc_kernel/test_twist_partial_resume_mpi.py::test_twist_stopped_on_max_time_is_rerun_on_resume
+    required_execution_profiles: [{name: mpi, world_size: 2}]
     required_precision_modes: [full, mixed]
     required_parameter_cases: [{}]
     executable_checks:
@@ -70,6 +72,7 @@ required_evidence:
           mixed: {policy: CMP-EXACT-VALUES-001}
   - pytest_node: tests/test_jqmc_kernel/test_twist_checkpoint.py::TestSharedState::test_shared_state_round_trip_preserves_jastrow
   - pytest_node: tests/test_jqmc_kernel/test_twist_partial_resume_mpi.py::test_completed_twist_resume_preserves_observables
+    required_execution_profiles: [{name: mpi, world_size: 2}]
     required_precision_modes: [full, mixed]
     required_parameter_cases: [{route: mcmc}, {route: gfmc_tau}]
     executable_checks:
@@ -115,6 +118,7 @@ required_evidence:
 - verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_twist_partial_resume_mpi.py::test_partial_twist_resume_verdict_rejects_corrupted_cached_energy
+    required_execution_profiles: [{name: mpi, world_size: 2}]
     required_precision_modes: [full, mixed]
     required_parameter_cases: [{cached_index: 0}, {cached_index: 1}]
   - pytest_node: tests/test_jqmc_kernel/test_twist_resume.py::TestTwistResume::test_resume_false_overwrites_existing_checkpoint

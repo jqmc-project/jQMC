@@ -67,7 +67,7 @@ import jqmc_rs  # noqa: E402
 
 from jqmc._precision import get_tolerance_min, is_mixed_precision_enabled
 from jqmc._precision import get_tolerance_xla_rust_consistency as _backend_consistency_tolerance
-from jqmc._setting import RTOL_RS_ECP_PARAMETER_SM_REBUILD, RTOL_RS_ECP_PARAMETER_SM_REBUILD_ILL_CONDITIONED
+from jqmc._setting import RTOL_RS_ECP_PARAMETER_SM_REBUILD
 from jqmc.derivatives.kinetic import grad_T_wrt_mo_withJ  # noqa: E402
 from jqmc.determinant import compute_geminal_all_elements  # noqa: E402
 from jqmc.wavefunction import Wavefunction_data  # noqa: E402
@@ -322,11 +322,14 @@ def test_grad_el_lambda_diag_non_full_rank_does_not_take_structural_zero_branch(
 
 
 @pytest.mark.light
-@pytest.mark.parametrize("pattern", ["pw_gamma_jnone", "pbc_composite_jnone"])
+@pytest.mark.parametrize("pattern", ["pw_gamma_jnone", "pbc_composite_jnone", "pgto_bspline_gamma_jnone"])
 def test_grad_el_mo_pw_composite(pattern):
-    """SD dE_L (= dT/dC) on the mo_coefficients for the pure plane-wave and pGTO(+)PW
-    composite leaves: ``grad_eL_wrt_mo_coeff`` contracts the FULL AO stack (gto + PW
-    child) via ``aos_stack_value_grad_lap``, matching ``jax.grad(compute_kinetic_energy)``."""
+    """SD dE_L (= dT/dC) on the mo_coefficients for the real-Gamma pure plane-wave,
+    pGTO(+)PW and pGTO(+)B-spline composite leaves: ``grad_eL_wrt_mo_coeff`` contracts the
+    FULL AO stack (the gto block and the PW or B-spline child in the composite's basis
+    order) via ``aos_stack_value_grad_lap``, matching ``jax.grad(compute_kinetic_energy)``
+    with a fresh inverse, and the XLA kinetic reverse pass given the same supplied inverse
+    of the XLA geminal at a well-conditioned configuration."""
     ham = _ham(pattern)
     jd = ham.wavefunction_data.jastrow_data
     gem = ham.wavefunction_data.geminal_data
@@ -344,6 +347,17 @@ def test_grad_el_mo_pw_composite(pattern):
         np.testing.assert_allclose(comparison_actual_2, comparison_reference_2, atol=atol, rtol=rtol)
     else:
         assert comparison_actual_2.size == comparison_reference_2.size == 0
+
+    ru, rd = draw_well_conditioned_cfg(ham, seed=1)
+    supplied = np.linalg.inv(np.asarray(compute_geminal_all_elements(gem, jnp.asarray(ru), jnp.asarray(rd))))
+    su, sd = jqmc_rs.grad_eL_wrt_mo_coeff(gem, jd, ru, rd, supplied)
+    ref_u, ref_d = grad_T_wrt_mo_withJ(gem, jd, jnp.asarray(ru), jnp.asarray(rd), geminal_inv=jnp.asarray(supplied))
+    comparison_actual_3, comparison_reference_3 = np.asarray(su), np.asarray(ref_u)
+    assert comparison_reference_3.size > 0
+    np.testing.assert_allclose(comparison_actual_3, comparison_reference_3, atol=atol, rtol=rtol)
+    comparison_actual_4, comparison_reference_4 = np.asarray(sd), np.asarray(ref_d)
+    assert comparison_reference_4.size > 0
+    np.testing.assert_allclose(comparison_actual_4, comparison_reference_4, atol=atol, rtol=rtol)
 
 
 @pytest.mark.light
@@ -473,16 +487,15 @@ def test_grad_ecp_mo():
         assert comparison_actual_2.size == comparison_reference_2.size == 0
 
 
-# ---- A/B parity: SM-incremental O_k reduce vs the fresh per-point rebuild ----
-# The ECP-nl mo/lambda O_k reduce (``grad_ecp_{mo,lambda}``) replaced the per-mesh-
-# point geminal rebuild with a rank-1 Sherman-Morrison increment off the SINGLE base
-# ``G^{-1}`` (reused per candidate -- never a fresh per-point LU, so near-singular
-# candidates stay finite, unlike the fresh-LU NaN mode). ``JQMC_ECP_OK_FORCE_REBUILD``
-# forces EVERY candidate down the fresh per-point rebuild (the pre-optimization
-# reference), so setting it recovers the exact per-point path for an A/B comparison.
-# A near-singular candidate is seeded by placing two same-spin electrons ~1e-7 apart
-# (near-degenerate geminal rows -> tiny det ratios -> the 1/d division is stressed);
-# both paths must stay finite and agree at fp-association level.
+# ---- SM-incremental O_k reduce: node candidates and the rebuild kernel ----
+# The ECP-nl mo/lambda O_k reduce (``grad_ecp_{mo,lambda}``) folds each mesh candidate
+# into a rank-1 Sherman-Morrison increment off the SINGLE base ``G^{-1}``, weighted by the
+# ratio-free mesh weight (the det ratio ``d`` cancels the SM denominator), so a candidate
+# on a node of the moved geminal (``d -> 0``) contributes its finite limit. A node
+# candidate is built inside the conditioning bound: the base configuration is drawn
+# with ``cond(G) < geminal_cond_max()``, then up electron 1 is placed on mesh point 3 of
+# up electron 0 (plus ``delta``), so moving electron 0 there duplicates a geminal row.
+# The reference is the XLA jax.grad of ``compute_ecp_non_local_parts_nearest_neighbors``.
 
 
 # ``jqmc_rs.route_predicate_counters()`` indices of ``param_grad_ecp::sm_ratio_ok``
@@ -490,6 +503,7 @@ def test_grad_ecp_mo():
 # whose ``sm_ratio_ok`` declined to the fresh per-point rebuild.
 _SM_RATIO_ENGAGED = 8
 _SM_RATIO_DECLINED = 9
+_NODE_MESH_POINT = 3
 
 
 def _sm_ratio_routes(call):
@@ -500,125 +514,169 @@ def _sm_ratio_routes(call):
     return out, counters[_SM_RATIO_ENGAGED], counters[_SM_RATIO_DECLINED]
 
 
-def _near_singular_config(ham, seed=3):
-    gem = ham.wavefunction_data.geminal_data
-    nu, nd = int(gem.num_electron_up), int(gem.num_electron_dn)
-    R = np.asarray(ham.structure_data.positions, dtype=np.float64)
-    rng = np.random.default_rng(seed)
-    r_up = R[np.arange(nu) % len(R)] + rng.normal(scale=0.3, size=(nu, 3))
-    r_dn = R[np.arange(nd) % len(R)] + rng.normal(scale=0.3, size=(nd, 3))
-    if nu >= 2:
-        r_up[1] = r_up[0] + 1e-7  # near-coincident same-spin pair => near-singular geminal
-    return r_up, r_dn
+def _node_config(ham, seed, delta):
+    """Well-conditioned base with one ECP mesh candidate on a node of the moved geminal.
 
-
-@pytest.mark.light
-@pytest.mark.parametrize("singular", [False, True])
-def test_grad_ecp_mo_sm_vs_rebuild_ab(singular, monkeypatch):
-    """Grad ECP MO sm vs rebuild ab."""
-    ham = _ham("mol_ecp_sphe_jnone")
-    cd = ham.coulomb_potential_data
-    gem = ham.wavefunction_data.geminal_data
-    jd = ham.wavefunction_data.jastrow_data
-    w, gp = _one_move_mesh()
-    ru, rd = _near_singular_config(ham) if singular else _config(ham)
-    monkeypatch.delenv("JQMC_ECP_OK_FORCE_REBUILD", raising=False)
-    (fu, fd), n_sm, n_rb = _sm_ratio_routes(lambda: jqmc_rs.grad_eL_ecp_wrt_mo_coeff(gem, jd, cd, ru, rd, w, gp))
-    fu, fd = np.asarray(fu), np.asarray(fd)
-    monkeypatch.setenv("JQMC_ECP_OK_FORCE_REBUILD", "1")
-    (bu, bd), forced_sm, forced_rb = _sm_ratio_routes(lambda: jqmc_rs.grad_eL_ecp_wrt_mo_coeff(gem, jd, cd, ru, rd, w, gp))
-    bu, bd = np.asarray(bu), np.asarray(bd)
-    # Route witness: the forced reference declines every mesh candidate; the fast call
-    # makes the same number of sm_ratio_ok decisions, and at the well-conditioned
-    # config every one of them takes the SM increment (the decline does not fire).
-    assert forced_sm == 0 and forced_rb > 0, (forced_sm, forced_rb)
-    assert n_sm + n_rb == forced_rb, (n_sm, n_rb, forced_rb)
-    if not singular:
-        assert (n_sm, n_rb) == (forced_rb, 0), (n_sm, n_rb)
-    # Robustness headline: reusing the base G^{-1} (never a fresh per-candidate LU)
-    # keeps BOTH paths finite even for a near-degenerate geminal.
-    assert np.isfinite(fu).all() and np.isfinite(fd).all()
-    assert np.isfinite(bu).all() and np.isfinite(bd).all()
-    # Both paths compute Sum_mp v_grid (O_k(r'_mp) - O_k_base). Well-conditioned:
-    # rank-1 SM vs fresh-LU differ only by fp association (~1e-11 rel). Near-singular:
-    # the tiny det ratios amplify fp noise, so they agree only to the conditioning
-    # floor (~1e-7 rel) -- the ill-conditioned reduce itself carries no more digits in
-    # EITHER path. (Candidates with |d| < sqrt(eps) take the shared rebuild branch, so
-    # this env-forced all-rebuild reference also validates that fallback wiring.)
-    rel = RTOL_RS_ECP_PARAMETER_SM_REBUILD_ILL_CONDITIONED if singular else RTOL_RS_ECP_PARAMETER_SM_REBUILD
-    scale = max(np.abs(bu).max(), np.abs(bd).max(), 1.0)
-    du = np.abs(fu - bu).max()
-    dd = np.abs(fd - bd).max()
-    assert du <= rel * scale, (du, scale)
-    assert dd <= rel * scale, (dd, scale)
-
-
-@pytest.mark.light
-@pytest.mark.parametrize("seed", list(range(1, 13)))
-def test_grad_ecp_mo_sm_vs_rebuild_near_coincident(seed, monkeypatch):
-    """dC SM reduce stays on the rebuild at every near-coincident base.
-
-    A near-coincident same-spin pair makes the BASE geminal near-singular, and the
-    mesh moves of that pair lift it (det ratio ``|d|`` ~ 1e3..1e8). The SM increment is
-    built from the base inverse, so its error grows like ``eps * kappa(G) * |d|``;
-    before the conditioning-aware upper guard the SM result was 3e-5..4e-4 (full, 10 of
-    these 12 configurations) and 3e-6..9e-4 (mixed, 11 of 12) relative off the per-point
-    rebuild (seed 3, the single config of ``test_grad_ecp_mo_sm_vs_rebuild_ab[True]``,
-    passed by chance until an fp32 AO rounding change moved it in mixed). Seed 7 has a moderately
-    conditioned base (kappa ~ 6e6) with a ``|d|`` ~ 4e3 candidate: a ``|d|``-only
-    threshold misses it, the ``kappa * |d|`` guard catches it.
+    Returns ``(r_up, r_dn, cond_g, d_node)``: the configuration, its cond_2(G) and the
+    test-side det ratio of the node candidate (up electron 0 moved to mesh point
+    ``_NODE_MESH_POINT`` around its nearest nucleus), both evaluated in fp64.
     """
-    ham = _ham("mol_ecp_sphe_jnone")
+    from jqmc._precision import configure
+
+    from tests._det_gradlap_chain_fixtures import geminal_cond_max
+
+    gd = ham.wavefunction_data.geminal_data
+    w, gp = _one_move_mesh()
+    del w
+    R = np.asarray(ham.structure_data.positions, dtype=np.float64)
+    r_up, r_dn = draw_well_conditioned_cfg(ham, seed=seed)
+    r_up = np.array(r_up)
+    ia = int(np.argmin(np.linalg.norm(R - r_up[0], axis=1)))
+    node = R[ia] + np.linalg.norm(R[ia] - r_up[0]) * gp[_NODE_MESH_POINT]
+    r_up[1] = node + delta
+    moved = r_up.copy()
+    moved[0] = node
+    was_mixed = is_mixed_precision_enabled()
+    configure("full")
+    try:
+        G = np.asarray(compute_geminal_all_elements(gd, r_up, r_dn), dtype=np.float64)
+        G_node = np.asarray(compute_geminal_all_elements(gd, moved, r_dn), dtype=np.float64)
+    finally:
+        configure("mixed" if was_mixed else "full")
+    cond_g = float(np.linalg.cond(G))
+    assert np.isfinite(cond_g) and cond_g < geminal_cond_max(), (seed, delta, cond_g)
+    d_node = float(np.linalg.det(G_node) / np.linalg.det(G))
+    return np.ascontiguousarray(r_up), np.ascontiguousarray(r_dn), cond_g, d_node
+
+
+def _xla_ecp_mo_grad(ham, ru, rd):
+    """XLA reference dV_ecp(non-local)/dC_{up,dn} (per-point reduce, jax.grad)."""
+    from jqmc.coulomb_potential import compute_ecp_non_local_parts_nearest_neighbors
+
+    cd = ham.coulomb_potential_data
+    gem = ham.wavefunction_data.geminal_data
+    jd = ham.wavefunction_data.jastrow_data
+
+    def fwd(Cu, Cd):
+        ou = gem.orb_data_up_spin.replace(mo_coefficients=Cu)
+        od = gem.orb_data_dn_spin.replace(mo_coefficients=Cd)
+        g2 = gem.replace(orb_data_up_spin=ou, orb_data_dn_spin=od)
+        return compute_ecp_non_local_parts_nearest_neighbors(
+            cd, Wavefunction_data(jastrow_data=jd, geminal_data=g2), ru, rd, np.eye(3)
+        )[3]
+
+    gu, gd = jax.grad(fwd, argnums=(0, 1))(
+        np.asarray(gem.orb_data_up_spin.mo_coefficients), np.asarray(gem.orb_data_dn_spin.mo_coefficients)
+    )
+    return np.asarray(gu), np.asarray(gd)
+
+
+def _xla_ecp_lambda_grad(ham, ru, rd):
+    """XLA reference dV_ecp(non-local)/dlambda (per-point reduce, jax.grad)."""
+    from jqmc.coulomb_potential import compute_ecp_non_local_parts_nearest_neighbors
+
+    cd = ham.coulomb_potential_data
+    gem = ham.wavefunction_data.geminal_data
+    jd = ham.wavefunction_data.jastrow_data
+    return np.asarray(
+        jax.grad(
+            lambda lam: compute_ecp_non_local_parts_nearest_neighbors(
+                cd, Wavefunction_data(jastrow_data=jd, geminal_data=gem.replace(lambda_matrix=lam)), ru, rd, np.eye(3)
+            )[3]
+        )(np.asarray(gem.lambda_matrix))
+    )
+
+
+_NODE_CASES = [
+    pytest.param("mo", 1, 0.0, id="mo-exact-node"),
+    pytest.param("mo", 1, 1.0e-10, id="mo-node-1e-10"),
+    pytest.param("lambda", 1, 0.0, id="lambda-exact-node"),
+    pytest.param("lambda", 1, 1.0e-10, id="lambda-node-1e-10"),
+]
+
+
+def _node_gradient(kind, seed, delta):
+    """Native ECP parameter gradient at the node configuration, with its route counts."""
+    ham = _ham("mol_ecp_sphe_jnone" if kind == "mo" else "mol_ecp_sphe_agp_jnone")
     cd = ham.coulomb_potential_data
     gem = ham.wavefunction_data.geminal_data
     jd = ham.wavefunction_data.jastrow_data
     w, gp = _one_move_mesh()
-    ru, rd = _near_singular_config(ham, seed=seed)
-    monkeypatch.delenv("JQMC_ECP_OK_FORCE_REBUILD", raising=False)
-    fast, n_sm, n_rb = _sm_ratio_routes(lambda: jqmc_rs.grad_eL_ecp_wrt_mo_coeff(gem, jd, cd, ru, rd, w, gp))
-    fu, fd = (np.asarray(x) for x in fast)
-    monkeypatch.setenv("JQMC_ECP_OK_FORCE_REBUILD", "1")
-    ref, forced_sm, forced_rb = _sm_ratio_routes(lambda: jqmc_rs.grad_eL_ecp_wrt_mo_coeff(gem, jd, cd, ru, rd, w, gp))
-    bu, bd = (np.asarray(x) for x in ref)
-    # Route witness: at every near-coincident base the sm_ratio_ok decline FIRES for
-    # some mesh candidates (they take the fresh per-point rebuild instead of the SM
-    # increment); the decision count equals the forced all-rebuild reference's.
-    assert forced_sm == 0 and forced_rb > 0, (forced_sm, forced_rb)
-    assert n_sm + n_rb == forced_rb, (n_sm, n_rb, forced_rb)
-    assert n_rb > 0, (n_sm, n_rb)
-    assert np.isfinite(fu).all() and np.isfinite(fd).all()
-    assert np.isfinite(bu).all() and np.isfinite(bd).all()
-    scale = max(np.abs(bu).max(), np.abs(bd).max(), 1.0)
-    du = np.abs(fu - bu).max()
-    dd = np.abs(fd - bd).max()
-    assert du <= RTOL_RS_ECP_PARAMETER_SM_REBUILD_ILL_CONDITIONED * scale, (du, scale)
-    assert dd <= RTOL_RS_ECP_PARAMETER_SM_REBUILD_ILL_CONDITIONED * scale, (dd, scale)
+    ru, rd, cond_g, d_node = _node_config(ham, seed, delta)
+    assert abs(d_node) < np.sqrt(np.finfo(np.float64).eps), (cond_g, d_node)
+    if kind == "mo":
+        out, n_sm, n_rb = _sm_ratio_routes(lambda: jqmc_rs.grad_eL_ecp_wrt_mo_coeff(gem, jd, cd, ru, rd, w, gp))
+        actual = [np.asarray(x) for x in out]
+    else:
+        out, n_sm, n_rb = _sm_ratio_routes(lambda: jqmc_rs.grad_eL_ecp_wrt_lambda(gem, jd, cd, ru, rd, w, gp))
+        actual = [np.asarray(out)]
+    return ham, ru, rd, actual, n_sm, n_rb, (len(ru) + len(rd)) * len(w)
 
 
 @pytest.mark.light
-@pytest.mark.parametrize("singular", [False, True])
-def test_grad_ecp_lambda_sm_vs_rebuild_ab(singular, monkeypatch):
-    """Grad ECP lambda sm vs rebuild ab."""
-    ham = _ham("mol_ecp_sphe_agp_jnone")
-    cd = ham.coulomb_potential_data
-    gem = ham.wavefunction_data.geminal_data
-    jd = ham.wavefunction_data.jastrow_data
-    w, gp = _one_move_mesh()
-    ru, rd = _near_singular_config(ham) if singular else _config(ham)
-    monkeypatch.delenv("JQMC_ECP_OK_FORCE_REBUILD", raising=False)
-    fast, n_sm, n_rb = _sm_ratio_routes(lambda: jqmc_rs.grad_eL_ecp_wrt_lambda(gem, jd, cd, ru, rd, w, gp))
-    fast = np.asarray(fast)
-    monkeypatch.setenv("JQMC_ECP_OK_FORCE_REBUILD", "1")
-    ref, forced_sm, forced_rb = _sm_ratio_routes(lambda: jqmc_rs.grad_eL_ecp_wrt_lambda(gem, jd, cd, ru, rd, w, gp))
-    ref = np.asarray(ref)
-    assert forced_sm == 0 and forced_rb > 0, (forced_sm, forced_rb)
-    assert n_sm + n_rb == forced_rb, (n_sm, n_rb, forced_rb)
-    if not singular:
-        assert (n_sm, n_rb) == (forced_rb, 0), (n_sm, n_rb)
-    assert np.isfinite(fast).all() and np.isfinite(ref).all()
-    rel = RTOL_RS_ECP_PARAMETER_SM_REBUILD_ILL_CONDITIONED if singular else RTOL_RS_ECP_PARAMETER_SM_REBUILD
-    scale = max(np.abs(ref).max(), 1.0)
-    assert np.abs(fast - ref).max() <= rel * scale, (np.abs(fast - ref).max(), scale)
+@pytest.mark.parametrize("kind, seed, delta", _NODE_CASES)
+def test_grad_ecp_param_node_candidate_is_finite_on_the_sm_route(kind, seed, delta):
+    """ECP dV/dC (SD) and dV/dlambda (AGP) stay finite with a mesh candidate on a node.
+
+    Water ccECP cc-pVQZ (SD for C, AGP for lambda), no Jastrow, 12-point mesh, one
+    nearest nucleus. The base is drawn by ``draw_well_conditioned_cfg`` and stays inside
+    the conditioning bound; the node candidate's fp64 det ratio, computed here, is below
+    ``sqrt(eps)``. The output is finite and every one of the (electron, mesh point)
+    decisions takes the SM increment (no rebuild), in both precision modes.
+    """
+    _, _, _, actual, n_sm, n_rb, n_decisions = _node_gradient(kind, seed, delta)
+    for got in actual:
+        assert got.size and np.isfinite(got).all(), "native ECP parameter gradient is not finite at a node candidate"
+    # One sm_ratio_ok decision per (electron, mesh point): nearest-neighbour count one.
+    assert (n_sm, n_rb) == (n_decisions, 0), (n_sm, n_rb)
+
+
+@pytest.mark.light
+@pytest.mark.parametrize("kind, seed, delta", _NODE_CASES)
+def test_grad_ecp_param_node_candidate_matches_xla(kind, seed, delta):
+    """ECP dV/dC (SD) and dV/dlambda (AGP) with a mesh candidate on a node equal the XLA reference.
+
+    The node configuration of ``test_grad_ecp_param_node_candidate_is_finite_on_the_sm_route``;
+    the reference is XLA's per-point reduce, compared at the strict XLA--Rust tier.
+    """
+    ham, ru, rd, actual, _, _, _ = _node_gradient(kind, seed, delta)
+    reference = list(_xla_ecp_mo_grad(ham, ru, rd)) if kind == "mo" else [_xla_ecp_lambda_grad(ham, ru, rd)]
+    atol, rtol = _backend_consistency_tolerance(_ECP_ZONES, level="strict")
+    for got, ref in zip(actual, reference, strict=True):
+        assert np.isfinite(got).all(), "native ECP parameter gradient is not finite at a node candidate"
+        np.testing.assert_allclose(got, ref, atol=atol, rtol=rtol)
+
+
+@pytest.mark.light
+@pytest.mark.parametrize("kind", ["mo", "lambda"])
+def test_ecp_param_rebuild_kernel_matches_xla(kind):
+    """The rebuild kernel of the ECP parameter reduce equals XLA on a well-conditioned geminal.
+
+    ``param_grad_ecp::grad_ecp_mo`` / ``grad_ecp_lambda`` take the fresh per-point rebuild
+    in the ``else`` branch of ``sm_ratio_ok`` (a ratio above the conditioning-aware upper
+    guard), which evaluates ``grad_ln_det_mo_from_ao`` / ``grad_ln_det_lambda_from_orb`` on
+    the moved orbital matrix. ``grad_ln_det_wrt_mo_coeff`` / ``grad_ln_det_wrt_lambda`` run
+    the same kernel on the orbital matrix of a configuration; the predicate itself is
+    pinned by the cargo test ``sm_ratio_ok_splits_at_the_conditioning_upper_guard``.
+    Water ccECP cc-pVQZ (SD / AGP), configuration from ``draw_well_conditioned_cfg``;
+    the reference is jax.grad of ``compute_ln_det_geminal_all_elements``.
+    """
+    from jqmc.determinant import compute_ln_det_geminal_all_elements
+
+    ham = _ham("mol_ecp_sphe_jnone" if kind == "mo" else "mol_ecp_sphe_agp_jnone")
+    gd = ham.wavefunction_data.geminal_data
+    ru, rd = draw_well_conditioned_cfg(ham, seed=1)
+    ref = jax.grad(lambda g: compute_ln_det_geminal_all_elements(g, ru, rd))(gd)
+    if kind == "mo":
+        actual = [np.asarray(x) for x in jqmc_rs.grad_ln_det_wrt_mo_coeff(gd, ru, rd)]
+        reference = [np.asarray(ref.orb_data_up_spin.mo_coefficients), np.asarray(ref.orb_data_dn_spin.mo_coefficients)]
+    else:
+        actual = [np.asarray(jqmc_rs.grad_ln_det_wrt_lambda(gd, ru, rd))]
+        reference = [np.asarray(ref.lambda_matrix)]
+    atol, rtol = _backend_consistency_tolerance(("ao_eval", "det_eval"), level="strict")
+    for got, want in zip(actual, reference, strict=True):
+        assert got.size and np.any(want != 0)
+        np.testing.assert_allclose(got, want, atol=atol, rtol=rtol)
 
 
 # ---- DTN kinetic d(T)/d{alpha,beta,gamma}_indep (u/chi/f channels) ----
@@ -1273,22 +1331,47 @@ def test_grad_el_twist_dtn_with_j3(fixture_path, has_ecp):
     np.testing.assert_allclose(comparison_actual_3, comparison_reference_3, atol=atol, rtol=rtol)
 
 
-# ---- Fast ECP parameter-gradient mesh + exact one-electron O_k increments ----
-# Every ECP non-local mesh candidate moves ONE electron. The twist (k != Gamma) kernels
-# ride the rank-1 determinant / incremental-Jastrow candidate mesh the native complex
-# e_L uses (``MeshFastStateC``) instead of rebuilding the full complex geminal LU and the
-# full Jastrow value per candidate, and the J1 / J2 / J3 ``j_matrix`` mesh reduces (real
-# and twist) apply the exact change of O_k under that one-electron move instead of
-# re-evaluating the full O_k per candidate. ``JQMC_ECP_PARAM_FORCE_REFERENCE`` restores
-# the pre-change reference (full-recompute mesh + per-candidate full O_k) on identical
-# inputs, so each case below is an A/B parity check against it, plus a complexity guard
-# read from ``jqmc_rs.route_predicate_counters()``.
+@pytest.mark.heavy
+def test_grad_el_twist_real_j3_source_matches_xla():
+    """The Rust complex-twist J3 e_L c-sources keep the imaginary part of a real J3 leaf.
 
-# route_predicate_counters indices (append-only; see gfmc::route_predicate_counters).
-_PARAM_FAST_MESHES = 12
-_PARAM_REF_MESH_CANDIDATES = 13
-_PARAM_OK_INCREMENTAL = 14
-_PARAM_OK_FULL_EVALS = 15
+    A twist determinant (Li k=1/4, ECP) with the real (phase-free) periodic J3 pGTO leaf. The
+    Rust sources requested with ``source_mode=True`` -- kinetic plus ECP non-local, for the J3
+    ``j_matrix`` and the J3 radial exponents and coefficients -- equal the XLA e_L c-source
+    (``assemble.compute_grad_e_L(wrt="c", source_mode=True)``), real and imaginary parts. The
+    imaginary part of each reference block is live. Full only (Rust computes in fp64).
+    """
+    from jqmc.derivatives import assemble
+    from tests.test_jqmc_kernel.test_jqmc_derivatives import _twist_real_j3_case
+
+    ham, r_up, r_dn = _twist_real_j3_case()
+    ru, rd = np.asarray(r_up), np.asarray(r_dn)
+    gem, jd, cd = ham.wavefunction_data.geminal_data, ham.wavefunction_data.jastrow_data, ham.coulomb_potential_data
+    w, gp = _one_move_mesh()
+    jm = np.asarray(jqmc_rs.grad_eL_wrt_jastrow_3b_jmatrix_complex(gem, jd, ru, rd, True)) + np.asarray(
+        jqmc_rs.grad_eL_ecp_wrt_jastrow_3b_jmatrix_complex(gem, jd, cd, ru, rd, w, gp, True)
+    )
+    kz, kc = jqmc_rs.grad_eL_wrt_jastrow_3b_radial_complex(gem, jd, ru, rd, True)
+    ez, ec = jqmc_rs.grad_eL_ecp_wrt_jastrow_3b_radial_complex(gem, jd, cd, ru, rd, w, gp, True)
+    ref = assemble.compute_grad_e_L(ham, r_up, r_dn, jnp.eye(3), wrt="c", source_mode=True).jastrow_data
+    ref3 = ref.jastrow_three_body_data
+    atol, rtol = _backend_consistency_tolerance(_KINETIC_ZONES, level="strict")
+    for name, actual, reference in (
+        ("j_matrix", jm, ref3.j_matrix),
+        ("radial.exponents", np.asarray(kz) + np.asarray(ez), ref3.orb_data.radial.exponents),
+        ("radial.coefficients", np.asarray(kc) + np.asarray(ec), ref3.orb_data.radial.coefficients),
+    ):
+        reference = np.asarray(reference)
+        assert np.max(np.abs(np.imag(reference))) > atol, f"inactive imaginary J3 source {name}"
+        np.testing.assert_allclose(actual, reference, atol=atol, rtol=rtol, err_msg=f"twist real-J3 source {name}")
+
+
+# ---- Fast ECP parameter-gradient mesh + independent Python/XLA oracle ----
+# Every ECP non-local mesh candidate moves ONE electron. The production kernels use
+# rank-one determinant / incremental-Jastrow candidate meshes and exact one-electron
+# O_k increments. Their numerical oracle below differentiates the full-recompute XLA
+# non-local ECP sum with respect to each parameter leaf, so it shares no native mesh or
+# parameter-gradient implementation with production.
 
 
 def _twist_ecp_call(kernel):
@@ -1328,6 +1411,15 @@ _ECP_INCREMENTAL_LATTICE_CASES = {
 }
 
 
+_ECP_COMPLEX_SOURCE_CASES = {
+    "twist_j1",
+    "twist_j2",
+    "twist_geminal_radial",
+    "twist_dtn",
+    "twist_j2_lattice_shifted",
+}
+
+
 def _flatten_payload(x):
     """Flatten a kernel payload (scalar / array / nested tuple / dict, possibly with None
     DTN channels) into one complex vector, in a deterministic order."""
@@ -1341,23 +1433,10 @@ def _flatten_payload(x):
     return np.asarray(x, dtype=np.complex128).ravel()
 
 
-def _incremental_routes(call):
-    """Run ``call`` in a fresh counter window; return (flat payload, route counters)."""
-    jqmc_rs.gfmc_route_counters_reset()
-    out = _flatten_payload(call())
-    c = list(jqmc_rs.route_predicate_counters())
-    return out, {
-        "fast_meshes": c[_PARAM_FAST_MESHES],
-        "ref_mesh_candidates": c[_PARAM_REF_MESH_CANDIDATES],
-        "ok_incremental": c[_PARAM_OK_INCREMENTAL],
-        "ok_full_evals": c[_PARAM_OK_FULL_EVALS],
-    }
-
-
 @pytest.mark.heavy
 @pytest.mark.gdd_electron_configuration(mode="required", position_source="explicit")
-def test_complex_twist_ecp_j2_gradient_uses_production_nearest_nuclei(monkeypatch):
-    """Both native mesh paths differentiate the default nonlocal ECP operator.
+def test_complex_twist_ecp_j2_gradient_uses_production_nearest_nuclei():
+    """The native mesh differentiates the default nonlocal ECP operator.
 
     Use the committed non-Gamma lithium wavefunction with a wider nonlocal
     projector reach so the second centre changes the J2 derivative by more
@@ -1403,19 +1482,13 @@ def test_complex_twist_ecp_j2_gradient_uses_production_nearest_nuclei(monkeypatc
     def native():
         return jqmc_rs.grad_eL_ecp_wrt_jastrow_2b_param_complex(wf.geminal_data, jastrow, coulomb, ru, rd, weights, grid)
 
-    monkeypatch.delenv("JQMC_ECP_PARAM_FORCE_REFERENCE", raising=False)
-    fast, fast_routes = _incremental_routes(native)
-    assert fast_routes["fast_meshes"] == 1 and fast_routes["ref_mesh_candidates"] == 0
-    monkeypatch.setenv("JQMC_ECP_PARAM_FORCE_REFERENCE", "1")
-    rebuilt, rebuilt_routes = _incremental_routes(native)
-    assert rebuilt_routes["fast_meshes"] == 0 and rebuilt_routes["ref_mesh_candidates"] > 0
-    actual = np.concatenate([fast.real, rebuilt.real])
-    reference = np.full(2, expected)
+    actual = _flatten_payload(native()).real
+    reference = np.full(actual.shape, expected)
     np.testing.assert_allclose(actual, reference, atol=atol, rtol=rtol, equal_nan=False)
     jax.clear_caches()
 
 
-def _incremental_inputs(case, *, home=False):
+def _incremental_case_data(case, *, home=False):
     pattern, call, twist, jastrow_ok = (_ECP_INCREMENTAL_CASES | _ECP_INCREMENTAL_LATTICE_CASES)[case]
     ham = _ham(pattern)
     jd = ham.wavefunction_data.jastrow_data
@@ -1452,28 +1525,134 @@ def _incremental_inputs(case, *, home=False):
         np.testing.assert_array_equal(home_raw, near)
         if home:
             ru, rd = home_up, home_dn
+    return gem, jd, cd, ru, rd, w, gp, call, twist, jastrow_ok
+
+
+def _incremental_inputs(case, *, home=False):
+    gem, jd, cd, ru, rd, w, gp, call, twist, jastrow_ok = _incremental_case_data(case, home=home)
     return (lambda: call(gem, jd, cd, ru, rd, w, gp)), twist, jastrow_ok
+
+
+def _replace_radial(orbital, exponents, coefficients):
+    """Replace the radial leaf of either an AO object or an MO-wrapped AO object."""
+    if hasattr(orbital, "aos_data"):
+        aos = orbital.aos_data
+        return orbital.replace(aos_data=aos.replace(radial=aos.radial.replace(exponents=exponents, coefficients=coefficients)))
+    return orbital.replace(radial=orbital.radial.replace(exponents=exponents, coefficients=coefficients))
+
+
+def _ecp_param_debug(case, *, home=False):
+    """Full-recompute XLA non-local ECP derivative for one parameter family.
+
+    ``compute_ecp_non_local_parts_nearest_neighbors_holomorphic`` rebuilds every
+    displaced wavefunction. Forward AD is applied directly to the family leaf (or
+    to the real and imaginary directions of the complex dense-AGP lambda leaf).
+    Complex source cases differentiate the unprojected complex ECP sum; the other
+    cases differentiate its real projection. The returned structure matches the
+    corresponding native kernel payload.
+    """
+    from jqmc.coulomb_potential import compute_ecp_non_local_parts_nearest_neighbors_holomorphic
+
+    gem, jd, cd, ru, rd, _w, _gp, _call, _twist, _jastrow_ok = _incremental_case_data(case, home=home)
+
+    def energy(geminal, jastrow):
+        wf = Wavefunction_data(jastrow_data=jastrow, geminal_data=geminal)
+        value = compute_ecp_non_local_parts_nearest_neighbors_holomorphic(cd, wf, ru, rd, jnp.eye(3))[3]
+        return value if case in _ECP_COMPLEX_SOURCE_CASES else jnp.real(value)
+
+    if "geminal_radial" in case:
+        up, dn = gem.orb_data_up_spin, gem.orb_data_dn_spin
+        up_radial = up.aos_data.radial if hasattr(up, "aos_data") else up.radial
+        dn_radial = dn.aos_data.radial if hasattr(dn, "aos_data") else dn.radial
+
+        def radial_energy(up_exp, up_coeff, dn_exp, dn_coeff):
+            updated = gem.replace(
+                orb_data_up_spin=_replace_radial(up, up_exp, up_coeff),
+                orb_data_dn_spin=_replace_radial(dn, dn_exp, dn_coeff),
+            )
+            return energy(updated, jd)
+
+        up_exp, up_coeff, dn_exp, dn_coeff = jax.jacfwd(radial_energy, argnums=(0, 1, 2, 3))(
+            up_radial.exponents,
+            up_radial.coefficients,
+            dn_radial.exponents,
+            dn_radial.coefficients,
+        )
+        return {
+            "orb_data_up_spin": (up_exp, up_coeff),
+            "orb_data_dn_spin": (dn_exp, dn_coeff),
+        }
+
+    if "j3_radial" in case:
+        j3 = jd.jastrow_three_body_data
+        orbital, radial = j3.orb_data, j3.orb_data.radial
+
+        def radial_energy(exponents, coefficients):
+            updated_j3 = j3.replace(orb_data=_replace_radial(orbital, exponents, coefficients))
+            return energy(gem, jd.replace(jastrow_three_body_data=updated_j3))
+
+        return jax.jacfwd(radial_energy, argnums=(0, 1))(radial.exponents, radial.coefficients)
+
+    if "dtn" in case:
+        dtn = jd.jastrow_dtn_data
+
+        def dtn_energy(alpha, beta, gamma):
+            updated = dtn.replace(alpha_indep=alpha, beta_indep=beta, gamma_indep=gamma)
+            return energy(gem, jd.replace(jastrow_dtn_data=updated))
+
+        return jax.jacfwd(dtn_energy, argnums=(0, 1, 2))(dtn.alpha_indep, dtn.beta_indep, dtn.gamma_indep)
+
+    if "lambda" in case:
+        lam = jnp.asarray(gem.lambda_matrix)
+
+        def lambda_energy(real, imag):
+            return energy(gem.replace(lambda_matrix=real + 1j * imag), jd)
+
+        dreal, dimag = jax.jacfwd(lambda_energy, argnums=(0, 1))(jnp.real(lam), jnp.imag(lam))
+        return dreal - 1j * dimag
+
+    if "_j1" in case:
+        j1 = jd.jastrow_one_body_data
+
+        def j1_energy(param):
+            updated = jd.replace(jastrow_one_body_data=j1.replace(jastrow_1b_param=param))
+            return energy(gem, updated)
+
+        return jax.jacfwd(j1_energy)(j1.jastrow_1b_param)
+
+    if "_j2" in case:
+        j2 = jd.jastrow_two_body_data
+
+        def j2_energy(param):
+            updated = jd.replace(jastrow_two_body_data=j2.replace(jastrow_2b_param=param))
+            return energy(gem, updated)
+
+        return jax.jacfwd(j2_energy)(j2.jastrow_2b_param)
+
+    if "_j3" in case:
+        j3 = jd.jastrow_three_body_data
+
+        def j3_energy(j_matrix):
+            updated = jd.replace(jastrow_three_body_data=j3.replace(j_matrix=j_matrix))
+            return energy(gem, updated)
+
+        return jax.jacfwd(j3_energy)(j3.j_matrix)
+
+    raise AssertionError(f"no ECP parameter debug leaf for {case!r}")
 
 
 @pytest.mark.light
 @pytest.mark.parametrize("case", sorted(_ECP_INCREMENTAL_CASES))
-def test_ecp_param_grad_fast_vs_reference(case, monkeypatch):
-    """Parity: the fast twist mesh + exact one-electron O_k increments equal the
-    full-recompute reference (``JQMC_ECP_PARAM_FORCE_REFERENCE``) on identical inputs.
+def test_ecp_param_grad_fast_vs_debug(case):
+    """The fast native parameter mesh equals the full-recompute Python/XLA Jacobian.
 
-    Both routes evaluate the same mesh identity ``Sum_g v_g [O_k(r'_g) - O_k(r)]``; the
-    rank-1 determinant ratio, the incremental Jastrow ratio and the one-electron O_k
-    increment change only the floating-point association. Full precision: the gap is held
-    to the SM-vs-rebuild family ``RTOL_RS_ECP_PARAMETER_SM_REBUILD`` of the payload scale.
-    Mixed precision: the fast mesh evaluates its candidate ratios in the active fp32
-    zones while the reference rebuilds them, so the ordinary strict budget of the ECP
-    zones (``get_tolerance_min(_ECP_ZONES)``) governs, judged within the mixed lane.
+    The native rank-one determinant ratio, incremental Jastrow ratio and one-electron
+    O_k increment are independent of the oracle's forward AD through a fresh wavefunction
+    evaluation at every mesh candidate. Existing precision budgets are preserved.
     """
     call, _twist, _jastrow_ok = _incremental_inputs(case)
-    monkeypatch.delenv("JQMC_ECP_PARAM_FORCE_REFERENCE", raising=False)
-    fast, _ = _incremental_routes(call)
-    monkeypatch.setenv("JQMC_ECP_PARAM_FORCE_REFERENCE", "1")
-    ref, _ = _incremental_routes(call)
+    fast = _flatten_payload(call())
+    ref = _flatten_payload(_ecp_param_debug(case))
     assert fast.shape == ref.shape and fast.size > 0, (fast.shape, ref.shape)
     assert np.isfinite(fast).all() and np.isfinite(ref).all()
     assert np.abs(ref).max() > 0.0, "vacuous case: the reference payload is identically zero"
@@ -1484,77 +1663,41 @@ def test_ecp_param_grad_fast_vs_reference(case, monkeypatch):
         bound = atol + rtol * scale
     else:
         bound = RTOL_RS_ECP_PARAMETER_SM_REBUILD * scale
+    if case in _ECP_COMPLEX_SOURCE_CASES:
+        assert np.abs(ref.imag).max() > bound, "vacuous complex source: the imaginary derivative is inactive"
     assert gap <= bound, (case, gap, scale, bound)
 
 
 @pytest.mark.light
-@pytest.mark.parametrize("case", sorted(_ECP_INCREMENTAL_CASES))
-def test_ecp_param_grad_route_complexity(case, monkeypatch):
-    """Complexity guard: one ECP parameter-gradient call performs O(1) full
-    Jastrow / O_k evaluations, not O(N_electron * N_quadrature).
-
-    Fast route: the twist mesh is served by the fast mesh state (one event, zero
-    reference-mesh candidates, each of which would cost a full Jastrow value and a full
-    complex geminal determinant), and a J1 / J2 / J3 ``j_matrix`` reduce is incremental
-    (one event, zero full O_k evaluations). The forced reference proves the counters
-    observe the expensive route: one full-recompute candidate per mesh point and
-    ``n_candidates + 1`` full O_k evaluations.
-    """
-    call, twist, jastrow_ok = _incremental_inputs(case)
-    monkeypatch.delenv("JQMC_ECP_PARAM_FORCE_REFERENCE", raising=False)
-    _, fast = _incremental_routes(call)
-    monkeypatch.setenv("JQMC_ECP_PARAM_FORCE_REFERENCE", "1")
-    _, ref = _incremental_routes(call)
-    assert fast["ref_mesh_candidates"] == 0, fast
-    assert fast["ok_full_evals"] == 0, fast
-    assert fast["fast_meshes"] == (1 if twist else 0), fast
-    assert fast["ok_incremental"] == (1 if jastrow_ok else 0), fast
-    if twist:
-        assert ref["fast_meshes"] == 0 and ref["ref_mesh_candidates"] > 0, ref
-    if jastrow_ok:
-        assert ref["ok_incremental"] == 0 and ref["ok_full_evals"] > 1, ref
-    if twist and jastrow_ok:
-        # Reference reduce = one full O_k per mesh candidate plus the base evaluation.
-        assert ref["ok_full_evals"] == ref["ref_mesh_candidates"] + 1, ref
-
-
-@pytest.mark.light
 @pytest.mark.parametrize("case", sorted(_ECP_INCREMENTAL_LATTICE_CASES))
-def test_ecp_param_grad_reference_mesh_lattice_translation(case, monkeypatch):
-    """Pin reference-mesh NN=1 ranking with independent Bloch lattice invariance.
+def test_ecp_param_grad_debug_lattice_translation(case):
+    """Pin production NN=1 ranking with XLA parity and Bloch lattice invariance.
 
     Preserve the original parameter-family cases and their GDD node contracts.
-    These off-cell witnesses add both physical and fast/reference checks under
-    the same prescribed precision budgets, with counters proving actual routes.
+    These off-cell witnesses compare production with the full-recompute debug
+    Jacobian at the translated placement, then production translated with
+    production in the home cell under the same prescribed precision budgets.
     """
-    call, _, incremental = _incremental_inputs(case)
-    monkeypatch.delenv("JQMC_ECP_PARAM_FORCE_REFERENCE", raising=False)
-    fast, fast_routes = _incremental_routes(call)
-    monkeypatch.setenv("JQMC_ECP_PARAM_FORCE_REFERENCE", "1")
-    reference, reference_routes = _incremental_routes(call)
+    call, _, _ = _incremental_inputs(case)
+    fast = _flatten_payload(call())
+    reference = _flatten_payload(_ecp_param_debug(case))
     home_call, _, _ = _incremental_inputs(case, home=True)
-    home_reference, home_routes = _incremental_routes(home_call)
+    home_reference = _flatten_payload(home_call())
     assert fast.shape == reference.shape == home_reference.shape and reference.size > 0
     for payload in (fast, reference, home_reference):
         assert np.isfinite(payload).all()
         assert np.max(np.abs(payload)) > 0.0
-    assert fast_routes["fast_meshes"] == 1 and fast_routes["ref_mesh_candidates"] == 0, fast_routes
-    assert fast_routes["ok_full_evals"] == 0 and fast_routes["ok_incremental"] == int(incremental), fast_routes
-    for routes in (reference_routes, home_routes):
-        assert routes["fast_meshes"] == 0 and routes["ref_mesh_candidates"] > 0, routes
-    if incremental:
-        assert fast_routes["ok_incremental"] == 1 and fast_routes["ok_full_evals"] == 0, fast_routes
-        for routes in (reference_routes, home_routes):
-            assert routes["ok_full_evals"] == routes["ref_mesh_candidates"] + 1, routes
-    # Fast/reference equality and home/translated Bloch invariance are checked
+    # Production/debug equality and home/translated Bloch invariance are checked
     # separately. Each parameter-family payload is a homogeneous complex block.
-    for actual, expected in ((fast, reference), (reference, home_reference)):
+    for actual, expected in ((fast, reference), (fast, home_reference)):
         scale = max(np.max(np.abs(expected)), 1.0)
         if is_mixed_precision_enabled():
             atol, rtol = get_tolerance_min(_ECP_ZONES, "strict")
             bound = atol + rtol * scale
         else:
             bound = RTOL_RS_ECP_PARAMETER_SM_REBUILD * scale
+        if case in _ECP_COMPLEX_SOURCE_CASES:
+            assert np.max(np.abs(expected.imag)) > bound, "vacuous complex source: the imaginary derivative is inactive"
         assert np.max(np.abs(actual - expected)) <= bound, (case, actual, expected, bound)
 
 
@@ -1595,7 +1738,7 @@ _NATIVE_CTX_METHODS = {
     ),
     "el_j3": (
         "pd_el_j3_complex",
-        _free_complex("grad_eL_wrt_jastrow_3b_jmatrix_complex", ecp=False, source_mode=False),
+        _free_complex("grad_eL_wrt_jastrow_3b_jmatrix_complex", ecp=False, source_mode=True),
         False,
     ),
     "el_ecp_j1": (
@@ -1610,7 +1753,7 @@ _NATIVE_CTX_METHODS = {
     ),
     "el_ecp_j3": (
         "pd_el_ecp_j3_complex",
-        _free_complex("grad_eL_ecp_wrt_jastrow_3b_jmatrix_complex", ecp=True, source_mode=False),
+        _free_complex("grad_eL_ecp_wrt_jastrow_3b_jmatrix_complex", ecp=True, source_mode=True),
         True,
     ),
 }
@@ -1624,15 +1767,14 @@ def test_complex_pd_adapter_native_ctx_matches_free_kernels(method):
     Also witnesses the adapter routing: ``_RsComplexPdCtx`` holds the context for the
     Jastrow families only when it reports ``has_complex_param_deriv()``.
     """
-    from jqmc._precision import get_tolerance_reduction_order, precision_policy_snapshot
+    from jqmc._precision import get_tolerance_reduction_order
     from jqmc.jqmc_mcmc import _RsComplexPdCtx
 
     ham = _ham("twist_sphepgto_j123")
     wf = ham.wavefunction_data
     gem, jd, cd = wf.geminal_data, wf.jastrow_data, ham.coulomb_potential_data
-    policy = precision_policy_snapshot()
-    ctx = jqmc_rs.build_obs_ctx(gem, jd, cd, True, True, False, False, False, True, precision_policy=policy)
-    plain = jqmc_rs.build_obs_ctx(gem, jd, cd, True, True, False, precision_policy=policy)
+    ctx = jqmc_rs.build_obs_ctx(gem, jd, cd, True, True, False, False, False, True)
+    plain = jqmc_rs.build_obs_ctx(gem, jd, cd, True, True, False)
     assert ctx.has_complex_param_deriv() and not plain.has_complex_param_deriv()
     assert _RsComplexPdCtx(gem, jd, cd, ctx)._native_jastrow is ctx
     assert _RsComplexPdCtx(gem, jd, cd, plain)._native_jastrow is None
@@ -1673,16 +1815,14 @@ def test_complex_pd_adapter_walker_batch_matches_per_walker(method):
     twin (the driver path). Each walker gets its own configuration and its own rotated
     ECP mesh, so a mis-indexed walker or mesh fails.
     """
-    from jqmc._precision import get_tolerance_reduction_order, precision_policy_snapshot
+    from jqmc._precision import get_tolerance_reduction_order
     from jqmc.jqmc_mcmc import _pd_batch_base, _pd_batch_ecp, _pd_stack, _RsComplexPdCtx
 
     fixture, name, ecp = _COMPLEX_PD_BATCH_METHODS[method]
     ham = _ham(fixture)
     wf = ham.wavefunction_data
     gem, jd, cd = wf.geminal_data, wf.jastrow_data, ham.coulomb_potential_data
-    ctx = jqmc_rs.build_obs_ctx(
-        gem, jd, cd, True, True, False, False, False, True, precision_policy=precision_policy_snapshot()
-    )
+    ctx = jqmc_rs.build_obs_ctx(gem, jd, cd, True, True, False, False, False, True)
     adapter = _RsComplexPdCtx(gem, jd, cd, ctx)
     assert adapter._native_jastrow is ctx and adapter._native_ctx is ctx
     configs = [_config(ham, seed=s) for s in (1, 2, 3)]

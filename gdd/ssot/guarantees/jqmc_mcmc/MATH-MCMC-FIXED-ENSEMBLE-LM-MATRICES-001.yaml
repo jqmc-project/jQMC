@@ -1,0 +1,49 @@
+id: MATH-MCMC-FIXED-ENSEMBLE-LM-MATRICES-001
+kind: mathematical
+name: get_aH linear-method matrices and bra row against their weighted-mean definitions on a fixed ensemble
+plain_language: >-
+  A stored MCMC history of seven steps (two warmup steps) of four walkers with unequal weights between 0.03 and 7.5,
+  real or complex local energies, a real two-parameter Jastrow block and a real or complex 2 x 2 determinant block
+  whose mean local-energy derivatives all differ is given to production MCMC.get_aH with return_matrices=True. Three
+  call forms are checked: without g, with g (the collective variable (O - <O>) . g is formed from the full
+  derivatives) and with g plus the caller's collective_obs rows. Each is checked for chosen_param_index None, the
+  explicit identity, a full-length permutation and an unsorted proper subset. H_0, the force f, the overlap S, the
+  energy matrix K, the derivative matrix B and the non-symmetric bra row must equal a plain numpy transcription of
+  their weighted-mean definitions on the raw global ensemble: E = Re<e>, f_a = -2 <(e - E) conj(dO_a)>,
+  S_ab = <conj(dO_a) dO_b>, K_ab = <e conj(dO_a) dO_b>, B_ab = <conj(ddE_a) dO_b> and
+  bra_a = <(e - E) dO_a> + <de_L/dc_a>, with <x> = sum w x / sum w, built column by column in the requested
+  parameter order with the collective variable first (its mean derivative is <de_L/dc> . g). The reference uses no
+  production helper. The check runs on one rank and on two actual MPI ranks that each hold two of the walkers, where
+  every rank must reproduce the global definitions. Deterministic values are compared at same-mode local_energy
+  strict tolerances in both precision modes. This is the estimator reduction of stored samples by MCMC.get_aH, not
+  sampling and not the optimizer's own linear-method pencil.
+verdict_methods: [VM-MATH-REFERENCE-001]
+required_evidence:
+- verdict_method: VM-MATH-REFERENCE-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_mcmc_lm_matrices_fixed_ensemble.py::test_get_aH_lm_matrices_match_weighted_ensemble_definitions
+    required_precision_modes: [full, mixed]
+    required_execution_profiles: [{name: serial, world_size: 1}]
+    required_parameter_cases:
+    - {complex_values: false, index_case: default}
+    - {complex_values: false, index_case: identity}
+    - {complex_values: false, index_case: permuted}
+    - {complex_values: false, index_case: subset}
+    - {complex_values: true, index_case: default}
+    - {complex_values: true, index_case: identity}
+    - {complex_values: true, index_case: permuted}
+    - {complex_values: true, index_case: subset}
+- verdict_method: VM-MATH-REFERENCE-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_estimator_reduction_mpi.py::test_mcmc_mpi_lm_matrices_match_weighted_ensemble_definitions
+    required_precision_modes: [full, mixed]
+    required_execution_profiles: [{name: mpi, world_size: 2}]
+    required_parameter_cases:
+    - {complex_values: false, index_case: default}
+    - {complex_values: false, index_case: identity}
+    - {complex_values: false, index_case: permuted}
+    - {complex_values: false, index_case: subset}
+    - {complex_values: true, index_case: default}
+    - {complex_values: true, index_case: identity}
+    - {complex_values: true, index_case: permuted}
+    - {complex_values: true, index_case: subset}

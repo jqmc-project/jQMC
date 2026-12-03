@@ -32,6 +32,7 @@
 # ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
+import json
 import math
 import os
 import re
@@ -55,7 +56,7 @@ from jqmc._setting import (
     RTOL_REDUCTION_ORDER,
     RTOL_REPORTED_ERROR_SHORT_FORM,
 )
-from jqmc import jqmc_cli, output_parser
+from jqmc import _output_json, jqmc_cli
 from jqmc.jqmc_cli import _cli
 from jqmc.jqmc_tool import (
     lrdmc_compute_energy,
@@ -65,6 +66,13 @@ from jqmc.jqmc_tool import (
     mcmc_generate_input,
     trexio_convert_to,
     vmc_generate_input,
+)
+from tests.test_jqmc_kernel._printed_output import (
+    assert_run_output,
+    capture_printed,
+    capture_tool_echo,
+    uncovered_numeric_lines,
+    tool_recorded_values,
 )
 
 trexio_files = ["H2_ecp_ccpvtz_cart.h5"]
@@ -95,6 +103,7 @@ def _assert_finite_energy_reported(text: str, context: str) -> None:
 
 
 def _assert_complete_extraction(
+    events: list,
     text: str,
     job_type: str,
     context: str,
@@ -103,19 +112,29 @@ def _assert_complete_extraction(
     first_opt_step: int = 1,
     verbosity: str = "low",
     vmc_sampling: tuple[int, int, int] | None = None,
+    run_dir: str,
 ) -> dict:
-    """Require that ``jqmc.output_parser`` extracts every field this run must print.
+    """Require that ``jqmc_output.jsonl`` holds every field this run must print.
 
-    Output-parsing policy: check that each expected field is present
-    and completely extracted, including quantities fixed by the input (the
-    cumulative step counter, the optimization step numbers, the checkpoint
-    name). Printed values are never compared with references, because they
-    change between versions and backends.
+    Output policy: check that each expected field is present and recorded,
+    including quantities fixed by the input (the cumulative step counter, the
+    optimization step numbers, the checkpoint name). Recorded values are never
+    compared with references, because they change between versions and
+    backends.
+
+    ``events`` are the lines the run printed (:func:`capture_printed`) and
+    ``text`` its log. The last run of ``jqmc_output.jsonl`` in ``run_dir`` must
+    reprint each of those lines exactly (:func:`assert_run_output`), and every
+    printed number must be a recorded line or a known non-result
+    (:func:`uncovered_numeric_lines`).
     """
-    result = output_parser.parse_jqmc_log(text, job_type)
-    assert result["program_ended"], f"{context}: 'Program ends' was not parsed"
-    # Every printed number is structured (or a documented non-result such as the basis tables).
-    assert result["unparsed_numeric_lines"] == [], f"{context}: unparsed lines {result['unparsed_numeric_lines']}"
+    runs = _output_json.read_runs(os.path.join(run_dir, _output_json.OUTPUT_FILENAME))
+    result = assert_run_output(events, runs[-1], context)
+    # Every printed number is recorded (or a documented non-result such as the basis tables).
+    uncovered = uncovered_numeric_lines(events, text)
+    assert uncovered == [], f"{context}: printed numbers that are not recorded: {uncovered}"
+    assert result["job_type"] == job_type, f"{context}: job type"
+    assert result["program_ended"], f"{context}: 'Program ends' was not recorded"
     environment = result["environment"]
     for name in ("execution_backend", "precision_mode", "started", "ended"):
         assert environment[name], f"{context}: environment {name}"
@@ -132,7 +151,8 @@ def _assert_complete_extraction(
     assert job_type in explicit, f"{context}: [{job_type}] input echo"
     system = result["system"]
     assert system["atoms"] and system["num_electron_up"] is not None, f"{context}: system summary"
-    assert result["restart_checkpoint"] == "restart.chk", f"{context}: checkpoint line not parsed"
+    assert system["num_electron_dn"] is not None, f"{context}: system summary"
+    assert result["restart_checkpoint"] == "restart.chk", f"{context}: checkpoint line not recorded"
     assert not result["stopped_by_max_time"] and not result["stopped_by_stop_flag"], f"{context}: unexpected stop"
     assert result["incomplete_twists"] == [], f"{context}: no twist was stopped"
     if job_type == "vmc":
@@ -152,6 +172,9 @@ def _assert_complete_extraction(
                 "num_optimization_coordinates",
             ):
                 assert step[name] is not None and math.isfinite(step[name]), f"{context}: step {step['step']} {name}"
+            # The SR-solve summary is printed at every verbosity.
+            sr_solve = step["diagnostics"].get("sr_solve")
+            assert sr_solve and sr_solve["iterations"] >= 0, f"{context}: step {step['step']} SR solve"
             if vmc_sampling is not None:
                 sampling = (step["num_mcmc_steps"], step["num_mcmc_warmup_steps"], step["num_mcmc_bin_blocks"])
                 assert sampling == vmc_sampling, f"{context}: step {step['step']} sampling"
@@ -159,13 +182,13 @@ def _assert_complete_extraction(
                 _assert_complete_optimizer_step(step, f"{context}: step {step['step']}")
         assert result["optimizer"]["name"] and result["optimizer"]["hyperparameters"], f"{context}: optimizer"
         assert "sampling" in result["opt_timing_breakdown"], f"{context}: optimization timing"
-        assert result["dumped_hamiltonians"], f"{context}: no dumped Hamiltonian parsed"
+        assert result["dumped_hamiltonians"], f"{context}: no dumped Hamiltonian recorded"
         assert result["dumped_hamiltonians"][-1] == f"hamiltonian_data_opt_step_{counter}.h5", f"{context}: last dump"
         assert result["total_opt_time_sec"] is not None, f"{context}: optimization time"
         return result
     for name in ("energy", "energy_error", "variance", "variance_error", "total_time_sec", "net_time_sec"):
-        assert result[name] is not None and math.isfinite(result[name]), f"{context}: {name} not extracted"
-    assert result["timing_breakdown"], f"{context}: timing breakdown not extracted"
+        assert result[name] is not None and math.isfinite(result[name]), f"{context}: {name} not recorded"
+    assert result["timing_breakdown"], f"{context}: timing breakdown not recorded"
     if job_type == "mcmc":
         assert result["mcmc_counter"] == result["mcmc_counter_target"] == counter, f"{context}: MCMC counter"
         assert result["acceptance_ratio"] is not None and math.isfinite(result["acceptance_ratio"]), f"{context}: acceptance"
@@ -179,8 +202,24 @@ def _assert_complete_extraction(
     return result
 
 
+def _force_table_tokens(out: str, num_atoms: int) -> list[list[str]]:
+    """The whitespace-separated tokens of the printed force table rows: label, then Fx, Fy, Fz."""
+    header = out.index("Label   Fx(Ha/bohr) Fy(Ha/bohr) Fz(Ha/bohr)")
+    return [line.split() for line in out[header:].splitlines()[2 : 2 + num_atoms]]
+
+
+def _assert_force_columns(rows: list[dict], table_tokens: list[list[str]], context: str) -> None:
+    """Column by column, each printed force token is the recorded component with its error (``+2uS`` short form)."""
+    from uncertainties import ufloat
+
+    assert len(rows) == len(table_tokens), f"{context}: {len(rows)} recorded rows, {len(table_tokens)} printed"
+    for i, (row, tokens) in enumerate(zip(rows, table_tokens, strict=True)):
+        expected = [row["label"], *(f"{ufloat(row[c], row[f'{c}_err']):+2uS}" for c in ("Fx", "Fy", "Fz"))]
+        assert tokens == expected, f"{context}: printed force row {i} {tokens} is not the recorded {expected}"
+
+
 def _assert_complete_optimizer_step(step: dict, context: str) -> None:
-    """The optimizer details printed with ``verbosity = "high"`` are all extracted."""
+    """The optimizer details printed with ``verbosity = "high"`` are all recorded."""
     asr = step["asr"]
     for name in ("gamma_plus", "gamma_minus", "selected_gamma", "final_gamma", "scale"):
         assert asr.get(name) is not None and math.isfinite(asr[name]), f"{context}: aSR {name}"
@@ -188,7 +227,7 @@ def _assert_complete_optimizer_step(step: dict, context: str) -> None:
     for name in ("coordinates", "metric_diagonal", "sr_solve", "sr_direction", "final_update"):
         assert diagnostics.get(name), f"{context}: diagnostics {name}"
     assert diagnostics["sr_solve"]["iterations"] >= 0 and diagnostics["sr_solve"]["converged"] in (True, False)
-    # The same layout is printed in three places; the extracted counts must agree.
+    # The same layout is printed in three places; the recorded counts must agree.
     batch = step["optimization_batch"]
     assert batch, f"{context}: optimization batch"
     assert diagnostics["coordinates"]["real"] == batch["real_coordinates"], f"{context}: real coordinates"
@@ -233,6 +272,7 @@ class TestCLI:
     @pytest.mark.parametrize("trexio_file", trexio_files)
     def test_jqmc_cli_run_mcmc(self, tmp_path, monkeypatch, capsys, trexio_file: str):
         """Test the MCMC run command."""
+        captures = capture_printed(monkeypatch)
         root_dir = os.getcwd()
         # trexio conversion
         os.chdir(root_dir)
@@ -270,17 +310,19 @@ class TestCLI:
         mcmc_output = capsys.readouterr().out
         _assert_finite_energy_reported(mcmc_output, "MCMC run")
         assert "Execution backend = XLA." in mcmc_output
-        _assert_complete_extraction(mcmc_output, "mcmc", "MCMC run", counter=50)
+        _assert_complete_extraction(captures[-1], mcmc_output, "mcmc", "MCMC run", counter=50, run_dir=tmp_path)
 
         # post MCMC
         os.chdir(root_dir)
+        echoed = capture_tool_echo(monkeypatch)
         mcmc_compute_energy(restart_chk=os.path.join(tmp_path, "restart.chk"), num_mcmc_bin_blocks=5, num_mcmc_warmup_steps=30)
         tool_output = capsys.readouterr().out
         _assert_finite_energy_reported(tool_output, "mcmc_compute_energy (abs path)")
-        tool_result = output_parser.parse_tool_energy(tool_output)
+        tool_result = tool_recorded_values("mcmc compute-energy", echoed)
+        tool_result = {k: v for k, v in tool_result.items() if k not in ("record", "command", "arguments", "environment")}
         # No MPC estimate and a single-twist checkpoint here: those fields stay None.
         always = ("energy", "energy_error", "num_mpi_ranks", "num_binned_samples")
-        assert all(tool_result[name] is not None for name in always), "mcmc_compute_energy: field not extracted"
+        assert all(tool_result[name] is not None for name in always), "mcmc_compute_energy: field not recorded"
         assert all(tool_result[name] is None for name in set(tool_result) - set(always)), "mcmc_compute_energy: MPC/twist"
         os.chdir(root_dir)
 
@@ -308,13 +350,18 @@ class TestCLI:
         assert os.path.isfile(os.path.join(tmp_path, "restart.chk")), "MCMC restart run did not write restart.chk"
         restart_output = capsys.readouterr().out
         _assert_finite_energy_reported(restart_output, "MCMC restart run")
-        _assert_complete_extraction(restart_output, "mcmc", "MCMC restart run", counter=60)
+        _assert_complete_extraction(captures[-1], restart_output, "mcmc", "MCMC restart run", counter=60, run_dir=tmp_path)
         assert "Atomic Forces:" in restart_output, "MCMC restart run did not report the forces restored from the checkpoint"
+        # The restart appends to jqmc_output.jsonl: both runs, each completed.
+        runs = _output_json.read_runs(os.path.join(tmp_path, _output_json.OUTPUT_FILENAME))
+        assert [[record["record"] for record in run] for run in runs] == [["run", "end"]] * 2
+        assert [run[-1]["mcmc_counter"] for run in runs] == [50, 60]
 
     @pytest.mark.heavy
     @pytest.mark.parametrize("trexio_file", trexio_files)
     def test_jqmc_cli_run_vmc(self, tmp_path, monkeypatch, capsys, trexio_file: str):
         """Test the VMC run command."""
+        captures = capture_printed(monkeypatch)
         root_dir = os.getcwd()
         # trexio conversion
         os.chdir(root_dir)
@@ -355,7 +402,14 @@ class TestCLI:
         vmc_output = capsys.readouterr().out
         _assert_finite_energy_reported(vmc_output, "VMC optimization run")
         _assert_complete_extraction(
-            vmc_output, "vmc", "VMC optimization run", counter=2, verbosity="high", vmc_sampling=(50, 0, 10)
+            captures[-1],
+            vmc_output,
+            "vmc",
+            "VMC optimization run",
+            counter=2,
+            verbosity="high",
+            vmc_sampling=(50, 0, 10),
+            run_dir=tmp_path,
         )
 
         # run VMCopt(restart)
@@ -376,13 +430,25 @@ class TestCLI:
         restart_output = capsys.readouterr().out
         _assert_finite_energy_reported(restart_output, "VMC restart run")
         _assert_complete_extraction(
-            restart_output, "vmc", "VMC restart run", counter=4, first_opt_step=3, vmc_sampling=(50, 0, 10)
+            captures[-1],
+            restart_output,
+            "vmc",
+            "VMC restart run",
+            counter=4,
+            first_opt_step=3,
+            vmc_sampling=(50, 0, 10),
+            run_dir=tmp_path,
         )
+        # The restart appends to jqmc_output.jsonl: both runs, each completed, with cumulative step numbers.
+        runs = _output_json.read_runs(os.path.join(tmp_path, _output_json.OUTPUT_FILENAME))
+        assert [[record["record"] for record in run] for run in runs] == [["run", "step", "step", "end"]] * 2
+        assert [record["step"] for run in runs for record in run if record["record"] == "step"] == [1, 2, 3, 4]
 
     @pytest.mark.heavy
     @pytest.mark.parametrize("trexio_file", trexio_files)
     def test_jqmc_cli_run_lrdmc(self, tmp_path, monkeypatch, capsys, trexio_file: str):
         """Test the LRDMC run command."""
+        captures = capture_printed(monkeypatch)
         root_dir = os.getcwd()
 
         # alat
@@ -432,7 +498,9 @@ class TestCLI:
             )
             lrdmc_output = capsys.readouterr().out
             _assert_finite_energy_reported(lrdmc_output, f"LRDMC run (alat={alat})")
-            _assert_complete_extraction(lrdmc_output, "lrdmc-bra", f"LRDMC run (alat={alat})", counter=50)
+            _assert_complete_extraction(
+                captures[-1], lrdmc_output, "lrdmc-bra", f"LRDMC run (alat={alat})", counter=50, run_dir=tmp_alat_path
+            )
 
         # post LRDMC (each alat)
         for alat in alat_list:
@@ -455,6 +523,7 @@ class TestCLI:
         # post LRDMC (extrapolation)
         os.chdir(tmp_path)
         restart_chks = [os.path.join(tmp_path, str(alat), "restart.chk") for alat in alat_list]
+        echoed = capture_tool_echo(monkeypatch)
         lrdmc_extrapolate_energy(
             restart_chks=restart_chks,
             polynomial_order=1,
@@ -466,7 +535,7 @@ class TestCLI:
         )
         extrapolation_output = capsys.readouterr().out
         _assert_finite_energy_reported(extrapolation_output, "lrdmc_extrapolate_energy")
-        extrapolation = output_parser.parse_lrdmc_extrapolation(extrapolation_output)
+        extrapolation = tool_recorded_values("lrdmc extrapolate-energy", echoed)
         assert extrapolation["extrapolated_energy"] is not None and extrapolation["extrapolated_energy_error"] is not None
         assert extrapolation["polynomial_order"] == 1
         assert sorted(row["alat"] for row in extrapolation["per_alat_results"]) == sorted(alat_list)
@@ -495,8 +564,75 @@ class TestCLI:
             )
             restart_output = capsys.readouterr().out
             _assert_finite_energy_reported(restart_output, f"LRDMC restart run (alat={alat})")
-            _assert_complete_extraction(restart_output, "lrdmc-bra", f"LRDMC restart run (alat={alat})", counter=60)
+            _assert_complete_extraction(
+                captures[-1], restart_output, "lrdmc-bra", f"LRDMC restart run (alat={alat})", counter=60, run_dir=tmp_alat_path
+            )
             assert "Atomic Forces:" in restart_output, f"LRDMC restart (alat={alat}) did not report the restored forces"
+            # The restart appends to jqmc_output.jsonl: both runs, each completed.
+            runs = _output_json.read_runs(os.path.join(tmp_alat_path, _output_json.OUTPUT_FILENAME))
+            assert [[record["record"] for record in run] for run in runs] == [["run", "end"]] * 2
+            assert [run[-1]["gfmc_counter"] for run in runs] == [50, 60]
+
+    @pytest.mark.heavy
+    @pytest.mark.parametrize("job_type", ["mcmc", "lrdmc-bra", "lrdmc-tau"])
+    def test_jqmc_output_jsonl_of_a_high_verbosity_run_matches_its_log(self, tmp_path, monkeypatch, capsys, job_type):
+        """At verbosity = "high" the MCMC/LRDMC run record and end record hold the values of every line of the log.
+
+        The details printed only at "high" (precision zones, JAX environment,
+        initial walker shapes and, for lrdmc-bra, the E_scf history) are in the
+        file exactly as in the log.
+        """
+        captures = capture_printed(monkeypatch)
+        root_dir = os.getcwd()
+        trexio_convert_to(
+            trexio_file=os.path.join(
+                os.path.dirname(os.path.dirname(__file__)), "trexio_example_files", "H2_ecp_ccpvtz_cart.h5"
+            ),
+            hamiltonian_file=os.path.join(tmp_path, "hamiltonian_data.h5"),
+            j1_parmeter=None,
+            j2_parmeter=1.0,
+            j3_basis_type="ao-small",
+        )
+        os.chdir(root_dir)
+        if job_type == "mcmc":
+            steps = 40
+            section = {"num_mcmc_steps": steps, "num_mcmc_per_measurement": 10, "num_mcmc_warmup_steps": 10}
+            section.update(num_mcmc_bin_blocks=5, atomic_force=True)
+        else:
+            steps = GFMC_MIN_WARMUP_STEPS + GFMC_MIN_BIN_BLOCKS + GFMC_MIN_COLLECT_STEPS + 20
+            section = {
+                "num_mcmc_steps": steps,
+                "alat": 0.4,
+                "num_gfmc_warmup_steps": GFMC_MIN_WARMUP_STEPS,
+                "num_gfmc_bin_blocks": GFMC_MIN_BIN_BLOCKS,
+                "num_gfmc_collect_steps": GFMC_MIN_COLLECT_STEPS,
+                "atomic_force": True,
+            }
+            section.update({"num_mcmc_per_measurement": 22} if job_type == "lrdmc-bra" else {"tau": 0.05})
+        control = {
+            "job_type": job_type,
+            "mcmc_seed": 34456,
+            "number_of_walkers": 2,
+            "restart": False,
+            "restart_chk": "restart.chk",
+            "hamiltonian_h5": "hamiltonian_data.h5",
+            "verbosity": "high",
+        }
+        with open(os.path.join(tmp_path, "input.toml"), "w") as f:
+            toml.dump({"control": control, job_type: section}, f)
+        os.chdir(tmp_path)
+        try:
+            monkeypatch.setattr(sys, "argv", ["jqmc", "input.toml"])
+            _cli()
+        finally:
+            os.chdir(root_dir)
+        out = capsys.readouterr().out
+        result = _assert_complete_extraction(
+            captures[-1], out, job_type, f"{job_type} run (high)", counter=steps, verbosity="high", run_dir=tmp_path
+        )
+        assert result["system"]["initial_walker_shapes"], f"{job_type}: initial walker shapes"
+        (records,) = _output_json.read_runs(os.path.join(tmp_path, _output_json.OUTPUT_FILENAME))
+        assert [record["record"] for record in records] == ["run", "end"]
 
 
 # --------------------------------------------------------------------------- #
@@ -508,9 +644,8 @@ class TestCLI:
 # therefore passed the entire registered CLI evidence set (AUD2-005r). Here the
 # estimators are replaced by fixed sentinels, so the exact mapping from
 # estimator return value to printed field is pinned -- and the force table is
-# read back with the REAL downstream consumer
-# (``jqmc_workflow.forces_parser``), which is what actually republishes these
-# numbers into workflow state.
+# read back from ``jqmc_output.jsonl``, which is what the workflows read to
+# republish these numbers into workflow state.
 # --------------------------------------------------------------------------- #
 
 _STUB_E = -1.23456
@@ -528,6 +663,7 @@ class _SentinelMCMC:
         self.hamiltonian_data = hamiltonian_data
         self.compute_log_WF_param_deriv = False
         self.mcmc_counter = 0
+        self.history_block_length = 1
 
     def run(self, num_mcmc_steps=0, **kwargs):
         # Count the requested steps as a real driver does; the CLI reads the
@@ -559,8 +695,7 @@ class TestCLIFinalOutputMapping:
         transposition, force component transposition, and a wrong Ha / Ha^2
         unit tag -- none of which disturb finiteness.
         """
-        from jqmc_workflow.forces_parser import parse_force_table
-
+        captures = capture_printed(monkeypatch)
         root_dir = os.getcwd()
         trexio_convert_to(
             trexio_file=os.path.join(
@@ -603,14 +738,24 @@ class TestCLIFinalOutputMapping:
         assert f"Total Energy: E = {_STUB_E:.5f} +- {_STUB_E_STD:.5f} Ha." in out, out
         assert f"Variance: Var = {_STUB_VAR:.5f} +- {_STUB_VAR_STD:.5f} Ha^2." in out, out
 
-        # Forces: read back through the real downstream consumer.
-        rows = parse_force_table(out)
-        assert rows is not None, f"the force table did not survive the production parser:\n{out}"
+        # jqmc_output.jsonl holds the final output, with the estimator values unrounded, and every line the run
+        # printed is formatted again from it.
+        (records,) = _output_json.read_runs(os.path.join(tmp_path, _output_json.OUTPUT_FILENAME))
+        run = assert_run_output(captures[-1], records, "MCMC sentinel run")
+        assert run["program_ended"], "the end of the run was not recorded"
+        for name in ("energy", "energy_error", "variance", "variance_error"):
+            assert run[name] is not None, f"{name} was not recorded"
+
+        # Forces: the rows the workflows read.
+        rows = run["atomic_forces"]
+        assert rows is not None, f"the force table was not recorded:\n{out}"
         assert len(rows) == _STUB_F.shape[0]
+        # The printed columns are Fx, Fy, Fz of the recorded rows, in that order.
+        _assert_force_columns(rows, _force_table_tokens(out, _STUB_F.shape[0]), "MCMC sentinel run")
         for i, row in enumerate(rows):
             for j, comp in enumerate(("Fx", "Fy", "Fz")):
                 assert row[comp] == pytest.approx(_STUB_F[i, j], abs=ATOL_REPORTED_VALUE_SHORT_FORM), (
-                    f"atom {i} component {comp}: printed {row[comp]} but the estimator returned {_STUB_F[i, j]}"
+                    f"atom {i} component {comp}: recorded {row[comp]} but the estimator returned {_STUB_F[i, j]}"
                 )
                 # The short form prints the error to 2 significant digits, so
                 # compare relatively -- still tight enough that a swapped or
@@ -619,14 +764,15 @@ class TestCLIFinalOutputMapping:
                     f"atom {i} component {comp} error bar mismatch"
                 )
 
-        # The dict-returning parser used by non-workflow drivers extracts the
-        # same final output (presence and completeness only; the values are
-        # pinned above against the estimator).
-        parsed = output_parser.parse_mcmc_log(out)
-        assert parsed["program_ended"], "the end of the run was not parsed"
-        for name in ("energy", "energy_error", "variance", "variance_error"):
-            assert parsed[name] is not None, f"{name} was not extracted"
-        assert parsed["atomic_forces"] is not None and len(parsed["atomic_forces"]) == _STUB_F.shape[0]
+        end = records[-1]
+        assert (end["energy"], end["energy_error"], end["variance"], end["variance_error"]) == (
+            _STUB_E,
+            _STUB_E_STD,
+            _STUB_VAR,
+            _STUB_VAR_STD,
+        )
+        assert [[row[c] for c in ("Fx", "Fy", "Fz")] for row in end["atomic_forces"]] == _STUB_F.tolist()
+        assert [[row[f"{c}_err"] for c in ("Fx", "Fy", "Fz")] for row in end["atomic_forces"]] == _STUB_F_STD.tolist()
 
     @pytest.mark.heavy
     @pytest.mark.parametrize("job_type", ["lrdmc-bra", "lrdmc-tau"])
@@ -645,9 +791,9 @@ class TestCLIFinalOutputMapping:
         component transposition in either LRDMC print block.
         """
         import h5py
-        from jqmc_workflow.forces_parser import parse_force_table
 
         warmup, bins, collect = GFMC_MIN_WARMUP_STEPS, GFMC_MIN_BIN_BLOCKS, GFMC_MIN_COLLECT_STEPS
+        captures = capture_printed(monkeypatch)
         root_dir = os.getcwd()
         trexio_convert_to(
             trexio_file=os.path.join(
@@ -746,12 +892,18 @@ class TestCLIFinalOutputMapping:
             assert_rounding_of(m.group(1), 0.5 * 10.0 ** -len(m.group(2)), ref_mean, f"{label} mean")
             assert_rounding_of(m.group(3), 0.5 * 10.0 ** -len(m.group(4)), ref_std, f"{label} error bar")
 
-        # Forces: values read back by the real downstream consumer; the printed
-        # precision of every field is taken from its own short-form token.
-        rows = parse_force_table(out)
-        assert rows is not None and len(rows) == ref_f.shape[0], f"{job_type}: force table not parsed\n{out}"
-        header = out.index("Label   Fx(Ha/bohr) Fy(Ha/bohr) Fz(Ha/bohr)")
-        table_lines = [line.split() for line in out[header:].splitlines()[2 : 2 + ref_f.shape[0]]]
+        # jqmc_output.jsonl holds the estimators unrounded, and every line the run printed is formatted again
+        # from it: the printed decimals below are those of the stored values.
+        (records,) = _output_json.read_runs(os.path.join(tmp_path, _output_json.OUTPUT_FILENAME))
+        run = assert_run_output(captures[-1], records, f"{job_type} run")
+
+        # Forces: the rows the workflows read; the printed precision of every
+        # field is taken from its own short-form token.
+        rows = run["atomic_forces"]
+        assert rows is not None and len(rows) == ref_f.shape[0], f"{job_type}: force table not recorded\n{out}"
+        table_lines = _force_table_tokens(out, ref_f.shape[0])
+        # The printed columns are Fx, Fy, Fz of the recorded rows, in that order.
+        _assert_force_columns(rows, table_lines, f"{job_type} run")
         short_form = re.compile(r"^[+-]?\d+(?:\.(\d*))?\((\d+)(?:\.(\d*))?\)(?:[eE]([+-]?\d+))?$")
         for i, (row, tokens) in enumerate(zip(rows, table_lines, strict=True)):
             assert row["label"] == tokens[0]
@@ -763,3 +915,16 @@ class TestCLIFinalOutputMapping:
                 error_place = value_place if m.group(3) is None else 10.0 ** (exponent - len(m.group(3)))
                 assert_rounding_of(row[comp], 0.5 * value_place, ref_f[i, j], f"atom {i} {comp}")
                 assert_rounding_of(row[f"{comp}_err"], 0.5 * error_place, ref_f_std[i, j], f"atom {i} {comp} error bar")
+
+        end = records[-1]
+        for name, reference in (
+            ("energy", ref_e),
+            ("energy_error", ref_e_std),
+            ("variance", ref_var),
+            ("variance_error", ref_var_std),
+        ):
+            assert_rounding_of(end[name], 0.0, reference, f"JSON {name}")
+        for i, row in enumerate(end["atomic_forces"]):
+            for j, comp in enumerate(("Fx", "Fy", "Fz")):
+                assert_rounding_of(row[comp], 0.0, ref_f[i, j], f"JSON atom {i} {comp}")
+                assert_rounding_of(row[f"{comp}_err"], 0.0, ref_f_std[i, j], f"JSON atom {i} {comp} error bar")

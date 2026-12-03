@@ -1,0 +1,35 @@
+id: IMPL-RS-ECP-PARAM-GRAD-SINGULAR-BASE-GUARDED-INVERSE-001
+kind: implementation
+name: The native real and complex ECP parameter gradients of e_L form their base inverse with the guarded seed inverse and stay finite at an exactly singular geminal
+plain_language: >-
+  The native non-local ECP derivatives of the local energy with respect to the J1 parameters, the MO coefficients
+  (SD) and the geminal lambda matrix (AGP) form one base geminal inverse per walker, on which every mesh point's
+  rank-1 Sherman-Morrison ratio rides: the shared mesh collection of the Jastrow and determinant ECP gradients and the
+  MO and lambda kernels. That base inverse is the guarded seed inverse (the LU inverse of the
+  power-of-two-equilibrated geminal, kept when it is finite and its scale-free probe residual is at most
+  GEMINAL_LU_GUARD_RESIDUAL_THRESHOLD, otherwise the equilibrated SVD pseudo-inverse), so an exactly singular geminal
+  gives finite derivatives instead of the NaN of a Gauss-Jordan inverse. The input is the committed water ccECP
+  geminal (SD and AGP) with J1/J2 at the deterministic well-conditioned start, made exactly singular by moving the
+  second up electron onto the first (two identical rows of G) or the second down electron onto the first (two
+  identical columns); the test asserts that structure. The production context methods pd_el_ecp_j1 with
+  pd_el_ecp_mo (SD) or pd_el_ecp_lambda (AGP) return finite, non-empty blocks in full and mixed. Only finiteness is
+  claimed: the pseudo-inverse of an exactly singular geminal keeps a round-off direction, so the values are not
+  compared with another route. The complex-twist ECP MO-coefficient derivative (the native kernel behind the driver's
+  complex parameter-derivative adapter, _RsComplexPdCtx.pd_el_ecp_mo) forms the same base inverse from the complex
+  geminal with the complex guarded seed inverse: on the open-shell O ccECP twist at k = (1/4, 1/4, 1/4) (SD, no
+  Jastrow) at the deterministic start with the second down electron moved onto the first (two identical columns of
+  the complex G, asserted), both returned blocks are finite and non-empty, in full and mixed.
+verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001]
+required_evidence:
+- verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
+  nodes:
+  - pytest_node: tests/test_rs_kernel/test_ecp_param_grad_singular_base.py::test_ecp_param_grads_at_singular_geminal_are_finite
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {geminal_kind: SD, kind: coincident_up}
+    - {geminal_kind: SD, kind: coincident_dn}
+    - {geminal_kind: AGP, kind: coincident_up}
+    - {geminal_kind: AGP, kind: coincident_dn}
+  - pytest_node: tests/test_rs_kernel/test_ecp_param_grad_singular_base.py::test_complex_ecp_mo_grad_at_singular_geminal_is_finite
+    required_precision_modes: [full]
+    required_parameter_cases: [{}]

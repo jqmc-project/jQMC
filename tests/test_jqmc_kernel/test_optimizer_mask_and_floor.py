@@ -64,6 +64,7 @@ No sampling-error band is used anywhere.
 # POSSIBILITY OF SUCH DAMAGE.
 
 import contextlib
+import functools
 import os
 from dataclasses import dataclass
 
@@ -72,7 +73,6 @@ import numpy as np
 import pytest
 
 import jqmc.derivatives.bridge as bridge_module
-import jqmc.jqmc_mcmc as mcmc_module
 import jqmc.jqmc_optimizer as optimizer_module
 from jqmc._diff_mask import DiffMask, apply_diff_mask
 from jqmc._precision import get_tolerance_min, is_mixed_precision_enabled
@@ -147,10 +147,18 @@ def _build_hamiltonian(*, geminal: str, j2_param: float, with_j3: bool) -> Hamil
 
 @contextlib.contextmanager
 def _c_axis_provider(path: str):
-    """Select the driver's c-axis provider: analytic kernels or the masked-autograd twin."""
+    """Select the driver's c-axis provider: analytic kernels or the masked-autograd twin.
+
+    The driver builds its c-axis closures with ``bridge._batched_c_source`` on the
+    analytic route. For ``"autograd"`` that factory is replaced by an explicit call of
+    the automatic-differentiation reference (``analytic=False``) for the duration.
+    """
     assert path in ("analytic", "autograd")
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(mcmc_module, "_ANALYTIC_GRAD_ENABLED", path == "analytic")
+        if path == "autograd":
+            patch.setattr(
+                bridge_module, "_batched_c_source", functools.partial(bridge_module._batched_c_source, analytic=False)
+            )
         yield
 
 

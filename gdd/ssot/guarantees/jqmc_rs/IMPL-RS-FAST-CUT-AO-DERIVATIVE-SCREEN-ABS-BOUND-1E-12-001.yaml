@@ -22,7 +22,7 @@ required_evidence:
 - verdict_method: VM-IMPL-BACKEND-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_fast_cut_derivative_screen_abs_bound.py::test_fast_derivative_screens_drop_only_terms_below_absolute_bound
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {trexio_file: water_ccecp_ccpvqz.h5, kind: sphe}
     - {trexio_file: CuBr_ecp_ccpvtz_cart.h5, kind: cart}
@@ -34,9 +34,8 @@ required_evidence:
         reference: {role: exact-xla-ao-grad-lap, expression: "ref[kept]"}
         precision:
           full: {policy: CMP-XLA-RUST-STRICT-001, zones: [ao_grad_lap]}
-          mixed: {policy: CMP-XLA-RUST-STRICT-001, zones: [ao_grad_lap]}
   - pytest_node: tests/test_rs_kernel/test_fast_cut_derivative_screen_abs_bound.py::test_fast_derivative_screens_absolute_bound_for_high_angular_momentum
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases: [{}]
     executable_checks:
       fast-cut-ao-derivatives-abs-bound-high-l-vs-closed-form:
@@ -46,4 +45,3 @@ required_evidence:
         reference: {role: independent-closed-form-ao-grad-lap, expression: "ref[kept]"}
         precision:
           full: {policy: CMP-XLA-RUST-STRICT-001, zones: [ao_grad_lap]}
-          mixed: {policy: CMP-XLA-RUST-STRICT-001, zones: [ao_grad_lap]}

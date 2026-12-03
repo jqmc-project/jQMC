@@ -32,7 +32,7 @@ required_evidence:
     - {case: j1_molecular_structure}
     - {case: dtn_molecular_structure}
   - pytest_node: tests/test_rs_kernel/test_jastrow_structure_consistency_rust.py::test_rust_accepted_periodic_jastrow_is_lattice_periodic_and_reload_invariant
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {case: j2_pade_periodic}
     - {case: j2_exp_periodic}

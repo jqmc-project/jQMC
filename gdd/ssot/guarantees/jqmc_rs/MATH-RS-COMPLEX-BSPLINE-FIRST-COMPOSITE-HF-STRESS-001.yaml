@@ -12,8 +12,8 @@ plain_language: 'The native complex-twist VMC Hellmann-Feynman stress (vmc_grad_
   all nine entries of the VMC HF stress (MCMC driver''s default non-local mesh, identity rotation) equal reverse-mode
   strain AD of Re e_L, and all nine entries of the GFMC stress (alat 2.0, tmove, fixed identity twelve-point mesh)
   equal reverse-mode strain AD of the XLA measurement energy, with the cell, nuclei and electrons strained together,
-  in the same precision. Every reference entry must be finite and distinguishable from zero. This mathematical guarantee
-  owns full AD only at strict; paired mixed numerical receipts belong to NUM-RS-COMPLEX-PW-BSPLINE-FIRST-HF-STRESS-MIXED-FIDELITY-001.'
+  in the same precision. Every reference entry must be finite and distinguishable from zero. The Rust route computes in fp64 only;
+  this guarantee is judged in full precision at strict.'
 verdict_methods: [VM-MATH-AD-ORACLE-001]
 required_evidence:
 - verdict_method: VM-MATH-AD-ORACLE-001
@@ -25,7 +25,7 @@ required_evidence:
     - {order: bspline_first}
     executable_checks:
       vmc-hf-stress-vs-strain-ad:
-        site: tests/test_rs_kernel/test_complex_bspline_first_stress.py::test_complex_bspline_composite_hf_stress_matches_strain_ad_in_both_child_orders#comparison-2
+        site: tests/test_rs_kernel/test_complex_bspline_first_stress.py::test_complex_bspline_composite_hf_stress_matches_strain_ad_in_both_child_orders#comparison-1
         comparator: numpy.testing.assert_allclose
         actual: {role: rust-complex-vmc-hf-stress, expression: vmc}
         reference: {role: same-precision-strain-autodiff-of-re-local-energy, expression: vmc_reference}
@@ -34,7 +34,7 @@ required_evidence:
             policy: CMP-ZONE-ALLCLOSE-STRICT-001
             zones: [ao_eval, ao_grad_lap, det_eval, wf_kinetic, ewald, coulomb]
       gfmc-stress-vs-strain-ad:
-        site: tests/test_rs_kernel/test_complex_bspline_first_stress.py::test_complex_bspline_composite_hf_stress_matches_strain_ad_in_both_child_orders#comparison-3
+        site: tests/test_rs_kernel/test_complex_bspline_first_stress.py::test_complex_bspline_composite_hf_stress_matches_strain_ad_in_both_child_orders#comparison-2
         comparator: numpy.testing.assert_allclose
         actual: {role: rust-complex-gfmc-stress, expression: gfmc}
         reference: {role: same-precision-strain-autodiff-of-measurement-energy, expression: gfmc_reference}

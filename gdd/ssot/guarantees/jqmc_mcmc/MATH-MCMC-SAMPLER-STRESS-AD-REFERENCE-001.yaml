@@ -19,12 +19,14 @@ plain_language: >-
   contraction, ln|det|, kinetic assembly and Ewald sum in their fp64 zones), so full is judged against the
   fp64 program and mixed against the same program at the mixed zone dtypes, never against an fp64 answer. Same-mode zone strict (full) and medium (mixed) comparisons, no
   statistical window. ECP, J1/J3/DTN, twists and GFMC stress are not claimed here.
+  The up and down MO rows are prepared orthonormal in the unstrained AO overlap and are held fixed under strain, in production and in the reference program alike.
 verdict_methods: [VM-MATH-REFERENCE-001]
 required_evidence:
 - verdict_method: VM-MATH-REFERENCE-001
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_mcmc_stress_ad_reference.py::test_mcmc_stress_buffers_match_independent_strain_ad
     required_precision_modes: [full, mixed]
-    required_parameter_cases:
-    - {backend: xla}
-    - {backend: rust}
+    required_parameter_cases: [{}]
+  - pytest_node: tests/test_jqmc_kernel/test_mcmc_stress_ad_reference.py::test_mcmc_stress_buffers_match_independent_strain_ad_rust
+    required_precision_modes: [full]
+    required_parameter_cases: [{}]

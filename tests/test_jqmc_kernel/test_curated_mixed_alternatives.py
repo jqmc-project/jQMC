@@ -66,21 +66,19 @@ _IDS = [
     "H2_ecp_cart_noJ",
     "Li_pbc_twist_J",
     "Li_pbc_twist_J3cplx",
-    "H2_SD_J3MO",
-    "Li_AGP_J3MO",
-    "Li_AGP_MPC_J3MO",
+    "Li_AGP_MPC_J3pgto",
 ]
 # Explicit finite recipes make the ordinary receipt selector statically
-# resolvable.  These are copied verbatim from the eight original rows.
+# resolvable.  These are copied verbatim from the curated rows.
 _RECIPES = [
     ("N_cart_J", "N_ae_ccpvdz_cart.h5", True, None),
     ("H2_ecp_cart_J", "H2_ecp_ccpvdz_cart.h5", True, None),
     ("H2_ecp_cart_noJ", "H2_ecp_ccpvdz_cart.h5", False, None),
     ("Li_pbc_twist_J", "lithium_k025.h5", True, None),
     ("Li_pbc_twist_J3cplx", "lithium_k025.h5", True, {"j3": "complex"}),
-    ("H2_SD_J3MO", "H2_ae_ccpvdz_cart.h5", True, {"j3": "mo"}),
-    pytest.param("Li_AGP_J3MO", _QE_STEM, True, {"dense_agp": True, "j3": "mo"}, marks=requires_qe),
-    pytest.param("Li_AGP_MPC_J3MO", _QE_STEM, True, {"dense_agp": True, "mpc": True, "j3": "mo"}, marks=requires_qe),
+    pytest.param(
+        "Li_AGP_MPC_J3pgto", _QE_STEM, True, {"dense_agp": True, "mpc": True, "j3": "pgto", "j3_scale": 0.5}, marks=requires_qe
+    ),
 ]
 
 

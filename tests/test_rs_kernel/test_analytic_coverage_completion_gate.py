@@ -62,7 +62,7 @@ def test_rust_continuous_matrix_registration_is_complete():
     diff = continuous_registration_diff()
     assert diff.complete, (
         "Rust log-wavefunction/local-energy parity is not a complete mirror of main's analytical fixture matrix. "
-        "A missing J3Basis owner means P09/P10/P14/P15 are not compared; a missing physical "
+        "A missing J3Basis owner means P09/P10 are not compared; a missing physical "
         "case means a main analytical result has no Rust equality proof. "
         f"missing={diff.missing}, extra={diff.extra}, duplicate={diff.duplicate}, "
         f"unavailable={diff.unavailable}, block_mismatch={diff.block_mismatch}"
@@ -85,7 +85,7 @@ def test_every_required_rust_obligation_has_blocking_evidence():
     diff = rust_required_registration_diff()
     assert diff.complete, (
         "Rust must register every main analytical obligation with no N/A subtraction. "
-        "This includes molecular-affine parity, P01-P15 liveness, R01-R10 "
+        "This includes molecular-affine parity, P01-P13 liveness, R01-R10 "
         "preconditions, validity/error outcomes, both algorithm outputs, and all direct/identity "
         "rows. Updating only a digest cannot satisfy this one-to-one gate. "
         f"missing={diff.missing}, extra={diff.extra}, duplicate={diff.duplicate}, "

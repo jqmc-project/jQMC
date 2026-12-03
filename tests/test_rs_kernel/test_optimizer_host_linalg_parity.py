@@ -13,7 +13,10 @@ operation on identical inputs, and with the NumPy/SciPy route:
   world-mesh ``solve_device_tall_real_cg_chunks_sharded`` /
   ``solve_device_tall_real_direct_sharded`` (a real ``Z`` is its own
   realification);
-* ``_build_lm_real_pencil_from_coordinate_arrays`` against ``build_device_lm_pencil``.
+* ``_build_lm_real_pencil_from_coordinate_arrays`` against ``build_device_lm_pencil``
+  on all eight real/complex layouts of the samples O, D and the local energies
+  (issue #1047: a one-rank twist step optimizing real Jastrow parameters gives
+  real-typed O with complex D and e).
 
 ``solve_lm_real_pencil`` is shared by the CPU and GPU paths (no dispatch) and
 stays the SciPy implementation, so it has no Rust route to test here.
@@ -284,26 +287,55 @@ def test_tall_sr_real_direct_rust_matches_xla(monkeypatch, order, shape):
     np.testing.assert_allclose(rust, numpy_route, **tolerance)
 
 
+# Every real/complex layout of (O, D, local energies) as (O complex, D complex,
+# e complex). The Rust kernel carries an independent complex flag for each of
+# the three arrays, so a defect that only shows when two of them differ in
+# layout is invisible unless each combination is given. "complex-D-energy" is the
+# layout a one-rank complex-twist LM/aSR step that optimizes only real Jastrow
+# parameters hands to the kernel (real-typed O, complex D and e; issue #1047):
+# a one-rank run keeps the arrays as they are, no collective cast to complex.
+_PENCIL_LAYOUTS = {
+    "real": (False, False, False),
+    "complex-energy-only": (False, False, True),
+    "complex-D": (False, True, False),
+    "complex-D-energy": (False, True, True),
+    "complex-O": (True, False, False),
+    "complex-O-energy": (True, False, True),
+    "complex": (True, True, False),
+    "complex-energy": (True, True, True),
+}
+
+
 def _pencil_inputs(fields: str, shape: str, seed: int):
     samples, coordinates = _PENCIL_SHAPES[shape]
+    o_complex, d_complex, e_complex = _PENCIL_LAYOUTS[fields]
     rng = np.random.default_rng(seed)
     O = rng.normal(size=(samples, coordinates)) + 0.5
     D = rng.normal(size=(samples, coordinates)) - 0.2
     energies = rng.normal(size=samples) - 7.0 + 0.3 * O[:, 0]
-    if fields in ("complex", "complex-energy"):
+    if o_complex:
         O = O + 1j * rng.normal(size=(samples, coordinates))
+    if d_complex:
         D = D + 1j * rng.normal(size=(samples, coordinates))
-    if fields == "complex-energy":
+    if e_complex:
         energies = energies + 0.05j * rng.normal(size=samples)
     weights = rng.uniform(0.2, 1.8, size=samples)
+    for values, is_complex in ((O, o_complex), (D, d_complex), (energies, e_complex)):
+        # Each complex array is complex-typed with a live imaginary part; each real one is real-typed.
+        assert np.iscomplexobj(values) == is_complex
+        assert not is_complex or np.abs(values.imag).min() > 0.0
     return O, D, weights, energies
 
 
 @pytest.mark.parametrize("shape", sorted(_PENCIL_SHAPES))
-@pytest.mark.parametrize("fields", ["real", "complex", "complex-energy"])
+@pytest.mark.parametrize("fields", list(_PENCIL_LAYOUTS))
 @pytest.mark.parametrize("reduction", ["none", "two-identical-ranks"])
 def test_lm_pencil_core_rust_matches_xla(monkeypatch, reduction, fields, shape):
-    """LM pencil core: Rust H, S, H_0 and conditioning metric equal XLA and NumPy."""
+    """LM pencil core: Rust H, S, H_0 and conditioning metric equal XLA and NumPy.
+
+    ``fields`` runs over all eight real/complex layouts of (O, D, e) (``_PENCIL_LAYOUTS``); each array keeps its
+    own dtype on the Rust and NumPy routes, as a one-rank optimizer step passes them.
+    """
     O, D, weights, energies = _pencil_inputs(fields, shape, seed=820)
     reduce_sum = None if reduction == "none" else _two_identical_ranks
     _route(monkeypatch, rust=True)

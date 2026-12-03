@@ -2,8 +2,8 @@ id: MATH-STR-LATTICE-GEOMETRY-001
 kind: mathematical
 name: Lattice geometry identities and design values
 plain_language: Reciprocal lattice dot products equal 2 pi, the cell inradius matches the design formula, n_max matches
-  the design goldens and is invariant under position updates, the s-orbital image radius matches its closed form, and fractional
-  coordinates stay in the unit box; the inradius refuses molecular input.
+  the design goldens and is invariant under position updates, and the s-orbital image radius matches its closed form; the
+  inradius refuses molecular input.
 verdict_methods:
 - VM-MATH-REVIEWED-IDENTITY-001
 - VM-MATH-REFERENCE-001
@@ -44,7 +44,6 @@ required_evidence:
           - 2,1
           - 2,2
   - pytest_node: tests/test_jqmc_kernel/test_structure.py::TestStructureLattice::test_n_max_invariant_under_position_update
-  - pytest_node: tests/test_jqmc_kernel/test_structure.py::TestStructureMIC::test_parallelepiped_fractional_in_unit_box
 - verdict_method: VM-MATH-REFERENCE-001
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_structure.py::TestStructureLattice::test_cell_inradius_matches_design_formula

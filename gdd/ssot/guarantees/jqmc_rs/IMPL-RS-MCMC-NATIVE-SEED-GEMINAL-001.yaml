@@ -11,27 +11,25 @@ plain_language: >-
   the first native sweep is captured; for each walker the first up electron is moved 6.0 and then 6.3 bohr from the
   nucleus along its own direction with the production rank-1 kernels (_det_v_up_move, _det_sm_update), with the
   driver's carried-inverse refresh of the inverse of the carried G in between. The second determinant ratio must equal the
-  ratio of two fresh native geminals within get_tolerance_min((det_ratio,), strict). A JAX-built seed differs from
-  the native caches by about 3e-7 of max|G| under the mixed fp32 ao_eval zone and fails this comparison in mixed
-  (relative error 5e-4); in full the two seeds agree to 6e-16 and the comparison passes either way. Full and mixed
-  are judged separately.
+  ratio of two fresh native geminals within get_tolerance_min((det_ratio,), strict). The Rust route computes in fp64 only, so this is judged in full, where a JAX-built seed and the native
+  caches agree to 6e-16 and the comparison passes with either seed.
 verdict_methods: [VM-IMPL-ROUTE-PARITY-001]
 required_evidence:
 - verdict_method: VM-IMPL-ROUTE-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_tier2_sweep_state.py::test_driver_seed_keeps_far_electron_ratios_exact
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {seed: 0}
     - {seed: 1}
   - pytest_node: tests/test_rs_kernel/test_mcmc_fast_chunk_geminal.py::test_fast_chunk_carried_geminal_matches_current_orbitals
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {pattern: mol_ecp_cart_jnone}
     - {pattern: mol_cart_sd_jnone}
     - {pattern: mol_cart_agp_jnone}
     - {pattern: mol_ecp_sphe_jnone}
   - pytest_node: tests/test_rs_kernel/test_mcmc_fast_chunk_geminal.py::test_fast_chunk_preserves_the_ao_value_precision
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {}

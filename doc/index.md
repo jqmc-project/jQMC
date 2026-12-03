@@ -14,7 +14,8 @@ The following features of **jQMC** are highlighted:
 - {ref}`Atomic force, pressure, and stress tensor calculations by VMC and LRDMC <sec:derivatives>`
 - {ref}`JAX-compatible modules <jax_compatible_modules_tags>`
 - {ref}`Interfaces with the TREXIO wavefunction format <trexio_tags>`
-- {ref}`Autonomous pipelines (jqmc_workflow) <workflows_tags>`
+- {ref}`Automated workflows with provenance: the AiiDA plugin aiida-jQMC <overview_related_repositories>`
+- {ref}`Validation and benchmark results: jQMC-benchmark <overview_related_repositories>`
 
 
 ```{toctree}
@@ -22,6 +23,7 @@ The following features of **jQMC** are highlighted:
 overview
 install
 execution
+output_json
 examples
 notes/technical_notes
 notes/workflows

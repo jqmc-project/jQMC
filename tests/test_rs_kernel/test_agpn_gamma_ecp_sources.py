@@ -40,7 +40,7 @@ import pytest
 
 import jqmc_rs
 from jqmc import derivatives
-from jqmc._precision import get_tolerance_xla_rust_consistency, precision_policy_snapshot
+from jqmc._precision import get_tolerance_xla_rust_consistency
 from jqmc.coulomb_potential import icosahedron_sym_mesh_Nv12
 from jqmc.derivatives import bridge
 from jqmc.jqmc_mcmc import _leaf_to_fp64, _rs_native_c_param_grads
@@ -86,7 +86,6 @@ def test_native_agpn_gamma_ecp_lambda_source(tmp_path, fixture_path, leaf):
     total_ad, kinetic_ad = _gamma_agpn_primal_derivatives(ham, r_up, r_dn)
     native_ham = jax.tree_util.tree_map(_leaf_to_fp64, ham)
     native_wf = native_ham.wavefunction_data
-    policy = precision_policy_snapshot()
     ctx = jqmc_rs.build_obs_ctx(
         native_wf.geminal_data,
         native_wf.jastrow_data,
@@ -97,9 +96,7 @@ def test_native_agpn_gamma_ecp_lambda_source(tmp_path, fixture_path, leaf):
         want_force=False,
         want_gfmc=False,
         want_param_deriv=True,
-        precision_policy=policy,
     )
-    assert ctx.precision_policy() == policy
     sources = _rs_native_c_param_grads(
         ctx,
         ham,

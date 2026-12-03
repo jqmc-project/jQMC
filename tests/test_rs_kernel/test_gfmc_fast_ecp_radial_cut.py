@@ -14,7 +14,7 @@ electrons lie beyond the O s-channel cut radius, with random mesh rotations, the
 single-configuration FAST LRDMC local energy ``jqmc_rs._gfmc_lrdmc_ecp(fast=True)``
 is evaluated with and without the cut. Asserted (tmove and dltmove):
 
-* the kept / dropped pair counts (``jqmc_rs.gfmc_route_counters`` 70 / 71) equal
+* the kept / dropped pair counts (``jqmc_rs.gfmc_route_counters`` 67 / 68) equal
   the pairs whose ``|v_t|`` (recomputed here in NumPy) is at or above / below EPS,
   and the uncut run counts none;
 * per configuration (tmove), the local energy and the rate ``b_L`` change by at
@@ -135,7 +135,7 @@ def _local_energy(ham, r_up, r_dn, rt, dltmove, cut, monkeypatch):
         fast=True,
     )
     counters = jqmc_rs.gfmc_route_counters()
-    return float(e_l), float(b_l), int(counters[70]), int(counters[71])
+    return float(e_l), float(b_l), int(counters[67]), int(counters[68])
 
 
 @pytest.mark.parametrize("pattern", ["mol_ecp_sphe_j12"])

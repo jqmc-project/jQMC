@@ -10,8 +10,9 @@ builders, XLA oracle and tolerance policy verbatim (no new tolerance):
   (``_RsComplexPdCtx.pd_el_ecp_j3_basis``) is not compared there. The node below builds exactly
   the cell ``('sphe_pgto_complex', 'J3poly', 'ECP', 'twist', 'SD')`` (``lithium_k025.h5`` with a
   complex-pGTO J3) through the SAME ``_resolve`` / ``_build_ham_for_cell`` and compares the
-  production ``_rs_native_c_param_grads`` J3 radial blocks against the XLA
-  ``_reduce_c_param_grads`` reduction, after proving that the ECP contribution is non-zero.
+  production ``_rs_native_c_param_grads`` J3 radial blocks (the complex e_L c-source) against
+  the XLA e_L c-source, real and imaginary parts, after proving that the ECP contribution is
+  non-zero.
 * Open-shell AGPn real paired/unpaired energy parameters.
   A nonfactorized oxygen twist supplies live ECP derivatives absent from the
   closed-shell matrix rows. Same-precision primal AD independently checks the
@@ -140,14 +141,14 @@ def _j3_basis_production(ham, r_up, r_dn, *, ecp_flag):
 
 
 def _j3_basis_xla(ham, r_up, r_dn):
-    from jqmc.derivatives.bridge import _reduce_c_param_grads
-
+    """The XLA e_L c-source (complete complex derivative), the form the production assembler
+    returns, flattened to the production block names without the real-leaf projection."""
     flags = _BLOCK_FLAGS["J3Basis"]
-    c = _xla_c(ham, r_up, r_dn, "J3Basis", "e_L")
-    reduced = _reduce_c_param_grads(
-        ham.wavefunction_data, jax.tree_util.tree_map(lambda value: jnp.expand_dims(value, 0), c), 1, flags
-    )
-    return {name: np.asarray(value) for name, value in reduced.items() if name.startswith("j3_") and "basis_" in name}
+    c = derivatives.compute_grad_e_L(ham, r_up, r_dn, jnp.eye(3), flags, analytic=True, source_mode=True)["c"]
+    wf = ham.wavefunction_data
+    batched = jax.tree_util.tree_map(lambda value: jnp.expand_dims(value, 0), c.jastrow_data)
+    flat = wf.flatten_param_grads(wf.jastrow_data.collect_param_grads(batched), 1)
+    return {name: np.asarray(value) for name, value in flat.items() if name.startswith("j3_") and "basis_" in name}
 
 
 def _assert_j3_basis_close(got, expected):
@@ -166,7 +167,7 @@ def test_rs_complex_twist_ecp_j3_basis_e_l_matches_xla(monkeypatch):
     1. Non-vacuity: the free export is non-zero on this configuration, and the production
        ECP-on vs ECP-off J3 radial blocks differ by more than the named distinction floor --
        so dropping the ECP J3 radial add cannot pass unnoticed.
-    2. Value: production Rust (ECP on) == XLA analytic reduction, block by block, at the
+    2. Value: production Rust (ECP on) == XLA e_L c-source, block by block, at the
        matrix's periodic e_L tolerance.
     3. Negative control: with the export monkeypatched to zeros the same comparison fails.
     """

@@ -15,7 +15,7 @@ required_evidence:
 - verdict_method: VM-IMPL-BACKEND-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_gfmc_stress_pbc_jnone_shared_mesh.py::test_gfmc_stress_ecp_pbc_jnone_shared_mesh
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {pattern: pbc_gamma_sphepgto_jnone, seed: 0, dltmove: false}
     - {pattern: pbc_gamma_sphepgto_jnone, seed: 0, dltmove: true}

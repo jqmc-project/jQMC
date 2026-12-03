@@ -1,0 +1,42 @@
+id: IMPL-DET-OPEN-SHELL-CANONICAL-PRODUCERS-001
+kind: implementation
+name: Every route that produces an open-shell geminal emits it in the open-shell canonical form
+plain_language: >-
+  The open-shell geminal emitted by each producer satisfies U^H S U = 1 and U^H S L Q^H = 0 in AO coordinates
+  (independent NumPy reference, strict det_eval zone) and is accepted by Hamiltonian_data.build: the TREXIO import
+  (N, UHF); the SD to AO-basis AGP conversion, AGPn and MO-basis AGP conversions of UHF and ROHF determinants, a rank
+  truncation to N_up and the AGPn to MO-basis AGP conversion; the Cartesian-to-spherical projection of an AO-basis
+  AGP (Li, whose Cartesian components leave the spherical subspace, so the projection is followed by the canonical
+  form); an optimizer step of every geminal block of an AO-basis AGP and an AGPn with and without time reversal; and
+  jqmc-tool vmc average-wf of two such AGP steps, whose mean of the pairing matrix is brought to the form. Wavefunction_data.canonicalized() and the
+  Cartesian-to-spherical projection of an AO-basis AGP (Li, off the open-shell form and off <G|G> = N_dn) project out
+  the open-shell gauge first and then normalize the projected paired block, so the result satisfies both the open-shell
+  form and <G|G> = N_dn (dense NumPy overlaps). Full and
+  mixed are judged separately.
+verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001]
+required_evidence:
+- verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_open_shell_canonical_form.py::test_producers_emit_the_open_shell_canonical_form
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {route: 'trexio-sd'}
+    - {route: 'uhf:ao-agp'}
+    - {route: 'rohf:ao-agp'}
+    - {route: 'uhf:agpn'}
+    - {route: 'rohf:agpn'}
+    - {route: 'uhf:truncated-agpn'}
+    - {route: 'uhf:mo-agp'}
+    - {route: 'rohf:mo-agp'}
+    - {route: 'uhf:agpn-to-mo-agp'}
+    - {route: 'ao-agp-to-spherical'}
+    - {route: 'optimizer-step-agp-ao+independent-spin'}
+    - {route: 'optimizer-step-agp-ao+time-reversal'}
+    - {route: 'optimizer-step-agpn+independent-spin'}
+    - {route: 'optimizer-step-agpn+time-reversal'}
+    - {route: 'average-wf-ao-agp'}
+  - pytest_node: tests/test_jqmc_kernel/test_open_shell_canonical_form.py::test_open_shell_producers_project_then_normalize
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {producer: canonicalized}
+    - {producer: to_spherical}

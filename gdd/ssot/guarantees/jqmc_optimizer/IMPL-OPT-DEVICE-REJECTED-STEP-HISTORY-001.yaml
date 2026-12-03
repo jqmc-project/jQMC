@@ -1,0 +1,24 @@
+id: IMPL-OPT-DEVICE-REJECTED-STEP-HISTORY-001
+kind: implementation
+name: A rejected optimization step consumes its samples on both optimizer paths
+plain_language: >-
+  When MCMC.run_optimize rejects an optimization step after its sampling (a non-finite energy, a non-finite update
+  after the optimizer received the sample batch, or a refused candidate wavefunction), the step ends as an accepted
+  step does: the sampler keeps its walkers and wavefunction and holds no energy, weight or parameter-derivative row and
+  a zero measurement counter, on the device and on the host optimizer path. A checkpoint written in that state holds
+  exactly the fixed part of the restart-size accounting of optimizer sampling. The next optimization on the same
+  sampler and on the restored sampler samples again and updates the wavefunction, and the updated parameters of the
+  device path agree with the host path run through the same rejection and continuation within the consistency
+  tolerance of the host/device route comparisons. The guarantee applies to the backend actually exercised by the
+  evidence.
+verdict_methods: [VM-IMPL-ROUTE-PARITY-001]
+required_evidence:
+- verdict_method: VM-IMPL-ROUTE-PARITY-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_optimizer_rejected_step_history.py::test_a_rejected_step_consumes_its_samples_on_both_optimizer_paths
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {rejection: non_finite_energy}
+    - {rejection: non_finite_update}
+    - {rejection: rejected_candidate}
+    required_execution_profiles: [{name: serial, world_size: 1}]

@@ -1,0 +1,119 @@
+id: MATH-MO-IMPLICIT-IDENTITY-VGL-001
+kind: mathematical
+name: Implicit-identity MO values and derivatives equal the dense-identity wrapper
+plain_language: An implicit-identity MO wrapper (MOs_data.build_identity) returns the same value, gradient and Laplacian,
+  from the standalone and the fused evaluators, as the same AO leaf wrapped with an explicit dense identity coefficient
+  matrix, on molecular cartesian and spherical, periodic Gamma, complex Bloch and B-spline leaves; a single determinant
+  whose spin channels are implicit-identity MOs has the same gradients and Laplacians of ln det as the dense-identity
+  determinant, real and complex time-reversal.
+verdict_methods:
+- VM-MATH-REFERENCE-001
+required_evidence:
+- verdict_method: VM-MATH-REFERENCE-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_molecular_orbital.py::TestMOsImplicitIdentity::test_implicit_identity_vgl_matches_dense_identity
+    executable_checks:
+      value:
+        site: tests/test_jqmc_kernel/test_molecular_orbital.py::TestMOsImplicitIdentity.test_implicit_identity_vgl_matches_dense_identity#comparison-1
+        comparator: numpy.testing.assert_allclose
+        actual: {role: implicit-identity-mo-value, expression: value}
+        reference: {role: dense-identity-mo-value, expression: value_dense}
+        precision:
+          full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, mo_eval, mo_grad, mo_lap]}
+          mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, mo_eval, mo_grad, mo_lap]}
+      gradient-x:
+        site: tests/test_jqmc_kernel/test_molecular_orbital.py::TestMOsImplicitIdentity.test_implicit_identity_vgl_matches_dense_identity#comparison-2
+        comparator: numpy.testing.assert_allclose
+        actual: {role: implicit-identity-mo-gradient-x, expression: gx}
+        reference: {role: dense-identity-mo-gradient-x, expression: gx_dense}
+        precision:
+          full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, mo_eval, mo_grad, mo_lap]}
+          mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, mo_eval, mo_grad, mo_lap]}
+      gradient-y:
+        site: tests/test_jqmc_kernel/test_molecular_orbital.py::TestMOsImplicitIdentity.test_implicit_identity_vgl_matches_dense_identity#comparison-3
+        comparator: numpy.testing.assert_allclose
+        actual: {role: implicit-identity-mo-gradient-y, expression: gy}
+        reference: {role: dense-identity-mo-gradient-y, expression: gy_dense}
+        precision:
+          full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, mo_eval, mo_grad, mo_lap]}
+          mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, mo_eval, mo_grad, mo_lap]}
+      gradient-z:
+        site: tests/test_jqmc_kernel/test_molecular_orbital.py::TestMOsImplicitIdentity.test_implicit_identity_vgl_matches_dense_identity#comparison-4
+        comparator: numpy.testing.assert_allclose
+        actual: {role: implicit-identity-mo-gradient-z, expression: gz}
+        reference: {role: dense-identity-mo-gradient-z, expression: gz_dense}
+        precision:
+          full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, mo_eval, mo_grad, mo_lap]}
+          mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, mo_eval, mo_grad, mo_lap]}
+      laplacian:
+        site: tests/test_jqmc_kernel/test_molecular_orbital.py::TestMOsImplicitIdentity.test_implicit_identity_vgl_matches_dense_identity#comparison-5
+        comparator: numpy.testing.assert_allclose
+        actual: {role: implicit-identity-mo-laplacian, expression: lap}
+        reference: {role: dense-identity-mo-laplacian, expression: lap_dense}
+        precision:
+          full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, mo_eval, mo_grad, mo_lap]}
+          mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, mo_eval, mo_grad, mo_lap]}
+      fused-value:
+        site: tests/test_jqmc_kernel/test_molecular_orbital.py::TestMOsImplicitIdentity.test_implicit_identity_vgl_matches_dense_identity#comparison-6
+        comparator: numpy.testing.assert_allclose
+        actual: {role: implicit-identity-fused-mo-value, expression: val_f}
+        reference: {role: dense-identity-fused-mo-value, expression: val_f_dense}
+        precision:
+          full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, mo_eval, mo_grad, mo_lap]}
+          mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, mo_eval, mo_grad, mo_lap]}
+      fused-gradient-x:
+        site: tests/test_jqmc_kernel/test_molecular_orbital.py::TestMOsImplicitIdentity.test_implicit_identity_vgl_matches_dense_identity#comparison-7
+        comparator: numpy.testing.assert_allclose
+        actual: {role: implicit-identity-fused-mo-gradient-x, expression: gx_f}
+        reference: {role: dense-identity-fused-mo-gradient-x, expression: gx_f_dense}
+        precision:
+          full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, mo_eval, mo_grad, mo_lap]}
+          mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, mo_eval, mo_grad, mo_lap]}
+      fused-gradient-y:
+        site: tests/test_jqmc_kernel/test_molecular_orbital.py::TestMOsImplicitIdentity.test_implicit_identity_vgl_matches_dense_identity#comparison-8
+        comparator: numpy.testing.assert_allclose
+        actual: {role: implicit-identity-fused-mo-gradient-y, expression: gy_f}
+        reference: {role: dense-identity-fused-mo-gradient-y, expression: gy_f_dense}
+        precision:
+          full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, mo_eval, mo_grad, mo_lap]}
+          mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, mo_eval, mo_grad, mo_lap]}
+      fused-gradient-z:
+        site: tests/test_jqmc_kernel/test_molecular_orbital.py::TestMOsImplicitIdentity.test_implicit_identity_vgl_matches_dense_identity#comparison-9
+        comparator: numpy.testing.assert_allclose
+        actual: {role: implicit-identity-fused-mo-gradient-z, expression: gz_f}
+        reference: {role: dense-identity-fused-mo-gradient-z, expression: gz_f_dense}
+        precision:
+          full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, mo_eval, mo_grad, mo_lap]}
+          mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, mo_eval, mo_grad, mo_lap]}
+      fused-laplacian:
+        site: tests/test_jqmc_kernel/test_molecular_orbital.py::TestMOsImplicitIdentity.test_implicit_identity_vgl_matches_dense_identity#comparison-10
+        comparator: numpy.testing.assert_allclose
+        actual: {role: implicit-identity-fused-mo-laplacian, expression: lap_f}
+        reference: {role: dense-identity-fused-mo-laplacian, expression: lap_f_dense}
+        precision:
+          full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, mo_eval, mo_grad, mo_lap]}
+          mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, mo_eval, mo_grad, mo_lap]}
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {case: H2_ae_ccpvdz_cart.h5}
+    - {case: water_ccecp_ccpvqz.h5}
+    - {case: lithium.h5}
+    - {case: lithium_k025.h5}
+    - {case: bspline}
+  - pytest_node: tests/test_jqmc_kernel/test_determinant.py::TestSDData::test_SD_data_implicit_identity_grads_and_laplacian_match_dense_identity
+    executable_checks:
+      grads-and-laplacians:
+        site: tests/test_jqmc_kernel/test_determinant.py::TestSDData.test_SD_data_implicit_identity_grads_and_laplacian_match_dense_identity#comparison-3
+        comparator: numpy.testing.assert_allclose
+        actual: {role: implicit-identity-sd-ln-det-gradient-or-laplacian, expression: np.asarray(actual_block)}
+        reference: {role: dense-identity-sd-ln-det-gradient-or-laplacian, expression: np.asarray(expected_block)}
+        precision:
+          full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [mo_grad, mo_lap, det_grad_lap]}
+          mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [mo_grad, mo_lap, det_grad_lap]}
+        iterations:
+          variable: comparison_iteration
+          required_values: ['0', '1', '2', '3']
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {trexio_file: H2_ae_ccpvdz_cart.h5}
+    - {trexio_file: lithium_k025.h5}

@@ -41,6 +41,8 @@ import pytest
 
 from jqmc._precision import get_complex_dtype_np, get_dtype_np
 from jqmc._setting import (
+    ATOL_MPC_ANISOTROPIC_GRID_ENERGY_FIXTURE_REGRESSION,
+    ATOL_MPC_ANISOTROPIC_GRID_TABLE_FIXTURE_REGRESSION,
     ATOL_MPC_OFFGRID_FIXTURE_REGRESSION,
     ATOL_MPC_OPEN_SHELL_FIXTURE_REGRESSION,
     ATOL_MPC_TABLE_FIXTURE_REGRESSION,
@@ -61,11 +63,17 @@ from tests.test_jqmc_kernel._mpc_independent_reference import (
     TABLE_FIXTURE_PW_MODES,
     TABLE_FIXTURE_TRANSFORMS,
     TABLE_FIXTURE_TWIST,
+    WIDE_FIXTURE_CUTOFF_HA,
+    WIDE_FIXTURE_LENGTHS,
+    WIDE_FIXTURE_PW_MODES,
     box_kernel_coefficients,
     manufactured_field,
     periodic_cubic_reference,
     plane_wave_mpc_energy_reference,
     plane_wave_mpc_reference,
+    wide_fixture_mo_coefficients,
+    wide_fixture_mpc_energy_reference,
+    wide_fixture_mpc_reference,
 )
 from tests.test_jqmc_kernel._noncubic_oracles import build_structure
 
@@ -450,3 +458,63 @@ def test_open_shell_mpc_density_matches_occupied_orbital_reference(case_name, ba
     v_mpc = float(compute_mpc_potential_ee(mpc, jnp.asarray(r_up), jnp.asarray(r_dn)))
     v_reference = plane_wave_mpc_energy_reference(transform, ao_real_dtype, ao_complex_dtype, r_up, r_dn, node_density=density)
     np.testing.assert_allclose(v_mpc, v_reference, atol=ATOL_MPC_OPEN_SHELL_FIXTURE_REGRESSION, rtol=RTOL_PYTHON_FP64_ZERO)
+
+
+#: Anisotropic explicit grids of the wide fixture: each axis takes the coarsest
+#: size once, so a fault that reads one axis's size for another's shows on each.
+_ANISOTROPIC_GRIDS = {"12-16-24": (12, 16, 24), "24-16-12": (24, 16, 12), "16-24-12": (16, 24, 12)}
+#: Two electrons on table nodes (integer node index per axis, taken modulo the
+#: grid) with whole-cell offsets.
+_ANISOTROPIC_ELECTRON_NODES = np.array([[1, 3, 5], [7, 2, 9]])
+_ANISOTROPIC_ELECTRON_CELL_OFFSETS = np.array([[1, 0, -1], [0, 2, 0]])
+
+
+@pytest.mark.parametrize("grid_name", list(_ANISOTROPIC_GRIDS))
+@pytest.mark.gdd_electron_configuration(
+    mode="required", reason="Fixed table-node electron coordinates for the anisotropic-grid MPC e-e energy check."
+)
+def test_anisotropic_grid_table_and_energy_match_independent_reference(grid_name):
+    """On a grid with unequal axis sizes the V_LR table and the MPC e-e energy match a grid-free reference.
+
+    One MO over the 125 plane waves with integer components in [-2, 2] is
+    doubly occupied in the diag(5, 6, 7) Bohr box, so the density has Fourier
+    content up to the 12 Ha cutoff. ``wide_fixture_mpc_reference`` sums over
+    every G of the cutoff sphere with a box-face kernel and the exact Fourier
+    coefficients of the density: it holds no grid, so the density sample
+    positions, the reciprocal-vector grid, the cutoff mask and the table
+    assembly of production are each checked per axis. The table nodes and two
+    electrons on table nodes (with whole-cell offsets, so no interpolation
+    error enters) are compared. The bounds are regression bounds for this
+    fixture only; the reference is mode-independent and production's density
+    differs between modes far below them.
+    """
+    grid = _ANISOTROPIC_GRIDS[grid_name]
+    cell = np.diag(WIDE_FIXTURE_LENGTHS)
+    structure = build_structure(cell, np.array([[-0.3, 0.0, 0.0], [0.3, 0.0, 0.0]]))
+    aos = AOs_plane_wave_complex_data.build(
+        structure, 2.0 * np.pi * WIDE_FIXTURE_PW_MODES / WIDE_FIXTURE_LENGTHS, k_point=(0.0, 0.0, 0.0)
+    )
+    mos = MOs_data.build(aos_data=aos, mo_coefficients=wide_fixture_mo_coefficients()[None, :])
+    sd = SD_data.build(num_electron_up=1, num_electron_dn=1, mos_up=mos)
+    hamiltonian = SimpleNamespace(structure_data=structure, wavefunction_data=SimpleNamespace(geminal_data=sd))
+    mpc = build_mpc_data(hamiltonian, cutoff_ha=WIDE_FIXTURE_CUTOFF_HA, grid=grid)
+    assert mpc.grid_shape == grid
+    assert np.array_equal(np.asarray(mpc.origin), np.zeros(3))
+
+    shape = np.asarray(grid)
+    nodes = np.array(np.meshgrid(*[np.arange(n) / n for n in grid], indexing="ij")).reshape(3, -1).T @ cell
+    reference_nodes, _ = wide_fixture_mpc_reference(nodes)
+    table = np.asarray(mpc.v_lr_grid).reshape(-1)
+    assert np.all(np.isfinite(table))
+    assert np.ptp(reference_nodes) > 100.0 * ATOL_MPC_ANISOTROPIC_GRID_TABLE_FIXTURE_REGRESSION
+    np.testing.assert_allclose(
+        table, reference_nodes, atol=ATOL_MPC_ANISOTROPIC_GRID_TABLE_FIXTURE_REGRESSION, rtol=RTOL_PYTHON_FP64_ZERO
+    )
+
+    r_all = ((_ANISOTROPIC_ELECTRON_NODES % shape) / shape + _ANISOTROPIC_ELECTRON_CELL_OFFSETS) @ cell
+    r_up, r_dn = r_all[:1], r_all[1:]
+    v_mpc = float(compute_mpc_potential_ee(mpc, jnp.asarray(r_up), jnp.asarray(r_dn)))
+    v_reference = wide_fixture_mpc_energy_reference(r_up, r_dn)
+    np.testing.assert_allclose(
+        v_mpc, v_reference, atol=ATOL_MPC_ANISOTROPIC_GRID_ENERGY_FIXTURE_REGRESSION, rtol=RTOL_PYTHON_FP64_ZERO
+    )

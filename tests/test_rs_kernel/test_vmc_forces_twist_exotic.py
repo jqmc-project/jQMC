@@ -12,6 +12,12 @@ the complex ELECTRON-axis kinetic HF force (the Re(A)Re(B) != Re(A*B) trap).
 Heavy: the leaves are built from the committed espresso QE projection samples (no bench-h5).
 Kept in a SEPARATE module from ``test_vmc_forces.py`` (which is light-tier) because the QE
 projection build is heavy and a test must carry EXACTLY one of light / heavy.
+
+The module also holds the heavy complex-twist pGTO rows on a NON-orthogonal cell with an ECP
+(the skewed twisted H4 of ``test_gfmc_forces._skewed_twist_local_ecp_case``): the free kernel
+``vmc_grad_e_L_pbc_complex`` and the observable-context batch method
+``grad_e_L_pbc_complex_batch`` the MCMC driver calls, at the strict backend-consistency
+tolerance. Their real-Gamma triclinic counterparts are light rows of ``test_vmc_forces.py``.
 """
 
 # Copyright (C) 2024- Kosuke Nakano
@@ -60,6 +66,7 @@ jax.config.update("jax_enable_x64", True)
 
 import jqmc_rs  # noqa: E402
 
+from jqmc._precision import get_tolerance_xla_rust_consistency  # noqa: E402
 from jqmc._setting import (  # noqa: E402
     ATOL_FLOOR_MEDIUM,
     RTOL_FLOOR_MEDIUM,
@@ -67,6 +74,8 @@ from jqmc._setting import (  # noqa: E402
 from jqmc.derivatives import assemble  # noqa: E402
 from jqmc.jqmc_mcmc import _geminal_inv_batched, _NV_BASE_MESH, Nv_default  # noqa: E402
 from tests._test_data_cache import qe_example_files_root
+from tests.test_rs_kernel.test_gfmc_forces import _TRICLINIC_PLACEMENTS, _skewed_twist_local_ecp_case  # noqa: E402
+from tests.test_rs_kernel.test_vmc_forces import _ZONES, _ctx_walkers, _jax_ref_rotated, _pbc_geminv  # noqa: E402
 
 pytestmark = [pytest.mark.with_chdir, pytest.mark.heavy]
 
@@ -148,3 +157,69 @@ def test_vmc_force_twist_exotic(fid, kind, seed):
     np.testing.assert_allclose(np.asarray(pR), pR_j, atol=_ATOL_PBC, rtol=_RTOL_PBC, err_msg=f"{fid} Pulay dR")
     np.testing.assert_allclose(np.asarray(pu), pru_j, atol=_ATOL_PBC, rtol=_RTOL_PBC, err_msg=f"{fid} Pulay dr_up")
     np.testing.assert_allclose(np.asarray(pd), prd_j, atol=_ATOL_PBC, rtol=_RTOL_PBC, err_msg=f"{fid} Pulay dr_dn")
+
+
+# --------------------------------------------------------------------------- #
+# Complex twist on a NON-orthogonal cell with an ECP. Every complex-twist fixture
+# above and in test_vmc_forces.py has a diagonal cell, where inv(cell) ==
+# inv(cell).T, so the orientation of the cell inverse in the minimum image of the
+# periodic ECP nearest-nucleus selection and non-local mesh of the complex VMC HF
+# force (gfmc_forces.rs vmc_grad_e_l_pbc_complex) is unobservable there.
+# --------------------------------------------------------------------------- #
+def test_vmc_force_pbc_complex_skewed_twist_ecp():
+    """Complex-twist periodic VMC HF force on a skewed cell with an ECP, native == the XLA analytic oracle.
+
+    Twisted (k = (0.25, 0, 0)) periodic H4 J1+J2 on the strongly skewed triclinic basis with a
+    synthetic local + non-local ECP (``test_gfmc_forces._skewed_twist_local_ecp_case``). Native
+    ``vmc_grad_e_L_pbc_complex`` against ``assemble.compute_grad_e_L`` (wrt R and r, real part),
+    every nuclear and electron component, each precision mode at the strict
+    backend-consistency tolerance.
+    """
+    ham, ru, rd = _skewed_twist_local_ecp_case()
+    wf = ham.wavefunction_data
+    gd, jd, cp = wf.geminal_data, wf.jastrow_data, ham.coulomb_potential_data
+    ginv = _pbc_geminv(ham, ru, rd, True)
+    ref = _jax_ref_rotated(ham, ru, rd, np.eye(3), ginv)
+    got = jqmc_rs.vmc_grad_e_L_pbc_complex(gd, jd, cp, ru, rd, _W, _GP, None)
+    atol, rtol = get_tolerance_xla_rust_consistency(_ZONES + ("ewald",), level="strict")
+    for label, actual, reference in zip(("R", "r_up", "r_dn"), got, ref, strict=True):
+        actual = np.asarray(actual)
+        assert np.all(np.isfinite(reference)) and np.any(reference != 0.0), f"vacuous reference {label}"
+        np.testing.assert_allclose(actual, reference, atol=atol, rtol=rtol, err_msg=f"skewed twist HF {label}")
+
+
+def test_vmc_force_pbc_complex_ctx_batch_skewed_twist_ecp():
+    """Driver-route complex-twist periodic VMC HF force on a skewed cell with an ECP, native batch == XLA.
+
+    The observable context ``build_obs_ctx(want_force=True)`` and its
+    ``grad_e_L_pbc_complex_batch``, called as the MCMC driver calls it, on two walkers of the
+    skewed twisted H4 with a synthetic ECP (``test_gfmc_forces._skewed_twist_local_ecp_case``):
+    its home-cell configuration and a second draw translated by whole lattice vectors, each with
+    its own random orthogonal ECP quadrature rotation. Every walker against
+    ``assemble.compute_grad_e_L`` (wrt R and r, real part) at the same rotation, every nuclear and
+    electron component, each precision mode at the strict backend-consistency tolerance.
+    """
+
+    ham, ru0, rd0 = _skewed_twist_local_ecp_case()
+    r_up, r_dn = _ctx_walkers(ham, (ru0, rd0), seed=2, scale=2.0, cond_max=150.0)
+    RTs = np.stack([np.linalg.qr(np.random.default_rng(seed).standard_normal((3, 3)))[0] for seed in (11, 12)])
+    ginv = np.stack([_pbc_geminv(ham, r_up[w], r_dn[w], True) for w in range(2)])
+    wf = ham.wavefunction_data
+    ctx = jqmc_rs.build_obs_ctx(
+        wf.geminal_data,
+        wf.jastrow_data,
+        ham.coulomb_potential_data,
+        True,
+        True,
+        False,
+        want_force=True,
+    )
+    got = [np.asarray(x) for x in ctx.grad_e_L_pbc_complex_batch(r_up, r_dn, _W, np.ascontiguousarray(_GP @ RTs), ginv)]
+    atol, rtol = get_tolerance_xla_rust_consistency(_ZONES + ("ewald",), level="strict")
+    for w, placement in enumerate(_TRICLINIC_PLACEMENTS):
+        ref = _jax_ref_rotated(ham, r_up[w], r_dn[w], RTs[w], ginv[w])
+        for label, actual, reference in zip(("R", "r_up", "r_dn"), (g[w] for g in got), ref, strict=True):
+            assert np.all(np.isfinite(reference)) and np.any(reference != 0.0), f"vacuous reference {placement} {label}"
+            np.testing.assert_allclose(
+                actual, reference, atol=atol, rtol=rtol, err_msg=f"skewed twist {placement} ctx HF {label}"
+            )

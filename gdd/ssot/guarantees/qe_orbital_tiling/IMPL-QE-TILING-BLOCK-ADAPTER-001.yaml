@@ -17,3 +17,39 @@ required_evidence:
   - pytest_node: tests/test_jqmc_kernel/test_qe_orbital_tiling.py::test_projection_adapter_preserves_source_bands_and_explicit_spin_conjugation
     required_precision_modes: [full, mixed]
     required_parameter_cases: [{kind: pw}, {kind: bspline}, {kind: pgto}]
+  - pytest_node: tests/test_jqmc_kernel/test_qe_orbital_tiling.py::test_tiled_adapter_refuses_fractional_occupations_and_selects_bands_at_one
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {kind: pw, table: projection, occupation: 0.7}
+    - {kind: pw, table: projection, occupation: 0.3}
+    - {kind: pw, table: source, occupation: 0.7}
+    - {kind: pw, table: source, occupation: 0.3}
+    - {kind: bspline, table: projection, occupation: 0.7}
+    - {kind: bspline, table: projection, occupation: 0.3}
+    - {kind: bspline, table: source, occupation: 0.7}
+    - {kind: bspline, table: source, occupation: 0.3}
+    - {kind: pgto, table: projection, occupation: 0.7}
+    - {kind: pgto, table: projection, occupation: 0.3}
+    - {kind: pgto, table: source, occupation: 0.7}
+    - {kind: pgto, table: source, occupation: 0.3}
+  - pytest_node: tests/test_jqmc_kernel/test_qe_orbital_tiling.py::test_tiled_adapter_refuses_nonfinite_occupations
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {kind: pw, table: projection, occupation: 'nan'}
+    - {kind: pw, table: projection, occupation: 'inf'}
+    - {kind: pw, table: projection, occupation: '-inf'}
+    - {kind: pw, table: source, occupation: 'nan'}
+    - {kind: pw, table: source, occupation: 'inf'}
+    - {kind: pw, table: source, occupation: '-inf'}
+    - {kind: bspline, table: projection, occupation: 'nan'}
+    - {kind: bspline, table: projection, occupation: 'inf'}
+    - {kind: bspline, table: projection, occupation: '-inf'}
+    - {kind: bspline, table: source, occupation: 'nan'}
+    - {kind: bspline, table: source, occupation: 'inf'}
+    - {kind: bspline, table: source, occupation: '-inf'}
+    - {kind: pgto, table: projection, occupation: 'nan'}
+    - {kind: pgto, table: projection, occupation: 'inf'}
+    - {kind: pgto, table: projection, occupation: '-inf'}
+    - {kind: pgto, table: source, occupation: 'nan'}
+    - {kind: pgto, table: source, occupation: 'inf'}
+    - {kind: pgto, table: source, occupation: '-inf'}

@@ -8,8 +8,9 @@ leaves the queue) or accepts it and drops it without running it (the job
 leaves the queue and writes nothing). The listing always shows an unrelated
 job of another driver, so it is never empty.
 
-The independent reference is the job's output file on disk: a run is complete
-only if its output exists and ends with ``Program ends``. A fixed-step
+The independent reference is the job's files on disk: a run is complete only
+if its output exists and its run in ``jqmc_output.jsonl`` ends with an
+``end`` record. A fixed-step
 production loop of three runs must either finish with three such outputs or
 fail naming the output of the run that never ran; it must never record that
 run as ``fetched`` or continue from it.
@@ -47,6 +48,7 @@ run as ``fetched`` or continue from it.
 # ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
+import json
 import shlex
 import textwrap
 
@@ -55,8 +57,10 @@ import pytest
 from jqmc_workflow._job import forget_driver_jobs
 from jqmc_workflow.launcher import Launcher
 from jqmc_workflow.machine import close_all_machines
+from jqmc_workflow.output_parser import job_run_problem
 from jqmc_workflow.state import add_job, create_state, read_state, update_job
 from jqmc_workflow.workflow import Container, Workflow, WorkflowStatus
+from tests.test_jqmc_workflow._jqmc_output_records import write_jqmc_run
 
 pytestmark = [pytest.mark.light, pytest.mark.with_chdir]
 
@@ -80,7 +84,10 @@ class _FixedRunsWorkflow(Workflow):
         self.poll_interval = 7
 
     def _get_command(self, input_file):
-        return "echo 'Program ends'"
+        # The job prints its output and appends its jqmc run (run + end record) to jqmc_output.jsonl.
+        records = [json.dumps({"record": "run", "job_type": "mcmc", "input_parameters": {"input_file": input_file}})]
+        records.append(json.dumps({"record": "end"}))
+        return f"printf '%s\\n' {' '.join(shlex.quote(r) for r in records)} >> jqmc_output.jsonl; echo 'Program ends'"
 
     async def run(self):
         outputs = []
@@ -140,8 +147,8 @@ def queued_local_machine(local_machine_with_queue, tmp_jqmc_setting_dir, tmp_pat
     close_all_machines()
 
 
-def _has_program_ends(path):
-    return path.is_file() and path.read_text().rstrip().endswith("Program ends")
+def _ran_to_completion(project, job):
+    return (project / job["output_file"]).is_file() and job_run_problem(str(project), job["input_file"]) is None
 
 
 @pytest.mark.parametrize("dropped", [False, True], ids=["job-ran", "job-dropped"])
@@ -163,12 +170,14 @@ def test_job_that_left_queue_without_output_fails_the_stage(queued_local_machine
         project.mkdir()
         create_state(str(project), label="mcmc", workflow_type="_FixedRunsWorkflow", status="running")
         (project / "out_1.o").write_text("Program ends\n")
+        write_jqmc_run(project, "input_1.toml")
         add_job(str(project), "input_1.toml", "out_1.o", "1000928.pbs", "local-test", status="fetched", step=1, run_id="r1")
         add_job(str(project), "input_2.toml", "out_2.o", _EARLIER_JOB_ID, "local-test", step=2, run_id="r2")
         if route == "completed-not-fetched":
             update_job(str(project), "input_2.toml", status="completed")
         if not dropped:
             (project / "out_2.o").write_text("Program ends\n")
+            write_jqmc_run(project, "input_2.toml")
 
     Launcher(workflows=[container]).launch()
 
@@ -177,7 +186,7 @@ def test_job_that_left_queue_without_output_fails_the_stage(queued_local_machine
     # Whatever the outcome, a run recorded as fetched has its complete output.
     for job in jobs.values():
         if job["status"] == "fetched":
-            assert _has_program_ends(project / job["output_file"]), job
+            assert _ran_to_completion(project, job), job
 
     if not dropped:
         assert container.status == WorkflowStatus.COMPLETED

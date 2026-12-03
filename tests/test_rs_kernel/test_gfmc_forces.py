@@ -67,10 +67,11 @@ jax.config.update("jax_enable_x64", True)
 
 import jqmc_rs  # noqa: E402
 
-from jqmc._precision import get_tolerance_xla_rust_consistency, is_mixed_precision_enabled  # noqa: E402
+from jqmc._precision import get_tolerance_xla_rust_consistency  # noqa: E402
 from jqmc._setting import ATOL_RS_GFMC_SPRIME_FAST_VS_FULL, RTOL_RS_GFMC_SPRIME_FAST_VS_FULL  # noqa: E402
 from jqmc.derivatives import gfmc as xla_gfmc  # noqa: E402
-from tests.test_rs_kernel._rs_fixtures import rs_ham  # noqa: E402
+from tests.test_rs_kernel._gfmc_ecp_oracles import _e_L_t_ecp, _inject  # noqa: E402
+from tests.test_rs_kernel._rs_fixtures import draw_near_ecp_centre_cfg, rs_ham, with_nonlocal_ecp_power  # noqa: E402
 
 # Every rs test declares its cost tier (light/heavy) and CWD policy (with_chdir
 # here -- autouse _isolate_cwd chdirs into a per-test tmp_path for xdist safety;
@@ -92,18 +93,11 @@ _ATOL_PBC, _RTOL_PBC = get_tolerance_xla_rust_consistency(_ZONES_PBC, level="med
 
 
 def _withj_stress_fast_vs_full_tol():
-    """Tolerance of the production periodic withJ GFMC stress against its ``debug=True`` oracle.
+    """Tolerance of production periodic withJ GFMC stress against the Python oracle.
 
-    Production evaluates the ECP mesh by rank-1 hops off the base geminal inverse, while the
-    frozen oracle rebuilds every reflected configuration. In fp64 the two differ only by the
-    rank-one/GEMM reduction order (the 1e-8 S' twin pair). In mixed precision the rank-1
-    candidate ratio reads the fused AO values and the one-electron Jastrow ratio zone, while the
-    oracle's fresh det ratio reads the standalone fp32 ``ao_eval`` zone and the full Jastrow
-    value, so the pair differs at the fp32 zone envelope -- the same pair the VMC mesh-stress
-    fast-vs-reference test uses.
+    The native derivative kernel is always fp64, so the S' fast-vs-full tolerance applies in
+    both Python precision modes.
     """
-    if is_mixed_precision_enabled():
-        return _ATOL_PBC, _RTOL_PBC
     return ATOL_RS_GFMC_SPRIME_FAST_VS_FULL, RTOL_RS_GFMC_SPRIME_FAST_VS_FULL
 
 
@@ -154,12 +148,6 @@ def _rand_j3(wf, seed=7, scale=0.15):
     return wf.replace(jastrow_data=wf.jastrow_data.replace(jastrow_three_body_data=j3.replace(j_matrix=jm)))
 
 
-def _inject(obj, positions):
-    from jqmc.jqmc_mcmc import _inject_active_positions
-
-    return _inject_active_positions(obj, {"positions": positions})
-
-
 def _e_L_t(ham, ru, rd, alat, RT):
     """Continuum measurement energy for the all-electron ``novar=0`` route."""
     from jqmc.coulomb_potential import (
@@ -180,62 +168,6 @@ def _e_L_t(ham, ru, rd, alat, RT):
     iiv = ii_d(coulomb_potential_data=cd)
     ei_u, ei_dn = ei_d(coulomb_potential_data=cd, r_up_carts=ru, r_dn_carts=rd)
     return elel + iiv + jnp.sum(ei_u + kc_u) + jnp.sum(ei_dn + kc_dn)
-
-
-def _e_L_t_ecp(ham, ru, rd, alat, RT, dltmove):
-    """Continuum ECP measurement energy for the ``novar=0`` route."""
-    from jqmc.coulomb_potential import (
-        compute_coulomb_potential_ee_dispatch as ee_d,
-    )
-    from jqmc.coulomb_potential import (
-        compute_coulomb_potential_ei_dispatch as ei_d,
-    )
-    from jqmc.coulomb_potential import (
-        compute_coulomb_potential_ii_dispatch as ii_d,
-    )
-    from jqmc.coulomb_potential import (
-        compute_ecp_local_parts_all_pairs,
-    )
-    from jqmc.coulomb_potential import (
-        compute_ecp_non_local_parts_nearest_neighbors as nn_ecp,
-    )
-    from jqmc.jastrow_factor import compute_Jastrow_part
-    from jqmc.wavefunction import compute_kinetic_energy_all_elements
-
-    wf = ham.wavefunction_data
-    cd = ham.coulomb_potential_data
-    jd = wf.jastrow_data
-    kc_u, kc_dn = compute_kinetic_energy_all_elements(wf, ru, rd)
-    ei_u, ei_dn = ei_d(coulomb_potential_data=cd, r_up_carts=ru, r_dn_carts=rd)
-    elel = ee_d(coulomb_potential_data=cd, r_up_carts=ru, r_dn_carts=rd)
-    iiv = ii_d(coulomb_potential_data=cd)
-    ecpl = compute_ecp_local_parts_all_pairs(coulomb_potential_data=cd, r_up_carts=ru, r_dn_carts=rd)
-    if dltmove:
-        mu, md, Vdet, _ = nn_ecp(
-            coulomb_potential_data=cd,
-            wavefunction_data=wf,
-            r_up_carts=ru,
-            r_dn_carts=rd,
-            RT=RT,
-            flag_determinant_only=True,
-        )
-        Jb = compute_Jastrow_part(jd, ru, rd)
-
-        def _jr(m):
-            return jnp.exp(compute_Jastrow_part(jd, mu[m], md[m]) - Jb)
-
-        jr = jnp.array([_jr(m) for m in range(Vdet.shape[0])])
-        nl = jnp.sum(jnp.maximum(Vdet, 0.0)) + jnp.sum(jnp.minimum(Vdet, 0.0) * jr)
-    else:
-        _, _, Vnl, _ = nn_ecp(
-            coulomb_potential_data=cd,
-            wavefunction_data=wf,
-            r_up_carts=ru,
-            r_dn_carts=rd,
-            RT=RT,
-        )
-        nl = jnp.sum(jnp.maximum(Vnl, 0.0)) + jnp.sum(jnp.minimum(Vnl, 0.0))
-    return elel + iiv + jnp.sum(ei_u + kc_u) + jnp.sum(ei_dn + kc_dn) + ecpl + nl
 
 
 def _oracle_ecp_grads(ham, ru, rd, dltmove, alat=ALAT):
@@ -892,33 +824,18 @@ def test_gfmc_grad_e_l_ecp_pbc(pattern, seed, dltmove):
     got_R, got_u, got_d = jqmc_rs._gfmc_grad_e_L_ecp_pbc(
         gd, wf.jastrow_data, ham.coulomb_potential_data, ru, rd, ALAT, np.eye(3), W, GP, 1, dltmove
     )
-    if pattern.endswith(("jnone", "jdtn")):
-        full_R, full_u, full_d = jqmc_rs._gfmc_grad_e_L_ecp_pbc(
-            gd,
-            wf.jastrow_data,
-            ham.coulomb_potential_data,
-            ru,
-            rd,
-            ALAT,
-            np.eye(3),
-            W,
-            GP,
-            1,
-            dltmove,
-            debug=True,
+    for label, got, ref in (
+        ("R", got_R, ref_R),
+        ("r_up", got_u, ref_u),
+        ("r_dn", got_d, ref_d),
+    ):
+        np.testing.assert_allclose(
+            np.asarray(got),
+            np.asarray(ref),
+            atol=ATOL_RS_GFMC_SPRIME_FAST_VS_FULL,
+            rtol=RTOL_RS_GFMC_SPRIME_FAST_VS_FULL,
+            err_msg=f"Rust/Python Gamma S' force mismatch ({pattern}, {seed}, {dltmove}, {label})",
         )
-        for label, fast, full in (
-            ("R", got_R, full_R),
-            ("r_up", got_u, full_u),
-            ("r_dn", got_d, full_d),
-        ):
-            np.testing.assert_allclose(
-                np.asarray(fast),
-                np.asarray(full),
-                atol=ATOL_RS_GFMC_SPRIME_FAST_VS_FULL,
-                rtol=RTOL_RS_GFMC_SPRIME_FAST_VS_FULL,
-                err_msg=f"Rust Gamma S' fast/full force mismatch ({pattern}, {seed}, {dltmove}, {label})",
-            )
     _comparison_1_got, _comparison_1_ref, _comparison_1_atol, _comparison_1_rtol, _comparison_1_msg = (
         got_R,
         ref_R,
@@ -995,9 +912,8 @@ def test_gfmc_grad_e_l_ecp_pbc_bspline(withj, seed, dltmove):
     det kinetic (bspline_det_egrad_side); the classical V (Ewald/ECP) and J1 Pulay/kinetic
     sides are basis-independent.
 
-    J3 on a B-spline geminal is NOT covered: the committed builder cannot attach a pgto J3 to a
-    B-spline leaf, and a B-spline-child J3 basis raises in XLA too (ao_deriv.py) -- strict-raise
-    parity, a known documented gap, not a Rust regression.
+    J3 on a B-spline geminal is NOT covered here: the committed builder cannot attach a pgto J3
+    to a B-spline leaf, and a B-spline J3 basis is refused (J3 is a GTO/pGTO basis).
     """
     from jqmc.coulomb_potential import icosahedron_sym_mesh_Nv12
     from tests.test_jqmc_kernel._generated_matrix_base import _build_ham_for_cell
@@ -1096,12 +1012,9 @@ def test_gfmc_stress_ecp_pbc_jnone(pattern, seed):
     GP = np.asarray(icosahedron_sym_mesh_Nv12.grid_points)
     ref = _oracle_ecp_pbc_stress(ham, ru, rd, dltmove=False)
     got = np.asarray(jqmc_rs._gfmc_stress_ecp_pbc_jnone(gd, ham.coulomb_potential_data, ru, rd, ALAT, np.eye(3), W, GP, 1))
-    full = np.asarray(
-        jqmc_rs._gfmc_stress_ecp_pbc_jnone(gd, ham.coulomb_potential_data, ru, rd, ALAT, np.eye(3), W, GP, 1, debug=True)
-    )
     np.testing.assert_allclose(
         got,
-        full,
+        ref,
         atol=ATOL_RS_GFMC_SPRIME_FAST_VS_FULL,
         rtol=RTOL_RS_GFMC_SPRIME_FAST_VS_FULL,
     )
@@ -1163,24 +1076,8 @@ def test_gfmc_stress_ecp_pbc_withj(pattern, seed, dltmove):
             gd, wf.jastrow_data, ham.coulomb_potential_data, ru, rd, ALAT, np.eye(3), W, GP, 1, dltmove
         )
     )
-    full = np.asarray(
-        jqmc_rs._gfmc_stress_ecp_pbc_withj(
-            gd,
-            wf.jastrow_data,
-            ham.coulomb_potential_data,
-            ru,
-            rd,
-            ALAT,
-            np.eye(3),
-            W,
-            GP,
-            1,
-            dltmove,
-            debug=True,
-        )
-    )
     _fast_atol, _fast_rtol = _withj_stress_fast_vs_full_tol()
-    np.testing.assert_allclose(got, full, atol=_fast_atol, rtol=_fast_rtol)
+    np.testing.assert_allclose(got, ref, atol=_fast_atol, rtol=_fast_rtol)
     _comparison_1_got, _comparison_1_ref, _comparison_1_atol, _comparison_1_rtol, _comparison_1_msg = (
         got,
         ref,
@@ -1224,24 +1121,8 @@ def test_gfmc_stress_ecp_pbc_j3(seed, dltmove):
             gd, wf.jastrow_data, ham.coulomb_potential_data, ru, rd, ALAT, np.eye(3), W, GP, 1, dltmove
         )
     )
-    full = np.asarray(
-        jqmc_rs._gfmc_stress_ecp_pbc_withj(
-            gd,
-            wf.jastrow_data,
-            ham.coulomb_potential_data,
-            ru,
-            rd,
-            ALAT,
-            np.eye(3),
-            W,
-            GP,
-            1,
-            dltmove,
-            debug=True,
-        )
-    )
     _fast_atol, _fast_rtol = _withj_stress_fast_vs_full_tol()
-    np.testing.assert_allclose(got, full, atol=_fast_atol, rtol=_fast_rtol)
+    np.testing.assert_allclose(got, ref, atol=_fast_atol, rtol=_fast_rtol)
     _comparison_1_got, _comparison_1_ref, _comparison_1_atol, _comparison_1_rtol, _comparison_1_msg = (
         got,
         ref,
@@ -1280,44 +1161,14 @@ def test_gfmc_stress_ecp_pbc_dtn(seed, dltmove):
     ru, rd = _pbc_cfg(ham, seed)
     W = np.asarray(icosahedron_sym_mesh_Nv12.weights)
     GP = np.asarray(icosahedron_sym_mesh_Nv12.grid_points)
-    # The finite-difference oracle above holds the absolute DTN
-    # cutoffs fixed.  Periodic DTN has a comoving cutoff contract, so use
-    # the independently implemented XLA production stress for cross-backend
-    # parity; its policy field is itself pinned against finite differences in
-    # TestDTNCutoffPolicy.
-    ref = np.asarray(
-        xla_gfmc.grad_e_L_t_wrt_strain(
-            ham,
-            ru,
-            rd,
-            np.eye(3),
-            ALAT,
-            non_local_move="dltmove" if dltmove else "tmove",
-        )
-    )
+    ref = _oracle_ecp_pbc_stress(ham, ru, rd, dltmove=dltmove)
     got = np.asarray(
         jqmc_rs._gfmc_stress_ecp_pbc_withj(
             gd, wf.jastrow_data, ham.coulomb_potential_data, ru, rd, ALAT, np.eye(3), W, GP, 1, dltmove
         )
     )
-    full = np.asarray(
-        jqmc_rs._gfmc_stress_ecp_pbc_withj(
-            gd,
-            wf.jastrow_data,
-            ham.coulomb_potential_data,
-            ru,
-            rd,
-            ALAT,
-            np.eye(3),
-            W,
-            GP,
-            1,
-            dltmove,
-            debug=True,
-        )
-    )
     _fast_atol, _fast_rtol = _withj_stress_fast_vs_full_tol()
-    np.testing.assert_allclose(got, full, atol=_fast_atol, rtol=_fast_rtol)
+    np.testing.assert_allclose(got, ref, atol=_fast_atol, rtol=_fast_rtol)
     _comparison_1_got, _comparison_1_ref, _comparison_1_atol, _comparison_1_rtol, _comparison_1_msg = (
         got,
         ref,
@@ -1339,6 +1190,167 @@ def test_gfmc_stress_ecp_pbc_dtn(seed, dltmove):
         _comparison_1_max_diff,
         _comparison_1_atol + _comparison_1_rtol * _comparison_1_scale,
     )
+
+
+# --------------------------------------------------------------------------- #
+# PBC (Ewald, Gamma) ECP GFMC HF force and stress on a TRICLINIC cell (#1055).
+# --------------------------------------------------------------------------- #
+# Every committed periodic fixture of the rows above has a diagonal cell, where
+# inv(cell) == inv(cell).T: the orientation of the cell inverse in the
+# minimum-image fold n = round(d @ inv(cell)) of the local-ECP strain term
+# (forces_ecp.rs grad_vlocal_strain) and of the periodic ECP force
+# (gfmc_grad_e_l_ecp_pbc) is unobservable there. These rows rebuild the Li
+# ccECP J1+J2 Gamma Hamiltonian on the non-orthogonal ``mild`` and ``skew``
+# cells of tests/_triclinic_li_ecp.py (input validity: inv(cell).T differs from
+# inv(cell) beyond the comparison band), each electron both in the home cell and
+# translated by whole lattice vectors, and compare with the same jax.grad /
+# jax.jacrev oracles of the XLA e_L as the diagonal rows.
+_TRICLINIC_PLACEMENTS = ("home", "lattice-shifted")
+#: Whole lattice translations (fractional, per spin) of the ``lattice-shifted`` placement.
+_TRICLINIC_SHIFT_UP = np.array([1.0, -2.0, 1.0])
+_TRICLINIC_SHIFT_DN = np.array([-1.0, 1.0, 2.0])
+
+
+def _triclinic_ecp_case(cell, placement):
+    """Triclinic Li ccECP Hamiltonian and a well-conditioned configuration (``home`` or ``lattice-shifted``)."""
+    from tests._triclinic_li_ecp import assert_cell_inverse_not_symmetric, triclinic_li_ecp_ham
+    from tests.test_rs_kernel._rs_fixtures import draw_well_conditioned_cfg
+
+    ham = triclinic_li_ecp_ham(cell)
+    assert_cell_inverse_not_symmetric(ham, _ATOL_PBC, _RTOL_PBC)
+    ru, rd = draw_well_conditioned_cfg(ham, seed=1, scale=0.5, cond_max=15.0)
+    if placement == "lattice-shifted":
+        lattice = np.asarray(ham.structure_data.cell, dtype=np.float64)
+        ru = ru + _TRICLINIC_SHIFT_UP @ lattice
+        rd = rd + _TRICLINIC_SHIFT_DN @ lattice
+    return ham, np.ascontiguousarray(ru), np.ascontiguousarray(rd)
+
+
+@pytest.mark.light
+@pytest.mark.parametrize("dltmove", [False, True])
+@pytest.mark.parametrize("cell", ["mild", "skew"])
+def test_gfmc_grad_e_l_ecp_pbc_triclinic(cell, dltmove):
+    """Periodic GFMC ECP force dE_L/d(R, r_up, r_dn) on a triclinic cell, native == jax.grad of the XLA e_L.
+
+    Li ccECP J1+J2 Gamma Hamiltonian on the non-orthogonal ``mild`` / ``skew`` cell of
+    tests/_triclinic_li_ecp.py, one well-conditioned configuration (cond(G) < 15) in the home
+    cell and the same configuration translated by whole lattice vectors; T-move and DLA.
+    Native ``_gfmc_grad_e_L_ecp_pbc`` against ``_oracle_ecp_grads`` (jax.grad of the XLA
+    LRDMC measurement e_L), every nuclear and electron component, each precision mode at the
+    backend-consistency tolerance of the diagonal-cell periodic rows.
+    """
+    from jqmc.coulomb_potential import icosahedron_sym_mesh_Nv12
+
+    W = np.asarray(icosahedron_sym_mesh_Nv12.weights)
+    GP = np.asarray(icosahedron_sym_mesh_Nv12.grid_points)
+    for placement in _TRICLINIC_PLACEMENTS:
+        ham, ru, rd = _triclinic_ecp_case(cell, placement)
+        wf = ham.wavefunction_data
+        ref = _oracle_ecp_grads(ham, ru, rd, dltmove=dltmove)
+        got = jqmc_rs._gfmc_grad_e_L_ecp_pbc(
+            wf.geminal_data, wf.jastrow_data, ham.coulomb_potential_data, ru, rd, ALAT, np.eye(3), W, GP, 1, dltmove
+        )
+        for label, actual, reference in zip(("R", "r_up", "r_dn"), got, ref, strict=True):
+            actual, reference = np.asarray(actual), np.asarray(reference)
+            assert np.all(np.isfinite(reference)) and np.any(reference != 0.0), f"vacuous reference {placement} {label}"
+            np.testing.assert_allclose(
+                actual,
+                reference,
+                atol=_ATOL_PBC,
+                rtol=_RTOL_PBC,
+                err_msg=f"triclinic {cell} {placement} dltmove={dltmove} force {label}",
+            )
+
+
+@pytest.mark.light
+@pytest.mark.parametrize("dltmove", [False, True])
+@pytest.mark.parametrize("cell", ["mild", "skew"])
+def test_gfmc_stress_ecp_pbc_withj_triclinic(cell, dltmove):
+    """Periodic GFMC (LRDMC) ECP HF stress dE_L/d(eps) on a triclinic cell, native == jax.jacrev of the XLA e_L.
+
+    Same triclinic Li ccECP J1+J2 Gamma inputs and placements as
+    ``test_gfmc_grad_e_l_ecp_pbc_triclinic``. Native default LRDMC stress route
+    ``_gfmc_stress_ecp_pbc_withj`` (T-move and DLA) against ``_oracle_ecp_pbc_stress``
+    (jax.jacrev of the affinely strained XLA e_L), all nine strain entries, each precision mode
+    at the backend-consistency tolerance of the diagonal-cell rows.
+    """
+    from jqmc.coulomb_potential import icosahedron_sym_mesh_Nv12
+
+    W = np.asarray(icosahedron_sym_mesh_Nv12.weights)
+    GP = np.asarray(icosahedron_sym_mesh_Nv12.grid_points)
+    for placement in _TRICLINIC_PLACEMENTS:
+        ham, ru, rd = _triclinic_ecp_case(cell, placement)
+        wf = ham.wavefunction_data
+        reference = _oracle_ecp_pbc_stress(ham, ru, rd, dltmove=dltmove)
+        actual = np.asarray(
+            jqmc_rs._gfmc_stress_ecp_pbc_withj(
+                wf.geminal_data, wf.jastrow_data, ham.coulomb_potential_data, ru, rd, ALAT, np.eye(3), W, GP, 1, dltmove
+            )
+        )
+        assert np.all(np.isfinite(reference)) and np.any(reference != 0.0), f"vacuous reference {placement}"
+        np.testing.assert_allclose(
+            actual,
+            reference,
+            atol=_ATOL_PBC,
+            rtol=_RTOL_PBC,
+            err_msg=f"triclinic {cell} {placement} dltmove={dltmove} stress",
+        )
+
+
+def _skewed_twist_local_ecp_case():
+    """Complex-twist periodic H4 (J1+J2, k = (0.25, 0, 0)) on the strongly skewed triclinic basis with a local+non-local ECP.
+
+    ``tests/_gfmc_twin_fixtures.skewed_h4_ham(twist=True)`` with the synthetic ECP of
+    ``tests/_ecp_min_image_reference.local_ecp_on`` (an s non-local and a p local term on every
+    nucleus) and its rebuilt Ewald tables; one configuration drawn away from a geminal node
+    (cond(G) < 150).
+    """
+    from jqmc.coulomb_potential import build_ewald_data
+    from tests._ecp_min_image_reference import local_ecp_on
+    from tests._gfmc_twin_fixtures import skewed_h4_ham
+    from tests._triclinic_li_ecp import assert_cell_inverse_not_symmetric
+    from tests.test_rs_kernel._rs_fixtures import draw_well_conditioned_cfg
+
+    ham = skewed_h4_ham(twist=True)
+    sd = ham.structure_data
+    cp = local_ecp_on(sd)
+    ham = ham.replace(coulomb_potential_data=cp.replace(ewald_data=build_ewald_data(sd, cp)))
+    ham.sanity_check()
+    assert_cell_inverse_not_symmetric(ham, _ATOL_PBC, _RTOL_PBC)
+    ru, rd = draw_well_conditioned_cfg(ham, seed=1, scale=2.0, cond_max=150.0)
+    return ham, ru, rd
+
+
+@pytest.mark.heavy
+@pytest.mark.parametrize("dltmove", [False, True])
+def test_gfmc_ecp_pbc_complex_force_stress_skewed_twist(dltmove):
+    """Complex-twist periodic GFMC ECP force and stress on a skewed cell, native == the XLA analytic routes.
+
+    Twisted (k = (0.25, 0, 0)) periodic H4 J1+J2 on the strongly skewed triclinic basis with a
+    synthetic local + non-local ECP (``_skewed_twist_local_ecp_case``), T-move and DLA. Native
+    ``_gfmc_grad_e_L_ecp_pbc_complex`` and ``_gfmc_stress_ecp_pbc_complex`` against
+    ``derivatives.gfmc.grad_e_L_t_wrt_positions`` / ``grad_e_L_t_wrt_strain`` (real part of the
+    XLA LRDMC measurement e_L derivatives), every nuclear, electron and strain component, each
+    precision mode at the strict backend-consistency tolerance.
+    """
+    from jqmc.coulomb_potential import icosahedron_sym_mesh_Nv12
+
+    ham, ru, rd = _skewed_twist_local_ecp_case()
+    wf = ham.wavefunction_data
+    W = np.asarray(icosahedron_sym_mesh_Nv12.weights)
+    GP = np.asarray(icosahedron_sym_mesh_Nv12.grid_points)
+    nlm = "dltmove" if dltmove else "tmove"
+    args = (wf.geminal_data, wf.jastrow_data, ham.coulomb_potential_data, ru, rd, ALAT, np.eye(3), W, GP, 1, dltmove)
+    got = (*jqmc_rs._gfmc_grad_e_L_ecp_pbc_complex(*args), jqmc_rs._gfmc_stress_ecp_pbc_complex(*args))
+    ref = (
+        *xla_gfmc.grad_e_L_t_wrt_positions(ham, jnp.asarray(ru), jnp.asarray(rd), jnp.eye(3), ALAT, non_local_move=nlm),
+        xla_gfmc.grad_e_L_t_wrt_strain(ham, jnp.asarray(ru), jnp.asarray(rd), jnp.eye(3), ALAT, non_local_move=nlm),
+    )
+    atol, rtol = get_tolerance_xla_rust_consistency(_ZONES_PBC, level="strict")
+    for label, actual, reference in zip(("R", "r_up", "r_dn", "strain"), got, ref, strict=True):
+        actual, reference = np.asarray(actual), np.real(np.asarray(reference))
+        assert np.all(np.isfinite(reference)) and np.any(reference != 0.0), f"vacuous reference {label}"
+        np.testing.assert_allclose(actual, reference, atol=atol, rtol=rtol, err_msg=f"skewed twist dltmove={dltmove} {label}")
 
 
 # --------------------------------------------------------------------------- #
@@ -2524,3 +2536,71 @@ def test_route_parity_gfmc_force_agpn(driver, monkeypatch):
     spy = install_ctx_spy(monkeypatch)
     _run_gfmc_force(driver, ham, 34356)
     _assert_force_route_native(spy, driver, ctx)
+
+
+# --------------------------------------------------------------------------- #
+# Non-local ECP radial power n != 2 (issue #1054)
+# --------------------------------------------------------------------------- #
+# The non-local radial factor c r^(n-2) exp(-a r^2) has the radial derivative
+# c [(n-2) r^(n-3) - 2 a r^(n-1)] exp(-a r^2). Every committed ccECP table stores
+# n = 2, where the first term vanishes, so the rows above cannot tell a native
+# force/stress kernel that drops it from the correct one. These rows replace
+# every non-local power by n = 1 and n = 3 (local terms unchanged) with the
+# electrons near the ECP centres, where the non-local term is O(1); the
+# reference is jax.grad / jax.jacrev of the XLA LRDMC measurement e_L.
+_NONLOCAL_POWERS = [1, 3]
+
+
+@pytest.mark.light
+@pytest.mark.parametrize("dltmove", [False, True])
+@pytest.mark.parametrize("power", _NONLOCAL_POWERS)
+def test_gfmc_grad_e_l_ecp_nonlocal_radial_power(power, dltmove):
+    """Molecular GFMC ECP force dE_L/d(R, r_up, r_dn), native == jax.grad of XLA e_L, non-local power n.
+
+    Water ccECP SD + J1 + J2, every electron near the oxygen ECP centre; native
+    ``_gfmc_grad_e_L_ecp`` (T-move and DLA) against ``_oracle_ecp_grads``.
+    """
+    from jqmc.coulomb_potential import icosahedron_sym_mesh_Nv12
+
+    ham = with_nonlocal_ecp_power(rs_ham("mol_ecp_sphe_j12"), power)
+    wf = ham.wavefunction_data
+    ru, rd = draw_near_ecp_centre_cfg(ham, seed=1)
+    W = np.asarray(icosahedron_sym_mesh_Nv12.weights)
+    GP = np.asarray(icosahedron_sym_mesh_Nv12.grid_points)
+    ref = _oracle_ecp_grads(ham, ru, rd, dltmove=dltmove)
+    got = jqmc_rs._gfmc_grad_e_L_ecp(
+        wf.geminal_data, wf.jastrow_data, ham.coulomb_potential_data, ru, rd, ALAT, np.eye(3), W, GP, 1, dltmove
+    )
+    for tag, g, r in zip(("R", "r_up", "r_dn"), got, ref, strict=True):
+        assert np.all(np.isfinite(np.asarray(r))) and np.max(np.abs(np.asarray(r))) > 0.0, tag
+        _assert_close(g, r, _ATOL_MOL, _RTOL_MOL, (power, dltmove, tag))
+
+
+@pytest.mark.heavy
+@pytest.mark.parametrize("dltmove", [False, True])
+@pytest.mark.parametrize("power", _NONLOCAL_POWERS)
+def test_gfmc_ecp_pbc_force_stress_nonlocal_radial_power(power, dltmove):
+    """Periodic real-Gamma GFMC ECP force and stress, native == XLA, non-local power n.
+
+    bcc Li ccECP + J1 + J2 + DTN (``pbc_gamma_sphepgto_jdtn``), electrons near the
+    ECP centres. Force: native ``_gfmc_grad_e_L_ecp_pbc`` against
+    ``_oracle_ecp_grads``. Stress: the production ``_gfmc_stress_ecp_pbc_withj``
+    against ``_oracle_ecp_pbc_stress`` (jax.jacrev of the strained XLA e_L).
+    """
+    from jqmc.coulomb_potential import icosahedron_sym_mesh_Nv12
+
+    ham = with_nonlocal_ecp_power(rs_ham("pbc_gamma_sphepgto_jdtn"), power)
+    wf = ham.wavefunction_data
+    gd, jd, cp = wf.geminal_data, wf.jastrow_data, ham.coulomb_potential_data
+    ru, rd = _pbc_cfg(ham, 1)
+    W = np.asarray(icosahedron_sym_mesh_Nv12.weights)
+    GP = np.asarray(icosahedron_sym_mesh_Nv12.grid_points)
+    ref_f = _oracle_ecp_grads(ham, ru, rd, dltmove=dltmove)
+    got_f = jqmc_rs._gfmc_grad_e_L_ecp_pbc(gd, jd, cp, ru, rd, ALAT, np.eye(3), W, GP, 1, dltmove)
+    for tag, g, r in zip(("R", "r_up", "r_dn"), got_f, ref_f, strict=True):
+        assert np.all(np.isfinite(np.asarray(r))) and np.max(np.abs(np.asarray(r))) > 0.0, tag
+        _assert_close(g, r, _ATOL_PBC, _RTOL_PBC, (power, dltmove, tag))
+    ref_s = _oracle_ecp_pbc_stress(ham, ru, rd, dltmove=dltmove)
+    assert np.all(np.isfinite(ref_s)) and np.max(np.abs(ref_s)) > 0.0
+    got_s = jqmc_rs._gfmc_stress_ecp_pbc_withj(gd, jd, cp, ru, rd, ALAT, np.eye(3), W, GP, 1, dltmove)
+    _assert_close(got_s, ref_s, _ATOL_PBC, _RTOL_PBC, (power, dltmove, "stress"))

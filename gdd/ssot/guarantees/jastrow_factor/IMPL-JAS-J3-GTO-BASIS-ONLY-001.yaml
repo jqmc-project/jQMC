@@ -1,0 +1,28 @@
+id: IMPL-JAS-J3-GTO-BASIS-ONLY-001
+kind: implementation
+name: The three-body Jastrow basis is a GTO/pGTO AO basis; any other J3 basis is refused
+plain_language: >-
+  The three-body Jastrow basis is a Cartesian or spherical GTO atomic-orbital
+  basis, or its periodic pGTO form, independent of the determinant basis. An
+  MO, plane-wave, B-spline or composite J3 basis is refused: construction of
+  Jastrow_three_body_data and HDF5 load of a Hamiltonian whose J3 group stores
+  an MO basis raise ValueError naming the received basis type, and jqmc-tool
+  trexio convert-to and jqmc-tool qe convert-to reject -j3 mo as an invalid
+  option value with a nonzero exit; the QE refusal happens before the QE save
+  is read. Full and mixed are judged separately.
+verdict_methods: [VM-ERROR-DISPOSITION-001]
+required_evidence:
+- verdict_method: VM-ERROR-DISPOSITION-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_jastrow.py::test_three_body_jastrow_refuses_mo_basis_at_construction
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]
+  - pytest_node: tests/test_jqmc_kernel/test_hamiltonian.py::test_hdf5_load_refuses_mo_three_body_jastrow
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]
+  - pytest_node: tests/test_jqmc_kernel/test_jqmc_tool.py::TestJ3BasisChoiceRefused::test_trexio_convert_to_refuses_mo_j3
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]
+  - pytest_node: tests/test_jqmc_kernel/test_jqmc_tool.py::TestJ3BasisChoiceRefused::test_qe_convert_to_refuses_mo_j3_before_reading_the_save
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]

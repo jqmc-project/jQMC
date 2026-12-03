@@ -15,7 +15,7 @@ production cutoffs of the small committed cells reach almost every pair). On
 GFMC_t intervals of a molecular, a Gamma-point PBC and a complex-twist PBC DTN
 fixture, the skip and the hook give BYTE-identical e_L, w_L, final walkers,
 sub-step counts and keys; the skip counts skipped rows (non-vacuity,
-``jqmc_rs.gfmc_route_counters`` index 72) and the hook counts none.
+``jqmc_rs.gfmc_route_counters`` index 69) and the hook counts none.
 """
 
 # Copyright (C) 2024- Kosuke Nakano
@@ -62,7 +62,7 @@ from tests.test_rs_kernel.test_gfmc_projection import _MESH_GP, _MESH_W, _cfg, _
 pytestmark = [pytest.mark.with_chdir]
 
 _HOOK = "JQMC_RS_DTN_TABPIP_NO_FAR_SKIP"
-_FAR_ROWS = 72
+_FAR_ROWS = 69
 # pattern -> (complex chain, short-cutoff DTN rebuild arguments)
 _CASES = {
     "mol_cart_sd_jdtn": (False, dict(L_u=1.5, L_chi=2.0, L_f=1.0)),

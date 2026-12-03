@@ -46,6 +46,7 @@ import pytest
 from jqmc._precision import get_tolerance_xla_rust_consistency
 from jqmc._precision import get_tolerance_xla_rust_consistency as _d8_backend_tolerance
 from tests.test_rs_kernel._rs_fixtures import rs_ham
+from jqmc.coulomb_potential import _ewald_cartesian_tables
 
 # Every rs test declares its cost tier (light/heavy, per test) and CWD policy
 # (with_chdir here -- autouse _isolate_cwd chdirs into a per-test tmp_path for
@@ -65,9 +66,7 @@ def _tables(ham):
         cp,
         ed,
         float(ed.eta),
-        np.asarray(ed.real_image_list, float),
-        np.asarray(ed.g_vectors, float),
-        np.asarray(ed.g_factors, float),
+        *_ewald_cartesian_tables(ed),
         cell,
         int(ham.structure_data._n_max),
     )

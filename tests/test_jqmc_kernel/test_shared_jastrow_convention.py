@@ -62,7 +62,7 @@ from jqmc.jastrow_factor import (
 )
 from jqmc.jqmc_tool import build_jastrow_three_body_for_basis
 from jqmc.structure import Structure_data
-from tests.canonical_wavefunction_fixtures import _mos, _orbital, build_canonical_hamiltonian
+from tests.canonical_wavefunction_fixtures import _orbital, build_canonical_hamiltonian
 
 jax.config.update("jax_enable_x64", True)
 pytestmark = [pytest.mark.light, pytest.mark.without_chdir]
@@ -71,13 +71,7 @@ _UP = np.asarray([[0.21, 0.34, 0.17], [-0.31, 0.27, 0.43]])
 _DN = np.asarray([[0.35, -0.22, 0.19], [-0.16, -0.38, 0.29]])
 _SHIFTS = np.asarray([[1, 0, 0], [0, 1, -1], [2, -1, 1]])
 _K = (0.25, 0.125, 0.0)
-_KINDS = (
-    "pgto-cartesian-complex",
-    "pgto-spherical-complex",
-    "plane-wave-complex",
-    "bspline-complex",
-    "pgto-plane-wave-complex",
-)
+_KINDS = ("pgto-cartesian-complex", "pgto-spherical-complex")
 
 
 def _structure():
@@ -127,42 +121,11 @@ def _j3_value(j3, up, dn):
 
 @pytest.mark.parametrize("kind", _KINDS)
 @pytest.mark.gdd_electron_configuration(mode="required", position_source="explicit")
-def test_converter_builds_live_phase_free_j3_without_changing_determinant(kind):
-    """The real converter strips J3 Bloch phase, preserving the determinant's nonzero twist.
-
-    Five orbital families, deterministic nonzero symmetric J matrices and explicit
-    two-up/two-down positions in a triclinic cell activate the periodic identity.
-    Fixed lattice translations must preserve J3 at the active precision's strict
-    AO/Jastrow policy; the original determinant MO coefficients and k are unchanged.
-    """
-    structure = _structure()
-    ao = _orbital(kind, structure)
-    mo = _mos(ao, 619)
-    coefficients = np.asarray(mo.mo_coefficients).copy()
-    j3 = build_jastrow_three_body_for_basis(ao, mo, "mo")
-    j3 = j3.replace(j_matrix=np.full(j3.j_matrix.shape, 0.03, dtype=j3.j_matrix.dtype))
-    j3.sanity_check()
-    _assert_phase_free(j3)
-    for leaf in _leaves(mo):
-        np.testing.assert_array_equal(np.asarray(leaf.k_point), _K)
-    np.testing.assert_array_equal(mo.mo_coefficients, coefficients)
-    np.testing.assert_array_equal(j3.orb_data.mo_coefficients, coefficients)
-    atol, rtol = get_tolerance_min(("ao_eval", "mo_eval", "jastrow_eval"), "strict")
-    reference = _j3_value(j3, _UP, _DN)
-    assert np.all(np.isfinite(reference)) and np.any(np.abs(reference) > atol)
-    for n in _SHIFTS:
-        up = _UP.copy()
-        up[0] += n @ np.asarray(structure.cell)
-        np.testing.assert_allclose(_j3_value(j3, up, _DN), reference, atol=atol, rtol=rtol, equal_nan=False)
-
-
-@pytest.mark.parametrize("kind", ["pgto-cartesian-complex", "pgto-spherical-complex"])
-@pytest.mark.gdd_electron_configuration(mode="required", position_source="explicit")
 def test_converter_ao_j3_is_phase_free_and_periodic(kind):
     """AO-full conversion retile uses Gamma images, not the determinant's image phases."""
     structure = _structure()
     ao = _orbital(kind, structure)
-    j3 = build_jastrow_three_body_for_basis(ao, _mos(ao, 619), "ao-full")
+    j3 = build_jastrow_three_body_for_basis(ao, "ao-full")
     j3 = j3.replace(j_matrix=np.full(j3.j_matrix.shape, 0.03, dtype=j3.j_matrix.dtype))
     j3.sanity_check()
     _assert_phase_free(j3)
@@ -180,7 +143,7 @@ def test_converter_ao_j3_is_phase_free_and_periodic(kind):
 def test_direct_j3_builder_rejects_nonzero_bloch_phase(kind):
     """Explicit phase-bearing J3 inputs are rejected, not silently reinterpreted as periodic."""
     with pytest.raises(ValueError, match=r"phase|[Bb]loch|[Gg]amma|k.point"):
-        Jastrow_three_body_data.build(orb_data=_mos(_orbital(kind, _structure()), 619), random_init=True, seed=741)
+        Jastrow_three_body_data.build(orb_data=_orbital(kind, _structure()), random_init=True, seed=741)
 
 
 @pytest.mark.parametrize("path", ["direct", "init", "replace"])
@@ -215,7 +178,7 @@ def test_every_j3_construction_path_rejects_phase_bearing_basis(path, fault):
             valid.replace(orb_data=orbital)
 
 
-def _shared_template(representation="AO"):
+def _shared_template():
     ham = build_canonical_hamiltonian("WF-PATTERN-006")
     dtn = Jastrow_DTN_data.build(
         structure_data=ham.structure_data,
@@ -236,12 +199,6 @@ def _shared_template(representation="AO"):
         jastrow_two_body_data=None,
         jastrow_dtn_data=dtn,
     )
-    if representation == "MO":
-        mo = _mos(jas.jastrow_three_body_data.orb_data, 619)
-        mo = type(mo).build(aos_data=mo.aos_data, mo_coefficients=np.asarray(mo.mo_coefficients)[:3].copy())
-        assert mo.mo_coefficients.shape == (3, 4)
-        assert np.any(np.asarray(mo.mo_coefficients).imag != 0.0)
-        jas = jas.replace(jastrow_three_body_data=Jastrow_three_body_data.build(orb_data=mo, random_init=True, seed=741))
     return ham.replace(wavefunction_data=ham.wavefunction_data.replace(jastrow_data=jas))
 
 
@@ -249,15 +206,33 @@ def _write_twists(path, ham):
     gem = ham.wavefunction_data.geminal_data
     up = np.asarray(gem.orb_data_up_spin.mo_coefficients)
     dn = np.asarray(gem.orb_data_dn_spin.mo_coefficients)
-    save_twist_average_input(
-        str(path),
-        ham,
-        [None, _K, tuple(-x for x in _K)],
-        [1.0, 2.0, 1.0],
-        [up.real, up, up],
-        [dn.real, dn, dn],
-        lambda_matrix_per_twist=[np.asarray(gem.lambda_matrix)] * 3,
-    )
+
+    def write(ups, dns):
+        save_twist_average_input(
+            str(path),
+            ham,
+            [None, _K, tuple(-x for x in _K)],
+            [1.0, 2.0, 1.0],
+            ups,
+            dns,
+            lambda_matrix_per_twist=[np.asarray(gem.lambda_matrix)] * 3,
+        )
+
+    # Every stored MO set is orthonormal: the fixture makes the rows of each
+    # twist (the real parts at Gamma) orthonormal in the AO overlap of that
+    # twist's own leaves with a NumPy Loewdin step, which keeps their span.
+    from jqmc._twist_average import _load_twist_for_canonicalization
+    from tests._orthonormal_fixture_mos import ao_overlap, loewdin_rows
+
+    write([up.real, up, up], [dn.real, dn, dn])
+    rows = {"up": [], "dn": []}
+    for index in range(3):
+        twist = _load_twist_for_canonicalization(str(path), index).wavefunction_data.geminal_data
+        for spin, orb in (("up", twist.orb_data_up_spin), ("dn", twist.orb_data_dn_spin)):
+            c = np.asarray(orb.mo_coefficients)
+            new = loewdin_rows(c, ao_overlap(orb.aos_data))
+            rows[spin].append(np.real(new) if not np.iscomplexobj(c) else new)
+    write(rows["up"], rows["dn"])
 
 
 def _assert_same_dataclass(actual, expected):
@@ -296,10 +271,9 @@ def _assert_same_shared(actual, expected):
 
 
 @pytest.mark.gdd_electron_configuration(mode="required", position_source="explicit")
-@pytest.mark.parametrize("representation", ["AO", "MO"])
-def test_gamma_and_signed_twist_inputs_keep_one_live_shared_jastrow(representation, tmp_path):
+def test_gamma_and_signed_twist_inputs_keep_one_live_shared_jastrow(tmp_path):
     """Gamma/+k/-k loaders retain identical nonzero J3 and DTN, with distinct determinant phases."""
-    ham = _shared_template(representation)
+    ham = _shared_template()
     path = tmp_path / "twists.h5"
     _write_twists(path, ham)
     expected = ham.wavefunction_data.jastrow_data
@@ -310,15 +284,12 @@ def test_gamma_and_signed_twist_inputs_keep_one_live_shared_jastrow(representati
     # in both precision modes (issue #124, IMPL-HAM-HDF5-BASIS-FP64-STORAGE-001).
     # Declare that exact dtype, rather than introducing a numerical tolerance.
     j3 = expected.jastrow_three_body_data
-    orbital = j3.orb_data
-    ao = getattr(orbital, "aos_data", orbital)
+    ao = j3.orb_data
     radial = ao.radial.replace(
         exponents=np.asarray(ao.radial.exponents, dtype=np.float64),
         coefficients=np.asarray(ao.radial.coefficients, dtype=np.float64),
     )
-    ao = ao.replace(radial=radial)
-    orbital = orbital.replace(aos_data=ao) if representation == "MO" else ao
-    expected = expected.replace(jastrow_three_body_data=j3.replace(orb_data=orbital))
+    expected = expected.replace(jastrow_three_body_data=j3.replace(orb_data=ao.replace(radial=radial)))
     first_shared = None
     for index, k in enumerate((None, _K, tuple(-x for x in _K))):
         loaded = load_twist(str(path), index)
@@ -333,9 +304,8 @@ def test_gamma_and_signed_twist_inputs_keep_one_live_shared_jastrow(representati
 
 
 @pytest.mark.parametrize("storage", ["shared-jastrow", "optimizer-checkpoint"])
-@pytest.mark.parametrize("representation", ["AO", "MO"])
 @pytest.mark.gdd_electron_configuration(mode="required", position_source="explicit")
-def test_shared_jastrow_update_and_restart_keep_periodic_values(storage, representation, tmp_path):
+def test_shared_jastrow_update_and_restart_keep_periodic_values(storage, tmp_path):
     """A deterministic world-scoped J3/DTN update survives both real shared-state restart loaders.
 
     Optimizer blocks are updated without Monte Carlo sampling. The nonzero J3
@@ -343,7 +313,7 @@ def test_shared_jastrow_update_and_restart_keep_periodic_values(storage, represe
     phase-free basis survive serialization, including translated out-of-cell
     evaluations that require pGTO image reconstruction.
     """
-    ham = _shared_template(representation)
+    ham = _shared_template()
     wf = ham.wavefunction_data
     blocks = wf.get_variational_blocks(state_token=("shared-jastrow", 0), opt_geminal=False)
     assert {block.name for block in blocks} == {"j3_matrix", "j3_poly_alpha", "j3_poly_beta", "j3_poly_gamma"}
@@ -351,10 +321,6 @@ def test_shared_jastrow_update_and_restart_keep_periodic_values(storage, represe
     updated_wf = wf.apply_block_updates(blocks, np.full(sum(block.size for block in blocks), 0.002), learning_rate=1.0)
     updated = updated_wf.jastrow_data
     updated.sanity_check()
-    if representation == "MO":
-        coefficients = np.asarray(updated.jastrow_three_body_data.orb_data.mo_coefficients)
-        assert coefficients.dtype == np.complex128
-        assert np.any(coefficients.imag != 0.0)
     assert not np.array_equal(updated.jastrow_three_body_data.j_matrix, wf.jastrow_data.jastrow_three_body_data.j_matrix)
     for field in ("alpha_indep", "beta_indep", "gamma_indep"):
         assert not np.array_equal(getattr(updated.jastrow_dtn_data, field), getattr(wf.jastrow_data.jastrow_dtn_data, field))

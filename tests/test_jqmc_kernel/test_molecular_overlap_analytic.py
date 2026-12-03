@@ -55,9 +55,19 @@ from tests.conftest import CELL_FIXTURES, make_pbc_structure
 pytestmark = [pytest.mark.light, pytest.mark.without_chdir]
 
 _TREXIO_DIR = Path(__file__).resolve().parents[1] / "trexio_example_files"
-# Cartesian fixtures up to f shells (cc-pVTZ), all-electron and ECP, one and two
-# centres; water is spherical cc-pVQZ (up to g) evaluated through its Cartesian twin.
-_FIXTURES = ["Li_ae_ccpvdz_cart.h5", "N2_ecp_ccpvtz_cart.h5", "Cl2_ecp_ccpvtz_cart.h5", "water_ccecp_ccpvqz.h5"]
+# Cartesian fixtures up to g shells (cc-pVTZ), all-electron and ECP, one and two
+# centres, heteronuclear CuBr with long contractions; water (spherical cc-pVQZ, up
+# to g), Ar (spherical all-electron cc-pVDZ) and H2 (spherical cc-pVQZ) are
+# evaluated through their Cartesian twins.
+_FIXTURES = [
+    "Li_ae_ccpvdz_cart.h5",
+    "N2_ecp_ccpvtz_cart.h5",
+    "Cl2_ecp_ccpvtz_cart.h5",
+    "CuBr_ecp_ccpvtz_cart.h5",
+    "water_ccecp_ccpvqz.h5",
+    "Ar_ae_ccpvdz_sphe.h5",
+    "H2_ae_ccpvqz.h5",
+]
 _FAULTS = ["wrong-angular-factor", "dropped-ket-block"]
 # 12-point Gauss-Hermite integrates polynomials of degree <= 23 exactly,
 # which covers every (l_a + l_b) <= 8 used here.
@@ -166,9 +176,9 @@ def test_vectorized_analytic_overlap_matches_gauss_hermite_reference(case, block
     spherical cc-pVQZ water, up to g), plus the image-expanded diagnostic form
     (home rows x kernel columns of a multi-bucket leaf), are compared with a
     per-primitive-pair Gauss-Hermite reference in the strict det_eval policy.
-    The default block budget and a budget small enough to put one AO in every
-    block (so every block boundary, segment reduction and multi-block
-    assembly is exercised) must both agree. For molecular leaves the public
+    The default block budget and a budget small enough to put one shell pair
+    in every chunk (so every chunk boundary and multi-chunk assembly is
+    exercised) must both agree. For molecular leaves the public
     ``compute_overlap_matrix`` must return the same matrix.
     """
     if block_budget == "one-ao-per-block":
@@ -188,10 +198,11 @@ def test_gauss_hermite_reference_rejects_vectorized_overlap_faults(case, fault, 
 
     ``wrong-angular-factor`` lowers the ket polynomial order by one in the 1D
     pair integrals (a p function treated as s, a d as p, ...).
-    ``dropped-ket-block`` forces one AO per block and drops the ket block of
-    the first home AO's own kernel AO, i.e. one kernel AO column including a
-    diagonal element (for the image-expanded leaf, the zero-translation image
-    of that shell). Both must fail the same strict det_eval comparison.
+    ``dropped-ket-block`` forces one shell pair per chunk and drops the first
+    home AO's own kernel AO from the shell grouping, so its kernel AO column,
+    including a diagonal element, is never evaluated (for the image-expanded
+    leaf, the zero-translation image of that shell). Both must fail the same
+    strict det_eval comparison.
     """
     leaf = _leaf(case)
     reference = _gauss_hermite_overlap(leaf, _home_kernel_aos(leaf))
@@ -204,18 +215,14 @@ def test_gauss_hermite_reference_rejects_vectorized_overlap_faults(case, fault, 
         monkeypatch.setattr(ao, "_compute_overlap_1d_cart_pairs", _faulty)
     else:
         monkeypatch.setattr(_setting, "ANALYTIC_OVERLAP_PAIR_BUDGET_BYTES", 8 * _setting.ANALYTIC_OVERLAP_PAIR_WORK_ARRAYS)
-        original_groups = ao._group_aos_by_primitive_budget
-        calls = {"n": 0}
-
+        original_grouping = ao._group_cart_shells
         dropped_column = _home_kernel_aos(leaf)[0]
 
-        def _drop_one_ket_group(counts, target):
-            groups = original_groups(counts, target)
-            calls["n"] += 1
-            # The first call groups the bra rows; every later call groups the ket columns.
-            return groups if calls["n"] == 1 else [g for g in groups if not g[0] <= dropped_column < g[1]]
+        def _drop_one_kernel_ao(kernel_aos, *args):
+            kernel_aos = np.asarray(kernel_aos)
+            return original_grouping(kernel_aos[kernel_aos != dropped_column], *args)
 
-        monkeypatch.setattr(ao, "_group_aos_by_primitive_budget", _drop_one_ket_group)
+        monkeypatch.setattr(ao, "_group_cart_shells", _drop_one_kernel_ao)
     actual = np.asarray(_compute_overlap_matrix_cart_analytic(leaf))
     with pytest.raises(AssertionError):
         _compare(actual, reference)

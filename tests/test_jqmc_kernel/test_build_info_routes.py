@@ -42,6 +42,7 @@ floor keeps the full commit through an sdist -> wheel build.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -83,9 +84,16 @@ def _fresh_banner_state(monkeypatch):
     resolver.cache_clear()
 
 
-def _expected_lines() -> list[str]:
-    """The lines this checkout reports, resolved independently of any cached value."""
-    return _build_info.build_info.__wrapped__().banner_lines()
+def _resolved_lines() -> list[str]:
+    """The lines of the one resolution the in-process route under test made.
+
+    The autouse fixture empties the resolver cache, so the route's ``build_info()``
+    call is the only resolution of this test. A second, independent resolution
+    can legitimately differ from it: a git call that exceeds
+    ``GIT_TIMEOUT_SECONDS`` falls through to the build-time commit.
+    """
+    assert _build_info.build_info.cache_info().currsize == 1, "the route did not resolve the build info"
+    return _build_info.build_info().banner_lines()
 
 
 def _version_lines(text: str) -> list[str]:
@@ -113,7 +121,7 @@ def _write_checkpoint(driver: str, directory: Path) -> Path:
 
 
 _FRESH_PROCESS = """
-import logging, sys
+import json, logging, sys
 from jqmc._precision import configure
 configure(sys.argv[1])
 import jqmc
@@ -133,43 +141,58 @@ if route == "construct":
     cls(hamiltonian_data=hamiltonian, num_walkers=1, **extra)
 else:
     logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(message)s")
-    cls.load_from_hdf5(sys.argv[4], rank=0)
-    cls.load_from_hdf5(sys.argv[4], rank=0)
+    cls.load_from_hdf5(sys.argv[5], rank=0)
+    cls.load_from_hdf5(sys.argv[5], rank=0)
+from jqmc._build_info import build_info
+record = {"currsize": build_info.cache_info().currsize, "jqmc_file": jqmc.__file__}
+record["lines"] = build_info().banner_lines()
+with open(sys.argv[4], "w") as stream:
+    json.dump(record, stream)
 """
 
 
-def _fresh_python(pytestconfig, *args: str) -> subprocess.CompletedProcess:
-    """Run ``_FRESH_PROCESS`` in a new interpreter importing this checkout's jqmc."""
+def _fresh_python(pytestconfig, tmp_path, driver: str, route: str, *args: str) -> tuple[subprocess.CompletedProcess, list[str]]:
+    """Run ``_FRESH_PROCESS`` in a new interpreter importing this checkout's jqmc.
+
+    Returns the completed process and the lines of the one resolution the route
+    made in that process. Compared with these, not with a resolution of the test
+    process: a git call that exceeds ``GIT_TIMEOUT_SECONDS`` in either process
+    falls through to the build-time commit, so two resolutions can differ.
+    """
     environment = {**os.environ, "PYTHONPATH": str(ROOT) + os.pathsep + os.environ.get("PYTHONPATH", "")}
     mode = pytestconfig.getoption("--precision-mode")
-    return subprocess.run(
-        [sys.executable, "-c", _FRESH_PROCESS, mode, *args],
+    record_path = tmp_path / "build_info_record.json"
+    completed = subprocess.run(
+        [sys.executable, "-c", _FRESH_PROCESS, mode, driver, route, str(record_path), *args],
         cwd=str(ROOT),
         env=environment,
         capture_output=True,
         text=True,
         check=False,
     )
+    assert completed.returncode == 0, completed.stderr
+    record = json.loads(record_path.read_text())
+    assert record["currsize"] == 1, "the route did not resolve the build info"
+    assert Path(record["jqmc_file"]).resolve().is_relative_to(ROOT), record["jqmc_file"]
+    return completed, record["lines"]
 
 
 @pytest.mark.parametrize("driver", DRIVERS)
-def test_python_api_driver_construction_reports_the_version_lines_once(pytestconfig, driver):
+def test_python_api_driver_construction_reports_the_version_lines_once(pytestconfig, tmp_path, driver):
     """A fresh process with default logging (WARNING, no handler) constructing a driver twice prints the lines once."""
-    completed = _fresh_python(pytestconfig, driver, "construct")
-    assert completed.returncode == 0, completed.stderr
-    assert _version_lines(completed.stderr) == _expected_lines()
+    completed, resolved = _fresh_python(pytestconfig, tmp_path, driver, "construct")
+    assert _version_lines(completed.stderr) == resolved
     assert _version_lines(completed.stdout) == []
 
 
 @pytest.mark.parametrize("driver", DRIVERS)
-def test_python_api_driver_with_an_info_logger_and_warning_handler_reports_the_lines_once(pytestconfig, driver):
+def test_python_api_driver_with_an_info_logger_and_warning_handler_reports_the_lines_once(pytestconfig, tmp_path, driver):
     """Root logger at INFO with only a WARNING console handler drops INFO records; the lines still appear once.
 
     An enabled logger plus an existing handler is not a handler that accepts INFO.
     """
-    completed = _fresh_python(pytestconfig, driver, "construct-warning-handler")
-    assert completed.returncode == 0, completed.stderr
-    assert _version_lines(completed.stderr) == _expected_lines()
+    completed, resolved = _fresh_python(pytestconfig, tmp_path, driver, "construct-warning-handler")
+    assert _version_lines(completed.stderr) == resolved
     assert _version_lines(completed.stdout) == []
 
 
@@ -177,9 +200,8 @@ def test_python_api_driver_with_an_info_logger_and_warning_handler_reports_the_l
 def test_python_api_restart_reports_the_version_lines_once(pytestconfig, tmp_path, driver):
     """A fresh process that only restarts a driver from a checkpoint, with INFO logging, reports the lines once."""
     checkpoint = _write_checkpoint(driver, tmp_path)
-    completed = _fresh_python(pytestconfig, driver, "restart", str(checkpoint))
-    assert completed.returncode == 0, completed.stderr
-    assert _version_lines(completed.stderr) == _expected_lines()
+    completed, resolved = _fresh_python(pytestconfig, tmp_path, driver, "restart", str(checkpoint))
+    assert _version_lines(completed.stderr) == resolved
 
 
 def test_jqmc_run_header_reports_the_version_lines(caplog):
@@ -188,7 +210,7 @@ def test_jqmc_run_header_reports_the_version_lines(caplog):
 
     caplog.set_level(INFO, logger="jqmc")
     jqmc_cli._print_header()
-    assert _version_lines("\n".join(caplog.messages)) == _expected_lines()
+    assert _version_lines("\n".join(caplog.messages)) == _resolved_lines()
 
 
 def test_workflow_launcher_header_reports_the_version_lines(caplog):
@@ -197,7 +219,7 @@ def test_workflow_launcher_header_reports_the_version_lines(caplog):
 
     caplog.set_level(INFO)
     launcher._print_header()
-    assert _version_lines("\n".join(caplog.messages)) == _expected_lines()
+    assert _version_lines("\n".join(caplog.messages)) == _resolved_lines()
 
 
 def test_jqmc_tool_subcommand_reports_the_version_lines_on_stderr():
@@ -206,7 +228,7 @@ def test_jqmc_tool_subcommand_reports_the_version_lines_on_stderr():
 
     result = CliRunner().invoke(jqmc_tool._cli, ["trexio", "show-info", str(TREXIO_FIXTURE)])
     assert result.exit_code == 0, result.output
-    assert _version_lines(result.stderr) == _expected_lines()
+    assert _version_lines(result.stderr) == _resolved_lines()
     assert _version_lines(result.stdout) == []
     assert result.stdout.strip()
 
@@ -214,7 +236,7 @@ def test_jqmc_tool_subcommand_reports_the_version_lines_on_stderr():
 def test_merged_checkpoint_records_the_code_version(tmp_path):
     """A merged MCMC restart checkpoint stores jqmc_version and jqmc_git_commit of the writing code."""
     meta = load_checkpoint_meta(str(_write_checkpoint("MCMC", tmp_path)))
-    version_line, commit_line = _expected_lines()
+    version_line, commit_line = _resolved_lines()
     assert f"version = {meta['jqmc_version']}" == version_line
     assert f"git commit = {meta['jqmc_git_commit']}" == commit_line
 
@@ -227,7 +249,7 @@ def test_jqmc_version_option_in_process_keeps_mpi_running(monkeypatch, capsys):
     with pytest.raises(SystemExit) as stop:
         jqmc_cli._cli()
     assert stop.value.code == 0
-    assert capsys.readouterr().out.splitlines() == _expected_lines()
+    assert capsys.readouterr().out.splitlines() == _resolved_lines()
     assert MPI.Is_initialized()
     assert not MPI.Is_finalized()
     assert MPI.COMM_WORLD.allreduce(1) == MPI.COMM_WORLD.Get_size()

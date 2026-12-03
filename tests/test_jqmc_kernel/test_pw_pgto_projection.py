@@ -74,6 +74,7 @@ from jqmc.pw_pgto_projection import (
 )
 from jqmc.qe_wrapper import QECell
 from jqmc.upf_wrapper import PrimitiveShell
+from tests._orthonormal_fixture_mos import ao_overlap, loewdin_rows
 from tests._test_data_cache import qe_example_files_root
 
 _SAVE_DIR = qe_example_files_root() / "Li_gamma" / "out" / "li.save"
@@ -1626,9 +1627,23 @@ class TestPWGSphereTaper:
         expected = np.asarray(project_pw_to_spline(tapered, mesh_factor=1.0, order=5).spline_coefficients)
         raw = np.asarray(project_pw_to_spline(stretched, mesh_factor=1.0, order=5).spline_coefficients)
         ham = Hamiltonian_data.load_from_hdf5(str(vacuum_file))
-        stored = np.asarray(ham.wavefunction_data.geminal_data.orb_data_up_spin.aos_data.spline_coefficients)
-        np.testing.assert_array_equal(stored.reshape(expected.shape), expected.real)
-        assert not np.array_equal(stored.reshape(raw.shape), raw.real)
+        leaf = ham.wavefunction_data.geminal_data.orb_data_up_spin.aos_data
+        stored = np.asarray(leaf.spline_coefficients)
+
+        def orthonormal_tables(projected):
+            # The converter folds the Loewdin transform of the occupied bands into their
+            # tables: T u with T = conj(M^{-1/2}) and M the cell overlap of the projected
+            # tables u (one band per AO). T is formed in NumPy here.
+            tables = projected.real.reshape(stored.shape)
+            overlap = ao_overlap(leaf.replace(spline_coefficients=tables))
+            return loewdin_rows(np.eye(tables.shape[0]), overlap) @ tables
+
+        # Measured max |stored - T u| = 0 in full and mixed (table entries up to 3e-2); the bound
+        # is the fp64 accumulator tolerance, as T is a NumPy eigh of an fp64 overlap.
+        np.testing.assert_allclose(
+            stored, orthonormal_tables(expected), atol=ATOL_PYTHON_FP64_LOOSE, rtol=RTOL_PYTHON_FP64_LOOSE
+        )
+        assert not np.allclose(stored, orthonormal_tables(raw), atol=ATOL_PYTHON_FP64_LOOSE, rtol=RTOL_PYTHON_FP64_LOOSE)
 
     @pytest.mark.light
     def test_vacuum_detection_is_exact_and_representation_invariant(self):
@@ -1841,7 +1856,7 @@ class TestPWGSphereTaper:
 
     @pytest.mark.light
     def test_truncated_pw_edge_is_applied_to_the_persisted_coefficients(self, tmp_path, monkeypatch):
-        """kind=pw with a numeric ecutwfc on a vacuum cell: the stored complex PW coefficients are the raw QE coefficients times w(|G+k|; 0.8 g_cut, g_cut), truncated at g_cut, and compute_MOs reproduces the tapered band values."""
+        """kind=pw with a numeric ecutwfc on a vacuum cell: the stored complex PW coefficients are the raw QE coefficients times w(|G+k|; 0.8 g_cut, g_cut), truncated at g_cut and orthonormalized, and compute_MOs reproduces the tapered band values."""
         from jqmc._setting import ATOL_PYTHON_FP64_LOOSE, PW_TAPER_START_FRACTION, RTOL_QE_PW_RECONSTRUCTION_LOOSE
         from jqmc.hamiltonians import Hamiltonian_data
         from jqmc.jqmc_qe import run_qe2jqmc
@@ -1875,20 +1890,27 @@ class TestPWGSphereTaper:
         assert np.all(q <= g_cut)
         ramp = (q > PW_TAPER_START_FRACTION * g_cut) & (q < PW_TAPER_START_FRACTION * g_sphere)
         assert np.any(ramp)
-        # Stored = raw QE coefficient x Omega^-1/2 x w(|G+k|; 0.8 g_cut, g_cut), band by band.
+        # Raw QE coefficient x Omega^-1/2 x w(|G+k|; 0.8 g_cut, g_cut), band by band.
         index = {tuple(m): i for i, m in enumerate(stretched.wfc.millers.tolist())}
         raw_cols = np.array([index[tuple(m)] for m in millers.tolist()], dtype=np.int64)
         occupied = np.flatnonzero(np.asarray(stretched.bands.occupations) > 0.0)
         raw = stretched.wfc.coeffs[occupied][:, raw_cols] / np.sqrt(stretched.cell.volume)
         window = pw_taper_window(q, PW_TAPER_START_FRACTION * g_cut, g_cut)
-        np.testing.assert_allclose(stored, raw * window[None, :], atol=ATOL_PYTHON_FP64_LOOSE, rtol=RTOL_PYTHON_FP64_LOOSE)
+        # The converter stores the tapered occupied rows C made orthonormal in the AO
+        # overlap S of the leaf: T C with T = conj(M^{-1/2}), M = conj(C) S C^T (NumPy here).
+        tapered_rows = raw * window[None, :]
+        transform = loewdin_rows(np.eye(tapered_rows.shape[0]), tapered_rows.conj() @ ao_overlap(aos) @ tapered_rows.T)
+        # Measured max |stored - T C| = 4e-22 in full and mixed (coefficients up to 3e-2); the bound
+        # is the fp64 accumulator tolerance, as T is a NumPy eigh of an fp64 overlap.
+        np.testing.assert_allclose(stored, transform @ tapered_rows, atol=ATOL_PYTHON_FP64_LOOSE, rtol=RTOL_PYTHON_FP64_LOOSE)
         # The window is exactly 1 to fp64 at the start of the ramp; deeper in the ramp it is below 1.
         assert np.any(window[ramp] < 1.0) and np.any(np.abs(stored[:, ramp]) < np.abs(raw[:, ramp]))
         # The production consumer evaluates exactly those tapered, truncated bands.
         points = np.random.default_rng(5).uniform(0.0, 6.0, size=(16, 3))
-        expected = _pw_band_values_in_zones(
-            stretched.wfc.coeffs[occupied][:, raw_cols] * window[None, :], g_plus_k, points
-        ) / np.sqrt(stretched.cell.volume)
+        expected = transform @ (
+            _pw_band_values_in_zones(stretched.wfc.coeffs[occupied][:, raw_cols] * window[None, :], g_plus_k, points)
+            / np.sqrt(stretched.cell.volume)
+        )
         values = np.asarray(compute_MOs(orb, points))
         assert np.linalg.norm(values - expected) / np.linalg.norm(expected) < RTOL_QE_PW_RECONSTRUCTION_LOOSE
 

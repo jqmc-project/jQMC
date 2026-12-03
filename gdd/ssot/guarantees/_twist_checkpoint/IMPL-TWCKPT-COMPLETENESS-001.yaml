@@ -58,9 +58,11 @@ required_evidence:
     required_precision_modes: [full, mixed]
     required_parameter_cases: [{route: mcmc}, {route: gfmc_tau}]
   - pytest_node: tests/test_jqmc_kernel/test_twist_partial_resume_mpi.py::test_resume_refuses_changed_bz_weights
+    required_execution_profiles: [{name: mpi, world_size: 2}]
     required_precision_modes: [full, mixed]
     required_parameter_cases: [{route: mcmc}, {route: gfmc_tau}]
   - pytest_node: tests/test_jqmc_kernel/test_twist_partial_resume_mpi.py::test_resume_refuses_a_changed_twist_count
+    required_execution_profiles: [{name: mpi, world_size: 2}]
     required_precision_modes: [full, mixed]
     required_parameter_cases: [{}]
   - pytest_node: tests/test_jqmc_kernel/test_twist_checkpoint.py::TestTwistIdentityGuard::test_non_finite_stored_energy_is_refused

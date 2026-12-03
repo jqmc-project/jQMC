@@ -16,7 +16,7 @@ required_evidence:
 - verdict_method: VM-IMPL-BACKEND-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_mcmc_observables.py::test_mcmc_walker_batch_param_deriv_triclinic_ecp
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases: [{cell: mild, quantity: ln_Psi}, {cell: mild, quantity: e_L}, {cell: skew, quantity: ln_Psi}, {cell: skew, quantity: e_L}]
     executable_checks:
       triclinic-param-deriv-real:
@@ -26,7 +26,6 @@ required_evidence:
         reference: {role: xla-production-c-param-reducer, expression: np.real(ref)}
         precision:
           full: {policy: CMP-XLA-RUST-MEDIUM-001, zones: [ao_eval, mo_eval, det_eval, jastrow_eval, wf_kinetic, ao_grad_lap, det_grad_lap, jastrow_grad_lap, coulomb, ewald, jastrow_ratio, mo_grad]}
-          mixed: {policy: CMP-XLA-RUST-MEDIUM-001, zones: [ao_eval, mo_eval, det_eval, jastrow_eval, wf_kinetic, ao_grad_lap, det_grad_lap, jastrow_grad_lap, coulomb, ewald, jastrow_ratio, mo_grad]}
         iterations:
           variable: block
           required_values: [j1_param, j2_param, mo_coefficients_up]
@@ -37,7 +36,6 @@ required_evidence:
         reference: {role: xla-production-c-param-reducer, expression: np.imag(ref)}
         precision:
           full: {policy: CMP-XLA-RUST-MEDIUM-001, zones: [ao_eval, mo_eval, det_eval, jastrow_eval, wf_kinetic, ao_grad_lap, det_grad_lap, jastrow_grad_lap, coulomb, ewald, jastrow_ratio, mo_grad]}
-          mixed: {policy: CMP-XLA-RUST-MEDIUM-001, zones: [ao_eval, mo_eval, det_eval, jastrow_eval, wf_kinetic, ao_grad_lap, det_grad_lap, jastrow_grad_lap, coulomb, ewald, jastrow_ratio, mo_grad]}
         iterations:
           variable: block
           required_values: [j1_param, j2_param, mo_coefficients_up]

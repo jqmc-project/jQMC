@@ -63,7 +63,7 @@ from jqmc._setting import (
 )
 from jqmc._twist_average import run_twist_average_optimize
 from jqmc.jqmc_mcmc import MCMC
-from jqmc.output_parser import parse_vmc_steps
+from tests.test_jqmc_kernel._printed_output import recorded_run
 from tests._test_data_cache import qe_example_files_root
 from tests.test_jqmc_kernel import test_optimizer_real_batch_update as reference
 from tests.test_jqmc_kernel import test_twist_optimize_update_value as sampled
@@ -461,8 +461,8 @@ def test_actual_mpi_twist_step_diagnostics_cover_every_twist(caplog):
     twist's own force, metric and update values (the step result is captured
     by a passive spy), and the all-twists coordinate line the shared plus every
     twist's real, storage, active and frozen counts from the frozen sets each
-    twist used. Rank 0's log, read by jqmc.output_parser, must print exactly
-    these.
+    twist used. Rank 0's log must print exactly these, and its lines must
+    record them.
     """
     world = MPI.COMM_WORLD
     assert world.size == 2, "this contract requires two actual MPI ranks"
@@ -592,7 +592,7 @@ def test_actual_mpi_twist_step_diagnostics_cover_every_twist(caplog):
     # Non-vacuity: the merged maximum lies on twist 1, which rank 0's own target does not hold.
     assert twist_maxima[1] > max(row["signal_to_noise"] for row in all_rows[0])
     text = "\n".join(record.getMessage() for record in caplog.records)
-    (step,) = parse_vmc_steps(text)
+    (step,) = recorded_run([record.msg for record in caplog.records], "vmc")["steps"]
 
     expected_force = max(merged, key=lambda row: abs(row["force"]))
     expected_value = optimizer._format_value_and_error(expected_force["force"], expected_force["force_std"])

@@ -231,7 +231,7 @@ impl LeTerms {
                     1,
                     j3_ref,
                     cell_nmax,
-                    Some(&g_inv.view()),
+                    &g_inv.view(),
                     true, // native_vmc: opt-in mesh AO distance cutoff (production e_L)
                     None,
                     None, // native_vmc standalone e_L: no sweep J3 state reuse (rebuild)
@@ -367,7 +367,7 @@ pub fn py_native_vmc(
         weights.as_slice()?.to_vec(),
         grid_points.as_array().to_owned(),
     )?;
-    let (energies, accepted, total_moves) = hamiltonian_data.py().allow_threads(|| {
+    let (energies, accepted, total_moves) = hamiltonian_data.py().detach(|| {
         run(
             &terms,
             seed,
@@ -411,7 +411,7 @@ impl LeTermsC {
         let gd_py = wf.getattr("geminal_data")?;
         let cgem = crate::complex_det::ComplexGeminal::from_py(&gd_py)?;
         let jd_obj = wf.getattr("jastrow_data")?;
-        let jdata = JastrowData::from_py_complex_aware(&jd_obj)?;
+        let jdata = JastrowData::from_py(&jd_obj)?;
         let np = ham.py().import("numpy")?;
         let j3d = jd_obj.getattr("jastrow_three_body_data")?;
         let (j3c, j3m) = if j3d.is_none() {
@@ -421,13 +421,13 @@ impl LeTermsC {
                 .call_method1("asarray", (j3d.getattr("j_matrix")?,))?
                 .call_method1("astype", (np.getattr("float64")?,))?
                 .extract()?;
-            let jm_arr = jm.as_array().to_owned();
+            let jm_arr = jm.as_array().as_standard_layout().into_owned();
             if jm_arr.iter().all(|&x| x == 0.0) {
                 (None, None)
             } else {
                 (
                     Some(crate::complex_det::ComplexOrb::from_py(
-                        &j3d.getattr("orb_data")?,
+                        &crate::data::j3_orb_data(&j3d)?,
                     )?),
                     Some(jm_arr),
                 )
@@ -543,55 +543,27 @@ impl LeTermsC {
             } else {
                 None
             };
-            // Rank-1 (Sherman-Morrison + incremental Jastrow) route; the full-recompute
-            // reference stays as the fallback and behind JQMC_RS_ECP_COMPLEX_REFERENCE.
-            let fast = if std::env::var_os("JQMC_RS_ECP_COMPLEX_REFERENCE").is_some() {
-                None
-            } else {
-                crate::complex_ecp::compute_ecp_nonlocal_withj_complex_fast(
-                    &self.cgem,
-                    &self.jdata,
-                    self.j3c.as_ref(),
-                    j3m_view.as_ref(),
-                    r_up,
-                    r_dn,
-                    &self.coulomb.positions.view(),
-                    &e.nuc_n,
-                    &e.am,
-                    &e.e_n,
-                    &e.c_n,
-                    &e.p_n,
-                    &self.weights,
-                    &self.grid_points.view(),
-                    cell_opt,
-                    self.coulomb.n_max,
-                    1,
-                    false,
-                    None,
-                )
-            };
-            let vnl = match fast {
-                Some(vnl) => vnl,
-                None => crate::complex_ecp::compute_ecp_nonlocal_withj_complex(
-                    &self.cgem,
-                    Some(&self.jdata),
-                    self.j3c.as_ref(),
-                    j3m_view.as_ref(),
-                    r_up,
-                    r_dn,
-                    &self.coulomb.positions.view(),
-                    &e.nuc_n,
-                    &e.am,
-                    &e.e_n,
-                    &e.c_n,
-                    &e.p_n,
-                    &self.weights,
-                    &self.grid_points.view(),
-                    cell_opt,
-                    self.coulomb.n_max,
-                    1, // NN_default = 1 (nearest-neighbour, matching jqmc's forward ECP-nl)
-                ),
-            };
+            let vnl = crate::complex_ecp::compute_ecp_nonlocal_withj_complex_fast(
+                &self.cgem,
+                &self.jdata,
+                self.j3c.as_ref(),
+                j3m_view.as_ref(),
+                r_up,
+                r_dn,
+                &self.coulomb.positions.view(),
+                &e.nuc_n,
+                &e.am,
+                &e.e_n,
+                &e.c_n,
+                &e.p_n,
+                &self.weights,
+                &self.grid_points.view(),
+                cell_opt,
+                self.coulomb.n_max,
+                1,
+                false,
+                None,
+            );
             v += vnl.re;
         }
         t + v
@@ -702,7 +674,7 @@ pub fn py_native_vmc_complex(
         weights.as_slice()?.to_vec(),
         grid_points.as_array().to_owned(),
     )?;
-    let (energies, accepted, total_moves) = hamiltonian_data.py().allow_threads(|| {
+    let (energies, accepted, total_moves) = hamiltonian_data.py().detach(|| {
         run_complex(
             &terms,
             seed,

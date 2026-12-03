@@ -13,7 +13,7 @@ required_evidence:
   - pytest_node: tests/test_jqmc_kernel/test_param_grad_mask_production_path.py::TestCAxisLight::test_mol_sd_jastrow_only_freezes_geminal
   - pytest_node: tests/test_jqmc_kernel/test_param_grad_mask_production_path.py::TestCAxisLight::test_mol_sd_closed_shell_real_tie_publishes_one_full_direct_column
     executable_checks:
-      d8-n-324:
+      pair-n-324:
         site: tests/test_jqmc_kernel/test_param_grad_mask_production_path.py::TestCAxisLight.test_mol_sd_closed_shell_real_tie_publishes_one_full_direct_column#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -29,7 +29,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-MEDIUM-BITZERO-001
-      d8-n-325:
+      pair-n-325:
         site: tests/test_jqmc_kernel/test_param_grad_mask_production_path.py::TestCAxisLight.test_mol_sd_closed_shell_real_tie_publishes_one_full_direct_column#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -54,7 +54,7 @@ required_evidence:
   - pytest_node: tests/test_jqmc_kernel/test_param_grad_mask_production_path.py::TestCAxisProductionPath::test_dtn_only_freezes_orbital_basis_e_L_single_fixture
   - pytest_node: tests/test_jqmc_kernel/test_param_grad_mask_production_path.py::TestCAxisProductionPath::test_closed_shell_mo_tie_publishes_exact_direct_source
     executable_checks:
-      d8-n-326:
+      pair-n-326:
         site: tests/test_jqmc_kernel/test_param_grad_mask_production_path.py::TestCAxisProductionPath.test_closed_shell_mo_tie_publishes_exact_direct_source#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -70,7 +70,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-MEDIUM-BITZERO-001
-      d8-n-327:
+      pair-n-327:
         site: tests/test_jqmc_kernel/test_param_grad_mask_production_path.py::TestCAxisProductionPath.test_closed_shell_mo_tie_publishes_exact_direct_source#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:

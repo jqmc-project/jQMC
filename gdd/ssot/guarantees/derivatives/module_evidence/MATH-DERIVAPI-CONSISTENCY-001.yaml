@@ -73,24 +73,12 @@ required_evidence:
         j3: complex
       stem: lithium_k025.h5
       with_jastrow: true
-    - fixture_id: H2_SD_J3MO
-      quantity: ln_Psi
-      spec:
-        j3: mo
-      stem: H2_ae_ccpvdz_cart.h5
-      with_jastrow: true
-    - fixture_id: Li_AGP_J3MO
+    - fixture_id: Li_AGP_MPC_J3pgto
       quantity: ln_Psi
       spec:
         dense_agp: true
-        j3: mo
-      stem: QE:Li_gamma_pgto+pw
-      with_jastrow: true
-    - fixture_id: Li_AGP_MPC_J3MO
-      quantity: ln_Psi
-      spec:
-        dense_agp: true
-        j3: mo
+        j3: pgto
+        j3_scale: 0.5
         mpc: true
       stem: QE:Li_gamma_pgto+pw
       with_jastrow: true
@@ -120,24 +108,12 @@ required_evidence:
         j3: complex
       stem: lithium_k025.h5
       with_jastrow: true
-    - fixture_id: H2_SD_J3MO
-      quantity: e_L
-      spec:
-        j3: mo
-      stem: H2_ae_ccpvdz_cart.h5
-      with_jastrow: true
-    - fixture_id: Li_AGP_J3MO
+    - fixture_id: Li_AGP_MPC_J3pgto
       quantity: e_L
       spec:
         dense_agp: true
-        j3: mo
-      stem: QE:Li_gamma_pgto+pw
-      with_jastrow: true
-    - fixture_id: Li_AGP_MPC_J3MO
-      quantity: e_L
-      spec:
-        dense_agp: true
-        j3: mo
+        j3: pgto
+        j3_scale: 0.5
         mpc: true
       stem: QE:Li_gamma_pgto+pw
       with_jastrow: true
@@ -209,26 +185,12 @@ required_evidence:
       stem: lithium_k025.h5
       with_jastrow: true
     - axis: r
-      fixture_id: H2_SD_J3MO
-      quantity: ln_Psi
-      spec:
-        j3: mo
-      stem: H2_ae_ccpvdz_cart.h5
-      with_jastrow: true
-    - axis: r
-      fixture_id: Li_AGP_J3MO
+      fixture_id: Li_AGP_MPC_J3pgto
       quantity: ln_Psi
       spec:
         dense_agp: true
-        j3: mo
-      stem: QE:Li_gamma_pgto+pw
-      with_jastrow: true
-    - axis: r
-      fixture_id: Li_AGP_MPC_J3MO
-      quantity: ln_Psi
-      spec:
-        dense_agp: true
-        j3: mo
+        j3: pgto
+        j3_scale: 0.5
         mpc: true
       stem: QE:Li_gamma_pgto+pw
       with_jastrow: true
@@ -264,26 +226,12 @@ required_evidence:
       stem: lithium_k025.h5
       with_jastrow: true
     - axis: r
-      fixture_id: H2_SD_J3MO
-      quantity: e_L
-      spec:
-        j3: mo
-      stem: H2_ae_ccpvdz_cart.h5
-      with_jastrow: true
-    - axis: r
-      fixture_id: Li_AGP_J3MO
+      fixture_id: Li_AGP_MPC_J3pgto
       quantity: e_L
       spec:
         dense_agp: true
-        j3: mo
-      stem: QE:Li_gamma_pgto+pw
-      with_jastrow: true
-    - axis: r
-      fixture_id: Li_AGP_MPC_J3MO
-      quantity: e_L
-      spec:
-        dense_agp: true
-        j3: mo
+        j3: pgto
+        j3_scale: 0.5
         mpc: true
       stem: QE:Li_gamma_pgto+pw
       with_jastrow: true
@@ -319,26 +267,12 @@ required_evidence:
       stem: lithium_k025.h5
       with_jastrow: true
     - axis: R
-      fixture_id: H2_SD_J3MO
-      quantity: ln_Psi
-      spec:
-        j3: mo
-      stem: H2_ae_ccpvdz_cart.h5
-      with_jastrow: true
-    - axis: R
-      fixture_id: Li_AGP_J3MO
+      fixture_id: Li_AGP_MPC_J3pgto
       quantity: ln_Psi
       spec:
         dense_agp: true
-        j3: mo
-      stem: QE:Li_gamma_pgto+pw
-      with_jastrow: true
-    - axis: R
-      fixture_id: Li_AGP_MPC_J3MO
-      quantity: ln_Psi
-      spec:
-        dense_agp: true
-        j3: mo
+        j3: pgto
+        j3_scale: 0.5
         mpc: true
       stem: QE:Li_gamma_pgto+pw
       with_jastrow: true
@@ -374,26 +308,12 @@ required_evidence:
       stem: lithium_k025.h5
       with_jastrow: true
     - axis: R
-      fixture_id: H2_SD_J3MO
-      quantity: e_L
-      spec:
-        j3: mo
-      stem: H2_ae_ccpvdz_cart.h5
-      with_jastrow: true
-    - axis: R
-      fixture_id: Li_AGP_J3MO
+      fixture_id: Li_AGP_MPC_J3pgto
       quantity: e_L
       spec:
         dense_agp: true
-        j3: mo
-      stem: QE:Li_gamma_pgto+pw
-      with_jastrow: true
-    - axis: R
-      fixture_id: Li_AGP_MPC_J3MO
-      quantity: e_L
-      spec:
-        dense_agp: true
-        j3: mo
+        j3: pgto
+        j3_scale: 0.5
         mpc: true
       stem: QE:Li_gamma_pgto+pw
       with_jastrow: true
@@ -429,26 +349,12 @@ required_evidence:
       stem: lithium_k025.h5
       with_jastrow: true
     - axis: eps
-      fixture_id: H2_SD_J3MO
-      quantity: ln_Psi
-      spec:
-        j3: mo
-      stem: H2_ae_ccpvdz_cart.h5
-      with_jastrow: true
-    - axis: eps
-      fixture_id: Li_AGP_J3MO
+      fixture_id: Li_AGP_MPC_J3pgto
       quantity: ln_Psi
       spec:
         dense_agp: true
-        j3: mo
-      stem: QE:Li_gamma_pgto+pw
-      with_jastrow: true
-    - axis: eps
-      fixture_id: Li_AGP_MPC_J3MO
-      quantity: ln_Psi
-      spec:
-        dense_agp: true
-        j3: mo
+        j3: pgto
+        j3_scale: 0.5
         mpc: true
       stem: QE:Li_gamma_pgto+pw
       with_jastrow: true
@@ -484,26 +390,12 @@ required_evidence:
       stem: lithium_k025.h5
       with_jastrow: true
     - axis: eps
-      fixture_id: H2_SD_J3MO
-      quantity: e_L
-      spec:
-        j3: mo
-      stem: H2_ae_ccpvdz_cart.h5
-      with_jastrow: true
-    - axis: eps
-      fixture_id: Li_AGP_J3MO
+      fixture_id: Li_AGP_MPC_J3pgto
       quantity: e_L
       spec:
         dense_agp: true
-        j3: mo
-      stem: QE:Li_gamma_pgto+pw
-      with_jastrow: true
-    - axis: eps
-      fixture_id: Li_AGP_MPC_J3MO
-      quantity: e_L
-      spec:
-        dense_agp: true
-        j3: mo
+        j3: pgto
+        j3_scale: 0.5
         mpc: true
       stem: QE:Li_gamma_pgto+pw
       with_jastrow: true
@@ -757,13 +649,6 @@ required_evidence:
       fixture_path: tests/qe_example_files/H-ae_gamma/out/h_gamma.save
     - cell:
       - bspline
-      - J3poly
-      - AE
-      - pbc_gamma
-      - SD
-      fixture_path: tests/qe_example_files/H-ae_gamma/out/h_gamma.save
-    - cell:
-      - bspline
       - none
       - AE
       - pbc_gamma
@@ -814,20 +699,6 @@ required_evidence:
     - cell:
       - bspline_complex
       - J2
-      - ECP
-      - twist
-      - SD
-      fixture_path: tests/qe_example_files/Li_k025/out/li_k025.save
-    - cell:
-      - bspline_complex
-      - J3poly
-      - AE
-      - twist
-      - SD
-      fixture_path: tests/qe_example_files/H-ae_k025/out/h_k025.save
-    - cell:
-      - bspline_complex
-      - J3poly
       - ECP
       - twist
       - SD
@@ -1462,7 +1333,7 @@ required_evidence:
   - executable_checks:
       comparison-1:
         actual:
-          expression: np.asarray(T @ P.pgto_value(cart, r))
+          expression: np.asarray(T @ ao_deriv(cart, r, (0, 0, 0)))
           role: existing-test-actual
         comparator: numpy.testing.assert_allclose
         precision:
@@ -1480,7 +1351,7 @@ required_evidence:
         site: tests/test_jqmc_kernel/test_jqmc_derivatives.py::test_pbc_pgto_ao_derivs_vs_production#comparison-1
       comparison-2:
         actual:
-          expression: np.einsum('sc,dcn->dsn', T, P.pgto_grad(cart, r))
+          expression: np.einsum('sc,dcn->dsn', T, ao_grad(cart, r))
           role: existing-test-actual
         comparator: numpy.testing.assert_allclose
         precision:
@@ -1498,7 +1369,7 @@ required_evidence:
         site: tests/test_jqmc_kernel/test_jqmc_derivatives.py::test_pbc_pgto_ao_derivs_vs_production#comparison-2
       comparison-3:
         actual:
-          expression: np.asarray(T @ P.pgto_laplacian(cart, r))
+          expression: np.asarray(T @ ao_laplacian(cart, r))
           role: existing-test-actual
         comparator: numpy.testing.assert_allclose
         precision:
@@ -2274,53 +2145,6 @@ required_evidence:
     required_precision_modes:
     - full
   # END evidence node: VM-MATH-AD-ORACLE-001 :: tests/test_jqmc_kernel/test_jqmc_derivatives.py::test_pbc_j3_force_stress_vs_auto
-  # BEGIN evidence node: VM-MATH-AD-ORACLE-001 :: tests/test_jqmc_kernel/test_jqmc_derivatives.py::test_composite_bspline_j3_basis_grads_vs_auto
-  - executable_checks:
-      retained-math-1:
-        actual:
-          expression: np.asarray(ca.radial.exponents)
-          role: retained-analytical-mathematical-result
-        comparator: numpy.testing.assert_allclose
-        precision:
-          full:
-            policy: CMP-ZONE-ALLCLOSE-STRICT-001
-            zones:
-            - ao_eval
-            - jastrow_eval
-            - jastrow_grad_lap
-            - det_eval
-            - coulomb
-            - wf_kinetic
-        reference:
-          expression: np.asarray(cb.radial.exponents)
-          role: retained-independent-full-mathematical-reference
-        site: tests/test_jqmc_kernel/test_jqmc_derivatives.py::test_composite_bspline_j3_basis_grads_vs_auto#comparison-1
-      retained-math-2:
-        actual:
-          expression: np.asarray(ca.radial.coefficients)
-          role: retained-analytical-mathematical-result
-        comparator: numpy.testing.assert_allclose
-        precision:
-          full:
-            policy: CMP-ZONE-ALLCLOSE-STRICT-001
-            zones:
-            - ao_eval
-            - jastrow_eval
-            - jastrow_grad_lap
-            - det_eval
-            - coulomb
-            - wf_kinetic
-        reference:
-          expression: np.asarray(cb.radial.coefficients)
-          role: retained-independent-full-mathematical-reference
-        site: tests/test_jqmc_kernel/test_jqmc_derivatives.py::test_composite_bspline_j3_basis_grads_vs_auto#comparison-2
-    pytest_node: tests/test_jqmc_kernel/test_jqmc_derivatives.py::test_composite_bspline_j3_basis_grads_vs_auto
-    required_parameter_cases:
-    - quantity: ln_Psi
-    - quantity: e_L
-    required_precision_modes:
-    - full
-  # END evidence node: VM-MATH-AD-ORACLE-001 :: tests/test_jqmc_kernel/test_jqmc_derivatives.py::test_composite_bspline_j3_basis_grads_vs_auto
   # BEGIN evidence node: VM-MATH-AD-ORACLE-001 :: tests/test_jqmc_kernel/test_jqmc_derivatives.py::test_dtn_force_vs_auto
   - executable_checks:
       unchanged-full-strict-1:

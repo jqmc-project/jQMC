@@ -32,12 +32,18 @@
 # ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
-from jqmc._setting import ATOL_ORBITAL_EMBEDDING_MATCH, RTOL_ORBITAL_EMBEDDING_MATCH
+from jqmc._setting import (
+    ATOL_NONVACUITY_DISTINCTION,
+    ATOL_ORBITAL_EMBEDDING_MATCH,
+    RTOL_NONVACUITY_DISTINCTION,
+    RTOL_ORBITAL_EMBEDDING_MATCH,
+)
 import os
 import sys
 from pathlib import Path
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 import pytest
 
@@ -874,8 +880,12 @@ class TestMOsConversions:
         assert np.linalg.norm(embedding @ overlap @ (identity_cart - euclidean_projector).T) > 100 * atol
 
     @pytest.mark.light
-    def test_cart_to_spherical_projection_is_invariant_to_cartesian_ao_normalization(self):
-        """Changing Cartesian component conventions must not change the projected MO."""
+    def test_cart_to_spherical_refuses_per_component_scaled_contractions(self):
+        """Cartesian components of one shell share one contraction; per-component scaled input is refused.
+
+        Every Cartesian component is normalized on its own, so a file that stores a
+        different contraction scale per component no longer describes one shell.
+        """
         fixture = os.path.join(
             os.path.dirname(os.path.dirname(__file__)),
             "trexio_example_files",
@@ -891,36 +901,15 @@ class TestMOsConversions:
             num_ao_prim=aos_cart.num_ao_prim,
             orbital_indices=aos_cart.orbital_indices,
             exponents=np.asarray(aos_cart.exponents),
-            coefficients=np.asarray(aos_cart.coefficients) * component_scales[orbital],
+            coefficients=np.asarray(aos_cart._stored_coefficients) * component_scales[orbital],
             angular_momentums=aos_cart.angular_momentums,
             polynominal_order_x=aos_cart.polynominal_order_x,
             polynominal_order_y=aos_cart.polynominal_order_y,
             polynominal_order_z=aos_cart.polynominal_order_z,
         )
-        mos_rescaled = MOs_data(
-            num_mo=mos_cart.num_mo,
-            aos_data=aos_rescaled,
-            mo_coefficients=np.asarray(mos_cart.mo_coefficients) / component_scales[None, :],
-        )
-
-        projected = mos_cart.to_spherical()
-        projected_rescaled = mos_rescaled.to_spherical()
-        r_carts = np.asarray(
-            [[0.13, -0.21, 0.34], [0.72, 0.18, -0.43], [-0.51, 0.62, 0.27]],
-            dtype=np.float64,
-        )
-        values = np.asarray(compute_MOs(mos_data=projected, r_carts=r_carts))
-        values_rescaled = np.asarray(compute_MOs(mos_data=projected_rescaled, r_carts=r_carts))
-        gradients = tuple(np.asarray(x) for x in compute_MOs_grad(mos_data=projected, r_carts=r_carts))
-        gradients_rescaled = tuple(np.asarray(x) for x in compute_MOs_grad(mos_data=projected_rescaled, r_carts=r_carts))
-        laplacian = np.asarray(compute_MOs_laplacian(mos_data=projected, r_carts=r_carts))
-        laplacian_rescaled = np.asarray(compute_MOs_laplacian(mos_data=projected_rescaled, r_carts=r_carts))
-        atol_value, rtol_value = get_tolerance_min(["ao_eval", "mo_eval"], "strict")
-        atol_deriv, rtol_deriv = get_tolerance_min(["ao_grad_lap", "mo_grad", "mo_lap"], "strict")
-        np.testing.assert_allclose(values_rescaled, values, atol=atol_value, rtol=rtol_value)
-        for actual, expected in zip(gradients_rescaled, gradients, strict=True):
-            np.testing.assert_allclose(actual, expected, atol=atol_deriv, rtol=rtol_deriv)
-        np.testing.assert_allclose(laplacian_rescaled, laplacian, atol=atol_deriv, rtol=rtol_deriv)
+        mos_rescaled = MOs_data(num_mo=mos_cart.num_mo, aos_data=aos_rescaled, mo_coefficients=mos_cart.mo_coefficients)
+        with pytest.raises(ValueError, match=r"Shell with l=\d+ at nucleus \d+ is incomplete: \d+ Cartesian AOs found\."):
+            mos_rescaled.to_spherical()
 
     @pytest.mark.light
     def test_complex_bloch_sphe_cart_roundtrip_preserves_twist_and_mos(self):
@@ -1571,6 +1560,162 @@ class TestMOsPeriodic:
             step=1.0e-3,
             direction="cartesian-basis",
         )
+        jax.clear_caches()
+
+
+# ---------------------------------------------------------------------------
+# Implicit-identity MOs (``MOs_data.build_identity``) on molecular, periodic
+# real, complex Bloch and B-spline AO leaves.  The implicit wrapper skips the
+# coefficient contraction, so its value / gradient / Laplacian (standalone and
+# fused) are checked against two independent references: the same AO leaf
+# wrapped with an explicit dense ``C = I`` (the contraction branch), and
+# forward-mode AD of the implicit wrapper's own value.
+# ---------------------------------------------------------------------------
+
+_IMPLICIT_IDENTITY_MO_CASES = [
+    pytest.param("H2_ae_ccpvdz_cart.h5", id="molecular-cartesian"),
+    pytest.param("water_ccecp_ccpvqz.h5", id="molecular-spherical-ecp"),
+    pytest.param("lithium.h5", id="periodic-gamma-pgto"),
+    pytest.param("lithium_k025.h5", id="periodic-complex-bloch-pgto"),
+    pytest.param("bspline", id="periodic-bspline"),
+]
+
+
+def _implicit_identity_mos_case(case: str) -> tuple[MOs_data, MOs_data, np.ndarray]:
+    """Return implicit-identity MOs, dense ``C = I`` MOs of the same AO leaf, and electron positions."""
+    if case == "bspline":
+        aos_data = _pmo_bspline_leaf(_pmo_cubic_structure())
+    else:
+        fixture = Path(__file__).resolve().parents[1] / "trexio_example_files" / case
+        _, aos_data, *_ = read_trexio_file(trexio_file=str(fixture), store_tuple=True)
+    implicit = MOs_data.build_identity(aos_data=aos_data)
+    dense = MOs_data.build(
+        aos_data=aos_data,
+        mo_coefficients=np.eye(aos_data.num_ao, dtype=implicit.mo_coefficients.dtype),
+    )
+    rng = np.random.default_rng(20261124)
+    structure = aos_data.structure_data
+    if structure.pbc_flag:
+        r_carts = rng.uniform(0.05, 0.95, size=(4, 3)) @ np.asarray(structure.cell)
+    else:
+        r_carts = 1.2 * rng.standard_normal((4, 3))
+    return implicit, dense, np.asarray(r_carts, dtype=np.float64)
+
+
+def _forward_mode_value_derivatives(mos_data: MOs_data, r_carts: np.ndarray) -> tuple[list[np.ndarray], np.ndarray]:
+    """Cartesian gradient components and Laplacian of ``compute_MOs`` by forward-mode AD.
+
+    The MO value at electron ``j`` depends only on ``r_j``. One JVP with the
+    tangent ``e_d`` on every electron therefore gives ``d/dr_{j,d}`` for all
+    electrons at once, and the nested JVP gives the diagonal second derivative.
+    """
+    positions = jnp.asarray(r_carts)
+
+    def value(points):
+        return compute_MOs(mos_data=mos_data, r_carts=points)
+
+    gradients = []
+    laplacian = None
+    for axis in range(3):
+        tangent = jnp.zeros_like(positions).at[:, axis].set(1.0)
+
+        def first_derivative(points, tangent=tangent):
+            return jax.jvp(value, (points,), (tangent,))[1]
+
+        gradient, second_derivative = jax.jvp(first_derivative, (positions,), (tangent,))
+        gradients.append(np.asarray(gradient))
+        laplacian = np.asarray(second_derivative) if laplacian is None else laplacian + np.asarray(second_derivative)
+    return gradients, laplacian
+
+
+def _assert_nonvacuous_vgl_reference(grad_x, grad_y, grad_z, laplacian) -> None:
+    """Require nonzero references whose Cartesian components are mutually distinguishable."""
+    for block in (grad_x, grad_y, grad_z, laplacian):
+        assert np.max(np.abs(np.asarray(block))) > ATOL_NONVACUITY_DISTINCTION
+    for first, second in ((grad_x, grad_y), (grad_y, grad_z), (grad_x, grad_z)):
+        assert not np.allclose(
+            np.asarray(first), np.asarray(second), atol=ATOL_NONVACUITY_DISTINCTION, rtol=RTOL_NONVACUITY_DISTINCTION
+        )
+
+
+class TestMOsImplicitIdentity:
+    @pytest.mark.light
+    @pytest.mark.parametrize("case", _IMPLICIT_IDENTITY_MO_CASES)
+    def test_implicit_identity_vgl_matches_dense_identity(self, case: str):
+        """Implicit-identity MOs have the value, gradient and Laplacian of the dense ``C = I`` wrapper.
+
+        Both the standalone evaluators and the fused value/grad/Laplacian
+        evaluator of the implicit wrapper are compared with the same evaluators
+        of the AO leaf wrapped by an explicit identity coefficient matrix,
+        which takes the coefficient-contraction branch.
+        """
+        implicit, dense, r_carts = _implicit_identity_mos_case(case)
+        atol, rtol = get_tolerance_min(["ao_eval", "ao_grad_lap", "mo_eval", "mo_grad", "mo_lap"], "strict")
+
+        value_dense = np.asarray(compute_MOs(mos_data=dense, r_carts=r_carts))
+        gx_dense, gy_dense, gz_dense = (np.asarray(g) for g in compute_MOs_grad(mos_data=dense, r_carts=r_carts))
+        lap_dense = np.asarray(compute_MOs_laplacian(mos_data=dense, r_carts=r_carts))
+        val_f_dense, gx_f_dense, gy_f_dense, gz_f_dense, lap_f_dense = (
+            np.asarray(out) for out in compute_MOs_value_grad_lap(mos_data=dense, r_carts=r_carts)
+        )
+        assert np.max(np.abs(value_dense)) > ATOL_NONVACUITY_DISTINCTION
+        _assert_nonvacuous_vgl_reference(gx_dense, gy_dense, gz_dense, lap_dense)
+        _assert_nonvacuous_vgl_reference(gx_f_dense, gy_f_dense, gz_f_dense, lap_f_dense)
+
+        value = np.asarray(compute_MOs(mos_data=implicit, r_carts=r_carts))
+        gx, gy, gz = (np.asarray(g) for g in compute_MOs_grad(mos_data=implicit, r_carts=r_carts))
+        lap = np.asarray(compute_MOs_laplacian(mos_data=implicit, r_carts=r_carts))
+        val_f, gx_f, gy_f, gz_f, lap_f = (
+            np.asarray(out) for out in compute_MOs_value_grad_lap(mos_data=implicit, r_carts=r_carts)
+        )
+        for block in (value, gx, gy, gz, lap, val_f, gx_f, gy_f, gz_f, lap_f):
+            assert np.isfinite(block).all()
+
+        np.testing.assert_allclose(value, value_dense, atol=atol, rtol=rtol)
+        np.testing.assert_allclose(gx, gx_dense, atol=atol, rtol=rtol)
+        np.testing.assert_allclose(gy, gy_dense, atol=atol, rtol=rtol)
+        np.testing.assert_allclose(gz, gz_dense, atol=atol, rtol=rtol)
+        np.testing.assert_allclose(lap, lap_dense, atol=atol, rtol=rtol)
+        np.testing.assert_allclose(val_f, val_f_dense, atol=atol, rtol=rtol)
+        np.testing.assert_allclose(gx_f, gx_f_dense, atol=atol, rtol=rtol)
+        np.testing.assert_allclose(gy_f, gy_f_dense, atol=atol, rtol=rtol)
+        np.testing.assert_allclose(gz_f, gz_f_dense, atol=atol, rtol=rtol)
+        np.testing.assert_allclose(lap_f, lap_f_dense, atol=atol, rtol=rtol)
+        jax.clear_caches()
+
+    @pytest.mark.light
+    @pytest.mark.parametrize("case", _IMPLICIT_IDENTITY_MO_CASES)
+    def test_implicit_identity_derivatives_match_forward_mode_ad(self, case: str):
+        """Implicit-identity MO gradients and Laplacians equal forward-mode AD of the implicit MO value.
+
+        The reference differentiates ``compute_MOs`` of the implicit wrapper
+        itself, so it shares no code with the analytical gradient and
+        Laplacian branches. The AD reference inherits the ``ao_eval``
+        precision of the differentiated value, which bounds the comparison.
+        """
+        implicit, _dense, r_carts = _implicit_identity_mos_case(case)
+        atol_grad, rtol_grad = get_tolerance_min(["ao_eval", "ao_grad_lap", "mo_grad"], "strict")
+        atol_lap, rtol_lap = get_tolerance_min(["ao_eval", "ao_grad_lap", "mo_lap"], "strict")
+
+        (gx_ad, gy_ad, gz_ad), lap_ad = _forward_mode_value_derivatives(implicit, r_carts)
+        _assert_nonvacuous_vgl_reference(gx_ad, gy_ad, gz_ad, lap_ad)
+
+        gx, gy, gz = (np.asarray(g) for g in compute_MOs_grad(mos_data=implicit, r_carts=r_carts))
+        lap = np.asarray(compute_MOs_laplacian(mos_data=implicit, r_carts=r_carts))
+        _val_f, gx_f, gy_f, gz_f, lap_f = (
+            np.asarray(out) for out in compute_MOs_value_grad_lap(mos_data=implicit, r_carts=r_carts)
+        )
+        for block in (gx, gy, gz, lap, gx_f, gy_f, gz_f, lap_f):
+            assert np.isfinite(block).all()
+
+        np.testing.assert_allclose(gx, gx_ad, atol=atol_grad, rtol=rtol_grad)
+        np.testing.assert_allclose(gy, gy_ad, atol=atol_grad, rtol=rtol_grad)
+        np.testing.assert_allclose(gz, gz_ad, atol=atol_grad, rtol=rtol_grad)
+        np.testing.assert_allclose(lap, lap_ad, atol=atol_lap, rtol=rtol_lap)
+        np.testing.assert_allclose(gx_f, gx_ad, atol=atol_grad, rtol=rtol_grad)
+        np.testing.assert_allclose(gy_f, gy_ad, atol=atol_grad, rtol=rtol_grad)
+        np.testing.assert_allclose(gz_f, gz_ad, atol=atol_grad, rtol=rtol_grad)
+        np.testing.assert_allclose(lap_f, lap_ad, atol=atol_lap, rtol=rtol_lap)
         jax.clear_caches()
 
 

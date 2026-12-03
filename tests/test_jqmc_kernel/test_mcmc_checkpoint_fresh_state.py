@@ -40,12 +40,16 @@ from jqmc.jqmc_mcmc import MCMC
 from tests.canonical_wavefunction_fixtures import build_canonical_hamiltonian
 from tests.test_jqmc_kernel.test_integration_checkpoint_mcmc import _build_hamiltonian
 
+
+_RUST_FP64_ONLY = pytest.mark.skip_mixed_precision(
+    reason="the Rust route computes in fp64 only; mixed precision on it is refused",
+    alternative_guarantee_ref="IMPL-DRVH-RUST-ROUTE-MIXED-REFUSAL-001",
+)
+
 pytestmark = [pytest.mark.light, pytest.mark.with_chdir]
 
 
-@pytest.mark.parametrize("rust_enabled", [False, True], ids=["xla", "rust"])
-@pytest.mark.parametrize("invalid_state", ["zero-determinant", "nonfinite-coordinate"])
-def test_checkpoint_save_rejects_fresh_invalid_wavefunction_before_writing(tmp_path, monkeypatch, rust_enabled, invalid_state):
+def _checkpoint_save_rejects_fresh_invalid_wavefunction_before_writing(tmp_path, monkeypatch, rust_enabled, invalid_state):
     """Finite old energies do not permit a fresh zero/nonfinite determinant checkpoint."""
     monkeypatch.setenv("JQMC_FLAG_RUST_ON_CPU", "1" if rust_enabled else "0")
     ham = _build_hamiltonian("H2_ae_ccpvdz_cart.h5", "none")
@@ -63,23 +67,30 @@ def test_checkpoint_save_rejects_fresh_invalid_wavefunction_before_writing(tmp_p
     assert not target.exists()
 
 
-@pytest.mark.parametrize("rust_enabled", [False, True], ids=["xla", "rust"])
-@pytest.mark.parametrize("valid_state", ["tiny-determinant", "periodic-unwrapped", "complex-periodic-unwrapped", "near-node"])
-def test_checkpoint_save_preserves_valid_finite_tail_and_small_determinants(tmp_path, monkeypatch, rust_enabled, valid_state):
+@pytest.mark.parametrize("invalid_state", ["zero-determinant", "nonfinite-coordinate"])
+def test_checkpoint_save_rejects_fresh_invalid_wavefunction_before_writing(tmp_path, monkeypatch, invalid_state):
+    """XLA route of ``_checkpoint_save_rejects_fresh_invalid_wavefunction_before_writing``."""
+    _checkpoint_save_rejects_fresh_invalid_wavefunction_before_writing(
+        tmp_path=tmp_path, monkeypatch=monkeypatch, rust_enabled=False, invalid_state=invalid_state
+    )
+
+
+@_RUST_FP64_ONLY
+@pytest.mark.parametrize("invalid_state", ["zero-determinant", "nonfinite-coordinate"])
+def test_checkpoint_save_rejects_fresh_invalid_wavefunction_before_writing_rust(tmp_path, monkeypatch, invalid_state):
+    """Rust route of ``_checkpoint_save_rejects_fresh_invalid_wavefunction_before_writing``; the Rust route computes in fp64 only."""
+    _checkpoint_save_rejects_fresh_invalid_wavefunction_before_writing(
+        tmp_path=tmp_path, monkeypatch=monkeypatch, rust_enabled=True, invalid_state=invalid_state
+    )
+
+
+def _checkpoint_save_preserves_valid_finite_tail_and_small_determinants(tmp_path, monkeypatch, rust_enabled, valid_state):
     """Validation uses finite log determinants, with no radius or small-value cutoff."""
     monkeypatch.setenv("JQMC_FLAG_RUST_ON_CPU", "1" if rust_enabled else "0")
     if valid_state == "tiny-determinant":
+        # Stored MOs are orthonormal, so the determinant underflows by moving the
+        # electrons away from the molecule instead of scaling the MOs.
         ham = _build_hamiltonian("Cl2_ecp_ccpvtz_cart.h5", "none")
-        gem = ham.wavefunction_data.geminal_data
-        gem = gem.replace(
-            orb_data_up_spin=gem.orb_data_up_spin.replace(
-                mo_coefficients=np.asarray(gem.orb_data_up_spin.mo_coefficients) * 1e-25
-            ),
-            orb_data_dn_spin=gem.orb_data_dn_spin.replace(
-                mo_coefficients=np.asarray(gem.orb_data_dn_spin.mo_coefficients) * 1e-25
-            ),
-        )
-        ham = ham.replace(wavefunction_data=ham.wavefunction_data.replace(geminal_data=gem))
     else:
         ham = build_canonical_hamiltonian("WF-PATTERN-016" if valid_state == "complex-periodic-unwrapped" else "WF-PATTERN-015")
     driver = MCMC(hamiltonian_data=ham, num_walkers=1, mcmc_seed=12345)
@@ -91,6 +102,12 @@ def test_checkpoint_save_preserves_valid_finite_tail_and_small_determinants(tmp_
         down -= translation
     elif valid_state == "near-node":
         up[0, 1] = up[0, 0] + np.array([1e-5, 0.0, 0.0])
+    elif valid_state == "tiny-determinant":
+        # 19 Bohr along (1, 0.8, 0.6): every orbital value stays finite (>= 2e-45)
+        # while the determinant (ln|det| ~ -761) underflows to exactly zero.
+        shift = 19.0 * np.array([1.0, 0.8, 0.6])
+        up += shift
+        down -= shift
     driver._MCMC__latest_r_up_carts = up
     driver._MCMC__latest_r_dn_carts = down
     matrix = np.asarray(compute_geminal_all_elements(ham.wavefunction_data.geminal_data, up[0], down[0]))
@@ -103,3 +120,20 @@ def test_checkpoint_save_preserves_valid_finite_tail_and_small_determinants(tmp_
     assert target.exists()
     np.testing.assert_array_equal(np.asarray(driver._MCMC__latest_r_up_carts), up)
     np.testing.assert_array_equal(np.asarray(driver._MCMC__latest_r_dn_carts), down)
+
+
+@pytest.mark.parametrize("valid_state", ["tiny-determinant", "periodic-unwrapped", "complex-periodic-unwrapped", "near-node"])
+def test_checkpoint_save_preserves_valid_finite_tail_and_small_determinants(tmp_path, monkeypatch, valid_state):
+    """XLA route of ``_checkpoint_save_preserves_valid_finite_tail_and_small_determinants``."""
+    _checkpoint_save_preserves_valid_finite_tail_and_small_determinants(
+        tmp_path=tmp_path, monkeypatch=monkeypatch, rust_enabled=False, valid_state=valid_state
+    )
+
+
+@_RUST_FP64_ONLY
+@pytest.mark.parametrize("valid_state", ["tiny-determinant", "periodic-unwrapped", "complex-periodic-unwrapped", "near-node"])
+def test_checkpoint_save_preserves_valid_finite_tail_and_small_determinants_rust(tmp_path, monkeypatch, valid_state):
+    """Rust route of ``_checkpoint_save_preserves_valid_finite_tail_and_small_determinants``; the Rust route computes in fp64 only."""
+    _checkpoint_save_preserves_valid_finite_tail_and_small_determinants(
+        tmp_path=tmp_path, monkeypatch=monkeypatch, rust_enabled=True, valid_state=valid_state
+    )

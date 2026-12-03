@@ -95,7 +95,7 @@ num_gfmc_collect_steps = 5
 # jqmc-tool commands that read each run's results.
 POST = {
     "mcmc": ["mcmc", "compute-energy", "restart.h5", "-w", "10", "-b", "5"],
-    "vmc": ["vmc", "analyze-output", "out"],
+    "vmc": ["vmc", "analyze-output", "jqmc_output.jsonl"],
     "lrdmc-bra": ["lrdmc", "compute-energy", "restart.h5", "-w", "25", "-b", "10", "-c", "5"],
 }
 # "E = -1.13 +- 0.015 Ha." (compute-energy) and "   1  -1.161(18)  ..." rows (analyze-output).
@@ -168,7 +168,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="jqmc-installed-run-") as directory:
         work = Path(directory)
         shutil.copy(trexio, work / trexio.name)
-        run([tool, "trexio", "convert-to", trexio.name, "-j2", "1.0", "-j3", "mo"], work)
+        run([tool, "trexio", "convert-to", trexio.name, "-j2", "1.0", "-j3", "ao-small"], work)
         for job_type, section in SECTIONS.items():
             job = work / job_type
             job.mkdir()

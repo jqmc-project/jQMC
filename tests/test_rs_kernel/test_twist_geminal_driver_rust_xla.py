@@ -200,7 +200,7 @@ def test_twist_geminal_gfmc_rust_matches_xla(case, driver):
     jax.clear_caches()
 
 
-def _run_mcmc(hamiltonian, rust, counts, *, param_deriv=True, force_chunk_injection=False):
+def _run_mcmc(hamiltonian, rust, counts, *, param_deriv=True, force_chunk_injection=False, geminal_basis=False):
     with _backend(rust), _native_ctx(counts, inject_mcmc_normals=rust, force_chunk_injection=force_chunk_injection):
         run = MCMC(
             hamiltonian_data=hamiltonian,
@@ -211,12 +211,14 @@ def _run_mcmc(hamiltonian, rust, counts, *, param_deriv=True, force_chunk_inject
             epsilon_AS=0.0,
             comput_log_WF_param_deriv=param_deriv,
         )
+        if geminal_basis:
+            run._MCMC__set_param_gradient_flags(lambda_basis_exp=True, lambda_basis_coeff=True)
         run.run(num_mcmc_steps=_MCMC_STEPS)
     return run
 
 
 @pytest.mark.light
-@pytest.mark.parametrize("case", ["agp", "agpn", "sd_untied", "sd_tr"])
+@pytest.mark.parametrize("case", ["agp", "agpn", "sd_untied", "sd_tr", "sd_tr-geminal-basis"])
 def test_twist_geminal_mcmc_rust_matches_xla(case):
     """Production MCMC native complex per-step sweep equals XLA at k != Gamma (AGP, AGPn, untied and tied SD).
 
@@ -226,12 +228,15 @@ def test_twist_geminal_mcmc_rust_matches_xla(case):
     and native complex e_L every measurement and the XLA run no native method. Acceptance counts,
     PRNG keys and final walkers must be byte-identical; stored complex e_L and w_L, and for every
     case each optimizer derivative source component (direct, d_p, d_pbar), agree within
-    the Rust/XLA consistency envelope, including AGPn occupations.
+    the Rust/XLA consistency envelope, including AGPn occupations. The geminal-basis case adds
+    the Gaussian exponent and coefficient blocks of the geminal AOs, whose complex sources must
+    keep a nonzero imaginary part.
     """
-    hamiltonian = build_case(case)
+    geminal_basis = case.endswith("-geminal-basis")
+    hamiltonian = build_case(case.removesuffix("-geminal-basis"))
     xla_counts, rust_counts = collections.Counter(), collections.Counter()
-    xla = _run_mcmc(hamiltonian, False, xla_counts)
-    rust = _run_mcmc(hamiltonian, True, rust_counts)
+    xla = _run_mcmc(hamiltonian, False, xla_counts, geminal_basis=geminal_basis)
+    rust = _run_mcmc(hamiltonian, True, rust_counts, geminal_basis=geminal_basis)
     assert sum(xla_counts.values()) == 0, dict(xla_counts)
     assert rust_counts["mcmc_sweep_complex_batch"] == _MCMC_STEPS, dict(rust_counts)
     assert rust_counts["e_L_complex_batch"] == _MCMC_STEPS, dict(rust_counts)
@@ -245,7 +250,12 @@ def test_twist_geminal_mcmc_rust_matches_xla(case):
         assert rust_value.shape == xla_value.shape and np.all(np.isfinite(rust_value)) and np.all(np.isfinite(xla_value))
         _assert_value_parity(rust_value, xla_value, f"{case}: MCMC stored {name}")
     assert np.iscomplexobj(xla.e_L) and np.max(np.abs(np.asarray(xla.e_L).imag)) > 0.0
-    blocks = hamiltonian.wavefunction_data.get_variational_blocks(state_token=("twist-rust-xla", 0), opt_geminal=True)
+    blocks = hamiltonian.wavefunction_data.get_variational_blocks(
+        state_token=("twist-rust-xla", 0),
+        opt_geminal=True,
+        opt_lambda_basis_exp=geminal_basis,
+        opt_lambda_basis_coeff=geminal_basis,
+    )
     rust_sources = rust._optimization_derivative_sources(blocks=blocks)
     xla_sources = xla._optimization_derivative_sources(blocks=blocks)
     compared = 0
@@ -260,6 +270,8 @@ def test_twist_geminal_mcmc_rust_matches_xla(case):
             assert rust_value.dtype == xla_value.dtype, f"{case}: {rust_source.name}.{component} dtype"
             assert np.all(np.isfinite(rust_value)) and np.all(np.isfinite(xla_value))
             _assert_value_parity(rust_value, xla_value, f"{case}: MCMC source {rust_source.name}.{component}")
+            if rust_source.name.startswith("lambda_basis_"):
+                assert np.max(np.abs(xla_value.imag)) > 0.0, f"{case}: {rust_source.name} source is real"
             compared += 1
     assert compared >= 3, f"{case}: only {compared} source components compared"
     jax.clear_caches()

@@ -10,12 +10,24 @@ plain_language: >-
   parameters. On a two-nucleus, two-electron Slater-determinant input with the ECP on either nucleus,
   the XLA plain and inverse-update evaluators and the Rust kernel each equal an independent numpy
   projection (authored octahedral rule, closed-form determinant ratio). The reference is the ideal
-  float64 physical value; each backend runs at its configured precision (in mixed, float32 AO
-  evaluation on both the XLA and the native standalone path, float64 Coulomb/determinant accumulation)
-  and is judged at the strict tolerance of the zones on its own path, in full and mixed separately.
+  float64 physical value; XLA runs at its configured precision (in mixed, float32 AO evaluation and
+  float64 Coulomb/determinant accumulation), the Rust route computes in fp64 only, and each is judged at the
+  strict tolerance of the zones on its own path, XLA in full and mixed separately, Rust in full.
+  On water with the O ccECP and both H written as PySCF vanishing ECPs (z_core 0, only zero
+  coefficients), with every electron nearer an H than the O, the NN=1 non-local energy of the reader
+  output on XLA and Rust equals the projector summed over every nucleus on the raw terms, judged at
+  the strict tolerance of the coulomb, ao_eval, det_eval and det_ratio zones, XLA in full and mixed,
+  Rust in full.
 verdict_methods:
 - VM-MATH-REFERENCE-001
 required_evidence:
 - verdict_method: VM-MATH-REFERENCE-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_ecp_local.py::test_ecp_nonlocal_mixed_ecp_all_electron_matches_independent_projection
+  - pytest_node: tests/test_jqmc_kernel/test_ecp_local_xla.py::test_ecp_nonlocal_mixed_ecp_all_electron_matches_independent_projection
+  - pytest_node: tests/test_jqmc_kernel/test_trexio_wrapper.py::test_pyscf_vanishing_ecp_atom_does_not_displace_the_nonlocal_projector
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]
+  - pytest_node: tests/test_jqmc_kernel/test_trexio_wrapper.py::test_pyscf_vanishing_ecp_atom_does_not_displace_the_nonlocal_projector_rust
+    required_precision_modes: [full]
+    required_parameter_cases: [{}]

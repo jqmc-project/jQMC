@@ -52,6 +52,7 @@ import jax
 import jax.numpy as jnp
 from jax import typing as jnpt
 
+from jqmc._precision import cast_to_zone
 from jqmc.determinant import AGPn_data, compute_geminal_all_elements
 from jqmc.hamiltonians import Hamiltonian_data, compute_local_energy, compute_local_energy_fast
 from jqmc.wavefunction import Wavefunction_data, evaluate_ln_wavefunction
@@ -154,8 +155,18 @@ def compute_grad_ln_Psi(
 
         if not source_mode:
             return jax.grad(lambda w: jnp.real(_ln(w)))(wf)
+
+        # Source mode differentiates the complex log ln Psi = ln|Psi| + i arg(Psi)
+        # (issue #1393). ``_ln`` is the real ln|Psi|, so its imaginary part is zero;
+        # the phase derivative comes from arg(det G) (the Jastrow factor is real).
+        def _arg(w: Wavefunction_data) -> jax.Array:
+            wm = w.with_param_grad_mask(**flags) if flags else w
+            G = compute_geminal_all_elements(wm.geminal_data, r_up, r_dn)
+            G = cast_to_zone(G, "det_eval", wm.geminal_data._determinant_dtype_jnp)
+            return jnp.angle(jnp.linalg.slogdet(G)[0])
+
         grad_real = jax.grad(lambda w: jnp.real(_ln(w)))(wf)
-        grad_imag = jax.grad(lambda w: jnp.imag(_ln(w)))(wf)
+        grad_imag = jax.grad(_arg)(wf)
 
         def _source(g_real: jax.Array, g_imag: jax.Array, parameter: jax.Array) -> jax.Array:
             return g_real if jnp.iscomplexobj(parameter) else g_real + 1.0j * g_imag

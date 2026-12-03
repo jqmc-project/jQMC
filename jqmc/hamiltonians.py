@@ -43,7 +43,6 @@ See :mod:`jqmc._precision` for details.
 import collections.abc
 import dataclasses
 import importlib
-import weakref
 from logging import getLogger
 from os import PathLike
 from typing import Any, TypeVar
@@ -59,16 +58,16 @@ from flax import struct
 from jax import jit
 from jax import typing as jnpt
 
+from . import _output_json as jsonl
 from ._precision import get_dtype_jnp
-from ._setting import (
-    AO_IMAGE_TRUNCATION_ATOL,
-    MO_ORTHONORMALITY_WARNING_THRESHOLD,
-)
+from ._setting import AO_IMAGE_TRUNCATION_ATOL
 from .atomic_orbital import (
+    AO_radial_shell_data,
     AOs_base_data,
     AOs_cart_gto_data,
     AOs_cart_pgto_data,
     AOs_composite_data,
+    AOs_GTO_base_data,
     AOs_bspline_tiled_complex_data,
     AOs_sphe_gto_data,
     AOs_sphe_pgto_data,
@@ -84,9 +83,18 @@ from .coulomb_potential import (
     compute_coulomb_potential,
     compute_coulomb_potential_fast,
 )
-from .determinant import Det_ratio_streaming_state, Det_streaming_state
+from .determinant import (
+    Det_ratio_streaming_state,
+    Det_streaming_state,
+    lambda_normalization_atol,
+    lambda_normalization_residual,
+    mo_orthonormality_atol,
+    mo_orthonormality_residual,
+    open_shell_canonical_residual,
+)
 from .jastrow_factor import Jastrow_data
 from .molecular_orbital import MOs_data
+from .orbital_tiling import TiledOrbitalSet_data
 from .structure import Structure_data, _strain_structure_data
 from .wavefunction import (
     Wavefunction_data,
@@ -108,6 +116,11 @@ jax.config.update("jax_traceback_filtering", "off")
 num_sep_line = 66
 
 
+def _twist_group_name(idx: int) -> str:
+    """Return the combined-input HDF5 group name: ``twist_000``, ``twist_001``, ..."""
+    return f"twist_{int(idx):03d}"
+
+
 def _is_twist_average_layout(group: h5py.Group) -> bool:
     """Recognize a combined input from its payload, including incomplete ones.
 
@@ -127,7 +140,7 @@ def _require_twist_average_layout(group: h5py.Group) -> int:
         raise ValueError("twist-averaged input requires a positive integer /_meta/n_twist")
     if len(group["twists"]) != count:
         raise ValueError("twist-averaged input requires exactly the declared twist groups")
-    expected = {f"twist_{index:03d}" for index in range(int(count))}
+    expected = {_twist_group_name(index) for index in range(int(count))}
     if set(group["twists"]) != expected or any(not isinstance(child, h5py.Group) for child in group["twists"].values()):
         raise ValueError("twist-averaged input requires exactly the declared twist groups")
     return int(count)
@@ -173,17 +186,33 @@ class Hamiltonian_data:
         """Check attributes of the class.
 
         This function checks the consistencies among the arguments. After the
-        component checks pass, the MO orthonormality of the determinant part
-        is diagnosed by :py:func:`_warn_mo_orthonormality`; that diagnostic
-        only logs a warning and never raises.
+        component checks pass, every MO set used by the geminal must be
+        orthonormal in its AO overlap (:py:func:`_require_mo_orthonormality`),
+        an open-shell geminal must be in the open-shell canonical form
+        (:py:func:`_require_open_shell_canonical_form`), and an AGP / AGPn
+        pairing matrix must satisfy ``<G|G> = N_pairs``
+        (:py:func:`_require_lambda_normalization`).
 
         Raises:
             ValueError: If there is an inconsistency in a dimension of a given argument,
-                or a Jastrow component's periodicity / lattice differs from ``structure_data``.
+                the Coulomb or a Jastrow component's periodicity differs from
+                ``structure_data``, a Jastrow component's lattice differs from it,
+                a geminal MO set is not orthonormal in its AO overlap, an
+                open-shell geminal is not in the open-shell canonical form, or a
+                pairing matrix is not normalized.
         """
+        self._sanity_check_components()
+        _require_mo_orthonormality(self.wavefunction_data)
+        _require_open_shell_canonical_form(self.wavefunction_data)
+        _require_lambda_normalization(self.wavefunction_data)
+
+    def _sanity_check_components(self) -> None:
+        """Every check of :py:meth:`sanity_check` except the MO orthonormality refusal."""
         self.structure_data.sanity_check()
         self.coulomb_potential_data.sanity_check()
         self.wavefunction_data.sanity_check()
+        if self.coulomb_potential_data.structure_data.pbc_flag != self.structure_data.pbc_flag:
+            raise ValueError("Coulomb potential and Hamiltonian structure_data must have the same pbc_flag.")
         from .atomic_orbital import _structure_data_equal
         from .orbital_tiling import TiledOrbitalSet_data
 
@@ -202,7 +231,6 @@ class Hamiltonian_data:
             # Jastrow components evaluate with their own structure; their
             # periodicity must be the Hamiltonian's (issue #147).
             self.wavefunction_data.jastrow_data.check_structure_consistency(self.structure_data)
-        _warn_mo_orthonormality(self.wavefunction_data)
 
     @classmethod
     def build(
@@ -392,34 +420,48 @@ class Hamiltonian_data:
         After load, every periodic ``AOs_*_data`` is re-expanded via
         :py:func:`_apply_image_expansion_post_load`.
 
-        .. warning::
+        .. note::
 
-            **Round-trip equality is precision-mode-dependent.** The six
-            post-load hooks below (``_apply_image_expansion_post_load``,
-            ``_apply_ewald_rebuild_post_load``, ``_apply_jastrow_structure_backfill_post_load``,
-            ``_apply_{ao_basis,geminal,dtn}_dtype_alignment_post_load``)
-            normalise the loaded values to the **active precision zone**
-            so the JIT cache stays stable across SR iterations. In the current
-            mixed map this casts AO exponents / coefficients and DTN params
-            from float64 to float32; ``det_eval`` remains float64, so a real
-            lambda_matrix stays float64 (and a complex one stays complex128). The
-            ``save_to_hdf5`` -> ``load_from_hdf5`` round-trip is therefore
-            **NOT bit-exact across precision modes**:
+            **Model storage is separate from evaluation precision.** The
+            post-load hooks rebuild periodic AO and Ewald data, restore legacy
+            Jastrow structure references, and align Gaussian, geminal and DTN
+            parameter storage. Gaussian radial exponents / coefficients and
+            DTN independent coefficients use float64 storage in both modes;
+            loading in mixed mode does not quantize them. Geminal alignment
+            follows ``det_eval``, which remains float64 in both policies,
+            and preserves complex components in a complex128 lambda matrix.
 
-            - full mode: identity (fp64/complex128 arithmetic).
-            - mixed mode: loaded values match the original
-              up to the loosest zone tolerance among ``(ao_eval, jastrow_eval,
-              det_eval)``. Use :py:func:`jqmc._setting.get_tol_hdf5_roundtrip`
-              for any round-trip equality assertion (NEVER inline
-              ``pytest.approx(abs=1e-14)`` or ``np.testing.assert_array_equal``;
-              both fail under mixed precision). The project policy is
-              "every tolerance in jqmc/_setting.py".
+            Gaussian and DTN fields already stored as float64 retain their
+            values and dtype. Legacy float32 fields are widened to float64,
+            preserving the stored values but not recovering precision lost
+            before saving. Numerical comparisons of evaluated wavefunctions
+            or observables may use ``jqmc._setting.get_tol_hdf5_roundtrip``;
+            its zone-aware tolerance is separate from exact stored-field
+            comparisons. See "HDF5 save/load round-trip semantics" in the
+            mixed-precision technical note in the jQMC manual.
 
         Args:
             filepath (str, optional): file path
 
         Returns:
             Hamiltonian_data: An instance of Hamiltonian_data.
+        """
+        obj = Hamiltonian_data._load_for_canonicalization(filepath)
+        _require_mo_orthonormality(obj.wavefunction_data)
+        _require_open_shell_canonical_form(obj.wavefunction_data)
+        _require_lambda_normalization(obj.wavefunction_data)
+        return obj
+
+    @staticmethod
+    def _load_for_canonicalization(filepath: str | PathLike[str]) -> "Hamiltonian_data":
+        """:py:meth:`load_from_hdf5` without its final MO orthonormality, open-shell canonical-form and pairing-matrix normalization refusals.
+
+        Only ``jqmc-tool vmc average-wf`` uses it: the arithmetic mean of
+        orthonormal MO rows is not orthonormal, nor is the mean of normalized
+        pairing matrices normalized, so the averaged file is read
+        here, put into its canonical form with
+        :py:meth:`jqmc.wavefunction.Wavefunction_data.canonicalized`, written
+        back and then loaded with :py:meth:`load_from_hdf5`.
         """
         with h5py.File(filepath, "r") as f:
             if _is_twist_average_layout(f):
@@ -431,7 +473,7 @@ class Hamiltonian_data:
                 )
             obj = _load_dataclass_from_hdf5(Hamiltonian_data, f)
         obj = _apply_image_expansion_post_load(obj)
-        obj = _apply_ewald_rebuild_post_load(obj)
+        obj = _apply_ewald_rebuild_post_load(obj, from_hdf5=True)
         obj = _apply_jastrow_structure_backfill_post_load(obj)
         obj = _apply_ao_basis_dtype_alignment_post_load(obj)
         obj = _apply_geminal_dtype_alignment_post_load(obj)
@@ -442,24 +484,8 @@ class Hamiltonian_data:
         # boundary, this rejects persisted DTN cutoffs that violate the
         # min-image smoothness bound (2*L_f < R_inscribed) before the loaded
         # Hamiltonian can be evaluated.
-        obj.sanity_check()
+        obj._sanity_check_components()
         return obj
-
-
-def _aos_overlap_unavailable_reason(aos_data: AOs_base_data) -> str | None:
-    """Why :py:func:`compute_overlap_matrix` gives no usable overlap for ``aos_data`` (``None`` if it does).
-
-    Every concrete AO leaf owns an overlap kernel except a molecular
-    (open-boundary) :class:`AOs_composite_data`, which has no shared cell to
-    integrate over (its ``_compute_overlap_matrix`` raises
-    ``NotImplementedError`` by design); the MO orthonormality diagnostic
-    therefore skips it explicitly. The standalone complex B-spline leaf is
-    measured like every other leaf: its overlap is the exact cell Gram
-    matrix.
-    """
-    if isinstance(aos_data, AOs_composite_data) and not aos_data.structure_data.pbc_flag:
-        return "molecular AO composite (no shared cell)"
-    return None
 
 
 def _compute_mo_gram_matrix(
@@ -508,7 +534,9 @@ def _compute_mo_orthonormality_metrics(
 def _orthonormality_metrics_from_gram(
     gram: npt.NDArray[np.float64] | npt.NDArray[np.complex128],
 ) -> tuple[float, float]:
-    """The two metrics of :py:func:`_compute_mo_orthonormality_metrics` from an MO Gram matrix."""
+    """The two metrics of :py:func:`_compute_mo_orthonormality_metrics` from an MO Gram matrix (zero when empty)."""
+    if np.asarray(gram).size == 0:
+        return 0.0, 0.0
     diagonal = np.real(np.diag(gram))
     normalization_deviation = float(np.max(np.abs(diagonal - 1.0)))
     scale = np.sqrt(np.clip(np.outer(diagonal, diagonal), 0.0, None))
@@ -518,64 +546,86 @@ def _orthonormality_metrics_from_gram(
     return normalization_deviation, non_orthogonality
 
 
-#: Metrics of the MO orthonormality diagnostic per ``MOs_data`` object, kept
-#: while that object is alive (``id`` -> (weak reference, metrics)). A
-#: Hamiltonian loaded from HDF5 and then passed to MCMC / GFMC is checked twice
-#: in one run; the second check reuses the metrics instead of the AO overlap
-#: (issue #247). The warning itself is still emitted on every check.
-_MO_ORTHONORMALITY_METRICS: dict[int, tuple[weakref.ref, tuple[float, float]]] = {}
-
-
-def _mo_orthonormality_metrics_once(
-    orb_data: MOs_data,
+def _mo_gram_blocks(
+    orb_data: MOs_data | TiledOrbitalSet_data,
     dense_overlap: collections.abc.Callable[[AOs_base_data], npt.ArrayLike],
-) -> tuple[float, float]:
-    """Metrics of ``orb_data``, computed once per object.
+) -> list[npt.NDArray]:
+    r"""MO Gram blocks whose block-diagonal assembly is the MO Gram matrix of ``orb_data``.
 
-    The Gram matrix comes from the AO leaf's ``_overlap_gram``, which uses the
-    closed-form overlap of plane-wave leaves and blocks (no ``num_ao^2`` array)
-    and ``dense_overlap`` otherwise.
+    Every block comes from an AO leaf's structured ``_overlap_gram`` (closed
+    form for plane waves, exact cross blocks for composites, ``dense_overlap``
+    otherwise); no supercell or dense plane-wave overlap is formed.
+
+    * :class:`MOs_data`: one block ``conj(C) S C^T``. Implicit identity MOs give
+      ``S`` itself; on :class:`AOs_bspline_tiled_complex_data` that is one block
+      per primitive k (:py:meth:`AOs_bspline_tiled_complex_data._overlap_k_blocks`).
+    * :class:`TiledOrbitalSet_data`: one block per primitive k block,
+      ``conj(C_k) S_k C_k^T`` with ``S_k`` the primitive-cell overlap of its
+      backend (``C_k = 1`` for a backend that supplies the final bands), and
+      its complex conjugate under logical conjugation. The final orbitals are
+      the block orbitals divided by ``sqrt(N_k)`` and integrated over the
+      ``N_k``-cell supercell, so each supercell block equals ``S_k``-Gram.
+
+    Orbitals of different primitive k are exactly orthogonal over the
+    supercell (their Bloch phases differ by a supercell reciprocal vector that
+    is not a primitive one), so every entry outside the blocks is zero.
     """
-    key = id(orb_data)
-    cached = _MO_ORTHONORMALITY_METRICS.get(key)
-    if cached is not None and cached[0]() is orb_data:
-        return cached[1]
+    if isinstance(orb_data, TiledOrbitalSet_data):
+        blocks = []
+        for block in orb_data.blocks:
+            backend = block.backend
+            coefficients = np.eye(int(backend.num_ao)) if block.coefficients is None else np.asarray(block.coefficients)
+            gram = np.asarray(backend._overlap_gram(coefficients, coefficients, dense_overlap))
+            blocks.append(np.conj(gram) if block.conjugate else gram)
+        return blocks
     aos_data = orb_data.aos_data
-    coefficients = np.asarray(orb_data.mo_coefficients)
-    metrics = _orthonormality_metrics_from_gram(aos_data._overlap_gram(coefficients, coefficients, dense_overlap))
-    _MO_ORTHONORMALITY_METRICS[key] = (
-        weakref.ref(orb_data, lambda _ref, key=key: _MO_ORTHONORMALITY_METRICS.pop(key, None)),
-        metrics,
-    )
-    return metrics
+    if orb_data.identity:
+        if isinstance(aos_data, AOs_bspline_tiled_complex_data):
+            return list(aos_data._overlap_k_blocks())
+        coefficients = np.eye(int(aos_data.num_ao))
+    else:
+        coefficients = np.asarray(orb_data.mo_coefficients)
+    return [np.asarray(aos_data._overlap_gram(coefficients, coefficients, dense_overlap))]
 
 
-def _warn_mo_orthonormality(wavefunction_data: Wavefunction_data) -> None:
-    """Warn when the determinant MOs are not orthonormal in the AO metric.
+def _mo_orthonormality_metrics(
+    orb_data: MOs_data | TiledOrbitalSet_data,
+    dense_overlap: collections.abc.Callable[[AOs_base_data], npt.ArrayLike],
+) -> tuple[float, float, float]:
+    """``(max|M - I|, max|M_ii - 1|, max normalized |M_ij|)`` of ``orb_data``, recomputed on every call.
 
-    Diagnostic only: never raises, never mutates. For every
-    :class:`MOs_data` reachable from ``wavefunction_data.geminal_data``
-    (``orb_data_up_spin`` / ``orb_data_dn_spin`` of SD, AGPn, or an AGP whose
-    orbital data are MOs), the metrics of
-    :py:func:`_compute_mo_orthonormality_metrics` are compared with
-    :data:`jqmc._setting.MO_ORTHONORMALITY_WARNING_THRESHOLD`, and one
-    ``logger.warning`` is emitted per channel where either exceeds it (or is
-    not finite). The two numbers are always logged at debug level. Skipped
-    explicitly (debug log only): no geminal, AO-basis orbital data (no MOs),
-    an empty MO set, and AO leaves without a defined overlap (see
-    :py:func:`_aos_overlap_unavailable_reason`). The Gram matrix comes from the
-    AO leaf's ``_overlap_gram``: plane-wave leaves and the plane-wave blocks of
-    composites use their closed-form overlap and never form a ``num_ao^2``
-    array; other leaves use the dense overlap, computed at most once per AO
-    leaf object per call (issue #247). The metrics are computed once per
-    ``MOs_data`` object for as long as it lives, so the HDF5 load and the MCMC /
-    GFMC initialization of one run share them; the warning is still emitted on
-    every check. This runs from :py:meth:`Hamiltonian_data.sanity_check`
-    (build, HDF5 load, MCMC / GFMC initialization), never per optimization step.
+    The Gram blocks come from :py:func:`_mo_gram_blocks`; entries outside the
+    blocks are exactly zero, so the maxima over the blocks are those of ``M``.
+    """
+    # np.max (not the builtin max) so that a NaN in any block propagates.
+    per_block = [
+        (mo_orthonormality_residual(gram), *_orthonormality_metrics_from_gram(gram))
+        for gram in _mo_gram_blocks(orb_data, dense_overlap)
+    ]
+    return tuple(float(value) for value in np.max(np.asarray([(0.0, 0.0, 0.0), *per_block]), axis=0))
+
+
+def _require_mo_orthonormality(wavefunction_data: Wavefunction_data) -> None:
+    """Refuse a wave function whose geminal MO sets are not orthonormal in their AO overlap.
+
+    Every MO set used by a geminal (``orb_data_up_spin`` / ``orb_data_dn_spin``
+    of an SD, AGPn or MO-basis AGP: dense or implicit-identity
+    :class:`MOs_data`, or tiled :class:`TiledOrbitalSet_data`) must satisfy
+    ``max|M - I| <= atol`` on every entry of its Gram matrix
+    ``M = conj(C) S C^T``, with ``atol`` from :py:func:`mo_orthonormality_atol`.
+    A Gram matrix that is not finite fails as well. AO-basis orbital data
+    carry no MO set. The Gram matrix comes from :py:func:`_mo_gram_blocks`
+    (structured overlaps only), and every check recomputes its metrics from the
+    current coefficients and overlap. A set whose overlap cannot be evaluated is refused
+    too. This runs from :py:meth:`Hamiltonian_data.sanity_check` and from every
+    HDF5 load route, never per optimization step.
+
+    Raises:
+        ValueError: an MO set that is not orthonormal, or whose overlap cannot
+            be evaluated.
     """
     geminal_data = wavefunction_data.geminal_data
     if geminal_data is None:
-        logger.debug("MO orthonormality check skipped: the wavefunction has no geminal.")
         return
     geminal_name = type(geminal_data).__name__
     overlap_by_aos: dict[int, Any] = {}
@@ -591,50 +641,118 @@ def _warn_mo_orthonormality(wavefunction_data: Wavefunction_data) -> None:
     orb_data_up = geminal_data.orb_data_up_spin
     orb_data_dn = geminal_data.orb_data_dn_spin
     if orb_data_dn is orb_data_up:
-        channels = ((f"{geminal_name} spin-up/dn", orb_data_up),)
+        channels = (("up/dn", orb_data_up),)
     else:
-        channels = ((f"{geminal_name} spin-up", orb_data_up), (f"{geminal_name} spin-dn", orb_data_dn))
-    for label, orb_data in channels:
-        if not isinstance(orb_data, MOs_data):
-            logger.debug(f"MO orthonormality check skipped for {label}: orbital data is {type(orb_data).__name__}, not MOs.")
-            continue
-        if int(orb_data.num_mo) == 0:
-            logger.debug(f"MO orthonormality check skipped for {label}: no MOs.")
-            continue
-        aos_data = orb_data.aos_data
-        if orb_data.identity and isinstance(aos_data, AOs_bspline_tiled_complex_data):
-            # The exact tiled overlap is block diagonal in primitive k, but
-            # materialising its full supercell-rank matrix would reintroduce an
-            # O(N^2) setup allocation solely for this optional warning.
-            logger.debug(f"MO orthonormality check skipped for {label}: implicit tiled identity basis.")
-            continue
-        unavailable_reason = _aos_overlap_unavailable_reason(aos_data)
-        if unavailable_reason is not None:
-            logger.debug(f"MO orthonormality check skipped for {label}: no usable AO overlap, {unavailable_reason}.")
-            continue
-        normalization_deviation, non_orthogonality = _mo_orthonormality_metrics_once(orb_data, dense_overlap)
+        channels = (("up", orb_data_up), ("dn", orb_data_dn))
+    atol = mo_orthonormality_atol()
+    for spin, orb_data in channels:
+        label = f"{geminal_name} spin-{spin}"
+        if isinstance(orb_data, AOs_base_data):
+            continue  # an AO-basis AGP: no MO set
+        if not isinstance(orb_data, (MOs_data, TiledOrbitalSet_data)):
+            raise ValueError(f"MO orthonormality of {label}: unsupported orbital data {type(orb_data).__name__}.")
+        try:
+            residual, normalization_deviation, non_orthogonality = _mo_orthonormality_metrics(orb_data, dense_overlap)
+        except NotImplementedError as exc:
+            raise ValueError(
+                f"MO orthonormality of {label} ({type(orb_data).__name__}) cannot be evaluated, so the wave function "
+                f"is refused: {exc}"
+            ) from exc
         logger.debug(
-            f"MO orthonormality ({label}): max|M_ii - 1| = {normalization_deviation:.3e}, "
-            f"max_(i!=j) |M_ij|/sqrt(M_ii M_jj) = {non_orthogonality:.3e}."
-        )
-        # Written as "not (both within)" so that non-finite metrics (NaN / inf
-        # MO coefficients) also warn instead of silently passing.
-        within = (
-            normalization_deviation <= MO_ORTHONORMALITY_WARNING_THRESHOLD
-            and non_orthogonality <= MO_ORTHONORMALITY_WARNING_THRESHOLD
-        )
-        if not within:
-            logger.warning(
-                f"MOs are not orthonormal in the AO metric M = conj(C) S C^T ({label}, {int(orb_data.num_mo)} MOs): "
-                f"max|M_ii - 1| = {normalization_deviation:.3e}, "
-                f"max_(i!=j) |M_ij|/sqrt(M_ii M_jj) = {non_orthogonality:.3e} "
-                f"(warning threshold {MO_ORTHONORMALITY_WARNING_THRESHOLD:.1e}). "
-                "Hint: QE-derived periodic MOs written before the unit-cell normalization convention carry a common "
-                "sqrt(Omega) scale and are expected to warn; physics is unaffected. Newer QE conversions are "
-                "unit-cell normalized (pure pgto also orthonormalized); truncated pw and the pgto+pw / "
-                "pgto+bspline kinds can still warn on their natural projection non-orthogonality, which "
-                "does not affect a single determinant."
+            jsonl.MO_ORTHONORMALITY(
+                data=geminal_name, spin=spin, max_diag_deviation=normalization_deviation, max_offdiag=non_orthogonality
             )
+        )
+        # Written as "not within" so that a non-finite Gram matrix is refused too.
+        if not residual <= atol:
+            raise ValueError(
+                f"MOs are not orthonormal in the AO overlap M = conj(C) S C^T ({label}, {int(orb_data.num_mo)} MOs): "
+                f"max|M - I| = {residual:.3e} exceeds {atol:.1e} (max|M_ii - 1| = {normalization_deviation:.3e}, "
+                f"max_(i!=j) |M_ij|/sqrt(M_ii M_jj) = {non_orthogonality:.3e}). Every MO set used by a geminal is "
+                "stored orthonormal; a file written before this convention (for example with sqrt(Omega)-scaled or "
+                "non-orthonormal projected MOs) is refused and cannot be converted: regenerate the Hamiltonian from "
+                "its TREXIO or QE source."
+            )
+
+
+def _require_open_shell_canonical_form(wavefunction_data: Wavefunction_data) -> None:
+    """Refuse an open-shell geminal whose unpaired orbitals are not in the open-shell canonical form.
+
+    In the up orbitals the geminal is written in, with their overlap ``M``,
+    the unpaired columns ``U`` and the paired block ``L`` must satisfy
+    ``U^H M U = 1`` and ``U^H M L Q^H = 0`` (``Q = 1`` without time reversal,
+    ``Q = U U^H M`` with it), measured by
+    :py:func:`jqmc.determinant.open_shell_canonical_residual` against
+    :py:func:`mo_orthonormality_atol`. A residual that is not finite fails as
+    well. A closed shell, and a tiled SD, have nothing to check. It runs where
+    :py:func:`_require_mo_orthonormality` runs.
+
+    Raises:
+        ValueError: the geminal is not in the canonical form, or the form cannot be evaluated.
+    """
+    geminal_data = wavefunction_data.geminal_data
+    if geminal_data is None:
+        return
+    label = type(geminal_data).__name__
+    try:
+        pairing = geminal_data._open_shell_pairing()
+        if pairing is None:
+            return
+        residual = open_shell_canonical_residual(*pairing, time_reversal=bool(geminal_data.time_reversal))
+    except NotImplementedError as exc:
+        raise ValueError(
+            f"the open-shell canonical form of {label} cannot be evaluated, so the wave function is refused: {exc}"
+        ) from exc
+    atol = mo_orthonormality_atol()
+    # Written as "not within" so that a non-finite residual is refused too.
+    if not residual <= atol:
+        raise ValueError(
+            f"the unpaired orbitals of the open-shell {label} are not in the open-shell canonical form "
+            f"(U^H M U = 1 and U^H M L Q^H = 0 in the geminal orbitals): residual {residual:.3e} is not finite or exceeds {atol:.1e}. "
+            "Every open-shell geminal is stored in this form: pass the unpaired coefficients (lambda_unpaired, or the "
+            "unpaired columns of lambda_matrix) in this form explicitly, or build the geminal through a producer (the "
+            "TREXIO / QE converters, to_AGP / to_AGPn) or Wavefunction_data.canonicalized(), which emit it. A file "
+            "written before this convention is refused and cannot be converted: regenerate it from its TREXIO or QE "
+            "source."
+        )
+
+
+def _require_lambda_normalization(wavefunction_data: Wavefunction_data) -> None:
+    """Refuse an AGP / AGPn geminal whose paired block is not normalized to the number of pairs.
+
+    The convention is ``<G|G> = Tr(lambda_p^H M_up lambda_p M_dn^T) = N_pairs``
+    with ``lambda_p`` the paired block, ``M`` the Gram matrix of the orbitals
+    the geminal is written in (the AO overlap of an AO-basis AGP,
+    ``conj(C) S C^T`` of an MO-basis AGP or an AGPn, taken through the
+    structured AO overlap) and ``N_pairs = num_electron_dn``. The wave function
+    is refused when ``|<G|G> / N_pairs - 1|`` exceeds
+    :py:func:`jqmc.determinant.lambda_normalization_atol` or is not finite. It
+    runs where :py:func:`_require_mo_orthonormality` runs.
+
+    Raises:
+        ValueError: the pairing matrix is not normalized, or its overlap cannot be evaluated.
+    """
+    from .determinant import AGP_data, AGPn_data
+
+    geminal_data = wavefunction_data.geminal_data
+    if not isinstance(geminal_data, (AGP_data, AGPn_data)):
+        return  # an SD carries no pairing matrix
+    label = type(geminal_data).__name__
+    try:
+        residual = lambda_normalization_residual(geminal_data)
+    except NotImplementedError as exc:
+        raise ValueError(
+            f"the pairing-matrix normalization of {label} cannot be evaluated, so the wave function is refused: {exc}"
+        ) from exc
+    atol = lambda_normalization_atol()
+    # Written as "not within" so that a non-finite norm is refused too.
+    if not residual <= atol:
+        raise ValueError(
+            f"the {label} pairing matrix is not normalized: |<G|G>/N_pairs - 1| = {residual:.3e} exceeds {atol:.1e}, "
+            f"with <G|G> = Tr(lambda_p^H M_up lambda_p M_dn^T) and N_pairs = {int(geminal_data.num_electron_dn)}. "
+            "Every pairing matrix is stored with <G|G> = N_pairs; normalize a hand-built one with normalized(). A file "
+            "written before this convention is refused and cannot be converted: regenerate it."
+        )
 
 
 def get_num_electrons(filepath: str = "hamiltonian_data.h5") -> tuple[int, int]:
@@ -904,13 +1022,20 @@ def _save_item(group: h5py.Group, name: str, value: Any) -> None:
                     _save_item(subgroup, str(i), v)
         else:
             group.create_dataset(name, data=np.array([]))
-    elif isinstance(value, (int, float, bool, str)):
+    elif isinstance(value, (int, float, bool, str, np.number, np.bool_)):
+        # The scalar types of the list branch above. NumPy scalars reach here
+        # from saved objects (an AO ``num_ao`` held as ``numpy.int64``).
         group.attrs[name] = value
     else:
-        try:
-            group.attrs[name] = value
-        except Exception:
-            pass
+        # Any other type raises (issue #1394): a dropped value would leave the
+        # file without the item, and the reader would fall back to a default.
+        # A value that is deliberately not saved is excluded by name at its
+        # owner (as the tiled-orbital writer does), never here.
+        raise TypeError(
+            f"cannot save {name!r} to HDF5: a {type(value).__module__}.{type(value).__qualname__} value has no "
+            "HDF5 form in the jQMC writer (supported: arrays, dataclasses, mappings, sequences, and int, float, "
+            "bool, str or NumPy number scalars)."
+        )
 
 
 def _detile_aos_data_for_save(
@@ -942,37 +1067,14 @@ def _detile_aos_data_for_save(
 #
 # For periodic Ewald_data:
 #   - Save: persist (eta, r_real_cut, g_max), integer indices + structure_data reference
-#   - Drop: real_image_list, g_vectors, g_factors, ii_energy (all derived)
-#   - Load: rebuild via build_ewald_data(eta_override=saved_eta)
+#     (Ewald_data stores no derived table)
+#   - Load: rebuild via build_ewald_data(eta_override=saved_eta) with the saved
+#     real-space indices
 #   - Benefit: forward-compatible across changes to reciprocal-cutoff sweep
 #
 # Molecular checkpoints short-circuit the AO/Ewald logic (pbc_flag=False;
 # Ewald_data=None). The pattern ensures every fixture round-trips bit-
 # identically while enabling schema evolution without breaking old checkpoints.
-def _strip_derived_arrays_for_save(ewald_data: Ewald_data) -> Ewald_data:
-    """Strip derived arrays from ``Ewald_data`` before HDF5 serialisation.
-
-    See module preamble for the light-save contract. Persist only the three
-    setup-scalars ``(eta, r_real_cut, g_max)``, integer index tuples and the
-    ``structure_data`` reference. The heavy tables ``real_image_list`` / ``g_vectors`` /
-    ``g_factors`` and the precomputed ``ii_energy`` are rebuilt at load
-    time via :py:func:`build_ewald_data` with ``eta_override=eta``, so the
-    checkpoint stays forward-compatible across changes to the
-    image-enumeration heuristic or the reciprocal-cutoff sweep.
-
-    Molecular-context safety: ``Ewald_data`` only appears under
-    ``Coulomb_potential_data`` for periodic systems; the recursive
-    serializer never reaches this helper on a molecular checkpoint
-    because the parent has ``ewald_data=None``.
-    """
-    return ewald_data.replace(
-        real_image_list=None,
-        g_vectors=None,
-        g_factors=None,
-        ii_energy=0.0,
-    )
-
-
 def _save_dataclass_to_hdf5(group: h5py.Group, obj: Any) -> None:
     """Recursively save a dataclass to an HDF5 group.
 
@@ -1011,12 +1113,6 @@ def _save_dataclass_to_hdf5(group: h5py.Group, obj: Any) -> None:
         group.attrs["image_truncation_tol"] = float(getattr(obj, "_image_truncation_tol", AO_IMAGE_TRUNCATION_ATOL))
         obj = _detile_aos_data_for_save(obj)
 
-    # Periodic ``Ewald_data`` keeps setup scalars and integer indices on disk;
-    # heavy arrays / ii_energy are rebuilt at load time via build_ewald_data
-    # with eta_override=saved_eta (see module preamble for details).
-    if isinstance(obj, Ewald_data):
-        obj = _strip_derived_arrays_for_save(obj)
-
     # Save class name for verification/reconstruction
     group.attrs["_class_name"] = obj.__class__.__name__
     group.attrs["_module_name"] = obj.__class__.__module__
@@ -1024,9 +1120,6 @@ def _save_dataclass_to_hdf5(group: h5py.Group, obj: Any) -> None:
     tiled_payloads = {}
     for field in dataclasses.fields(obj):
         value = getattr(obj, field.name)
-        if field.name == "ao_coefficient_scales" and not value:
-            # An absent field already denotes the legacy unit-scale layout.
-            continue
         if isinstance(value, TiledOrbitalSet_data):
             save_tiled_orbitals(group.create_group(field.name), value, tiled_payloads)
         else:
@@ -1036,7 +1129,11 @@ def _save_dataclass_to_hdf5(group: h5py.Group, obj: Any) -> None:
 # Returns Any: an HDF5 group may encode a Python list, a dict, or a nested
 # dataclass (dispatched by the _is_list / _is_dict / _class_name attrs).
 def _load_group(grp: h5py.Group) -> Any:
-    """Reconstruct a list / dict / nested dataclass from an HDF5 group."""
+    """Reconstruct a list / dict / nested dataclass from an HDF5 group.
+
+    Raises:
+        ValueError: If the group carries none of the writer's markers.
+    """
     if grp.attrs.get("_is_list"):
         lst = []
         # Combine keys from subgroups/datasets and attributes
@@ -1061,8 +1158,14 @@ def _load_group(grp: h5py.Group) -> Any:
         module = importlib.import_module(module_name)
         sub_cls = getattr(module, class_name)
         return _load_dataclass_from_hdf5(sub_cls, grp)
-    # Fallback for dicts saved without _is_dict or unknown structures
-    return {k: _load_item(grp[k]) for k in grp.keys()}
+    # The writers mark every group they create (``_save_item``,
+    # ``_save_dataclass_to_hdf5``, ``save_tiled_orbitals``); any other group
+    # has no defined meaning and is refused rather than read as a dict.
+    raise ValueError(
+        f"HDF5 group {grp.name!r} has an unknown structure: it carries none of the markers the jQMC writer sets "
+        "(_is_list, _is_dict, or _class_name with _module_name). The file was not written by this jQMC version "
+        "or was modified; regenerate it with this version."
+    )
 
 
 # Returns Any: dispatches to dataset decoding (ndarray/str) or _load_group
@@ -1130,6 +1233,18 @@ def _load_dataclass_from_hdf5(cls: type[T], group: h5py.Group) -> T:
             providers.append(provider)
         if providers[0] != providers[1]:
             raise ValueError("SD HDF5 cannot mix tiled and ordinary orbital providers")
+
+    # The Gaussian AO layout changed without a conversion: a GTO group with a
+    # field this version does not define (e.g. ``ao_coefficient_scales``) is
+    # an older layout and is refused.
+    declared = {field.name for field in dataclasses.fields(cls)}
+    undeclared = sorted(name for name in group.keys() if name not in declared)
+    if undeclared and issubclass(cls, (AOs_GTO_base_data, AO_radial_shell_data)):
+        raise ValueError(
+            f"The HDF5 group of {cls.__name__} holds {undeclared}, which this jQMC version does not define: "
+            "the file was written in an older layout and is not read. Regenerate it with this version "
+            "(for example with `jqmc-tool trexio convert-to`)."
+        )
 
     init_args = {}
     tiled_payloads = {}
@@ -1327,10 +1442,9 @@ def _restore_shared_jastrow_after_load(jastrow: Jastrow_data) -> Jastrow_data:
 
     j3 = jastrow.jastrow_three_body_data
     if j3 is not None:
-        # A detiled complex pGTO is stored as a molecular GTO with k=0.
-        # Its complex MO matrix is valid only after image reconstruction,
-        # so defer the full sanity check until the live AO type is restored.
-        # Reject phase-bearing input before reconstruction can change it.
+        # A detiled pGTO is stored as a molecular GTO with k=0, so defer the
+        # full sanity check until the live AO type is restored. Reject a
+        # non-GTO or phase-bearing J3 before reconstruction can change it.
         _validate_j3_phase_free_basis(j3.orb_data)
         # Expansion uses the reference cell; reject mismatched children before
         # that reconstruction could normalize their serialized structures.
@@ -1392,18 +1506,17 @@ def _apply_image_expansion_post_load(ham: "Hamiltonian_data") -> "Hamiltonian_da
     return ham.replace(wavefunction_data=new_wf)
 
 
-def _apply_ewald_rebuild_post_load(ham: "Hamiltonian_data") -> "Hamiltonian_data":
-    """Rebuild ``Ewald_data`` heavy tables after an HDF5 load.
+def _apply_ewald_rebuild_post_load(ham: "Hamiltonian_data", *, from_hdf5: bool) -> "Hamiltonian_data":
+    """Rebuild ``Ewald_data`` from its saved setup scalars.
 
-    The HDF5 ``light save`` path (see module preamble and
-    :py:func:`_strip_derived_arrays_for_save`) persists only the three
+    The HDF5 save path (see module preamble) persists the three
     setup-scalars ``(eta, r_real_cut, g_max)``, integer index tuples and the
-    ``structure_data`` reference on every periodic ``Ewald_data``. The
-    heavy arrays ``real_image_list`` / ``g_vectors`` / ``g_factors`` and
-    the precomputed ``ii_energy`` therefore arrive as ``None`` / ``0.0``
-    on load and must be reconstructed via :py:func:`build_ewald_data`
-    with ``eta_override=saved_eta`` so the loaded Hamiltonian is
-    immediately usable by the Coulomb dispatch shims.
+    ``structure_data`` reference on every periodic ``Ewald_data``. The data
+    is rebuilt via :py:func:`build_ewald_data` with the saved scalars.
+    With ``from_hdf5=True`` (an HDF5 load) the saved real-space image indices
+    are restored verbatim; with ``from_hdf5=False`` (an already-built
+    Hamiltonian, e.g. after a strain) they are selected again for the
+    current cell.
 
     Molecular Hamiltonians (``structure_data.pbc_flag == False``)
     short-circuit to a no-op --- the ``Ewald_data`` field is ``None`` on
@@ -1419,12 +1532,10 @@ def _apply_ewald_rebuild_post_load(ham: "Hamiltonian_data") -> "Hamiltonian_data
     saved_eta = float(cd.ewald_data.eta)
     saved_r_real_cut = float(cd.ewald_data.r_real_cut)
     saved_g_max = float(cd.ewald_data.g_max)
-    # HDF5 strips Cartesian tables but persists integer tuples. Preserve that
-    # exact real-space topology across enumeration-policy updates. Calls on
-    # an already-built Hamiltonian (e.g. after strain) still reselect tables.
-    saved_real_indices = (
-        cd.ewald_data.real_image_indices if cd.ewald_data.real_image_list is None and cd.ewald_data.real_image_indices else None
-    )
+    # An HDF5 load preserves the exact saved real-space topology across
+    # enumeration-policy updates. Calls on an already-built Hamiltonian
+    # (e.g. after strain) reselect the images for the current cell.
+    saved_real_indices = cd.ewald_data.real_image_indices if from_hdf5 and cd.ewald_data.real_image_indices else None
     gd = ham.wavefunction_data.geminal_data
     n_electron = int(gd.num_electron_up) + int(gd.num_electron_dn)
     if saved_eta <= 0.0:

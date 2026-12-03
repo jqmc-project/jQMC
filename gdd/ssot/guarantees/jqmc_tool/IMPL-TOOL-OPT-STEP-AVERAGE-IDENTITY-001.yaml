@@ -5,7 +5,7 @@ plain_language: >-
   jqmc-tool vmc average-wf with a single molecular, periodic-Gamma or combined twist input writes a file whose every
   dataset and attribute equals the input bitwise, plus root provenance attributes that the loaders ignore
   (opt_step_average_sources with the given path, opt_step_average_steps with the N of _opt_step_N.h5, an empty
-  opt_step_average_leaves); the output loads through Hamiltonian_data.load_from_hdf5 or, for combined inputs, load_twist for every
+  opt_step_average_leaves and an empty opt_step_average_mo_orthonormalized, so no MO row is rewritten); the output loads through Hamiltonian_data.load_from_hdf5 or, for combined inputs, load_twist for every
   twist. With several inputs the provenance names the inputs in order, their step numbers, their count and the uniform
   weighting.
 verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001]

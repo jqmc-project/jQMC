@@ -38,7 +38,7 @@ required_evidence:
 - verdict_method: VM-IMPL-BACKEND-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_lrdmc_mesh_chain_rust.py::test_rust_lrdmc_chain_matches_xla_anchors
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {case: h8_bspline_real_jdtn, policy: categorical}
     - {case: h8_bspline_twist_jdtn, policy: categorical}

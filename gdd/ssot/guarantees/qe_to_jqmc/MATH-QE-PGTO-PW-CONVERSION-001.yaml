@@ -9,9 +9,12 @@ plain_language: >-
   Gamma and fractional twist (1/4,-1/8,3/8). At five fixed fractional
   points, including an image pair and a negative coordinate, compare
   every converted MO in both spin channels to independent Gaussian image
-  enumeration on [-4,4]^3 plus elementary Fourier sums. Use active AO
-  precision and existing same-mode AO/MO strict tolerance, without per-band
-  rescaling, random points or cond(G) selection. No external QE/TREXIO file
+  enumeration on [-4,4]^3 plus elementary Fourier sums of the projection,
+  transformed by the Loewdin factor conj(M^{-1/2}) that the converter's
+  orthonormalization applies to the packaged occupied rows C (M = conj(C) S C^T
+  in the AO overlap S of the emitted leaf, formed in NumPy). Use active AO
+  precision and existing same-mode AO/MO strict tolerance, without other
+  per-band rescaling, random points or cond(G) selection. No external QE/TREXIO file
   is used. Actual PW scaling, pGTO normalization, PW ordering and Bloch-sign
   faults must fail after a passing baseline. This asserts preservation of
   the supplied projection, not lossless equality to an original finite

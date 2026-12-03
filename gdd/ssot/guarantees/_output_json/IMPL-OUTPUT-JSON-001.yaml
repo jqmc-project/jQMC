@@ -1,0 +1,45 @@
+id: IMPL-OUTPUT-JSON-001
+kind: implementation
+name: A VMC run writes its printed results to jqmc_output.jsonl at full precision
+plain_language: >-
+  A single-twist job_type = "vmc" run of the jqmc CLI writes jqmc_output.jsonl in the working directory from MPI rank
+  0 only; the session of any other rank neither truncates, appends, ends nor fails a run. Its run, step and end
+  records, merged, hold the fields of its log at verbosity "high" and "low": every line the run prints through a
+  recorded line, formatted by its template from the values the file stores for it, gives exactly the printed text, so
+  every number is stored at full precision, and every other printed line with a number is a known non-result (the
+  header, the basis tables, the initial walker coordinates, compilation times, timing-table headers, device lists and
+  the unit line of the stress and pressure tables). restart = true appends a run with cumulative step numbers, restart
+  = false truncates an existing file, and an exception raised after the run is identified as a single-twist VMC run
+  (during a step, or in the restart validation before sampling) leaves a run and an error record and no end record. An
+  error after the command-line arguments are accepted and before the run is identified (a TOML file that cannot be
+  read, a missing required key, an invalid job_type) writes a run record with job_type null, holding what was recorded
+  so far, and its error record, which merge_run and read_runs accept, with no steps; a missing required key exits with
+  status 1, prints nothing on standard error, and its error record has type SystemExit and the printed text as
+  message. Such a run goes to the file of its verbosity (jqmc_output.jsonl from rank 0 when the verbosity is not
+  known), truncates it for restart = false and appends to it for restart = true or when restart is not known. An
+  argument error writes no record, and an error record that cannot be written, flushed or closed does not replace the
+  exception that stopped the run. TOML date and time inputs are echoed as before and recorded as the printed string.
+  Every record is a line ending with a newline: read_runs ignores a last line without one, the record cut off by a run killed
+  while writing it, so the earlier runs stay readable and the cut-off run has no end record, and raises on any other line
+  that is not a record. Before a session appends to an existing file (jqmc_output.jsonl or a per-rank file) that does not
+  end with a newline, it truncates the file after its last newline and logs one warning naming the file.
+verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001, VM-ERROR-DISPOSITION-001]
+required_evidence:
+- verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_integration_cli.py::TestCLI::test_jqmc_cli_run_vmc
+  - pytest_node: tests/test_jqmc_kernel/test_output_json.py::test_a_run_without_restart_truncates_an_existing_file
+  - pytest_node: tests/test_jqmc_kernel/test_output_json.py::test_only_the_writer_rank_opens_writes_and_finishes_the_file
+  - pytest_node: tests/test_jqmc_kernel/test_output_json.py::test_toml_date_and_time_inputs_are_echoed_unchanged_and_recorded_as_printed
+  - pytest_node: tests/test_jqmc_kernel/test_output_json.py::test_read_runs_ignores_a_torn_last_line
+  - pytest_node: tests/test_jqmc_kernel/test_output_json.py::test_a_restart_removes_a_torn_last_line_before_appending
+- verdict_method: VM-ERROR-DISPOSITION-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_output_json.py::test_read_runs_raises_on_a_corrupt_line_that_is_not_the_last
+  - pytest_node: tests/test_jqmc_kernel/test_output_json.py::test_an_exception_after_the_run_record_leaves_run_and_error_without_end
+  - pytest_node: tests/test_jqmc_kernel/test_output_json.py::test_a_recognized_vmc_restart_that_fails_validation_appends_run_and_error
+  - pytest_node: tests/test_jqmc_kernel/test_output_json.py::test_an_input_error_before_the_run_starts_writes_a_run_with_job_type_null_and_its_error
+  - pytest_node: tests/test_jqmc_kernel/test_output_json.py::test_an_input_error_appends_when_restart_is_true_or_unknown
+  - pytest_node: tests/test_jqmc_kernel/test_output_json.py::test_with_a_per_rank_verbosity_an_input_error_is_written_to_the_rank_file
+  - pytest_node: tests/test_jqmc_kernel/test_output_json.py::test_an_argument_error_writes_no_records
+  - pytest_node: tests/test_jqmc_kernel/test_output_json.py::test_a_failure_to_write_the_error_record_does_not_hide_the_exception

@@ -1,0 +1,36 @@
+id: IMPL-BLKHIST-FINAL-OUTPUT-GATE-001
+kind: implementation
+name: The final-output gate holds exactly when the binned estimators accept the stored history
+plain_language: >-
+  has_enough_history_rows, by which the job drivers decide after the checkpoint is written whether the final
+  statistics exist yet, is true exactly when the rows of the stored history after the warmup (a trailing partial block
+  counts as a row, the warmup removes warmup / L rows) are at least the number of bins. At the boundary, bins equal to
+  the rows after the warmup and one bin more, for block lengths 1, 2 and 10, without and with a warmup and with a
+  trailing partial block, it equals the hand-evaluated row count and the public outcome of the real MCMC get_E on a
+  history of that shape (finite values, or ValueError). Through the actual MCMC CLI with eight measurements, a warmup
+  of two and six bins, the uninterrupted run prints the final energy of its checkpoint; a run stopped by the time
+  budget after six measurements (as many rows as bins, four after the warmup) ends normally with the continuation
+  message and no final energy, and its restart prints the final energy, equal to the uninterrupted one at the
+  same-mode strict policy. Both precision modes.
+verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001]
+required_evidence:
+- verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_block_history.py::test_final_output_gate_accepts_exactly_what_the_energy_estimator_accepts
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {case: per-step-bins-equal-rows}
+    - {case: per-step-one-row-short}
+    - {case: per-step-warmup-bins-equal-rows}
+    - {case: per-step-warmup-one-row-short}
+    - {case: ten-bins-equal-rows}
+    - {case: ten-one-row-short}
+    - {case: ten-partial-warmup-bins-equal-rows}
+    - {case: ten-partial-warmup-one-row-short}
+    - {case: ten-warmup-bins-equal-rows}
+    - {case: ten-warmup-one-row-short}
+    - {case: two-partial-warmup-bins-equal-rows}
+    - {case: two-partial-warmup-one-row-short}
+  - pytest_node: tests/test_jqmc_kernel/test_cli_time_budget.py::test_cli_final_output_exists_exactly_when_the_bins_fit_after_the_warmup
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]

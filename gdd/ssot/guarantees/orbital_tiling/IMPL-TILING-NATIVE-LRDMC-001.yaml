@@ -3,8 +3,8 @@ kind: implementation
 name: Native tiled LRDMC projection measurements and sector restart
 plain_language: >-
   Actual Rust LRDMC-n and LRDMC-t projection batches execute with force and
-  stress enabled for PW, B-spline, Cartesian and spherical pGTO, and both
-  PW+pGTO composite variants. Finite J1/J2 and independent supercell J3 with
+  stress enabled for PW, B-spline, Cartesian and spherical pGTO, both
+  PW+pGTO composite variants and the QE B-spline+pGTO composite. Finite J1/J2 and independent supercell J3 with
   cross-cell M, and finite DTN, are separate required families. Restricted
   and independent-spin committed QE/TREXIO ECP sources cover Gamma, general
   supertwist and a nonuniform two-sector twist ensemble. Cartesian composite
@@ -14,9 +14,12 @@ plain_language: >-
   At identical configurations the continuum T-move measurement energy and
   every atomic and raw strain derivative agree with ordinary explicit
   supercell orbitals. XLA analytical derivatives agree with autograd, and
-  Rust analytical derivatives agree with XLA, including Pulay terms. Sector
-  and weighted aggregate comparisons are required. Native method counters,
-  actual force/stress flags and evaluator guards reject silent XLA fallback.
+  Rust analytical derivatives agree with XLA, including Pulay terms. The
+  combined complex GFMC-n projection's raw Pulay stress on a tiled spherical
+  pGTO determinant agrees with XLA strain AD at the returned final
+  configuration. Sector and weighted aggregate comparisons are required.
+  Native method counters, actual force/stress flags and evaluator guards reject
+  silent XLA fallback.
   Both precisions are required. This contract uses single-rank Ewald,
   T-move and no SWCT; it does not certify statistical convergence or every
   independent LRDMC algorithm option.
@@ -27,7 +30,7 @@ required_evidence:
 - verdict_method: VM-IMPL-BACKEND-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_orbital_tiling_lrdmc.py::test_native_tiled_lrdmc_observables_and_restart
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {driver: n, backend: pw, family: j123, mode: gamma, independent: false}
     - {driver: n, backend: pw, family: j123, mode: gamma, independent: true}
@@ -173,3 +176,31 @@ required_evidence:
     - {driver: t, backend: composite_sphe, family: dtn, mode: general, independent: true}
     - {driver: t, backend: composite_sphe, family: dtn, mode: average, independent: false}
     - {driver: t, backend: composite_sphe, family: dtn, mode: average, independent: true}
+    - {driver: n, backend: composite_bspline, family: j123, mode: gamma, independent: false}
+    - {driver: n, backend: composite_bspline, family: j123, mode: gamma, independent: true}
+    - {driver: n, backend: composite_bspline, family: j123, mode: general, independent: false}
+    - {driver: n, backend: composite_bspline, family: j123, mode: general, independent: true}
+    - {driver: n, backend: composite_bspline, family: j123, mode: average, independent: false}
+    - {driver: n, backend: composite_bspline, family: j123, mode: average, independent: true}
+    - {driver: n, backend: composite_bspline, family: dtn, mode: gamma, independent: false}
+    - {driver: n, backend: composite_bspline, family: dtn, mode: gamma, independent: true}
+    - {driver: n, backend: composite_bspline, family: dtn, mode: general, independent: false}
+    - {driver: n, backend: composite_bspline, family: dtn, mode: general, independent: true}
+    - {driver: n, backend: composite_bspline, family: dtn, mode: average, independent: false}
+    - {driver: n, backend: composite_bspline, family: dtn, mode: average, independent: true}
+    - {driver: t, backend: composite_bspline, family: j123, mode: gamma, independent: false}
+    - {driver: t, backend: composite_bspline, family: j123, mode: gamma, independent: true}
+    - {driver: t, backend: composite_bspline, family: j123, mode: general, independent: false}
+    - {driver: t, backend: composite_bspline, family: j123, mode: general, independent: true}
+    - {driver: t, backend: composite_bspline, family: j123, mode: average, independent: false}
+    - {driver: t, backend: composite_bspline, family: j123, mode: average, independent: true}
+    - {driver: t, backend: composite_bspline, family: dtn, mode: gamma, independent: false}
+    - {driver: t, backend: composite_bspline, family: dtn, mode: gamma, independent: true}
+    - {driver: t, backend: composite_bspline, family: dtn, mode: general, independent: false}
+    - {driver: t, backend: composite_bspline, family: dtn, mode: general, independent: true}
+    - {driver: t, backend: composite_bspline, family: dtn, mode: average, independent: false}
+    - {driver: t, backend: composite_bspline, family: dtn, mode: average, independent: true}
+  - pytest_node: tests/test_rs_kernel/test_orbital_tiling_lrdmc.py::test_native_tiled_gfmc_n_combined_pulay_stress_matches_xla
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {}

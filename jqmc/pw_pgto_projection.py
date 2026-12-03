@@ -451,7 +451,10 @@ def _canonical_twist_cart(reference: QEReference) -> npt.NDArray[np.float64]:
 
 
 def _envelope_radius(min_exp: float, ang_l: int, tol: float) -> float:
-    """Radius where ``r^l exp(-min_exp r^2)`` drops below ``tol`` of its peak.
+    """Estimate a cutoff for the absolute envelope ``r^l exp(-min_exp r^2)``.
+
+    The tolerance enters as ``log_inv_tol = max(-log(tol), 1)``; the
+    envelope is not normalized by its peak.
 
     Solves the implicit equation ``log_inv_tol = min_exp * r^2 - l * log(r)``
     for ``r`` by a few Picard iterations (the ``l log r`` term is sub-leading
@@ -1737,7 +1740,7 @@ def project_pw_to_pgto_debug(
     independent cross-check for the production path. The two are not
     bit-identical: the Fourier path measures the overlap on the band-limited QE
     reciprocal lattice while this integrates the pGTO self-overlap on the dense
-    grid. See the ``test_fourier_vs_real_*`` tests.
+    grid.
     """
     if alpha_min is not None and alpha_min > 0.0:
         shells_per_atom = filter_shells_by_alpha_min(shells_per_atom, alpha_min)
@@ -2135,8 +2138,7 @@ def project_pw_to_mixed_debug(
 ) -> ProjectionResult:
     r"""Real-space reference twin of :func:`project_pw_to_mixed` (numpy, no JAX).
 
-    Retained only as the cross-check for the production path -- see the
-    ``test_fourier_vs_real_*`` tests.
+    Retained only as the cross-check for the production path.
     """
     cell = reference.cell
 
@@ -3017,8 +3019,7 @@ def project_pw_to_pgto_spline_debug(
 ) -> ProjectionResult:
     r"""Real-space reference twin of :func:`project_pw_to_pgto_spline` (numpy, no JAX).
 
-    Retained only as the cross-check for the production path -- see the
-    ``test_fourier_vs_real_*`` tests.
+    Retained only as the cross-check for the production path.
     """
     cell = reference.cell
     fft_grid = reference.fft_grid

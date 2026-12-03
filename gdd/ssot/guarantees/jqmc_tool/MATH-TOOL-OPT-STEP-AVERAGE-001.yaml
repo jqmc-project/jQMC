@@ -6,16 +6,21 @@ plain_language: >-
   every variational-parameter leaf that differs between the inputs (J1/J2 scalars, the J3 matrix, the DTN independent
   coefficients, the AGP lambda matrix, the AGPn lambda_diag, the determinant MO coefficients and the J3 AO radial
   exponents and contraction coefficients), the arithmetic mean of the inputs in the stored dtype, equal to an independent
-  NumPy mean of the input HDF5 arrays; elements equal in every input keep the first input's bits. Every other dataset and
+  NumPy mean of the input HDF5 arrays; elements equal in every input keep the first input's bits. The MO leaves (and the
+  AGPn lambda leaves) of an SD or AGPn whose MOs or basis were averaged are instead that mean made orthonormal in the
+  averaged AO overlap with the wavefunction kept (see MATH-TOOL-OPT-STEP-AVERAGE-INVARIANTS-001). Every other dataset and
   attribute, including parameters that were not optimized, is copied bitwise from the first input, and the averaged leaves
   are exactly the leaves the inputs change, listed by hand for each optimized-parameter combination. Covered inputs are
   molecular and periodic-Gamma single-twist files and combined twist dumps of the production twist dump writer (8 complex
   twists, shared J1/J2 and per-twist MOs); a combined input gives a combined output that loads for every twist with unchanged k-points
   and weights, and the time-reversal relation C_dn = conj(C_up) survives exactly. Every leaf that a published variational
-  block writes back through the production apply_block_update owners is accepted and averaged. The averaged single-twist
-  file reloads and its ln|Psi| at fixed electron positions is finite and equals that of the first input with the NumPy-mean
-  J1/J2/J3 and MO coefficients set directly, without re-orthonormalization. Real jqmc VMC steps (J1/J2/J3 + SD MOs) average
-  to the NumPy mean and the averaged file runs a jqmc MCMC with finite local energies. The physical quality of an average
+  block of an accepted flag combination writes back through the production apply_block_update owners is accepted and
+  averaged; a time-reversal geminal basis step moves the up and dn bases together, an independent-spin one moves them
+  independently. The averaged single-twist
+  file reloads and its ln|Psi| at fixed electron positions is finite and differs from that of the first input with the
+  NumPy-mean J1/J2/J3 and MO coefficients set directly by one constant (the orthonormalization rescales the determinant
+  only), with orthonormal MO rows. Real jqmc VMC steps (J1/J2/J3 + SD MOs) average to the NumPy mean, with orthonormalized
+  MO rows, and the averaged file runs a jqmc MCMC with finite local energies. The physical quality of an average
   over a non-converged trajectory is not claimed.
 verdict_methods: [VM-MATH-REFERENCE-001]
 required_evidence:
@@ -41,6 +46,7 @@ required_evidence:
     - {base: molecular-agpn}
     - {base: molecular-dtn}
     - {base: pbc-gamma-sd}
+    - {base: n-independent-spin-sd}
   - pytest_node: tests/test_jqmc_kernel/test_tool_vmc_average_wf.py::test_average_wf_output_evaluates_the_mean_parameter_wavefunction
     required_precision_modes: [full, mixed]
     required_parameter_cases:

@@ -11,3 +11,4 @@ required_evidence:
 - verdict_method: VM-MATH-REFERENCE-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_cart_gto_high_angular_momentum.py::test_mcmc_local_energy_cart_l7_closed_form
+  - pytest_node: tests/test_jqmc_kernel/test_cart_gto_high_angular_momentum_xla.py::test_mcmc_local_energy_cart_l7_closed_form

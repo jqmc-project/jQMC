@@ -1,7 +1,7 @@
 id: MATH-JAS-DERIVATIVE-CONSISTENCY-001
 kind: mathematical
 name: Derivative consistency of the Jastrow factor
-plain_language: Analytical gradients and Laplacians of J1, J2, J3 (AO and MO basis), the combined Jastrow, and the DTN family
+plain_language: Analytical gradients and Laplacians of J1, J2, J3 (GTO/pGTO AO basis), the combined Jastrow, and the DTN family
   equal the autodiff oracle, including the f-atom kernel and the scalar-distance derivatives.
 verdict_methods:
 - VM-MATH-AD-ORACLE-001
@@ -244,70 +244,6 @@ required_evidence:
         reference: {role: autodiff-j3-laplacian-down, expression: np.asarray(lap_dn_auto)}
         precision:
           full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [jastrow_grad_lap, ao_grad_lap]}
-  - pytest_node: tests/test_jqmc_kernel/test_jastrow.py::TestJastrowThreeBody::TestMOBasis::test_analytical_and_auto_grads_and_laplacian_Jastrow_threebody_part_with_MOs_data_molecular
-    required_parameter_cases: [{}]
-    required_precision_modes: [full]
-    executable_checks:
-      gradient-up:
-        site: tests/test_jqmc_kernel/test_jastrow.py::TestJastrowThreeBody.TestMOBasis.test_analytical_and_auto_grads_and_laplacian_Jastrow_threebody_part_with_MOs_data_molecular#comparison-2
-        comparator: numpy.testing.assert_allclose
-        actual: {role: analytical-j3-gradient-up, expression: np.asarray(grad_up_an)}
-        reference: {role: autodiff-j3-gradient-up, expression: np.asarray(grad_up_auto)}
-        precision:
-          full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [jastrow_grad_lap, ao_grad_lap, mo_grad, mo_lap]}
-      gradient-down:
-        site: tests/test_jqmc_kernel/test_jastrow.py::TestJastrowThreeBody.TestMOBasis.test_analytical_and_auto_grads_and_laplacian_Jastrow_threebody_part_with_MOs_data_molecular#comparison-3
-        comparator: numpy.testing.assert_allclose
-        actual: {role: analytical-j3-gradient-down, expression: np.asarray(grad_dn_an)}
-        reference: {role: autodiff-j3-gradient-down, expression: np.asarray(grad_dn_auto)}
-        precision:
-          full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [jastrow_grad_lap, ao_grad_lap, mo_grad, mo_lap]}
-      laplacian-up:
-        site: tests/test_jqmc_kernel/test_jastrow.py::TestJastrowThreeBody.TestMOBasis.test_analytical_and_auto_grads_and_laplacian_Jastrow_threebody_part_with_MOs_data_molecular#comparison-4
-        comparator: numpy.testing.assert_allclose
-        actual: {role: analytical-j3-laplacian-up, expression: np.asarray(lap_up_an)}
-        reference: {role: autodiff-j3-laplacian-up, expression: np.asarray(lap_up_auto)}
-        precision:
-          full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [jastrow_grad_lap, ao_grad_lap, mo_grad, mo_lap]}
-      laplacian-down:
-        site: tests/test_jqmc_kernel/test_jastrow.py::TestJastrowThreeBody.TestMOBasis.test_analytical_and_auto_grads_and_laplacian_Jastrow_threebody_part_with_MOs_data_molecular#comparison-5
-        comparator: numpy.testing.assert_allclose
-        actual: {role: analytical-j3-laplacian-down, expression: np.asarray(lap_dn_an)}
-        reference: {role: autodiff-j3-laplacian-down, expression: np.asarray(lap_dn_auto)}
-        precision:
-          full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [jastrow_grad_lap, ao_grad_lap, mo_grad, mo_lap]}
-  - pytest_node: tests/test_jqmc_kernel/test_jastrow.py::TestJastrowThreeBody::TestMOBasis::test_analytical_and_auto_grads_and_laplacian_Jastrow_threebody_part_with_MOs_data_periodic
-    required_parameter_cases: [{}]
-    required_precision_modes: [full]
-    executable_checks:
-      gradient-up:
-        site: tests/test_jqmc_kernel/test_jastrow.py::TestJastrowThreeBody.TestMOBasis.test_analytical_and_auto_grads_and_laplacian_Jastrow_threebody_part_with_MOs_data_periodic#comparison-2
-        comparator: numpy.testing.assert_allclose
-        actual: {role: analytical-j3-gradient-up, expression: np.asarray(grad_up_an)}
-        reference: {role: autodiff-j3-gradient-up, expression: np.asarray(grad_up_auto)}
-        precision:
-          full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [jastrow_grad_lap, ao_grad_lap, mo_grad, mo_lap]}
-      gradient-down:
-        site: tests/test_jqmc_kernel/test_jastrow.py::TestJastrowThreeBody.TestMOBasis.test_analytical_and_auto_grads_and_laplacian_Jastrow_threebody_part_with_MOs_data_periodic#comparison-3
-        comparator: numpy.testing.assert_allclose
-        actual: {role: analytical-j3-gradient-down, expression: np.asarray(grad_dn_an)}
-        reference: {role: autodiff-j3-gradient-down, expression: np.asarray(grad_dn_auto)}
-        precision:
-          full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [jastrow_grad_lap, ao_grad_lap, mo_grad, mo_lap]}
-      laplacian-up:
-        site: tests/test_jqmc_kernel/test_jastrow.py::TestJastrowThreeBody.TestMOBasis.test_analytical_and_auto_grads_and_laplacian_Jastrow_threebody_part_with_MOs_data_periodic#comparison-4
-        comparator: numpy.testing.assert_allclose
-        actual: {role: analytical-j3-laplacian-up, expression: np.asarray(lap_up_an)}
-        reference: {role: autodiff-j3-laplacian-up, expression: np.asarray(lap_up_auto)}
-        precision:
-          full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [jastrow_grad_lap, ao_grad_lap, mo_grad, mo_lap]}
-      laplacian-down:
-        site: tests/test_jqmc_kernel/test_jastrow.py::TestJastrowThreeBody.TestMOBasis.test_analytical_and_auto_grads_and_laplacian_Jastrow_threebody_part_with_MOs_data_periodic#comparison-5
-        comparator: numpy.testing.assert_allclose
-        actual: {role: analytical-j3-laplacian-down, expression: np.asarray(lap_dn_an)}
-        reference: {role: autodiff-j3-laplacian-down, expression: np.asarray(lap_dn_auto)}
-        precision:
-          full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [jastrow_grad_lap, ao_grad_lap, mo_grad, mo_lap]}
   - pytest_node: tests/test_jqmc_kernel/test_jastrow.py::TestJastrowCombined::test_analytical_and_auto_grads_and_laplacian_Jastrow_part_molecular
     # Selector coverage only: include_nn is unused by the builders.
     # Its True row is not evidence of a neural-network component.

@@ -165,15 +165,23 @@ def build_aos(structure: Structure_data, kind: str) -> AOs_cart_gto_data | AOs_s
 
 
 def _cart_primitives(positions: np.ndarray):
-    """(centre, alpha, coefficient, (nx, ny, nz), ao index) for the Cartesian basis."""
+    """(centre, alpha, coefficient, (nx, ny, nz), ao index) for the Cartesian basis.
+
+    Every contracted AO has unit norm: the coefficients are divided by
+    ``sqrt(c^T S c)`` with ``S_pq = (2 sqrt(a_p a_q) / (a_p + a_q))^(l + 3/2)``.
+    """
     out = []
     ao = 0
     for centre in np.asarray(positions, dtype=np.float64):
         for l, shell_exps, shell_coefs in SHELLS:
+            a = np.asarray(shell_exps, dtype=np.float64)
+            c = np.asarray(shell_coefs, dtype=np.float64)
+            overlap = (2.0 * np.sqrt(np.outer(a, a)) / np.add.outer(a, a)) ** (l + 1.5)
+            unit = c / math.sqrt(c @ overlap @ c)
             for _, poly in _shell_components("cart", l):
                 powers = (poly.count("x"), poly.count("y"), poly.count("z"))
-                for e, c in zip(shell_exps, shell_coefs, strict=True):
-                    out.append((centre, e, c, powers, ao))
+                for e, coefficient in zip(shell_exps, unit, strict=True):
+                    out.append((centre, e, float(coefficient), powers, ao))
                 ao += 1
     return out, ao
 
@@ -458,8 +466,11 @@ def build_free_electron_pw_hamiltonian(
     leaf_dn = AOs_plane_wave_complex_data.build(
         structure, np.asarray(millers_dn, dtype=np.float64) @ recip, k_point=tuple(-x for x in k)
     )
-    mos_up = MOs_data.build(aos_data=leaf_up, mo_coefficients=np.eye(n_up, dtype=np.complex128))
-    mos_dn = MOs_data.build(aos_data=leaf_dn, mo_coefficients=np.eye(n_dn, dtype=np.complex128))
+    # Orthonormal by construction: each plane wave over the cell has norm^2 V, so
+    # every orbital is one plane wave divided by sqrt(V) (a constant factor of the SD).
+    inv_sqrt_volume = 1.0 / np.sqrt(abs(np.linalg.det(cell)))
+    mos_up = MOs_data.build(aos_data=leaf_up, mo_coefficients=inv_sqrt_volume * np.eye(n_up, dtype=np.complex128))
+    mos_dn = MOs_data.build(aos_data=leaf_dn, mo_coefficients=inv_sqrt_volume * np.eye(n_dn, dtype=np.complex128))
     geminal = SD_data.build(num_electron_up=n_up, num_electron_dn=n_dn, mos_up=mos_up, mos_dn=mos_dn, time_reversal=False)
     wf = Wavefunction_data(
         geminal_data=geminal,

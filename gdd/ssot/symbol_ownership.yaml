@@ -33,6 +33,9 @@ out_of_scope_packages:
     Revisit after cutover.
   revisit: post-cutover
 ownership:
+  jqmc._block_history:
+    source: jqmc/_block_history.py
+    ledger: gdd/ssot/guarantees/_block_history.yaml
   jqmc._build_info:
     source: jqmc/_build_info.py
     ledger: gdd/ssot/guarantees/_build_info.yaml
@@ -51,6 +54,15 @@ ownership:
   jqmc._driver_helpers:
     source: jqmc/_driver_helpers.py
     ledger: gdd/ssot/guarantees/_driver_helpers.yaml
+  jqmc._marks:
+    source: jqmc/_marks.py
+    ledger: gdd/ssot/guarantees/gdd_integrity.yaml
+  jqmc._output_json:
+    source: jqmc/_output_json.py
+    ledger: gdd/ssot/guarantees/_output_json.yaml
+  jqmc._output_json_tool:
+    source: jqmc/_output_json_tool.py
+    ledger: gdd/ssot/guarantees/_output_json_tool.yaml
   jqmc._precision:
     source: jqmc/_precision.py
     ledger: gdd/ssot/guarantees/_precision.yaml
@@ -63,6 +75,9 @@ ownership:
   jqmc._setting:
     source: jqmc/_setting.py
     ledger: gdd/ssot/guarantees/_setting.yaml
+  jqmc._settings_type:
+    source: jqmc/_settings_type.py
+    ledger: gdd/ssot/guarantees/gdd_integrity.yaml
   jqmc._twist_average:
     source: jqmc/_twist_average.py
     ledger: gdd/ssot/guarantees/_twist_average.yaml
@@ -113,9 +128,6 @@ ownership:
     ledger: gdd/ssot/guarantees/derivatives.yaml
   jqmc.derivatives.fast:
     source: jqmc/derivatives/fast.py
-    ledger: gdd/ssot/guarantees/derivatives.yaml
-  jqmc.derivatives.fast_mesh:
-    source: jqmc/derivatives/fast_mesh.py
     ledger: gdd/ssot/guarantees/derivatives.yaml
   jqmc.derivatives.force:
     source: jqmc/derivatives/force.py
@@ -186,6 +198,9 @@ ownership:
   jqmc.mpc:
     source: jqmc/mpc.py
     ledger: gdd/ssot/guarantees/mpc.yaml
+  jqmc.orbital_selection:
+    source: jqmc/orbital_selection.py
+    ledger: gdd/ssot/guarantees/orbital_selection.yaml
   jqmc.orbital_tiling:
     source: jqmc/orbital_tiling.py
     ledger: gdd/ssot/guarantees/orbital_tiling.yaml
@@ -198,9 +213,9 @@ ownership:
   jqmc.orbital_tiling_sources:
     source: jqmc/orbital_tiling_sources.py
     ledger: gdd/ssot/guarantees/orbital_tiling_sources.yaml
-  jqmc.output_parser:
-    source: jqmc/output_parser.py
-    ledger: gdd/ssot/guarantees/jqmc_cli.yaml
+  jqmc.output_json:
+    source: jqmc/output_json.py
+    ledger: gdd/ssot/guarantees/_output_json_tool.yaml
   jqmc.pgto_exponent_optimizer:
     source: jqmc/pgto_exponent_optimizer.py
     ledger: gdd/ssot/guarantees/pgto_exponent_optimizer.yaml

@@ -20,14 +20,8 @@ with the cell, nuclei and electrons strained together (``Hamiltonian_data._apply
 and ``r @ F.T``) and the identity quadrature rotation held fixed. The reference differentiates
 the energy itself and does not use any Rust slicing or analytic stress formula. In full
 precision the same reference agrees with a fourth-order central finite difference of the
-energy (recorded in the PR for issue #47); it is not repeated here because mixed precision has
-no finite-difference verdict. The mixed numerical-fidelity scope is specified below.
-
-Precision scope (#163): the AD oracle below is full-only at strict. Mixed checks the same
-native analytical stress tensors against independently rebuilt full native tensors from
-identical serialized full physical input and deterministic coordinates. The central
-parameter-block fidelity budget and an isolated mixed perturbation apply to every case.
-The original full AD formulas, native arguments, cases and liveness thresholds remain.
+energy (recorded in the PR for issue #47); it is not repeated here. The AD oracle below is
+compared at the strict budget.
 
 """
 
@@ -71,13 +65,8 @@ import numpy as np
 import pytest
 
 import jqmc_rs
-from jqmc._setting import get_tolerance_mixed_fidelity
-from tests._precision_fidelity import mixed_fidelity_blocks, mixed_vs_full, out_of_budget_mixed_block
-from tests.test_rs_kernel._native_precision_fidelity import (
-    full_source_hamiltonian_factory,
-)
 from jqmc import jqmc_gfmc
-from jqmc._precision import get_tolerance_min, is_mixed_precision_enabled
+from jqmc._precision import get_tolerance_min
 from jqmc.atomic_orbital import AOs_composite_data, AOs_plane_wave_complex_data
 from jqmc.coulomb_potential import icosahedron_sym_mesh_Nv12
 from tests.test_rs_kernel._rs_fixtures import rs_ham
@@ -145,11 +134,6 @@ def _strained_energy(ham, r_up, r_dn):
     return energy
 
 
-def assert_parameter_derivative_mixed_fidelity(mixed, full, atol, rtol):
-    """Apply the central block budget at a source-qualified local receipt site."""
-    assert np.abs(mixed - full).max() <= atol + rtol * np.abs(full).max()
-
-
 def _native_derivative_outputs(ham, r_up, r_dn):
     """Original native GFMC measurement stress at the identical configuration."""
     wf = ham.wavefunction_data
@@ -176,36 +160,6 @@ def _native_derivative_outputs(ham, r_up, r_dn):
 @pytest.mark.gdd_electron_configuration(mode="required", position_source="seeded-random")
 def test_gfmc_complex_composite_stress_matches_strain_ad_in_both_child_orders(order):
     """Rust complex GFMC stress equals strain AD of the measurement energy for (pGTO, PW) and (PW, pGTO)."""
-    if is_mixed_precision_enabled():
-        entry_liveness = get_tolerance_min(_ZONES, "medium")
-
-        def analytical(fresh):
-            values = _native_derivative_outputs(fresh, *_configuration(fresh))
-            expected_fields = {"GFMC HF stress"}
-            assert set(values) == expected_fields, values.keys()
-            live_atol, live_rtol = entry_liveness
-            for name, value in values.items():
-                assert value.shape == (3, 3), (name, value.shape)
-                assert np.all(np.isfinite(value)), (name, value)
-                assert np.all(np.abs(value) > live_atol + live_rtol * np.abs(value)), (name, value)
-            return values
-
-        factory = full_source_hamiltonian_factory(lambda: _hamiltonian(order))
-        mixed, full = mixed_vs_full(
-            factory,
-            analytical,
-            configure_native=jqmc_rs.configure_native_precision,
-            native_policy_snapshot=jqmc_rs.native_precision_support,
-        )
-        blocks = mixed_fidelity_blocks(mixed, full)
-        atol, rtol = get_tolerance_mixed_fidelity("parameter_derivative")
-        for mixed_block, full_block in blocks:
-            assert_parameter_derivative_mixed_fidelity(mixed_block, full_block, atol, rtol)
-        mutated = out_of_budget_mixed_block(*blocks[0], atol=atol, rtol=rtol)
-        with pytest.raises(AssertionError):
-            assert_parameter_derivative_mixed_fidelity(mutated, blocks[0][1], atol, rtol)
-        return
-
     ham = _hamiltonian(order)
     r_up, r_dn = _configuration(ham)
     wf = ham.wavefunction_data

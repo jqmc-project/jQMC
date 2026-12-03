@@ -13,7 +13,7 @@ required_evidence:
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_integration_gfmc_twist_average.py::TestGFMCTwistAverageEstimatorIdentity::test_n_twist_1_identity_E_aF_aT
     executable_checks:
-      d8-n-005:
+      pair-n-005:
         site: tests/test_jqmc_kernel/test_integration_gfmc_twist_average.py::TestGFMCTwistAverageEstimatorIdentity.test_n_twist_1_identity_E_aF_aT#comparison-3
         comparator: numpy.testing.assert_allclose
         actual:
@@ -29,7 +29,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-      d8-n-006:
+      pair-n-006:
         site: tests/test_jqmc_kernel/test_integration_gfmc_twist_average.py::TestGFMCTwistAverageEstimatorIdentity.test_n_twist_1_identity_E_aF_aT#comparison-4
         comparator: numpy.testing.assert_allclose
         actual:
@@ -45,7 +45,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-      d8-n-007:
+      pair-n-007:
         site: tests/test_jqmc_kernel/test_integration_gfmc_twist_average.py::TestGFMCTwistAverageEstimatorIdentity.test_n_twist_1_identity_E_aF_aT#comparison-5
         comparator: numpy.testing.assert_allclose
         actual:
@@ -61,7 +61,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-      d8-n-008:
+      pair-n-008:
         site: tests/test_jqmc_kernel/test_integration_gfmc_twist_average.py::TestGFMCTwistAverageEstimatorIdentity.test_n_twist_1_identity_E_aF_aT#comparison-6
         comparator: numpy.testing.assert_allclose
         actual:
@@ -77,7 +77,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-      d8-n-009:
+      pair-n-009:
         site: tests/test_jqmc_kernel/test_integration_gfmc_twist_average.py::TestGFMCTwistAverageEstimatorIdentity.test_n_twist_1_identity_E_aF_aT#comparison-7
         comparator: numpy.testing.assert_allclose
         actual:
@@ -95,7 +95,7 @@ required_evidence:
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
   - pytest_node: tests/test_jqmc_kernel/test_twist_average.py::TestBZMeanInvariants::test_T1_identical_twist_replication_energy
     executable_checks:
-      d8-n-010:
+      pair-n-010:
         site: tests/test_jqmc_kernel/test_twist_average.py::TestBZMeanInvariants.test_T1_identical_twist_replication_energy#comparison-4
         comparator: numpy.testing.assert_allclose
         actual:
@@ -107,13 +107,13 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-TIGHT-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-TIGHT-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-TIGHT-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-TIGHT-R-PYTHON-FP64-ZERO-001
   - pytest_node: tests/test_jqmc_kernel/test_twist_average.py::TestBZMeanInvariants::test_T1_identical_twist_replication_force
     executable_checks:
-      d8-n-011:
+      pair-n-011:
         site: tests/test_jqmc_kernel/test_twist_average.py::TestBZMeanInvariants.test_T1_identical_twist_replication_force#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -125,11 +125,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-TIGHT-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-TIGHT-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-TIGHT-R-PYTHON-FP64-ZERO-001
-      d8-n-012:
+            pair: TOL-PAIR-PYTHON-FP64-TIGHT-R-PYTHON-FP64-ZERO-001
+      pair-n-012:
         site: tests/test_jqmc_kernel/test_twist_average.py::TestBZMeanInvariants.test_T1_identical_twist_replication_force#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -141,13 +141,13 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-TIGHT-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-TIGHT-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-TIGHT-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-TIGHT-R-PYTHON-FP64-ZERO-001
   - pytest_node: tests/test_jqmc_kernel/test_twist_average.py::TestBZMeanInvariants::test_bz_mean_force_preserves_complex_generalized_force
     executable_checks:
-      d8-n-013:
+      pair-n-013:
         site: tests/test_jqmc_kernel/test_twist_average.py::TestBZMeanInvariants.test_bz_mean_force_preserves_complex_generalized_force#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -159,11 +159,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-TIGHT-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-TIGHT-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-TIGHT-R-PYTHON-FP64-ZERO-001
-      d8-n-014:
+            pair: TOL-PAIR-PYTHON-FP64-TIGHT-R-PYTHON-FP64-ZERO-001
+      pair-n-014:
         site: tests/test_jqmc_kernel/test_twist_average.py::TestBZMeanInvariants.test_bz_mean_force_preserves_complex_generalized_force#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -175,10 +175,10 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-TIGHT-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-TIGHT-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-TIGHT-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-TIGHT-R-PYTHON-FP64-ZERO-001
   - pytest_node: tests/test_jqmc_kernel/test_twist_average.py::TestBZMeanInvariants::test_T2_constant_shift_one_twist_unequal_weights
   - pytest_node: tests/test_jqmc_kernel/test_twist_average.py::TestBZMeanInvariants::test_T2_weight_scale_invariance
   - pytest_node: tests/test_jqmc_kernel/test_twist_average.py::TestBZMeanInvariants::test_bz_mean_energy_n_twist_1_equals_input
@@ -187,7 +187,7 @@ required_evidence:
   - pytest_node: tests/test_jqmc_kernel/test_twist_average.py::TestBZMeanInvariants::test_bz_mean_energy_s_twist_diagnoses_zero_MC_error_split
   - pytest_node: tests/test_jqmc_kernel/test_twist_average.py::TestRunTwistAverageEstimatorQuartetIdentity::test_n_twist_1_identity_E_aF_aT_gF
     executable_checks:
-      d8-n-015:
+      pair-n-015:
         site: tests/test_jqmc_kernel/test_twist_average.py::TestRunTwistAverageEstimatorQuartetIdentity.test_n_twist_1_identity_E_aF_aT_gF#comparison-3
         comparator: numpy.testing.assert_allclose
         actual:
@@ -203,7 +203,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-      d8-n-016:
+      pair-n-016:
         site: tests/test_jqmc_kernel/test_twist_average.py::TestRunTwistAverageEstimatorQuartetIdentity.test_n_twist_1_identity_E_aF_aT_gF#comparison-4
         comparator: numpy.testing.assert_allclose
         actual:
@@ -219,7 +219,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-      d8-n-017:
+      pair-n-017:
         site: tests/test_jqmc_kernel/test_twist_average.py::TestRunTwistAverageEstimatorQuartetIdentity.test_n_twist_1_identity_E_aF_aT_gF#comparison-5
         comparator: numpy.testing.assert_allclose
         actual:
@@ -235,7 +235,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-      d8-n-018:
+      pair-n-018:
         site: tests/test_jqmc_kernel/test_twist_average.py::TestRunTwistAverageEstimatorQuartetIdentity.test_n_twist_1_identity_E_aF_aT_gF#comparison-6
         comparator: numpy.testing.assert_allclose
         actual:
@@ -251,7 +251,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-      d8-n-019:
+      pair-n-019:
         site: tests/test_jqmc_kernel/test_twist_average.py::TestRunTwistAverageEstimatorQuartetIdentity.test_n_twist_1_identity_E_aF_aT_gF#comparison-7
         comparator: numpy.testing.assert_allclose
         actual:
@@ -267,7 +267,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-      d8-n-020:
+      pair-n-020:
         site: tests/test_jqmc_kernel/test_twist_average.py::TestRunTwistAverageEstimatorQuartetIdentity.test_n_twist_1_identity_E_aF_aT_gF#comparison-8
         comparator: numpy.testing.assert_allclose
         actual:
@@ -283,7 +283,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-      d8-n-021:
+      pair-n-021:
         site: tests/test_jqmc_kernel/test_twist_average.py::TestRunTwistAverageEstimatorQuartetIdentity.test_n_twist_1_identity_E_aF_aT_gF#comparison-9
         comparator: numpy.testing.assert_allclose
         actual:
@@ -299,7 +299,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-      d8-n-022:
+      pair-n-022:
         site: tests/test_jqmc_kernel/test_twist_average.py::TestRunTwistAverageEstimatorQuartetIdentity.test_n_twist_1_identity_E_aF_aT_gF#comparison-10
         comparator: numpy.testing.assert_allclose
         actual:
@@ -319,7 +319,7 @@ required_evidence:
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_twist_average.py::TestBZMeanInvariants::test_T3_dual_path_hand_reference
     executable_checks:
-      d8-n-023:
+      pair-n-023:
         site: tests/test_jqmc_kernel/test_twist_average.py::TestBZMeanInvariants.test_T3_dual_path_hand_reference#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -331,13 +331,13 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-TIGHT-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-TIGHT-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-TIGHT-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-TIGHT-R-PYTHON-FP64-ZERO-001
   - pytest_node: tests/test_jqmc_kernel/test_twist_average.py::TestBZMeanInvariants::test_bz_mean_energy_matches_hand_weighted_sum
     executable_checks:
-      d8-n-024:
+      pair-n-024:
         site: tests/test_jqmc_kernel/test_twist_average.py::TestBZMeanInvariants.test_bz_mean_energy_matches_hand_weighted_sum#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -349,13 +349,13 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
   - pytest_node: tests/test_jqmc_kernel/test_twist_average.py::TestBZMeanInvariants::test_bz_mean_force_matches_hand_weighted_sum
     executable_checks:
-      d8-n-025:
+      pair-n-025:
         site: tests/test_jqmc_kernel/test_twist_average.py::TestBZMeanInvariants.test_bz_mean_force_matches_hand_weighted_sum#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -367,11 +367,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
-      d8-n-026:
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+      pair-n-026:
         site: tests/test_jqmc_kernel/test_twist_average.py::TestBZMeanInvariants.test_bz_mean_force_matches_hand_weighted_sum#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -383,7 +383,7 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001

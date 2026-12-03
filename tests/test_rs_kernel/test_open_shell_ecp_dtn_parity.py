@@ -89,8 +89,9 @@ from jqmc.determinant import compute_geminal_all_elements  # noqa: E402
 from jqmc.jastrow_factor import Jastrow_DTN_data  # noqa: E402
 from jqmc.jqmc_mcmc import _NV_BASE_MESH, Nv_default, _geminal_inv_batched  # noqa: E402
 from jqmc.wavefunction import Wavefunction_data  # noqa: E402
+from tests._orthonormal_fixture_mos import ao_overlap, loewdin_rows  # noqa: E402
 from tests.test_jqmc_kernel._generated_matrix_base import _build_ham_for_cell  # noqa: E402
-from tests.test_rs_kernel._rs_fixtures import draw_well_conditioned_cfg  # noqa: E402
+from tests.test_rs_kernel._rs_fixtures import draw_well_conditioned_cfg, with_nonlocal_ecp_power  # noqa: E402
 from tests.test_rs_kernel.test_param_grad_el import _assert_dtn_liveness, _randomize_dtn  # noqa: E402
 from tests.test_rs_kernel.test_periodic_lsda import _build_gamma  # noqa: E402
 
@@ -120,7 +121,10 @@ def mol_ham():
     down = gd.orb_data_dn_spin
     c_down = np.asarray(down.mo_coefficients[:_N_DN_MOL])
     rng = np.random.default_rng(5)
-    independent = c_down + 0.15 * np.max(np.abs(c_down)) * rng.standard_normal(c_down.shape)
+    # Perturbed rows, constructed orthonormal in the AO overlap (NumPy Loewdin; the row span is kept).
+    independent = loewdin_rows(
+        c_down + 0.15 * np.max(np.abs(c_down)) * rng.standard_normal(c_down.shape), ao_overlap(down.aos_data)
+    )
     gd = gd.replace(
         num_electron_dn=_N_DN_MOL,
         orb_data_dn_spin=down.replace(num_mo=_N_DN_MOL, mo_coefficients=independent),
@@ -274,3 +278,41 @@ def test_ecp_dtn_hf_stress_open_shell_pbc(pbc_ham, seed):
     native_eps = np.asarray(jqmc_rs.vmc_grad_e_L_eps_pbc(gd, jd, cp, r_up, r_dn, _W, _GP, g_inv))
     assert ref_eps.shape == (3, 3) and np.all(np.isfinite(ref_eps)) and np.max(np.abs(ref_eps)) > 0.0
     np.testing.assert_allclose(native_eps, ref_eps, atol=atol, rtol=rtol, err_msg=f"seed={seed} HF stress dE_L/d(eps)")
+
+
+@pytest.mark.light
+@pytest.mark.parametrize("power", [1, 3])
+def test_ecp_dtn_param_grads_nonlocal_radial_power(mol_ham, power):
+    """DTN u/chi/f dE_L/dc (ECP non-local term) at non-local ECP power n, native == XLA autodiff.
+
+    The open-shell water fixture of (a) with every non-local ECP term's radial power
+    replaced by n (local terms unchanged): the mesh weight c r^(n-2) exp(-a r^2) of
+    every candidate differs from the committed n = 2 value.
+    """
+    ham = with_nonlocal_ecp_power(mol_ham, power)
+    jd = ham.wavefunction_data.jastrow_data
+    d = jd.jastrow_dtn_data
+    cd = ham.coulomb_potential_data
+    gem = ham.wavefunction_data.geminal_data
+    r_up, r_dn = draw_well_conditioned_cfg(ham, seed=1, scale=1.0, cond_max=100.0)
+    alpha, beta, gamma = jqmc_rs.grad_eL_ecp_dtn_params(gem, jd, cd, r_up, r_dn, _W, _GP)
+
+    def ref(field, value):
+        def fwd(x):
+            jd2 = jd.replace(jastrow_dtn_data=d.replace(**{field: x}))
+            return compute_ecp_non_local_parts_nearest_neighbors(
+                cd, Wavefunction_data(jastrow_data=jd2, geminal_data=gem), r_up, r_dn, np.eye(3)
+            )[3]
+
+        return np.asarray(jax.grad(fwd)(np.asarray(value)))
+
+    _assert_dtn_liveness(d)
+    atol, rtol = get_tolerance_xla_rust_consistency(_ZONES_ECP_PARAM, level="strict")
+    for tag, got, field, value in (
+        ("u", alpha, "alpha_indep", d.alpha_indep),
+        ("chi", beta, "beta_indep", d.beta_indep),
+        ("f", gamma, "gamma_indep", d.gamma_indep),
+    ):
+        expected = ref(field, value)
+        assert expected.size and np.max(np.abs(expected)) > 0.0, tag
+        np.testing.assert_allclose(np.asarray(got), expected, atol=atol, rtol=rtol, err_msg=f"n={power} DTN {tag} ECP dE_L/dc")

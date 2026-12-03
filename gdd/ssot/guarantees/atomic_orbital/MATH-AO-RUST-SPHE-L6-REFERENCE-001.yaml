@@ -11,4 +11,6 @@ required_evidence:
 - verdict_method: VM-MATH-REFERENCE-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_atomic_orbital.py::test_compute_aos_sphe_l6_angular_matches_scipy_legendre
+  - pytest_node: tests/test_jqmc_kernel/test_atomic_orbital_xla.py::test_compute_aos_sphe_l6_angular_matches_scipy_legendre
   - pytest_node: tests/test_rs_kernel/test_atomic_orbital.py::test_mcmc_l6_m0_local_energy_matches_harmonic_closed_form
+  - pytest_node: tests/test_jqmc_kernel/test_atomic_orbital_xla.py::test_mcmc_l6_m0_local_energy_matches_harmonic_closed_form

@@ -22,14 +22,10 @@ Requirements specific to this example:
 - All outputs quoted below were obtained with 128 MPI ranks on one 128-core
   CPU node. Wall times on that node: PySCF
   UHF 1 s (serial), VMC optimization 39 min, nitrogen MCMC 1.5 min,
-  `pw.x` 1.5 min, Si LSDA MCMC 6 min.
+  `pw.x` 1.5 min, Si LSDA MCMC 4 min.
 
-Precision policy: `[precision].mode = "full"` (fp64 everywhere) is the jQMC
-default and the reference setting. The VMC optimization in step 3 runs in
-`full`; both sampling runs (steps 4 and 5) opt into `mode = "mixed"` to show
-that the open-shell path samples in the cheaper mode. In mixed mode the
-orbital (AO/MO) evaluation may run in fp32, while determinant evaluation,
-accumulation of sums and the final estimators stay in fp64; see
+Precision policy: every step runs with `[precision].mode = "full"` (fp64
+everywhere), the jQMC default and the reference setting. Mixed precision runs on GPU only: on CPU jQMC uses the Rust kernels in fp64. See
 [`doc/notes/mixed_precision.md`](../../doc/notes/mixed_precision.md).
 
 ## 1. Generate the UHF TREXIO file
@@ -133,7 +129,7 @@ blocks (abridged):
 
 The ccECP is finite at the nucleus, so there is no electron-nucleus cusp to
 impose and the trial needs only the electron-electron Jastrow factor (J2).
-A three-body Jastrow (`-j3 ao-small` or `-j3 mo`, see jqmc-example03 and
+A three-body Jastrow (`-j3 ao-small`, see jqmc-example03 and
 jqmc-example01) can be added the same way; it is left out here to keep the
 optimization small (71 parameters).
 
@@ -189,7 +185,7 @@ mode = "full"
 
 ```bash
 mpirun -np N jqmc vmc.toml > out_vmc 2> out_vmc.e
-jqmc-tool vmc analyze-output out_vmc -s vmc.jpg
+jqmc-tool vmc analyze-output jqmc_output.jsonl -s vmc.jpg
 ```
 
 `opt_geminal = true` exposes both `mo_coefficients_up` and
@@ -200,19 +196,15 @@ as separate derivative sources:
 Number of variational parameters = 71.
 Optimization batch: route=host, local samples=30080, sampler ranks=128, real coordinates=71, storage parameters=71.
   Derivative source j2_param: O shape=(30080,), D shape=None, policy=direct_real, tangent=euclidean.
-  Derivative source mo_coefficients_up: O shape=(30080, 4, 14), D shape=None, policy=direct_real, tangent=s_stiefel_rows.
-  Derivative source mo_coefficients_dn: O shape=(30080, 1, 14), D shape=None, policy=direct_real, tangent=s_stiefel_rows.
+  Derivative source mo_coefficients_up: O shape=(30080, 4, 14), D shape=None, policy=direct_real, tangent=s_horizontal_rows.
+  Derivative source mo_coefficients_dn: O shape=(30080, 1, 14), D shape=None, policy=direct_real, tangent=s_horizontal_rows.
 ```
 
 A restricted open-shell (ROHF) TREXIO source instead ties the paired core
 and does not have two independent spin blocks to optimize.
 
 `analyze-output` prints one row per step and saves the plot to `vmc.jpg`
-(abridged). The `(0)` force errors of the first steps are not zero errors:
-the optimizer log of the reference run printed the force error with three
-fixed decimals, so an error below 5e-4 was written as `0.000` (and
-`-0.0180(10)` is an error of 0.001); the current log prints at least two significant digits of the
-error.
+(abridged):
 
 ```text
 ------------------------------------------------------
@@ -250,7 +242,7 @@ plus the electron-electron correlation from J2) and is flat within about
 500-step sampling. The 100 steps took 2316 s (about 23 s per step: 10 s
 sampling and 13 s SR solve).
 
-## 4. Sample the optimized open-shell trial (mixed precision)
+## 4. Sample the optimized open-shell trial
 
 ```bash
 cd ../03mcmc_open_shell
@@ -290,24 +282,13 @@ use_swct = true
 parameter_derivatives = false
 
 [precision]
-mode = "mixed"
+mode = "full"
 ```
 
 ```text
-Total elapsed time for MCMC 5000 steps. = 40.85 sec.
-...
-Acceptance ratio is 62.89 %.  Ideal is ~ 50.00%. Adjust Dt.
-...
 Final output(s):
-  Total Energy: E = -9.71384 +- 0.00014 Ha.
-  Variance: Var = 0.29258 +- 0.00115 Ha^2.
-```
-
-```text
-Read restart checkpoint file(s) from restart.h5.
-Found 128 MPI ranks.
-Total number of binned samples = 81920
-E = -9.713837700886586 +- 0.00013728704840062876 Ha.
+  Total Energy: E = -9.71402 +- 0.00011 Ha.
+  Variance: Var = 0.29192 +- 0.00113 Ha^2.
 ```
 
 `compute-energy` reads `restart.h5`, discards the first 30 measurements per
@@ -315,9 +296,9 @@ walker (`-w 30`, equal to `num_mcmc_warmup_steps`) and forms 10 bins per
 walker and process (`-b 10`): 10 x 64 walkers x 128 processes = 81920 binned
 samples.
 
-The VMC energy, -9.71384(14) Ha, is 76 mHa below the UHF energy
-(-9.63737 Ha, step 1). The variance is 0.293 Ha^2. For comparison, the
-same `mcmc.toml` (with `mode = "full"`) on the unoptimized trial of step 2
+The VMC energy, -9.71402(11) Ha, is 77 mHa below the UHF energy
+(-9.63737 Ha, step 1). The variance is 0.292 Ha^2. For comparison, the
+same `mcmc.toml` on the unoptimized trial of step 2
 gave
 
 ```text
@@ -328,18 +309,7 @@ gave
 so the optimization of J2 and both determinant blocks lowers the energy by
 83 mHa and the variance by about 18%.
 
-As a precision check, the optimized run with `mode = "full"` (same seed and
-walkers) gave
-
-```text
-  Total Energy: E = -9.71402 +- 0.00011 Ha.
-  Variance: Var = 0.29192 +- 0.00113 Ha^2.
-```
-
-which agrees with the mixed-precision energy within 1.0 combined standard
-error.
-
-## 5. Periodic QE LSDA counterpart (B-spline, mixed precision)
+## 5. Periodic QE LSDA counterpart (B-spline)
 
 `04QE_LSDA/si_atom_lsda.in` is a complete `nspin = 2` input for an isolated
 Si atom in a periodic box. It reads the ccECP UPF from
@@ -482,30 +452,30 @@ use_swct = true
 parameter_derivatives = false
 
 [precision]
-mode = "mixed"
+mode = "full"
 ```
 
 ```text
-Total elapsed time for MCMC 5000 steps. = 296.08 sec.
+Total elapsed time for MCMC 5000 steps. = 246.78 sec.
 ...
 Acceptance ratio is 54.53 %.  Ideal is ~ 50.00%. Adjust Dt.
 ...
 Final output(s):
-  Total Energy: E = -3.72552 +- 0.00005 Ha.
-  Variance: Var = 0.06539 +- 0.00003 Ha^2.
+  Total Energy: E = -3.72562 +- 0.00005 Ha.
+  Variance: Var = 0.06556 +- 0.00003 Ha^2.
 ```
 
 ```text
 Read restart checkpoint file(s) from restart.h5.
 Found 128 MPI ranks.
 Total number of binned samples = 81920
-E = -3.725518980367447 +- 5.10337363497993e-05 Ha.
+E = -3.7256201141301304 +- 5.09176195460365e-05 Ha.
 ```
 
 There is no VMC step on this path: the sampled trial is the converter's
 **unoptimized** LSDA determinant with a Pade J2 (`-j2 1.0`). Its energy,
--3.72552(5) Ha, lies only 0.6 mHa below the LSDA total energy, so this run
-is a check that the LSDA conversion and mixed-precision sampling work, not
+-3.72562(5) Ha, lies only 0.7 mHa below the LSDA total energy, so this run
+is a check that the LSDA conversion and sampling work, not
 a physics result; optimize the trial (as in step 3) before using it. The
 12-bohr box is tutorial-scale: for an isolated-atom result, increase it
 until image interactions are converged.

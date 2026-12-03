@@ -9,7 +9,9 @@ and evaluate the per-walker l >= 1 non-local contribution with the eager all-pai
 reference kernel. ``raw_array_nearest_nucleus_nonlocal`` restricts that raw-array
 reference to the production nearest-nucleus convention, and the two ``assert_*_raw_arrays``
 helpers let a driver row compare its own output (stored MCMC e_L) or the production
-non-local ECP energy at its final walkers with it.
+non-local ECP energy at its final walkers with it. ``with_added_high_l_channels`` adds
+p and d non-local channels to a committed fixture whose ccECP is s-only (the periodic
+Li cells), reusing each nucleus' own s radial.
 """
 
 # Copyright (C) 2024- Kosuke Nakano
@@ -238,3 +240,54 @@ def assert_mcmc_stored_e_L_matches_raw_arrays(ham, run, atol, rtol, label):
                 f"{label}: stored e_L at final walker {walker} misses the raw-array reference: "
                 f"{stored[walker]!r} vs {reference!r}"
             )
+
+
+def with_added_high_l_channels(ham: Hamiltonian_data, added_ls: tuple[int, ...] = (1, 2)) -> Hamiltonian_data:
+    """``ham`` with non-local channels ``added_ls`` added on every ECP nucleus.
+
+    The committed ccECP of every nucleus keeps its own terms; its local channel is
+    relabelled to ``max(added_ls) + 1`` (radial untouched), and each added channel
+    reuses that nucleus' own committed non-local s radial (exponent and power) with
+    coefficient ``c_s / (l + 1)``, so no new radial data enters the fixture. The
+    structure, the Ewald data of a periodic cell and the wavefunction are unchanged.
+    """
+    from jqmc.coulomb_potential import Coulomb_potential_data
+
+    cpd = ham.coulomb_potential_data
+    nucleus = [int(x) for x in cpd.nucleus_index]
+    ang = [int(x) for x in cpd.ang_moms]
+    exponents = [float(x) for x in cpd.exponents]
+    coefficients = [float(x) for x in cpd.coefficients]
+    powers = [int(x) for x in cpd.powers]
+    l_max_plus_1 = [int(x) for x in cpd.max_ang_mom_plus_1]
+    new_local = max(added_ls) + 1
+    for atom in sorted(set(nucleus)):
+        old_local = l_max_plus_1[atom]
+        assert old_local < new_local, f"nucleus {atom} already has a non-local channel l >= {new_local - 1}"
+        source = next(i for i in range(len(ang)) if nucleus[i] == atom and ang[i] == 0)
+        for i in range(len(ang)):
+            if nucleus[i] == atom and ang[i] == old_local:
+                ang[i] = new_local
+        l_max_plus_1[atom] = new_local
+        for ang_mom in added_ls:
+            nucleus.append(atom)
+            ang.append(ang_mom)
+            exponents.append(exponents[source])
+            coefficients.append(coefficients[source] / (ang_mom + 1.0))
+            powers.append(powers[source])
+    extended = Coulomb_potential_data.build(
+        structure_data=cpd.structure_data,
+        ecp_flag=True,
+        z_cores=tuple(cpd.z_cores),
+        max_ang_mom_plus_1=tuple(l_max_plus_1),
+        num_ecps=len(ang),
+        ang_moms=tuple(ang),
+        nucleus_index=tuple(nucleus),
+        exponents=tuple(exponents),
+        coefficients=tuple(coefficients),
+        powers=tuple(powers),
+        ewald_data=cpd.ewald_data,
+    )
+    out = ham.replace(coulomb_potential_data=extended)
+    out.sanity_check()
+    return out

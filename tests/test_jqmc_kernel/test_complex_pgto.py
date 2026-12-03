@@ -159,6 +159,19 @@ class TestComplexPGTO:
         assert is_complex_aos(cplx_cart)
         assert is_complex_aos(cplx_sphe)
 
+    @pytest.mark.light
+    def test_complex_pgto_refuses_nonperiodic_structure(self):
+        """A Bloch pGTO leaf reports its periodicity precondition before overlap evaluation."""
+        structure, _structure_cplx, _real_leaf, complex_leaf = _make_pbc_fixture("cart", k_point=(0.1, 0.2, 0.0))
+        molecular_structure = structure.replace(
+            pbc_flag=False,
+            vec_a=np.zeros(0, dtype=np.float64),
+            vec_b=np.zeros(0, dtype=np.float64),
+            vec_c=np.zeros(0, dtype=np.float64),
+        )
+        with pytest.raises(ValueError, match="pbc_flag"):
+            complex_leaf.replace(structure_data=molecular_structure).sanity_check()
+
     # ---------- 2. Image-phase invariants ------------------------------------
 
     @pytest.mark.light

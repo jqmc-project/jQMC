@@ -44,7 +44,7 @@ import subprocess
 from logging import getLogger
 
 from .state import WorkflowStatus
-from .workflow import Workflow
+from .workflow import _JASTROW_OPTION_FLAGS, Workflow
 
 logger = getLogger("jqmc-workflow").getChild(__name__)
 
@@ -72,7 +72,7 @@ class WF_Workflow(Workflow):
         j3_basis_type (str, optional):
             Jastrow three-body basis-set type (``-j3``).
             One of ``"ao"``, ``"ao-full"``, ``"ao-small"``, ``"ao-medium"``,
-            ``"ao-large"``, ``"mo"``, ``"none"``, or ``None`` (disabled).
+            ``"ao-large"``, ``"none"``, or ``None`` (disabled).
         jastrow_dtn (str, optional):
             DTN (Drummond-Towler-Needs) polynomial Jastrow preset
             (``--jastrow-dtn``): ``"none"``, ``"u"``, ``"u_chi"``,
@@ -119,8 +119,7 @@ class WF_Workflow(Workflow):
         twist_average (bool):
             Convert every k-point of a multi-k TREXIO file into one
             multi-twist HDF5 file (``--twist-average``). Every twist shares
-            one phase-free ``ao*`` J3; incompatible with
-            ``j3_basis_type="mo"`` and with ``ao_conv_to``.
+            one phase-free ``ao*`` J3; incompatible with ``ao_conv_to``.
         tiling (list[int], optional):
             Primitive k blocks in a supercell (``--tiling``): 3 diagonal
             factors or 9 row-major integer matrix entries.  Any other
@@ -130,6 +129,11 @@ class WF_Workflow(Workflow):
             finite fractional coordinates.  Requires ``tiling`` and cannot
             be combined with ``twist_average``.  Default *None* (the CLI
             infers the single sector).
+        orbital_selection (str):
+            Rule choosing the determinant orbitals from the TREXIO
+            occupations (``--orbital-selection``): ``"integer"`` (default;
+            fractional periodic occupations are refused) or ``"occupation"``
+            (smeared periodic occupations, see :ref:`sec:orbital_selection`).
 
     Examples:
         >>> wf = WF_Workflow(
@@ -177,6 +181,7 @@ class WF_Workflow(Workflow):
         twist_average: bool = False,
         tiling: list[int] | None = None,
         supertwist: list[float] | None = None,
+        orbital_selection: str = "integer",
     ):
         super().__init__()
         self.trexio_file = trexio_file
@@ -215,34 +220,18 @@ class WF_Workflow(Workflow):
                 raise ValueError("supertwist must contain three finite fractional coordinates.")
             if not self.tiling or self.twist_average:
                 raise ValueError("supertwist requires tiling and cannot be combined with twist_average.")
+        from jqmc.orbital_selection import check_orbital_selection
+
+        self.orbital_selection = check_orbital_selection(orbital_selection)
 
     def _build_command(self) -> list[str]:
         """Build the ``jqmc-tool trexio convert-to`` CLI command (argv list)."""
         cmd = ["jqmc-tool", "trexio", "convert-to", self.trexio_file]
         cmd += ["-o", self.hamiltonian_file]
 
-        if self.j1_parameter is not None:
-            cmd += ["-j1", str(self.j1_parameter)]
-        if self.j1_type is not None:
-            cmd += ["--jastrow-1b-type", str(self.j1_type)]
-        if self.j2_parameter is not None:
-            cmd += ["-j2", str(self.j2_parameter)]
-        if self.j2_type is not None:
-            cmd += ["--jastrow-2b-type", str(self.j2_type)]
-        if self.j3_basis_type is not None:
-            cmd += ["-j3", str(self.j3_basis_type)]
-        if self.jastrow_dtn is not None:
-            cmd += ["--jastrow-dtn", str(self.jastrow_dtn)]
-        if self.dtn_c is not None:
-            cmd += ["--dtn-C", str(self.dtn_c)]
-        if self.dtn_n_u is not None:
-            cmd += ["--dtn-Nu", str(self.dtn_n_u)]
-        if self.dtn_n_chi is not None:
-            cmd += ["--dtn-Nchi", str(self.dtn_n_chi)]
-        if self.dtn_n_eN is not None:
-            cmd += ["--dtn-NeN", str(self.dtn_n_eN)]
-        if self.dtn_n_ee is not None:
-            cmd += ["--dtn-Nee", str(self.dtn_n_ee)]
+        for name, flag in _JASTROW_OPTION_FLAGS:
+            if getattr(self, name) is not None:
+                cmd += [flag, str(getattr(self, name))]
         if self.dtn_L_u is not None:
             cmd += ["--dtn-Lu", str(self.dtn_L_u)]
         if self.dtn_L_chi is not None:
@@ -265,6 +254,9 @@ class WF_Workflow(Workflow):
             cmd += ["--tiling", " ".join(str(value) for value in self.tiling)]
         if self.supertwist is not None:
             cmd += ["--supertwist", " ".join(str(value) for value in self.supertwist)]
+        if self.orbital_selection != "integer":
+            # The tool's own default is omitted.
+            cmd += ["--orbital-selection", self.orbital_selection]
 
         return cmd
 
@@ -281,6 +273,7 @@ class WF_Workflow(Workflow):
             "twist_average": self.twist_average,
             "tiling": self.tiling,
             "supertwist": self.supertwist,
+            "orbital_selection": self.orbital_selection,
         }
 
     async def run(self) -> tuple:

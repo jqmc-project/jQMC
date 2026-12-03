@@ -23,18 +23,18 @@ required_evidence:
 - verdict_method: VM-IMPL-BACKEND-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_twist_multi_electron_ecp_j3.py::test_local_energy_fast_complex_twist_multi_electron_ecp_j3
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {seed: 0}
     - {seed: 1}
     - {seed: 2}
   - pytest_node: tests/test_rs_kernel/test_twist_multi_electron_ecp_j3.py::test_hf_force_complex_twist_multi_electron_ecp_j3
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {seed: 0}
     - {seed: 1}
   - pytest_node: tests/test_rs_kernel/test_twist_multi_electron_ecp_j3.py::test_gfmc_dltmove_chain_complex_twist_multi_electron_ecp_j3
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {driver: t}
     - {driver: n}

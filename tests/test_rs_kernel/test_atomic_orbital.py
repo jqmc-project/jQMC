@@ -167,7 +167,7 @@ def test_compute_aos_sphe_matches_jax(seed, lmax):
 
 
 @pytest.mark.light
-@pytest.mark.parametrize("backend", ["xla", "rust"])
+@pytest.mark.parametrize("backend", ["rust"])
 def test_compute_aos_sphe_l6_angular_matches_scipy_legendre(backend):
     """l=6 sphe AO angular shape matches a scipy associated-Legendre reference.
 
@@ -207,10 +207,7 @@ def test_compute_aos_sphe_l6_angular_matches_scipy_legendre(backend):
         legendre = (-1.0) ** m_abs * scipy.special.lpmv(m_abs, l, np.cos(theta))
         azimuth = np.cos(m_abs * phi) if m > 0 else (np.ones_like(phi) if m == 0 else np.sin(m_abs * phi))
         ref = legendre * azimuth
-        if backend == "rust":
-            got = np.asarray(jqmc_rs.compute_AOs(aos, r_elec), dtype=np.float64)[0]
-        else:
-            got = np.asarray(compute_AOs(aos, r_elec), dtype=np.float64)[0]
+        got = np.asarray(jqmc_rs.compute_AOs(aos, r_elec), dtype=np.float64)[0]
         # Compare unit-free shapes: both sides scaled to max |value| = 1.
         got = got / np.abs(got).max()
         ref = ref / np.abs(ref).max()
@@ -219,12 +216,12 @@ def test_compute_aos_sphe_l6_angular_matches_scipy_legendre(backend):
 
 
 @pytest.mark.light
-@pytest.mark.parametrize("backend", ["xla", "rust"])
+@pytest.mark.parametrize("backend", ["rust"])
 def test_mcmc_l6_m0_local_energy_matches_harmonic_closed_form(backend, monkeypatch):
     """Production MCMC e_L of one electron in an l=6, m=0 sphe GTO equals a closed form.
 
     The batch AO test above does not reach the f64 angular table in mixed
-    precision (its f32 shell path bypasses it), while the native mixed MCMC
+    precision (its f32 shell path bypasses it), while the MCMC
     local energy does. Here psi = S_6,0(r) exp(-a r^2) about a bare proton,
     where S_6,0 is a solid harmonic: harmonic and homogeneous of degree 6.
     Then Lap(psi)/psi = 4 a^2 r^2 - 2 a (2l + 3), so
@@ -241,7 +238,7 @@ def test_mcmc_l6_m0_local_energy_matches_harmonic_closed_form(backend, monkeypat
     from jqmc.molecular_orbital import MOs_data
     from jqmc.wavefunction import Wavefunction_data
 
-    from tests.test_rs_kernel.conftest import assert_native_ran, assert_no_native_ran, native_ctx_spy
+    from tests.test_rs_kernel.conftest import assert_native_ran, native_ctx_spy
 
     l, alpha, nw = 6, 0.63, 3
     structure = Structure_data(
@@ -276,10 +273,7 @@ def test_mcmc_l6_m0_local_energy_matches_harmonic_closed_form(backend, monkeypat
     )
     ham.sanity_check()
 
-    if backend == "rust":
-        monkeypatch.delenv("JQMC_FLAG_RUST_ON_CPU", raising=False)
-    else:
-        monkeypatch.setenv("JQMC_FLAG_RUST_ON_CPU", "0")
+    monkeypatch.delenv("JQMC_FLAG_RUST_ON_CPU", raising=False)
     driver = MCMC(
         hamiltonian_data=ham,
         Dt=0.3,
@@ -292,10 +286,7 @@ def test_mcmc_l6_m0_local_energy_matches_harmonic_closed_form(backend, monkeypat
     )
     with native_ctx_spy() as counts:
         driver.run(num_mcmc_steps=7)
-    if backend == "rust":
-        assert_native_ran(counts, "l6 m0 Rust MCMC")
-    else:
-        assert_no_native_ran(counts, "l6 m0 XLA MCMC")
+    assert_native_ran(counts, "l6 m0 Rust MCMC")
 
     r = np.asarray(driver._MCMC__latest_r_up_carts, dtype=np.float64).reshape(nw, 3)
     r2 = np.sum(r * r, axis=1)

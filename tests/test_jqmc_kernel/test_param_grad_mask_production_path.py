@@ -118,7 +118,7 @@ from jqmc.jastrow_factor import (
 from jqmc import derivatives
 from jqmc.derivatives import bridge
 from jqmc.derivatives.bridge import _collect_c_param_derivative_sources, _reduce_c_param_grads
-from jqmc.jqmc_mcmc import _ANALYTIC_GRAD_ENABLED, _geminal_inv_batched
+from jqmc.jqmc_mcmc import _geminal_inv_batched
 from jqmc.molecular_orbital import MOs_data
 from jqmc.pw_pgto_projection import bspline_prefilter_periodic
 from jqmc.structure import Structure_data
@@ -127,6 +127,9 @@ from jqmc.wavefunction import (
     Wavefunction_data,
     evaluate_wavefunction,
 )
+from tests._contracted_gto import with_contracted_geminal_basis
+from tests._orthonormal_fixture_mos import loewdin_rows
+from tests._pairing_matrix_norm import normalized_pairing, orbital_gram
 
 jax.config.update("jax_enable_x64", True)
 jax.config.update("jax_traceback_filtering", "off")
@@ -267,12 +270,17 @@ def _build_pbc_ham(kind: str, seed: int = 2025, include_dtn: bool = True) -> Ham
     n_up = n_dn = 2
     rng = np.random.default_rng(seed)
     mo_coefficients = rng.standard_normal((num_mo, aos_data.num_ao)).astype(np.float64)
+    # Constructed orthonormal in the AO overlap (NumPy Loewdin of the random rows).
+    mo_coefficients = loewdin_rows(mo_coefficients, orbital_gram(aos_data))
     mos_data = MOs_data(num_mo=num_mo, aos_data=aos_data, mo_coefficients=mo_coefficients)
     mos_data.sanity_check()
 
     lambda_paired = rng.uniform(-0.2, 0.2, size=(num_mo, num_mo))
     lambda_paired = 0.5 * (lambda_paired + lambda_paired.T) + np.eye(num_mo)
     lambda_matrix = np.asarray(lambda_paired, dtype=np.float64)
+    # Constructed normalized: <G|G> = N_dn in the MO Gram.
+    gram = orbital_gram(mos_data)
+    lambda_matrix = normalized_pairing(lambda_matrix, num_mo, n_dn, gram, gram)
 
     geminal_data = Geminal_data(
         num_electron_up=n_up,
@@ -577,8 +585,11 @@ def _basis_payload_maxes(orb) -> dict[str, float]:
         if node is None:
             return
         for name in ("exponents", "coefficients", "spline_coefficients", "phase_is_sin"):
-            if hasattr(node, name) and getattr(node, name) is not None:
-                out[f"{path}{name}"] = _mx(getattr(node, name))
+            # A GTO leaf's ``coefficients`` property evaluates the unit-norm
+            # contraction; a gradient pytree carries the raw radial leaves.
+            holder = node.radial if name in ("exponents", "coefficients") and hasattr(node, "radial") else node
+            if hasattr(holder, name) and getattr(holder, name) is not None:
+                out[f"{path}{name}"] = _mx(getattr(holder, name))
         if hasattr(node, "aos_data"):
             _recurse(node.aos_data, path + "aos_data.")
         if isinstance(node, AOs_composite_data):
@@ -776,6 +787,12 @@ class TestCAxisProductionPath:
     def test_joint_geminal_basis_flows_all_requested_blocks(self, kind):
         """Combined geminal/radial flags preserve nonzero determinant and both basis gradients."""
         ham = _build_ham(kind)
+        if kind == "pbc_pgto":
+            # The periodic pGTO leaf has one-primitive s shells: every AO has unit
+            # norm, so their contraction coefficients carry no derivative. A
+            # contracted copy (same AOs, MO matrix and lattice) keeps the
+            # lambda_basis_coeff block live.
+            ham = with_contracted_geminal_basis(ham)
         r_up, r_dn = _pick_electron_positions(ham, kind)
         _graw, flat = _c_grad_ln_psi(ham, r_up, r_dn, opt_geminal=True, opt_lambda_basis_exp=True, opt_lambda_basis_coeff=True)
         geminal_block = (
@@ -837,7 +854,7 @@ class TestCAxisProductionPath:
 #
 # These exercise the r/R position-grad closures MCMC.run() actually drives
 # (``bridge.batched_grad_e_L`` / ``batched_grad_ln_Psi`` with ``wrt=("r", "R")``,
-# ``with_geminal_inv=True``, ``analytic=_ANALYTIC_GRAD_ENABLED``). The bridge
+# ``with_geminal_inv=True``, analytic route). The bridge
 # closure returns a tuple of PURE position arrays -- there is no wavefunction
 # pytree to leak wf-param leaves into, so the old "no-58GiB-tape" mask guarantee
 # is now STRUCTURAL (asserted below: every returned leaf is a plain jax.Array of
@@ -858,7 +875,7 @@ def _production_position_grad_e_L(ham, r_up, r_dn, RT):
     has shape ``(n_atom, 3)``."""
     r_up_b, r_dn_b, RT_b = jnp.expand_dims(r_up, 0), jnp.expand_dims(r_dn, 0), jnp.expand_dims(RT, 0)
     ginv = _batched_ginv(ham, r_up_b, r_dn_b)
-    closure = bridge.batched_grad_e_L(wrt=("r", "R"), with_geminal_inv=True, analytic=_ANALYTIC_GRAD_ENABLED)
+    closure = bridge.batched_grad_e_L(wrt=("r", "R"), with_geminal_inv=True)
     dr_up_b, dr_dn_b, dR_b = closure(ham, r_up_b, r_dn_b, RT_b, ginv)
     return dr_up_b[0], dr_dn_b[0], dR_b[0]
 
@@ -869,7 +886,7 @@ def _production_position_grad_ln_psi(ham, r_up, r_dn):
     arrays (Pulay force first). ``dln|Psi|/dR`` has shape ``(n_atom, 3)``."""
     r_up_b, r_dn_b = jnp.expand_dims(r_up, 0), jnp.expand_dims(r_dn, 0)
     ginv = _batched_ginv(ham, r_up_b, r_dn_b)
-    closure = bridge.batched_grad_ln_Psi(wrt=("r", "R"), with_geminal_inv=True, analytic=_ANALYTIC_GRAD_ENABLED)
+    closure = bridge.batched_grad_ln_Psi(wrt=("r", "R"), with_geminal_inv=True)
     dR_b, dr_up_b, dr_dn_b = closure(ham, r_up_b, r_dn_b, ginv)
     return dR_b[0], dr_up_b[0], dr_dn_b[0]
 

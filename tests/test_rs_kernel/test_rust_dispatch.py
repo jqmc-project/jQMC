@@ -167,9 +167,9 @@ def _restore_env_and_precision():
 
 
 @pytest.mark.light
-@pytest.mark.parametrize("precision", ["full", "mixed"])
+@pytest.mark.parametrize("precision", ["full"])
 def test_cli_reports_xla_plus_rust_for_active_native_cpu_backend(monkeypatch, precision):
-    """A usable extension on either supported CPU precision route is visible in CLI metadata."""
+    """A usable extension on the CPU route is visible in CLI metadata (the Rust route is fp64 only)."""
     os.environ.pop("JQMC_FLAG_RUST_ON_CPU", None)
     _configure_precision(precision)
     monkeypatch.setattr(jax, "default_backend", lambda: "cpu")
@@ -241,30 +241,6 @@ def test_extension_import_failure_raises_runtime_error_with_build_instructions()
         assert "JQMC_FLAG_RUST_ON_CPU" in msg, f"RuntimeError message must mention the escape-hatch env var: {msg!r}"
     finally:
         sys.modules["jqmc_rs"] = real_module
-
-
-@pytest.mark.light
-def test_mixed_precision_enables_native_dispatch(monkeypatch):
-    """Mixed precision is a first-class native CPU route and reaches NativeObsCtx."""
-    ham = _build_ham("H2_ecp_ccpvdz_cart.h5")
-    os.environ.pop("JQMC_FLAG_RUST_ON_CPU", None)
-    _configure_precision("mixed")
-    from jqmc._precision import is_mixed_precision_enabled
-
-    assert is_mixed_precision_enabled(), "test setup: mixed precision must actually be active"
-    called = {"n": 0}
-    orig = jqmc_rs.build_obs_ctx
-
-    def _build(*args, **kwargs):
-        called["n"] += 1
-        return orig(*args, **kwargs)
-
-    monkeypatch.setattr(jqmc_rs, "build_obs_ctx", _build)
-    mcmc = MCMC(hamiltonian_data=ham, Dt=2.0, mcmc_seed=1, epsilon_AS=1.0e-6, num_walkers=2, random_discretized_mesh=True)
-    mcmc.run(num_mcmc_steps=MCMC_MIN_STEPS)
-    assert called["n"] > 0, "mixed precision must construct and dispatch through NativeObsCtx"
-    assert _execution_backend_label() == "XLA + Rust"
-    assert np.all(np.isfinite(mcmc.e_L))
 
 
 @pytest.mark.light

@@ -1,0 +1,26 @@
+id: PHY-TREXIO-AO-ROW-ORDER-001
+kind: physical
+name: The order of the AO rows of a TREXIO file does not change its MOs
+plain_language: >-
+  TREXIO ao_shell names the shell of every AO row, so a file whose AO rows
+  are reordered together with ao_shell, ao_normalization and the MO
+  coefficient columns describes the same wave function. The reader assigns
+  every AO row to its shell by ao_shell, for Cartesian and spherical,
+  molecular and periodic files. A file whose rows of the shells of one
+  (nucleus, l) are interleaved component by component is read, and its up
+  and dn MO values at fixed points equal those of the original file up to the
+  order of the AO summation. Cases: a spherical basis up to g, a spherical
+  basis with general contraction, and non-Gamma periodic spherical and
+  Cartesian bases.
+verdict_methods:
+- VM-PHY-INVARIANT-001
+required_evidence:
+- verdict_method: VM-PHY-INVARIANT-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_trexio.py::TestTREXIO::test_interleaved_ao_rows_describe_the_same_mos
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {trexio_file: water_ccecp_ccpvqz.h5}
+    - {trexio_file: Ar_ae_ccpvdz_sphe.h5}
+    - {trexio_file: lithium_k025.h5}
+    - {trexio_file: lithium_k025_cart.h5}

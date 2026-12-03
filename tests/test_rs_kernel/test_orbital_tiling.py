@@ -52,6 +52,7 @@ pytestmark = [pytest.mark.without_chdir]
         pytest.param("pgto_sphe", marks=pytest.mark.heavy),
         pytest.param("composite_cart", marks=pytest.mark.heavy),
         pytest.param("composite_sphe", marks=pytest.mark.heavy),
+        pytest.param("composite_bspline", marks=pytest.mark.heavy),
     ],
 )
 def test_native_block_model_vgl_and_logical_conjugation(backend, monkeypatch):
@@ -81,7 +82,9 @@ def test_native_block_model_vgl_and_logical_conjugation(backend, monkeypatch):
 
 
 @pytest.mark.heavy
-@pytest.mark.parametrize("backend", ["pw", "bspline", "pgto_cart", "pgto_sphe", "composite_cart", "composite_sphe"])
+@pytest.mark.parametrize(
+    "backend", ["pw", "bspline", "pgto_cart", "pgto_sphe", "composite_cart", "composite_sphe", "composite_bspline"]
+)
 @pytest.mark.parametrize("restricted", [True, False])
 def test_native_tiled_sd_energy_with_independent_supercell_j3(backend, restricted, monkeypatch):
     """Native SD/kinetic/local-energy calls match XLA with finite cross-cell supercell J3."""
@@ -130,7 +133,9 @@ def test_native_tiled_sd_energy_with_independent_supercell_j3(backend, restricte
 
 
 @pytest.mark.heavy
-@pytest.mark.parametrize("backend", ["pw", "bspline3", "pgto_cart", "pgto_sphe", "composite_cart", "composite_sphe"])
+@pytest.mark.parametrize(
+    "backend", ["pw", "bspline3", "pgto_cart", "pgto_sphe", "composite_cart", "composite_sphe", "composite_bspline"]
+)
 @pytest.mark.parametrize("conjugate", [False, True])
 def test_native_tiled_physical_vgl_cotangents(backend, conjugate, monkeypatch):
     """Native physical atom/strain/electron VGL responses equal XLA analytic with no fallback."""
@@ -168,7 +173,9 @@ def test_native_tiled_physical_vgl_cotangents(backend, conjugate, monkeypatch):
 
 
 @pytest.mark.heavy
-@pytest.mark.parametrize("backend", ["pw", "bspline", "pgto_cart", "pgto_sphe", "composite_cart", "composite_sphe"])
+@pytest.mark.parametrize(
+    "backend", ["pw", "bspline", "pgto_cart", "pgto_sphe", "composite_cart", "composite_sphe", "composite_bspline"]
+)
 @pytest.mark.parametrize("restricted", [True, False])
 def test_native_tiled_full_force_stress_with_supercell_j3(backend, restricted, monkeypatch):
     """Native full force/stress wrappers match XLA analytical with finite cross-cell J3."""

@@ -51,6 +51,7 @@ import pytest
 
 from jqmc_workflow.vmc_workflow import VMC_Workflow
 from jqmc_workflow.workflow import Container, FileFrom
+from tests.test_jqmc_workflow._jqmc_output_records import write_jqmc_run
 
 pytestmark = [pytest.mark.with_chdir]
 
@@ -146,6 +147,18 @@ class TestVMCWorkflowConstruction:
         # contract under test.
         assert opt["delta"] == 0.15
         assert opt["epsilon"] == 0.001
+
+
+class TestVMCConvergenceCheck:
+    @pytest.mark.light
+    @pytest.mark.parametrize("snr", [float("nan"), float("inf")])
+    def test_non_finite_signal_to_noise_fails_red(self, tmp_path, snr):
+        """A NaN or infinite S/N in a run the S/N check reads means divergence: an error naming the step and the run."""
+        steps = [{"step": 1, "signal_to_noise_ratio": 3.0}, {"step": 2, "signal_to_noise_ratio": snr}]
+        write_jqmc_run(tmp_path, "vmc_1.toml", "vmc", steps=steps)
+        workflow = VMC_Workflow(target_snr=4.0)
+        with pytest.raises(RuntimeError, match=r"Non-finite signal-to-noise .* step 2 of the run of vmc_1\.toml"):
+            workflow._check_convergence(str(tmp_path), {1: ("vmc_1.toml", "vmc_1.out", "")}, 1)
 
 
 class TestVMCConfigure:

@@ -86,7 +86,9 @@ from jqmc.hamiltonians import Hamiltonian_data, compute_local_energy
 from jqmc.jastrow_factor import Jastrow_data, Jastrow_two_body_data
 from jqmc.jqmc_mcmc import MCMC
 from jqmc.trexio_wrapper import read_trexio_file
-from jqmc.wavefunction import Wavefunction_data, evaluate_ln_wavefunction
+from jqmc.wavefunction import Wavefunction_data, evaluate_ln_wavefunction, with_orbital_tangent_metrics
+from tests._orthonormal_fixture_mos import loewdin_rows
+from tests._pairing_matrix_norm import orbital_gram
 
 _TREXIO = os.path.join(os.path.dirname(__file__), "..", "trexio_example_files")
 
@@ -152,8 +154,13 @@ def _build_ham(kind: str) -> Hamiltonian_data:
         pert_dn = scale * rng.standard_normal(dn.shape)
     gem = gem.replace(
         time_reversal=False,
-        orb_data_up_spin=gem.orb_data_up_spin.replace(mo_coefficients=up + pert_up),
-        orb_data_dn_spin=gem.orb_data_dn_spin.replace(mo_coefficients=dn + pert_dn),
+        # The perturbed rows are constructed orthonormal again in their AO overlaps (NumPy Loewdin).
+        orb_data_up_spin=gem.orb_data_up_spin.replace(
+            mo_coefficients=loewdin_rows(up + pert_up, orbital_gram(gem.orb_data_up_spin.aos_data))
+        ),
+        orb_data_dn_spin=gem.orb_data_dn_spin.replace(
+            mo_coefficients=loewdin_rows(dn + pert_dn, orbital_gram(gem.orb_data_dn_spin.aos_data))
+        ),
     )
     j2 = Jastrow_two_body_data.init_jastrow_two_body_data(
         jastrow_2b_param=0.8, jastrow_2b_type="exp", structure_data=structure_data
@@ -212,15 +219,17 @@ class _Case:
         self.kind = kind
         self.ham = _build_ham(kind)
         self.wf = self.ham.wavefunction_data
-        self.blocks = self.wf.get_variational_blocks(state_token=("test", 0), **_MASK_KWARGS)
+        self.blocks = with_orbital_tangent_metrics(
+            self.wf, self.wf.get_variational_blocks(state_token=("test", 0), **_MASK_KWARGS)
+        )
         self.block_names = [b.name for b in self.blocks]
         assert self.block_names == ["j2_param", "mo_coefficients_up", "mo_coefficients_dn"], self.block_names
         mo_field = "complex" if kind == "twist" else "real"
         mo_policy = "holomorphic" if kind == "twist" else "direct_real"
         assert [(b.field, b.derivative_policy, b.sync_scope, b.tangent_spec.kind) for b in self.blocks] == [
             ("real", "direct_real", "world", "euclidean"),
-            (mo_field, mo_policy, "sampler", "s_stiefel_rows"),
-            (mo_field, mo_policy, "sampler", "s_stiefel_rows"),
+            (mo_field, mo_policy, "sampler", "s_horizontal_rows"),
+            (mo_field, mo_policy, "sampler", "s_horizontal_rows"),
         ]
         assert all(b.state_token == ("test", 0) for b in self.blocks)
         self.offsets = {}

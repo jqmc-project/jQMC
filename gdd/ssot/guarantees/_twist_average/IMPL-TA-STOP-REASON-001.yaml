@@ -1,0 +1,44 @@
+id: IMPL-TA-STOP-REASON-001
+kind: implementation
+name: The stop report of a twist-averaged MCMC or LRDMC job names the actual stop reason of every twist
+plain_language: >-
+  The production MCMC, GFMC_t (lrdmc-tau) and GFMC_n (lrdmc-bra) samplers return why their run left the sampling loop
+  early: max_time or stop = true in their stop file (None when the loop ran to its end). The twist-averaged drivers
+  keep, for each twist that sampled fewer steps than requested, its steps and that reason, and gather both in the
+  per-twist collectives they already run (no collective is added inside a sampling loop, and a reused twist has no stop
+  reason). World rank 0 logs each such twist, also one sampled on another rank, with the line of its own reason, "Twist
+  k stopped on max_time after N of M <unit>" or "Twist k stopped on stop = true in <stop file> after N of M <unit>", and
+  jqmc_output.jsonl lists it in incomplete_twists as {twist, steps, requested_steps, stopped_by} with stopped_by
+  max_time or stop_flag; each line sets stopped_by_max_time or stopped_by_stop_flag for its own reason, independently of
+  the sampler stop lines that world rank 0 prints for its own twist. Two real ranks run the committed Gamma and k025 H2
+  AE Cartesian twists, one per rank, with the stop file set to stop = true just before a twist starts sampling, and
+  write the log and the records as the CLI does. When both twists are stopped by the file, and on a resume that reuses
+  the complete world-root twist while twist 1 is stopped by the file, the log of world rank 0 must name the stop file
+  for every stopped twist with the steps saved in its checkpoint, and no twist as stopped on max_time; the records must
+  list exactly those twists with stopped_by stop_flag, and give stopped_by_stop_flag and not stopped_by_max_time. In the
+  actual two-rank CLI run where only the clock of twist 1 passes max_time, the records must list twist 1 with stopped_by
+  max_time and give stopped_by_max_time and not stopped_by_stop_flag. A report that says max_time for every twist, or
+  infers the reason from the stop lines of world rank 0's own sampler, fails these runs.
+verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001]
+required_evidence:
+- verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_twist_external_stop_mpi.py::test_stop_request_ends_a_twist_that_samples_after_another_stopped
+    required_precision_modes: [full, mixed]
+    required_execution_profiles: [{name: mpi, world_size: 2}]
+    required_parameter_cases: [{job_type: mcmc}, {job_type: lrdmc-tau}, {job_type: lrdmc-bra}]
+  - pytest_node: tests/test_jqmc_kernel/test_twist_external_stop_mpi.py::test_stop_request_ends_the_resumed_twist_when_the_world_root_twist_is_complete
+    required_precision_modes: [full, mixed]
+    required_execution_profiles: [{name: mpi, world_size: 2}]
+    required_parameter_cases: [{job_type: mcmc}, {job_type: lrdmc-tau}, {job_type: lrdmc-bra}]
+  - pytest_node: tests/test_jqmc_kernel/test_twist_partial_resume_mpi.py::test_cli_twist_stopped_before_enough_samples_reports_the_stop
+    required_precision_modes: [full, mixed]
+    required_execution_profiles: [{name: mpi, world_size: 2}]
+    required_parameter_cases: [{job_type: mcmc}, {job_type: lrdmc-tau}]
+  - pytest_node: tests/test_jqmc_kernel/test_output_json.py::test_the_twist_stop_report_gives_incomplete_twists_and_the_stop_reason
+  - pytest_node: tests/test_jqmc_kernel/test_twist_average.py::test_a_twist_run_without_enough_samples_records_every_stopped_twist
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {step_unit: measurements, rank0_stopped: false}
+    - {step_unit: measurements, rank0_stopped: true}
+    - {step_unit: branching steps, rank0_stopped: false}

@@ -21,6 +21,15 @@ required_evidence:
 - verdict_method: VM-MATH-REFERENCE-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_cart_incomplete_shell_normalization.py::test_incomplete_cartesian_shell_fields_match_closed_form_normalization
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {case: lone_dxy}
+    - {case: lone_210}
+    - {case: p_shell_plus_lone_dxy}
+    - {case: lone_550}
+    - {case: lone_41_41_0}
+    - {case: complete_d_shell_control}
+  - pytest_node: tests/test_jqmc_kernel/test_cart_incomplete_shell_normalization_xla.py::test_incomplete_cartesian_shell_fields_match_closed_form_normalization
     required_precision_modes: [full, mixed]
     required_parameter_cases:
     - {case: lone_dxy}

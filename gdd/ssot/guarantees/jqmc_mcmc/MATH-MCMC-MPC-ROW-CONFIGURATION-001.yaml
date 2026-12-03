@@ -1,0 +1,74 @@
+id: MATH-MCMC-MPC-ROW-CONFIGURATION-001
+kind: mathematical
+name: Every stored MCMC mpc_dV row is dV at the walker configuration of its own step
+plain_language: >-
+  With mpc = true, MCMC.run stores dV = V_ee^MPC - V_ee^Ewald per measurement and walker on three routes: the native
+  energy chunk (energy-only run with the native extension), the native per-step dispatch (a parameter-derivative
+  request keeps the native run per step) and the XLA per-step dispatch. get_E_mpc pairs row t of mpc_dV with row t of
+  e_L, so each row must be evaluated on the configuration the walkers hold after step t. On the periodic H2
+  all-electron SD fixture, three walkers, seed 17, after run(1) and run(12) on each route the last stored row equals
+  jqmc.mpc.compute_mpc_correction_ee on MPC tables built independently of the driver, at the final walker positions
+  read back from the saved checkpoint, at the strict coulomb/ewald zone tolerance; after twelve steps the previous row
+  differs from that reference by more than ten comparison bands, so a row evaluated one step late fails. On the
+  native energy chunk, the e_L and mpc_dV rows of one run(12) chunk equal those of twelve run(1) calls (chunk length
+  one, each row checked by the reference above) at the strict local_energy and coulomb/ewald zone tolerances; the
+  comparison is not bit-exact because each run() call reseeds the geminal and its inverse while a chunk carries them.
+  Full and mixed precision are judged separately. This pins which configuration each row is evaluated on, not the
+  accuracy of the MPC tables, which the mpc module guarantees.
+verdict_methods: [VM-MATH-REFERENCE-001]
+required_evidence:
+- verdict_method: VM-MATH-REFERENCE-001
+  nodes:
+  - pytest_node: tests/test_rs_kernel/test_mcmc_mpc_row_configuration.py::test_last_mpc_row_matches_reference_at_saved_walkers
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {route: native-per-step, steps: 1}
+    - {route: native-per-step, steps: 12}
+    - {route: native-chunk, steps: 1}
+    - {route: native-chunk, steps: 12}
+    executable_checks:
+      last-row-vs-reference-at-saved-walkers:
+        site: tests/test_rs_kernel/test_mcmc_mpc_row_configuration.py::test_last_mpc_row_matches_reference_at_saved_walkers#comparison-1
+        comparator: numpy.testing.assert_allclose
+        actual: {role: last-stored-mpc-dv-row, expression: 'stored[-1]'}
+        reference: {role: xla-mpc-correction-at-checkpointed-final-walkers, expression: reference}
+        precision:
+          full:
+            policy: CMP-ZONE-ALLCLOSE-STRICT-001
+            zones: [coulomb, ewald]
+  - pytest_node: tests/test_jqmc_kernel/test_mcmc_mpc_row_configuration_xla.py::test_last_mpc_row_matches_reference_at_saved_walkers
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {route: xla, steps: 1}
+    - {route: xla, steps: 12}
+    executable_checks:
+      last-row-vs-reference-at-saved-walkers:
+        site: tests/test_jqmc_kernel/test_mcmc_mpc_row_configuration_xla.py::test_last_mpc_row_matches_reference_at_saved_walkers#comparison-1
+        comparator: numpy.testing.assert_allclose
+        actual: {role: last-stored-mpc-dv-row, expression: 'stored[-1]'}
+        reference: {role: xla-mpc-correction-at-checkpointed-final-walkers, expression: reference}
+        precision:
+          full:
+            policy: CMP-ZONE-ALLCLOSE-STRICT-001
+            zones: [coulomb, ewald]
+          mixed:
+            policy: CMP-ZONE-ALLCLOSE-STRICT-001
+            zones: [coulomb, ewald]
+  - pytest_node: tests/test_rs_kernel/test_mcmc_mpc_row_configuration.py::test_native_chunk_rows_equal_single_step_chunks
+    required_precision_modes: [full]
+    required_parameter_cases: [{}]
+    executable_checks:
+      chunk-e-l-rows-vs-single-step-chunks:
+        site: tests/test_rs_kernel/test_mcmc_mpc_row_configuration.py::test_native_chunk_rows_equal_single_step_chunks#comparison-1
+        comparator: numpy.testing.assert_allclose
+        actual: {role: chunked-run-e-l-rows, expression: np.asarray(whole.e_L)}
+        reference: {role: single-step-chunk-e-l-rows, expression: np.asarray(split.e_L)}
+        precision:
+          full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [local_energy]}
+      chunk-mpc-dv-rows-vs-single-step-chunks:
+        site: tests/test_rs_kernel/test_mcmc_mpc_row_configuration.py::test_native_chunk_rows_equal_single_step_chunks#comparison-2
+        comparator: numpy.testing.assert_allclose
+        actual: {role: chunked-run-mpc-dv-rows, expression: np.asarray(whole.mpc_dV)}
+        reference: {role: single-step-chunk-mpc-dv-rows, expression: np.asarray(split.mpc_dV)}
+        precision:
+          full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [coulomb, ewald]}

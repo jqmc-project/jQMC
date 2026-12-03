@@ -1,0 +1,64 @@
+id: IMPL-GFMC-N-PROJECTOR-SIGN-REFUSAL-001
+kind: implementation
+name: GFMC_n refuses a non-positive projector denominator and a non-finite on-the-fly E_scf
+plain_language: >-
+  The GFMC_n hop weight b_x = -V_nondiag / (H_diag - E_scf) and the estimator weight w_L / (H_diag - E_scf) require
+  H_diag > E_scf. The XLA projection and the native real and complex-twist intervals return, per walker, the minimum of
+  H_diag - E_scf over all hops of the interval, equal to the smallest hop diagonal of the same walk minus E_scf; the
+  native value equals the XLA interval reference. The driver also includes the measured configuration. At pre-aggregation
+  a non-positive minimum raises ValueError on every sampling rank, naming the requirement, E_scf, the step and the total
+  number of offending walkers, on XLA and on the native real and complex-twist routes. It does so even when only an
+  intermediate hop violates the bound while the measured configuration does not, when only the measured configuration
+  violates it while every hop does not (XLA and native real), and when an even number of negative
+  hop weights leaves w_L positive and finite. The message lists the rank and walker of the first 8 offending walkers of each rank, at most 16 in all, and
+  counts the rest as omitted from the records actually shown, also when all offending walkers are on one rank. NaN is
+  left to the non-finite walker gate. A non-finite on-the-fly E_scf jackknife raises FloatingPointError naming the step,
+  and the previous E_scf is kept. GFMC_t weights exp(-tau e_L) have no such denominator.
+verdict_methods: [VM-IMPL-ROUTE-PARITY-001, VM-IMPL-BACKEND-PARITY-001, VM-ERROR-DISPOSITION-001]
+required_evidence:
+- verdict_method: VM-IMPL-ROUTE-PARITY-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_gfmc_n_projector_refusal.py::test_gfmc_n_projection_carries_min_h_diag_minus_e_scf
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]
+- verdict_method: VM-IMPL-BACKEND-PARITY-001
+  nodes:
+  - pytest_node: tests/test_rs_kernel/test_gfmc_n_projector_refusal_native.py::test_native_interval_n_returns_min_h_diag_minus_e_scf
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {pattern: mol_h2_cart_sd_jnone}
+    - {pattern: twist_sphepgto_jnone}
+- verdict_method: VM-ERROR-DISPOSITION-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_gfmc_n_projector_refusal.py::test_gfmc_n_refuses_hop_with_h_diag_not_above_e_scf
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]
+  - pytest_node: tests/test_jqmc_kernel/test_gfmc_n_projector_refusal.py::test_gfmc_n_refuses_intermediate_hop_violation_with_positive_measured_gap
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]
+  - pytest_node: tests/test_rs_kernel/test_gfmc_n_projector_refusal_native.py::test_native_gfmc_n_refuses_intermediate_hop_violation_with_positive_measured_gap
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {pattern: mol_h2_cart_sd_jnone}
+    - {pattern: twist_sphepgto_jnone}
+  - pytest_node: tests/test_jqmc_kernel/test_gfmc_n_projector_refusal.py::test_gfmc_n_refuses_measured_configuration_violation_with_positive_hop_gaps
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]
+  - pytest_node: tests/test_rs_kernel/test_gfmc_n_projector_refusal_native.py::test_native_gfmc_n_refuses_measured_configuration_violation_with_positive_hop_gaps
+    required_precision_modes: [full]
+    required_parameter_cases: [{}]
+  - pytest_node: tests/test_jqmc_kernel/test_driver_nonfinite_observables.py::test_gfmc_n_projector_gap_counts_walkers_beyond_the_per_rank_report
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {num_bad: 9, local_rank_is_bad: true}
+    - {num_bad: 9, local_rank_is_bad: false}
+    - {num_bad: 20, local_rank_is_bad: true}
+    - {num_bad: 20, local_rank_is_bad: false}
+  - pytest_node: tests/test_jqmc_kernel/test_gfmc_n_projector_refusal.py::test_gfmc_n_refuses_nonfinite_on_the_fly_e_scf
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]
+  - pytest_node: tests/test_rs_kernel/test_gfmc_n_projector_refusal_native.py::test_native_gfmc_n_refuses_hop_with_h_diag_not_above_e_scf
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {pattern: mol_h2_cart_sd_jnone}
+    - {pattern: twist_sphepgto_jnone}

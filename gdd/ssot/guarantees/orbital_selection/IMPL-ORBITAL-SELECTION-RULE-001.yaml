@@ -1,0 +1,71 @@
+id: IMPL-ORBITAL-SELECTION-RULE-001
+kind: implementation
+name: Occupation rule, warnings, spin-population refusal and selection record
+plain_language: >-
+  orbital_selection is one enumerated string, integer (default) or occupation; any other value is refused by the
+  library, the QE and TREXIO conversion commands and both conversion workflows, which pass the value through. The
+  occupation rule clips each source occupation to [0, 1] (a restricted TREXIO orbital to [0, 2], counting both
+  spins), sorts largest first with a stable sort so that ties keep the source (k index, band index) order, and takes
+  the first N orbitals; it is checked against an independent sort on Fermi-Dirac like, Methfessel-Paxton like (above
+  1 and below 0), tied, non-monotonic and restricted cases. Warning (a) (a selected orbital below 1 - tol), (b) (an
+  orbital at least 1 - tol left out) and (c) (the boundary separates equal clipped occupations) each apply exactly
+  when their condition holds and name the twist, spin and source bands. The QE spin populations come from nelec and
+  tot_magnetization; odd restricted counts in the converted cell, a missing tot_magnetization and a per-cell
+  tot_magnetization or nelec that is not an integer are refused, also when its product with the number of tiled
+  cells is an integer. A tiled occupation conversion takes the spins and the pgto+pw exponent-fit targets from the
+  requested coset only: a source k point outside it may hold no occupation in either spin, and the fit, at a fixed or
+  automatic cutoff, uses the selected channels of the first coset source k point holding a selected band. The
+  selection record (value, spin populations, per-twist and per-k-block selected bands, warning flags)
+  round-trips through HDF5 without changing how the Hamiltonian loads, and inconsistent records are refused. End to
+  end, the default refuses smeared QE and periodic TREXIO occupations, and occupation refuses a QE LSDA save without
+  tot_magnetization, a TREXIO file whose k-weighted spin populations differ from its electron numbers and a molecular
+  TREXIO file, before any output is written.
+verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001, VM-ERROR-DISPOSITION-001]
+contract_authority: cutover
+cutover_requirement: blocking
+required_evidence:
+- verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_orbital_selection.py::test_occupation_rule_order_and_warnings
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {case: integer}
+    - {case: fermi_dirac}
+    - {case: methfessel_paxton_full_coset}
+    - {case: methfessel_paxton_tie}
+    - {case: fractional_tie}
+    - {case: nonmonotonic_band_order}
+    - {case: restricted_key_counts_both_spins}
+  - pytest_node: tests/test_jqmc_kernel/test_orbital_selection.py::test_orbital_selection_record_hdf5_round_trip
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]
+  - pytest_node: tests/test_jqmc_kernel/test_orbital_selection.py::test_orbital_selection_option_reaches_cli_and_workflows
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]
+- verdict_method: VM-ERROR-DISPOSITION-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_orbital_selection.py::test_spin_populations_come_from_metadata_and_refuse_non_integers
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {case: restricted}
+    - {case: lsda}
+    - {case: tiled_odd_per_cell}
+    - {case: restricted_odd}
+    - {case: lsda_free}
+    - {case: lsda_fractional_m}
+    - {case: fractional_nelec}
+    - {case: tiled_fractional_m}
+    - {case: tiled_fractional_nelec}
+  - pytest_node: tests/test_jqmc_kernel/test_orbital_selection.py::test_tiled_exponent_fit_uses_the_coset
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {ecutwfc: '30'}
+    - {ecutwfc: auto}
+  - pytest_node: tests/test_jqmc_kernel/test_orbital_selection.py::test_fractional_and_non_integer_population_inputs_are_refused
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {case: qe_integer_smeared}
+    - {case: qe_lsda_free_magnetization}
+    - {case: trexio_integer_smeared}
+    - {case: trexio_spin_flow}
+    - {case: trexio_molecular}

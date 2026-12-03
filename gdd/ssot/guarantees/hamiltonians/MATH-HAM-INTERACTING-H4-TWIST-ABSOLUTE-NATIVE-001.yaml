@@ -15,5 +15,5 @@ required_evidence:
 - verdict_method: VM-MATH-REFERENCE-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_periodic_invariants.py::test_interacting_h4_twist_local_energy_matches_independent_absolute_value_native
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases: [{}]

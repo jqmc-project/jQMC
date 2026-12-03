@@ -69,6 +69,7 @@ from jqmc._setting import ATOL_PYTHON_FP64_LOOSE, RTOL_PYTHON_FP64_ZERO
 from jqmc.jqmc_gfmc import _compute_G_L, _compute_G_L_debug, _compute_V_elements_t
 from tests._test_data_cache import qe_example_files_root
 from tests._gfmc_population_oracle import _history_estimate, fixed_step_reference, population_reference
+from jqmc.coulomb_potential import _ewald_cartesian_tables
 
 
 def _prod_eL_bL(ham, ru, rd, alat, non_local_move, RT=None):
@@ -631,7 +632,14 @@ def test_gfmc_run_ae_n_lrdmc_bra(up_seed, down_seed, runner_seed, warmup, measur
 # ---------------------------------------------------------------------------
 @pytest.mark.light
 def test_ewald_ei_per_electron_matches_jqmc():
-    """Ewald ei per electron matches jqmc."""
+    """Ewald ei per electron matches jqmc.
+
+    Besides random cell positions, one configuration puts the up electron 0.35 bohr from
+    the first nucleus, just outside the ``alat`` floor: there a distance offset
+    ``sqrt(v^2 + eps)`` instead of ``|v|`` moves the discretized real-space term by about
+    1e-11 Ha, above the absolute criterion, so both backends must build the floored
+    distance from the same definition.
+    """
     from jqmc.coulomb_potential import (
         compute_coulomb_potential_ei_discretized_dispatch as eid_d,
     )
@@ -646,16 +654,18 @@ def test_ewald_ei_per_electron_matches_jqmc():
     cell = np.asarray(sd.cell, float)
     nmax = int(sd._n_max)
     eta = float(ed.eta)
-    ri = np.asarray(ed.real_image_list, float)
-    gv = np.asarray(ed.g_vectors, float)
-    gf = np.asarray(ed.g_factors, float)
+    ri, gv, gf = _ewald_cartesian_tables(ed)
     pos = np.asarray(sd.positions, float)
     z = np.asarray(cd._effective_charges, float)
     alat = 0.3
+    configurations = []
     for seed in range(4):
         rng = np.random.default_rng(seed)
-        ru = np.array(rng.random((1, 3)) @ cell, dtype=np.float64)
-        rd = np.array(rng.random((1, 3)) @ cell, dtype=np.float64)
+        configurations.append((rng.random((1, 3)) @ cell, rng.random((1, 3)) @ cell))
+    configurations.append((pos[:1] + np.array([[0.35, 0.0, 0.0]]), configurations[0][1]))
+    for seed, (ru, rd) in enumerate(configurations):
+        ru = np.array(ru, dtype=np.float64)
+        rd = np.array(rd, dtype=np.float64)
         eb_u, eb_d = ei_d(coulomb_potential_data=cd, r_up_carts=ru, r_dn_carts=rd)
         ed_u, ed_d = eid_d(coulomb_potential_data=cd, r_up_carts=ru, r_dn_carts=rd, alat=alat)
         ref_b = np.concatenate([np.asarray(eb_u), np.asarray(eb_d)])

@@ -2,9 +2,13 @@ id: IMPL-CKPT-ROUNDTRIP-001
 kind: implementation
 name: Rank checkpoint round trip
 plain_language: 'Rank checkpoints round-trip through save and load (route parity), including optimizer state,
-  multi-rank merges, and selective or complete observable loading.'
+  multi-rank merges, and selective or complete observable loading. NumPy integer and float scalars in driver_config, rng_state,
+  walker_state and the optimizer hyperparameters are saved and reload with their value. A driver_config, rng_state,
+  walker_state or optimizer hyperparameter value that the writer cannot store is refused at save instead of being left out
+  of the file.'
 verdict_methods:
 - VM-IMPL-ROUTE-PARITY-001
+- VM-ERROR-DISPOSITION-001
 required_evidence:
 - verdict_method: VM-IMPL-ROUTE-PARITY-001
   nodes:
@@ -13,3 +17,7 @@ required_evidence:
   - pytest_node: tests/test_jqmc_kernel/test_checkpoint_components.py::TestRankCheckpoint::test_multi_rank_merge
   - pytest_node: tests/test_jqmc_kernel/test_checkpoint_components.py::TestLoadObservables::test_load_selected_keys
   - pytest_node: tests/test_jqmc_kernel/test_checkpoint_components.py::TestLoadObservables::test_load_all_keys
+  - pytest_node: tests/test_jqmc_kernel/test_checkpoint_components.py::TestRankCheckpoint::test_numpy_scalar_values_are_saved_and_reloaded
+- verdict_method: VM-ERROR-DISPOSITION-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_checkpoint_components.py::TestRankCheckpoint::test_value_without_hdf5_form_is_refused_at_save

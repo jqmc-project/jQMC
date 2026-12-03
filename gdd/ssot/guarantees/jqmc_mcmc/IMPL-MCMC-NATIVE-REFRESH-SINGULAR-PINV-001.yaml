@@ -11,13 +11,13 @@ plain_language: >-
   energies that followed. Evidence: an exactly zero 2x2 geminal, real and complex, with a zero carried inverse,
   representing the tail state after every orbital underflows. The production real and complex native refresh
   functions must fire and return finite zero matrices equal to numpy.linalg.pinv and the Python carried-inverse refresh at
-  the det_eval strict pair. The input is independent of AO evaluation and is run in full and mixed; the native
-  refresh is float64 in both modes. Nonzero rank-deficient matrices are not claimed: row/column equilibration is
+  the det_eval strict pair. The input is independent of AO evaluation; the native refresh computes in fp64 only and is judged in
+  full. Nonzero rank-deficient matrices are not claimed: row/column equilibration is
   nonunitary, so their finite generalized inverse can depend on the backend SVD.
 verdict_methods: [VM-IMPL-BACKEND-PARITY-001]
 required_evidence:
 - verdict_method: VM-IMPL-BACKEND-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_mcmc_large_ratio_carried_inverse_native.py::test_native_zero_geminal_refresh_matches_python_equilibrated_fallback
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases: [{}]

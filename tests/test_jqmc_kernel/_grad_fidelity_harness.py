@@ -87,11 +87,13 @@ from gdd.engine.derivative_inactivity import load_derivative_inactivity
 
 pytestmark = [pytest.mark.with_chdir]
 
+import jqmc.atomic_orbital as _atomic_orbital
 from jqmc import derivatives
 from jqmc._setting import RTOL_PARAM_BLOCK_NONVACUITY, get_tolerance_mixed_fidelity
 from jqmc._precision import get_tolerance_min
 from jqmc.derivatives import bridge
 from jqmc.determinant import Geminal_data
+from jqmc.atomic_orbital import AOs_composite_data, AOs_GTO_base_data
 from jqmc.derivatives.bridge import _reduce_c_param_grads
 from jqmc.jqmc_mcmc import _geminal_inv_batched
 from jqmc.hamiltonians import Hamiltonian_data
@@ -102,9 +104,9 @@ from jqmc.jastrow_factor import (
     Jastrow_three_body_data,
     Jastrow_two_body_data,
 )
-from jqmc.molecular_orbital import MOs_data
 from jqmc.trexio_wrapper import read_trexio_file
 from jqmc.wavefunction import Wavefunction_data
+from tests._contracted_gto import contracted
 from tests._test_data_cache import qe_example_files_root
 from tests._ecp_core_electrons import core_electrons_of
 from tests._precision_fidelity import mixed_fidelity_blocks, out_of_budget_mixed_block
@@ -236,10 +238,9 @@ def _flags_for_axis(axis: str) -> dict:
 # wavefunction so the c-axis exercises the two known remaining analytic gaps that the
 # base matrix (J1+J2, MO/SD geminal) does NOT hit:
 #   * ``"j3"``: attach an ACTIVE three-body Jastrow whose orbital leaf is of the given
-#     type -- ``"pgto"`` / ``"complex"`` (reuse the fixture's own AO leaf) or ``"mo"``
-#     (that AO leaf wrapped in an ``MOs_data``). The c-axis mask turns on
+#     type -- ``"pgto"`` / ``"complex"`` (reuse the fixture's own GTO/pGTO AO leaf). The c-axis mask turns on
 #     ``opt_J3_basis_exp/coeff``; that block is analytic ONLY for a single-leaf REAL
-#     cart/sphe GTO J3 orbital (assemble/_capability), so a pgto / complex-twist / MO
+#     cart/sphe GTO J3 orbital (assemble/_capability), so a pgto / complex-twist
 #     J3 orbital surfaces gap #33 (J3-basis on a non-cart/sphe-GTO leaf).
 #   * ``"dense_agp"``: force the MO/SD geminal into a dense-lambda AO-AGP
 #     (``convert_from_MOs_to_AOs``) -- the #35 AO-AGP shape.
@@ -262,46 +263,54 @@ _FIXTURES = [
     # opt_J3_basis + all physical axes analytic (filled #33 subcases).
     ("Li_pbc_gamma_J3pgto", "lithium.h5", True, {"j3": "pgto"}),
     ("Li_pbc_twist_J3cplx", "lithium_k025.h5", True, {"j3": "complex"}),
-    # --- MO-backed J3 on a PLAIN (non dense-AO-AGP) molecular geminal ------------------
-    # The default molecular geminal is a plain SD (MO leaves); an MO-backed J3 (cart-GTO leaf
-    # wrapped in an identity MOs_data) exercises the MO->bare-AO J3 fold (_j3_mo_to_bare_ao)
-    # on the R / eps (force / stress) axes for a geminal that is NOT the dense-AO-AGP pairing.
-    # The fold is geminal-independent, so all 8 sets
-    # (ln_Psi/e_L x c/r/R/eps) must match _auto -- guards against re-refusing MO-J3 Pulay.
-    ("H2_SD_J3MO", "H2_ae_ccpvdz_cart.h5", True, {"j3": "mo"}),
-    # --- dense AO-AGP on the QE pgto+pw COMPOSITE (well-conditioned; see the note at
-    # _qe_composite_pieces). MO-backed J3 whose underlying AO leaf is the COMPOSITE itself:
-    # closes the last #33 subcase (composite J3-basis: value O_k + kinetic dT/dc contract
-    # per child; PW children carry no radial params) AND the composite J3 physical axes
-    # (drift / force / stress descend to the children, PW rows R-independent /
-    # affine-value-invariant). Paired with the dense AO-AGP geminal (the MO-J3 R/eps fold
-    # ``_j3_mo_to_bare_ao`` is verified for the dense-AGP pairing only). The c-axis compare
-    # covers the per-child flat J3 basis blocks, and the raw child leaves are independently
-    # verified in test_composite_j3_basis_grads_vs_auto below.
-    pytest.param("Li_AGP_J3MO", _QE_STEM, True, {"dense_agp": True, "j3": "mo"}, marks=requires_qe),
 ]
 _FIXTURE_IDS = [(f.values[0] if hasattr(f, "values") else f[0]) for f in _FIXTURES]
 
 
 def _j3_orbital(aos_data, kind: str):
-    """The J3 orbital leaf for the requested ``kind``: the AO leaf itself (``"pgto"`` /
-    ``"complex"``) or that leaf wrapped in an identity ``MOs_data`` (``"mo"``)."""
-    if kind == "mo":
-        return MOs_data(num_mo=aos_data.num_ao, aos_data=aos_data, mo_coefficients=np.eye(aos_data.num_ao))
+    """The GTO/pGTO J3 leaf for ``kind`` (``"pgto"`` / ``"complex"``): the fixture's own AO
+    leaf, or the single GTO/pGTO child of a composite (the J3 basis is always a GTO/pGTO basis)."""
+    if isinstance(aos_data, AOs_composite_data):
+        (leaf,) = [child for child in aos_data.children if isinstance(child, AOs_GTO_base_data)]
+        return leaf
     return aos_data
 
 
-def _make_j3(orb_data) -> Jastrow_three_body_data:
-    """An ACTIVE three-body Jastrow on ``orb_data`` (an AO leaf or an ``MOs_data``).
+# Committed sources whose Gaussian AO leaf (or, for the QE composite, Gaussian
+# child) has one-primitive shells only. Every AO has unit norm, so on such a leaf
+# the J3 contraction coefficients carry no derivative and a c-axis J3
+# basis-coefficient comparison would be vacuous: an active J3 on these sources is
+# built on a contracted copy of the leaf (``tests._contracted_gto.contracted``:
+# same AOs, angular layout, lattice and twist; three primitives per primitive).
+_ONE_PRIMITIVE_GTO_STEMS = frozenset({"lithium.h5", "lithium_cart.h5", "lithium_k025.h5", "lithium_k025_cart.h5", _QE_STEM})
+
+
+def _contracted_j3_leaf(stem: str, aos_data):
+    """The AO leaf an active J3 of ``stem`` is built on (contracted for one-primitive sources)."""
+    if stem not in _ONE_PRIMITIVE_GTO_STEMS:
+        return aos_data
+    gaussian = [c for c in getattr(aos_data, "children", (aos_data,)) if isinstance(c, _atomic_orbital.AOs_GTO_base_data)]
+    assert gaussian, f"{stem}: no Gaussian AO leaf"
+    for leaf in gaussian:
+        assert np.all(np.bincount(np.asarray(leaf.radial.shell_prim_to_shell)) == 1), f"{stem}: already contracted"
+    return contracted(aos_data)
+
+
+_J3_COUPLING_SCALE = 0.1  # standard deviation of the active J3 coupling entries unless a spec sets ``j3_scale``
+
+
+def _make_j3(orb_data, scale: float = _J3_COUPLING_SCALE) -> Jastrow_three_body_data:
+    """An ACTIVE three-body Jastrow on the GTO/pGTO AO leaf ``orb_data``.
 
     Random symmetric coupling block + a linear final column so every J3 term is nonzero
     (mirrors ``test_jqmc_derivatives._build_ham_j3``). The J3 ORBITAL TYPE is what the
     c-axis ``opt_J3_basis`` capability keys on -- a pgto / complex-twist / MO leaf keeps
     that block on ``_auto`` (gap #33), a single-leaf real cart/sphe GTO leaf is analytic.
+    ``scale`` is the standard deviation of the coupling entries (spec key ``j3_scale``).
     """
     rng = np.random.default_rng(5)
     n = int(orb_data._num_orb)
-    jm = rng.normal(size=(n, n + 1)) * 0.1
+    jm = rng.normal(size=(n, n + 1)) * scale
     jm[:, :-1] = 0.5 * (jm[:, :-1] + jm[:, :-1].T)  # bosonic coupling block must be symmetric
     from jqmc.jastrow_factor import _phase_free_j3_orbitals
 
@@ -387,6 +396,22 @@ def _make_full_rank_ao_agp(geminal_mo_data) -> Geminal_data:
     k = min(n_up, n_cols)  # strictly-distinct diagonal ramp => no accidental singular-value degeneracy
     pert[np.arange(k), np.arange(k)] += _AGP_LIFT_DIAG_RAMP * (1.0 + np.arange(k))
     lam[:, :n_cols] = paired + pert
+    from tests._pairing_matrix_norm import normalized_pairing, orbital_gram
+
+    if lam.shape[1] > n_cols:
+        # Open shell: the lifted paired block is constructed in the open-shell
+        # canonical form again, in the AO overlap of the up orbitals (NumPy).
+        from tests.canonical_wavefunction_fixtures import _canonical_open_shell_lambda
+
+        lifted, unpaired = _canonical_open_shell_lambda(
+            lam[:, :n_cols], lam[:, n_cols:], orbital_gram(agp.orb_data_up_spin), bool(agp.time_reversal)
+        )
+        lam = np.column_stack((lifted, unpaired))
+
+    # Constructed normalized: <G|G> = N_dn in the AO overlaps of the fixture.
+    lam = normalized_pairing(
+        lam, n_cols, int(agp.num_electron_dn), orbital_gram(agp.orb_data_up_spin), orbital_gram(agp.orb_data_dn_spin)
+    )
     return agp.replace(lambda_matrix=lam)
 
 
@@ -403,7 +428,11 @@ def _build_ham(stem: str, with_jastrow: bool, spec: dict | None = None) -> Hamil
     # rank-deficient (SVD-degenerate => non-differentiable, so a==b would be ill-defined).
     geminal_data = _make_full_rank_ao_agp(geminal_mo_data) if spec.get("dense_agp") else geminal_mo_data
     # optional active three-body Jastrow whose orbital leaf carries the #33 gap.
-    j3 = _make_j3(_j3_orbital(aos_data, spec["j3"])) if spec.get("j3") else None
+    j3 = (
+        _make_j3(_j3_orbital(_contracted_j3_leaf(stem, aos_data), spec["j3"]), spec.get("j3_scale", _J3_COUPLING_SCALE))
+        if spec.get("j3")
+        else None
+    )
     # optional active DTN polynomial Jastrow (u/chi/f); the twist+DTN c-axis was a gate over-claim
     # (dtn.grad_T_dtn_wrt_param complex scan-carry / scatter dtype), now fixed.
     dtn = _make_dtn(structure_data, coulomb_potential_data) if spec.get("dtn") else None
@@ -729,52 +758,6 @@ def test_8set_analytic_vs_auto(fixture_id, stem, with_jastrow, spec, quantity, a
 
     b = call(make(False))  # same-precision _auto oracle in both lanes
     _assert_axis_allclose(ham, axis, a, b, cell_id=fixture_id, quantity=quantity)
-
-
-@pytest.mark.light
-@requires_qe
-@pytest.mark.parametrize("quantity", ["ln_Psi", "e_L"])
-def test_composite_j3_basis_grads_vs_auto(quantity):
-    """Composite J3 basis: the analytic per-child radial exp/coeff grads (value O_k via
-    basis.grad_J3_wrt_basis + kinetic dT/dc via basis.grad_T_wrt_J3_basis, both contracting
-    per composite child through basis._basis_contract_*_general / ao_deriv.j3_basis_derivs)
-    equal the ``_auto`` autograd grads. The production flat block dict publishes each
-    composite child as ``j3_child<i>_basis_*``; this orthogonal assertion also compares
-    the RAW grad-pytree radial leaves (PW children carry no radial params)."""
-    ham = _build_ham(_QE_STEM, True, {"dense_agp": True, "j3": "mo"})
-    r_up, r_dn = _draw(ham)
-    flags = _flags_for_axis("c")
-    if quantity == "ln_Psi":
-        a = derivatives.compute_grad_ln_Psi(ham, r_up, r_dn, flags, analytic=True)["c"]
-        b = derivatives.compute_grad_ln_Psi(ham, r_up, r_dn, flags, analytic=False)["c"]
-    else:
-        a = derivatives.compute_grad_e_L(ham, r_up, r_dn, jnp.eye(3), flags, analytic=True)["c"]
-        b = derivatives.compute_grad_e_L(ham, r_up, r_dn, jnp.eye(3), flags, analytic=False)["c"]
-    ga = a.jastrow_data.jastrow_three_body_data.orb_data.aos_data  # grad pytree: MO wrapper -> composite
-    gb = b.jastrow_data.jastrow_three_body_data.orb_data.aos_data
-    # weakest crossed zone (J3-basis radial params: ao + jastrow + det path); mixed -> fp32 floor.
-    level = "medium" if current_precision_mode() == "mixed" else "strict"
-    atol, rtol = get_tolerance_min(("ao_eval", "jastrow_eval", "jastrow_grad_lap", "det_eval", "coulomb", "wf_kinetic"), level)
-    compared = 0
-    for i, (ca, cb) in enumerate(zip(ga.children, gb.children)):
-        if "gto" not in type(ca).__name__:
-            continue
-        np.testing.assert_allclose(
-            np.asarray(ca.radial.exponents),
-            np.asarray(cb.radial.exponents),
-            atol=atol,
-            rtol=rtol,
-            err_msg=f"{quantity} composite J3-basis child{i} d/d exponents",
-        )
-        np.testing.assert_allclose(
-            np.asarray(ca.radial.coefficients),
-            np.asarray(cb.radial.coefficients),
-            atol=atol,
-            rtol=rtol,
-            err_msg=f"{quantity} composite J3-basis child{i} d/d coefficients",
-        )
-        compared += 1
-    assert compared > 0, "no GTO child compared -- the composite J3-basis check would be vacuous"
 
 
 @pytest.mark.light

@@ -19,7 +19,7 @@ required_evidence:
 - verdict_method: VM-MATH-REFERENCE-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_mcmc_as_factor_robust_native.py::test_native_complex_as_extreme_finite_proposal_keeps_decisions
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {spin: up, epsilon: 0.0}
     - {spin: up, epsilon: 0.1}

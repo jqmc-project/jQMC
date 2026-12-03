@@ -14,7 +14,7 @@ required_evidence:
   nodes:
   - pytest_node: tests/test_rs_kernel/test_mpc_observable.py::test_mpc_v_lr_interpolation_xla_rust_parity
     executable_checks:
-      d8-n-342:
+      pair-n-342:
         site: tests/test_rs_kernel/test_mpc_observable.py::test_mpc_v_lr_interpolation_xla_rust_parity#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -25,9 +25,6 @@ required_evidence:
           expression: ref
         precision:
           full:
-            policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-REDUCTION-ORDER-001
-          mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-REDUCTION-ORDER-001
   - pytest_node: tests/test_rs_kernel/test_mpc_observable.py::test_mpc_correction_xla_rust_pairwise_fixtures
@@ -47,11 +44,6 @@ required_evidence:
             zones:
             - coulomb
             - ewald
-          mixed:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - coulomb
-            - ewald
       comparison-2:
         site: tests/test_rs_kernel/test_mpc_observable.py::_assert_correction_parity#comparison-2
         comparator: numpy.testing.assert_allclose
@@ -67,11 +59,6 @@ required_evidence:
             zones:
             - coulomb
             - ewald
-          mixed:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - coulomb
-            - ewald
       comparison-3:
         site: tests/test_rs_kernel/test_mpc_observable.py::_assert_correction_parity#comparison-3
         comparator: numpy.testing.assert_allclose
@@ -83,11 +70,6 @@ required_evidence:
           expression: got
         precision:
           full:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - coulomb
-            - ewald
-          mixed:
             policy: CMP-XLA-RUST-STRICT-001
             zones:
             - coulomb
@@ -109,11 +91,6 @@ required_evidence:
             zones:
             - coulomb
             - ewald
-          mixed:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - coulomb
-            - ewald
       comparison-2:
         site: tests/test_rs_kernel/test_mpc_observable.py::_assert_correction_parity#comparison-2
         comparator: numpy.testing.assert_allclose
@@ -129,11 +106,6 @@ required_evidence:
             zones:
             - coulomb
             - ewald
-          mixed:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - coulomb
-            - ewald
       comparison-3:
         site: tests/test_rs_kernel/test_mpc_observable.py::_assert_correction_parity#comparison-3
         comparator: numpy.testing.assert_allclose
@@ -145,11 +117,6 @@ required_evidence:
           expression: got
         precision:
           full:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - coulomb
-            - ewald
-          mixed:
             policy: CMP-XLA-RUST-STRICT-001
             zones:
             - coulomb
@@ -177,12 +144,6 @@ required_evidence:
             - {selector: {driver: mcmc}, scale: 8196.0}
             - {selector: {driver: gfmc_t}, scale: 8198.0}
             - {selector: {driver: gfmc_n}, scale: 8198.0}
-          mixed:
-            policy: CMP-SOURCE-SCALED-SPACING-001
-            case_scales:
-            - {selector: {driver: mcmc}, scale: 8196.0}
-            - {selector: {driver: gfmc_t}, scale: 8198.0}
-            - {selector: {driver: gfmc_n}, scale: 8198.0}
       state-array-equality:
         site: tests/test_rs_kernel/test_mpc_observable.py::_assert_state_tree_equal#exact-comparison-1
         comparator: numpy.testing.assert_array_equal
@@ -190,7 +151,6 @@ required_evidence:
         reference: {role: mpc-off-state-array, expression: expected}
         precision:
           full: {policy: CMP-SOURCE-ARRAY-EQUALITY-001}
-          mixed: {policy: CMP-SOURCE-ARRAY-EQUALITY-001}
         tree_cases:
           path_variable: path
           cases:
@@ -265,9 +225,6 @@ required_evidence:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-MEDIUM-ZERO-001
-          mixed:
-            policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-PYTHON-FP64-MEDIUM-ZERO-001
       comparison-1:
         site: tests/test_rs_kernel/test_mpc_observable.py::test_mpc_correction_production_route_is_blocking#comparison-1
         comparator: numpy.testing.assert_allclose
@@ -279,11 +236,6 @@ required_evidence:
           expression: call['xla']
         precision:
           full:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - coulomb
-            - ewald
-          mixed:
             policy: CMP-XLA-RUST-STRICT-001
             zones:
             - coulomb

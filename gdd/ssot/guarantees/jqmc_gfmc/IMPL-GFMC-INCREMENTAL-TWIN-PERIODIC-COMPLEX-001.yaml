@@ -1,16 +1,17 @@
 id: IMPL-GFMC-INCREMENTAL-TWIN-PERIODIC-COMPLEX-001
 kind: implementation
-name: XLA driver incremental twins at complex twist, with DTN, and on a skewed cell, compared in real and imaginary parts
+name: XLA GFMC production drivers versus the debug drivers at complex twist, with DTN, and on a skewed cell
 plain_language: >-
-  GFMC_t and GFMC_n production runs (incremental interval potential) and JQMC_GFMC_POT_FULL_RECOMPUTE=1 runs, same seed,
-  two walkers and three stored steps, on lithium.h5 and lithium_k025.h5 (Li ccECP, real Gamma and k = (0.25, 0, 0)) each
-  with J1 + J2 and with the DTN Jastrow, and on H4_pbc_ae_k025_cart.h5 rewritten onto a strongly skewed triclinic cell
-  basis (all-electron, complex, non-orthogonal metric) from an unwrapped start in which electrons sit up to eight cells
-  apart, beyond the real-space image shells of its Ewald tables. Stored w_L, e_L and e_L2 agree separately in real and
-  imaginary parts at the incremental-twin tolerance (no real projection), walkers and PRNG keys are byte-identical, the
-  incremental branch is traced and counts updates while the twin counts none, and at k != Gamma the stored e_L has a
-  non-zero imaginary part. On the skewed cell, skipping the nearest-image search in the carried ee real-space update, and
-  on every fixture, zeroing the imaginary half of the carried structure factor, fails the comparison in both modes.
+  GFMC_t and GFMC_n production runs (incremental interval potential) and the debug drivers _GFMC_t_debug /
+  _GFMC_n_debug, same seed, two walkers and three stored steps, on lithium.h5 and lithium_k025.h5 (Li ccECP, real
+  Gamma and k = (0.25, 0, 0)) each with J1 + J2 and with the DTN Jastrow, and on H4_pbc_ae_k025_cart.h5 rewritten onto
+  a strongly skewed triclinic cell basis (all-electron, complex, non-orthogonal metric) from an unwrapped start in
+  which electrons sit up to eight cells apart, beyond the real-space image shells of its Ewald tables. Stored w_L, e_L
+  and e_L2 agree separately in real and imaginary parts at the production-vs-debug medium zone policy (no real
+  projection), PRNG keys are byte-identical, walkers are byte-identical for GFMC_t and within the debug-parity walker
+  pair for GFMC_n, the incremental branch is traced and counts updates, and at k != Gamma the stored e_L has an
+  imaginary part above the comparison atol. On every fixture, zeroing the imaginary half of the carried structure factor
+  fails the comparison in both modes.
 verdict_methods: [VM-IMPL-ROUTE-PARITY-001]
 required_evidence:
 - verdict_method: VM-IMPL-ROUTE-PARITY-001

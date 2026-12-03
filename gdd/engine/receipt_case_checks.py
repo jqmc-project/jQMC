@@ -2,7 +2,7 @@
 
 ``expected_obligations`` expands every module contract loaded by
 ``gdd.engine.module_receipts.load_node_contracts`` into its concrete
-(case, precision, backend, execution profile) obligations, and
+(case, precision, execution profile) obligations, and
 ``node_obligations`` restricts that inventory to one pytest node.
 ``scripts/check_gdd_module_contracts.py`` compares both with the authored
 YAML edges in ``scripts/gdd_sync.py --check`` and the CI preflight.
@@ -52,7 +52,6 @@ from gdd.engine.module_receipts import (
     EvidenceNodeContract,
     _receipt_precision_modes,
     canonical_digest,
-    expected_artifacts,
     load_node_contracts,
 )
 
@@ -64,7 +63,6 @@ class ObligationKey:
     parameter_id: str
     selector_digest: str
     precision: str
-    backend: str
     profile: str
     world_size: int
 
@@ -78,72 +76,48 @@ class ExpectedObligation:
     case: int | str
     binding_digest: str
     source_snapshot: str
-    artifacts: tuple[tuple[str, str], ...]
-    electron_mode: str
-    cond_g_contract: Any
-    wavefunction_scope: str
-    runtime_object: str
-    observations: tuple[dict[str, Any], ...]
     runtime_parameter_id: str | None
     executable_checks: dict[str, Any] | None = None
     canonical_fixture: dict[str, Any] | None = None
     verdict_method: str | None = None
     condition_check_iterations: dict[str, Any] | None = None
-    # A declared evaluation-kappa screen (absent for every cond(G) case).
-    evaluation_conditioning_contract: Any = None
-    # A verified per-case finiteness-only (smoke / stability) disposition.
-    finiteness_evidence: dict[str, Any] | None = None
 
 
 def _expected_for_contract(contract: EvidenceNodeContract) -> list[ExpectedObligation]:
     binding = contract.case_binding
     execution = binding["execution"]
-    electron = binding["electron_configuration"]
-    wavefunction = binding["wavefunction"]
-    observations = tuple(binding["comparison"].get("typed_observations", ()))
     obligations: list[ExpectedObligation] = []
     for case in contract.cases:
         selector = case.get("selector", {})
         runtime_parameter_id = case.get("parameter_id")
         parameter_id = "not-parametrized" if runtime_parameter_id is None else runtime_parameter_id
         for precision in _receipt_precision_modes(contract, case):
-            for backend in case.get("backends", execution["backends"]):
-                for profile in execution["profiles"]:
-                    key = ObligationKey(
-                        guarantee_id=contract.guarantee_id,
-                        pytest_node=contract.pytest_node,
-                        parameter_id=parameter_id,
-                        selector_digest=canonical_digest(selector),
-                        precision=precision,
-                        backend=backend,
-                        profile=profile["name"],
-                        world_size=int(profile["world_size"]),
+            for profile in execution["profiles"]:
+                key = ObligationKey(
+                    guarantee_id=contract.guarantee_id,
+                    pytest_node=contract.pytest_node,
+                    parameter_id=parameter_id,
+                    selector_digest=canonical_digest(selector),
+                    precision=precision,
+                    profile=profile["name"],
+                    world_size=int(profile["world_size"]),
+                )
+                obligations.append(
+                    ExpectedObligation(
+                        key=key,
+                        ledger=contract.ledger,
+                        claim_refs=contract.claim_refs,
+                        selector=selector,
+                        case=case["case"],
+                        binding_digest=contract.binding_digest,
+                        source_snapshot=binding["fixture"]["source_snapshot"],
+                        runtime_parameter_id=runtime_parameter_id,
+                        executable_checks=contract.executable_checks,
+                        canonical_fixture=contract.canonical_fixture,
+                        verdict_method=binding["comparison"]["verdict_method"],
+                        condition_check_iterations=contract.condition_check_iterations,
                     )
-                    obligations.append(
-                        ExpectedObligation(
-                            key=key,
-                            ledger=contract.ledger,
-                            claim_refs=contract.claim_refs,
-                            selector=selector,
-                            case=case["case"],
-                            binding_digest=contract.binding_digest,
-                            source_snapshot=binding["fixture"]["source_snapshot"],
-                            artifacts=tuple(sorted(expected_artifacts(contract, case).items())),
-                            # A statically derived/verified per-case disposition narrows the node mode.
-                            electron_mode=case.get("electron_configuration", electron)["mode"],
-                            cond_g_contract=electron.get("cond_G", "not-applicable"),
-                            wavefunction_scope=str(wavefunction.get("scope", "not-applicable")),
-                            runtime_object=str(wavefunction.get("runtime_object", "required")),
-                            observations=observations,
-                            runtime_parameter_id=runtime_parameter_id,
-                            executable_checks=contract.executable_checks,
-                            canonical_fixture=contract.canonical_fixture,
-                            verdict_method=binding["comparison"]["verdict_method"],
-                            condition_check_iterations=contract.condition_check_iterations,
-                            evaluation_conditioning_contract=electron.get("evaluation_conditioning"),
-                            finiteness_evidence=case.get("finiteness_evidence"),
-                        )
-                    )
+                )
     return obligations
 
 

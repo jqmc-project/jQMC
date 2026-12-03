@@ -18,5 +18,6 @@ required_evidence:
     - {spin: up, bad_value: {source_expression: numpy.inf}}
     - {spin: down, bad_value: {source_expression: -numpy.inf}}
   - pytest_node: tests/test_jqmc_kernel/test_integration_checkpoint_nonfinite_mpi.py::test_rank_local_nonfinite_coordinate_fails_collectively_for_all_drivers
+    required_execution_profiles: [{name: mpi, world_size: 2}]
     required_precision_modes: [full, mixed]
     required_parameter_cases: [{}]

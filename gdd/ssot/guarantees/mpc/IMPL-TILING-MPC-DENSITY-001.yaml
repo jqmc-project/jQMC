@@ -2,7 +2,7 @@ id: IMPL-TILING-MPC-DENSITY-001
 kind: implementation
 name: MPC density from occupied tiled orbital values
 plain_language: >-
-  PW+pGTO composite blocks are also required, with both Cartesian and spherical
+  PW+pGTO and B-spline+pGTO composite blocks are also required, with both Cartesian and spherical
   GTO children where parameterized; independent supercell J3 remains separate.
   MPC consumes final occupied k-block values directly without requesting
   global natural-orbital coefficients or an identity matrix. Its density
@@ -30,3 +30,5 @@ required_evidence:
     - {backend: composite_cart, restricted: false}
     - {backend: composite_sphe, restricted: true}
     - {backend: composite_sphe, restricted: false}
+    - {backend: composite_bspline, restricted: true}
+    - {backend: composite_bspline, restricted: false}

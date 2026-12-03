@@ -17,7 +17,6 @@ Submodules
    jqmc.derivatives.ecp_force
    jqmc.derivatives.ewald
    jqmc.derivatives.fast
-   jqmc.derivatives.fast_mesh
    jqmc.derivatives.force
    jqmc.derivatives.geminal
    jqmc.derivatives.gfmc

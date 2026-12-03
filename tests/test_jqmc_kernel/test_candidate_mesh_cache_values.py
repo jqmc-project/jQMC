@@ -208,14 +208,14 @@ def test_committed_j123_candidate_cache_values(pattern, family):
 def test_water_silicon_j123_candidate_cache_values(trexio_file, family):
     """Committed water and silicon with active J123 retain cached mesh values through both-spin updates.
 
-    The existing derivative builder supplies SD/J1-exp/J2-exp/identity-MO-J3 from each
+    The existing derivative builder supplies SD/J1-exp/J2-exp/AO-J3 (on the TREXIO AO basis) from each
     named TREXIO. PCG64 seed 0 draws uniform(-1,1) molecular positions, or
     normal(scale=0.4) offsets around the repeated periodic atoms. No conditioning
     screen. Four fixed moves, alat=0.15, Nv=6, NN=1 and identity rotation compare
     all five cached/fresh results on identical inverses under consumer strict
     tolerance. Full and mixed are separate obligations.
     """
-    ham = _build_ham_for_cell(trexio_file, True, {"j3": "mo"}, "SD")
+    ham = _build_ham_for_cell(trexio_file, True, {"j3": "pgto"}, "SD")
     _chain(ham, family, legacy_positions=True)
 
 
