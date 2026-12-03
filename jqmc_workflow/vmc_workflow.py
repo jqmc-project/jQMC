@@ -42,6 +42,7 @@ optimisation.
 
 import asyncio
 import glob
+import math
 import os
 import re
 import shutil
@@ -55,20 +56,18 @@ from jqmc.jqmc_miscs import cli_parameters
 from ._error_estimator import (
     _format_duration,
     estimate_required_steps,
-    parse_net_time,
 )
 from ._input_generator import generate_input_toml, resolve_with_defaults
 from ._job import get_num_mpi, load_queue_data
+from .output_parser import finished_runs, job_run, net_time_sec
 from .state import (
     CompletionStatus,
     WorkflowStatus,
-    get_estimation,
     get_job_by_step,
     reconcile_fetched_jobs_recursive,
-    set_estimation,
     validate_completion,
 )
-from .workflow import Workflow
+from .workflow import Workflow, reject_per_rank_verbosity
 
 logger = getLogger("jqmc-workflow").getChild(__name__)
 
@@ -79,35 +78,25 @@ AVERAGED_HAMILTONIAN = "hamiltonian_data_opt_averaged.h5"
 _OPT_STEP_DUMP = re.compile(r"hamiltonian_data_opt_step_(\d+)\.h5")
 
 
-def _last_opt_energy_from_log(output_file: str) -> tuple[float | None, float | None]:
-    """Return ``(energy, energy_error)`` of the last VMC opt step in *output_file*.
+def _last_opt_energy(run: dict | None) -> tuple[float | None, float | None]:
+    """Return ``(energy, energy_error)`` of the last VMC opt step of *run*.
 
     Single source of truth shared by :meth:`VMC_Workflow._parse_output`
-    and :meth:`VMC_Workflow._parse_last_opt_energy`, so the two cannot drift
-    apart (a separate ``E = ... +- ...`` regex can silently drop
-    ``nan``/``inf`` lines).  This helper delegates to the canonical
-    :func:`output_parser._parse_vmc_log_text` parser so any future
-    format change lives in exactly one place.
+    and :meth:`VMC_Workflow._parse_last_opt_energy`, so the two cannot
+    drift apart.  *run* is the run of the job in ``jqmc_output.jsonl``
+    (:func:`output_parser.job_run`); ``(None, None)`` when it is *None*.
 
     A ``nan``/``inf`` energy is returned as a (non-finite) float -- not
     ``None`` -- so the caller's ``math.isfinite`` check in
     :func:`validate_completion` can flag diverged runs.
     """
-    try:
-        with open(output_file, errors="replace") as f:
-            text = f.read()
-    except OSError:
+    if run is None:
         return None, None
-    from .output_parser import _parse_vmc_log_text
-
-    steps = _parse_vmc_log_text(text)
-    # Prefer the last opt-step block that actually contains an ``E =``
-    # line; the very last block may be a header-only stub from a
-    # partial write.  Note: ``nan`` is not ``None`` so a diverged final
-    # step is still selected, which is the whole point.
-    for s in reversed(steps):
-        if s.energy is not None and s.energy_error is not None:
-            return s.energy, s.energy_error
+    # The last opt step that has an energy; ``nan`` is not ``None``, so a
+    # diverged final step is still selected, which is the whole point.
+    for step in reversed(run["steps"]):
+        if step["energy"] is not None and step["energy_error"] is not None:
+            return step["energy"], step["energy_error"]
     return None, None
 
 
@@ -188,17 +177,20 @@ class VMC_Workflow(Workflow):
         opt_J3_param (bool, optional):
             Optimize J3 Jastrow parameters.  Default from ``jqmc_miscs``.
         opt_geminal (bool, optional):
-            Optimize the geminal (lambda matrix for AGP_data, MO coefficients +
-            lambda_diag + lambda_unpaired for AGPn_data, MO coefficients
-            only for SD_data). Default from ``jqmc_miscs``.
+            Optimize the geminal (lambda matrix for AGP_data, MO coefficients
+            only for SD_data). For AGPn_data, and for an AGP_data that
+            ``fix_geminal_rank`` converts to AGPn_data, ``jqmc`` currently
+            refuses it with an error. Default from ``jqmc_miscs``.
         fix_geminal_rank (int, optional):
-            Rank-control flag for the new direct MO-opt path. ``None``
-            runs the full-rank AGP-AO ambient opt. A positive ``int``
-            triggers ``to_AGPn`` auto-conversion at ``run_optimize``
-            entry when the current geminal is ``AGP_data``; the
-            optimisation loop then runs uniformly through
-            ``apply_block_update`` with S-Grassmannian retraction
-            built into ``AGPn_data`` / ``SD_data``. Default ``None``.
+            Geminal rank for the optimization. ``None`` keeps the
+            full-rank AGP optimization. A positive ``int`` converts an
+            ``AGP_data`` geminal to an ``AGPn_data`` geminal of that rank
+            at the start of the optimization, only with
+            ``opt_geminal=True``; the geminal optimization of
+            ``AGPn_data`` is currently refused, so with an ``AGP_data``
+            input this is an error. ``SD_data`` inputs have structural
+            rank, so a mismatch raises.
+            Default ``None``.
         opt_J3_basis_exp (bool, optional):
             Optimize J3 AO Gaussian exponents.  Default from ``jqmc_miscs``.
         opt_J3_basis_coeff (bool, optional):
@@ -220,7 +212,8 @@ class VMC_Workflow(Workflow):
             Optimizer configuration dict.  Default from ``jqmc_miscs``.
         use_lm (bool, optional):
             Convenience alias merged into a copy of ``optimizer_kwargs`` as
-            its ``use_lm`` key (enable the linear method).  A value that
+            its ``use_lm`` key (default true: the accelerated-SR / linear-method
+            family selected by ``lm_subspace_dim``).  A value that
             conflicts with the same key in ``optimizer_kwargs`` raises
             ``ValueError``.  Default *None* (not set).
         num_opt_param (int, optional):
@@ -239,7 +232,10 @@ class VMC_Workflow(Workflow):
         mcmc_seed (int, optional):
             Random seed for MCMC.  Default from ``jqmc_miscs``.
         verbosity (str, optional):
-            Verbosity level.  Default from ``jqmc_miscs``.
+            Verbosity level.  Default from ``jqmc_miscs``.  The per-rank
+            verbosities ``mpi-low``, ``mpi-high`` and ``mpi-devel`` raise
+            ``ValueError``: they print only per-rank log files, which the
+            workflows do not fetch.
         poll_interval (int):
             Seconds between job-status polls, and between
             submission attempts while the queue's ``max_job_submit`` is reached.
@@ -286,16 +282,16 @@ class VMC_Workflow(Workflow):
             slope fit.  Default 5.
         cleanup_patterns (list[str], optional):
             Glob patterns for files to delete after successful completion
-            (e.g. ``["restart.h5", "hamiltonian_opt*.h5"]``).  Local files
-            are always removed; remote files are removed only when the
-            workflow targets a remote machine.  Default *None* (no cleanup).
+            (e.g. ``["restart.h5", "hamiltonian_data_opt_step_*.h5"]``).
+            Local files are always removed; remote files are removed only
+            when the workflow targets a remote machine.  Default *None* (no cleanup).
         handoff_mode (str):
             What ``optimized_hamiltonian`` publishes.  ``"average"``
             (default): the uniform average of the last
             ``handoff_average_steps`` dumps, selected by step number and
             averaged with ``jqmc-tool vmc average-wf`` into
             ``hamiltonian_data_opt_averaged.h5``.  ``"last"``: the dump with
-            the largest step number, as before the averaged hand-off.
+            the largest step number.
         handoff_average_steps (int):
             Number of last optimization steps to average (default 20, the
             tutorials' standard).  Ignored with ``handoff_mode="last"``.
@@ -423,14 +419,17 @@ class VMC_Workflow(Workflow):
         * The pilot uses a small number of opt steps (``pilot_vmc_steps``)
           just to estimate the error.  The real optimisation happens in
           production runs with the full ``num_opt_steps``.
-        * The estimation is stored in ``workflow_state.toml`` under
-          ``[estimation]``; on re-entrance the pilot is skipped.
+        * The pilot estimate is recomputed on every launch, including a
+          re-entrance; it is not stored in ``workflow_state.toml``.  A pilot
+          job already fetched in ``_pilot/`` is not submitted again.
 
     See Also:
         MCMC_Workflow : VMC production sampling (job_type=mcmc).
         LRDMC_Workflow : Diffusion Monte Carlo (job_type=lrdmc-bra / lrdmc-tau).
         WF_Workflow : TREXIO -> hamiltonian_data conversion.
     """
+
+    _restart_chk_patterns = ("restart.h5", "vmc.h5", "*.h5")
 
     def __init__(
         self,
@@ -573,6 +572,7 @@ class VMC_Workflow(Workflow):
         # [control] section
         self.mcmc_seed = mcmc_seed
         self.verbosity = verbosity
+        reject_per_rank_verbosity(verbosity)
         # workflow
         self.poll_interval = poll_interval
         self.target_error = target_error
@@ -583,6 +583,8 @@ class VMC_Workflow(Workflow):
         self.pilot_mcmc_steps = pilot_mcmc_steps
         self.pilot_vmc_steps = pilot_vmc_steps
         self.pilot_queue_label = pilot_queue_label or queue_label
+        # The pilot of the current launch (set by the pilot estimate).
+        self._pilot_run = None
         self.max_continuation = max_continuation
         self.target_snr = target_snr
         self.snr_avg_window = snr_avg_window
@@ -775,7 +777,7 @@ class VMC_Workflow(Workflow):
 
         1. Pilot VMC run in ``_pilot/`` with ``pilot_vmc_steps`` opt steps
            and ``pilot_mcmc_steps`` MCMC steps to estimate the required
-           MCMC steps per opt step (skipped on continuation).
+           MCMC steps per opt step (recomputed on every launch).
            May use a different queue (``pilot_queue_label``).
         2. Production VMC runs (``_1``, ``_2``, ...) start from scratch
            with the full ``num_opt_steps`` and estimated MCMC steps until
@@ -786,11 +788,11 @@ class VMC_Workflow(Workflow):
         _wd = self.project_dir
 
         # Reconcile any orphaned "submitted"/"completed" job records whose
-        # output file already landed locally with a "Program ends" marker
+        # jqmc_output.jsonl run already landed locally with an end record
         # (e.g. workflow killed between job completion and fetch-finalize).
         # Walks the pilot subdirectory (``_pilot/``) too, since it carries
-        # its own state file.  SNR / slope convergence checks parse those
-        # output files, so a stale "submitted" record would otherwise hide
+        # its own state file.  SNR / slope convergence checks read those
+        # runs, so a stale "submitted" record would otherwise hide
         # the latest data.
         n_reconciled = reconcile_fetched_jobs_recursive(_wd)
         if n_reconciled:
@@ -939,14 +941,14 @@ class VMC_Workflow(Workflow):
 
             logger.info(f"  VMC production run {i}/{self.max_continuation} completed.")
 
-            # Refresh output_values["energy"] from THIS iteration's log
+            # Refresh output_values["energy"] from THIS iteration's run
             # before validating -- otherwise validate_completion sees a
             # stale or unset energy and the non-finite check at
             # ``state.py`` silently passes for diverged runs.
-            self._parse_output(os.path.join(_wd, output_i))
+            self._parse_output(_wd, input_i)
 
             # -- Abnormal-termination guard (single source of truth) --
-            # target_error=None -> only Program-ends / non-finite-energy
+            # target_error=None -> only run-ended / non-finite-energy
             # checks are active. VMC's SNR/slope convergence is decided
             # separately at end-of-workflow.
             vstatus, vmsg = validate_completion(_wd, self.output_values)
@@ -969,157 +971,129 @@ class VMC_Workflow(Workflow):
 
         # Parse last production output for energy
         if last_run in step_files:
-            last_output = os.path.join(_wd, step_files[last_run][1])
-            self._parse_output(last_output)
+            self._parse_output(_wd, step_files[last_run][0])
 
         if self.status != WorkflowStatus.FAILED:
             self.status = WorkflowStatus.COMPLETED
         return self.status, self.output_files, self.output_values
 
+    async def _estimate_mcmc_steps_from_pilot(self, _wd) -> int:
+        """Run the pilot VMC in ``_pilot/`` and return the estimated MCMC steps per opt step.
+
+        Called on every launch: the estimate is computed with the current
+        ``target_error``, warm-up, bin blocks, production queue and walkers, and is
+        not stored for a later launch.  A pilot job an earlier launch submitted is
+        not submitted again; its output is evaluated again, and its own MCMC steps
+        per optimization step, warm-up, walkers per process and MPI process count
+        are used, not the current ``pilot_mcmc_steps``, ``pilot_vmc_steps`` or
+        ``pilot_queue_label`` (:meth:`Workflow._run_pilot`).
+        """
+        # -- Run pilot in a subdirectory -----------------------
+        pilot_dir = os.path.join(_wd, "_pilot")
+        os.makedirs(pilot_dir, exist_ok=True)
+
+        h5_src = os.path.join(_wd, self.hamiltonian_file)
+        h5_dst = os.path.join(pilot_dir, self.hamiltonian_file)
+        if os.path.isfile(h5_src) and not os.path.exists(h5_dst):
+            try:
+                os.symlink(h5_src, h5_dst)
+            except OSError:
+                # Some shared filesystems don't support symlinks (EOPNOTSUPP);
+                # fall back to a plain copy for the pilot staging.
+                shutil.copy(h5_src, h5_dst)
+
+        logger.info("")
+        logger.info("-- VMC pilot estimation " + "-" * 27)
+        pilot = await self._run_pilot(
+            pilot_dir,
+            "vmc",
+            lambda path: self._generate_input(self.pilot_mcmc_steps, self.pilot_vmc_steps, path),
+            # Every optimization step completes its MCMC steps; the error bar of the
+            # last one comes from the pilot's own steps minus its own warm-up.
+            lambda parameters: parameters["vmc"]["num_mcmc_steps"] - (parameters["vmc"].get("num_mcmc_warmup_steps") or 0),
+        )
+        self._pilot_run = pilot
+        # The pilot's error bar comes from its own run, with its own warm-up.
+        pilot_warmup = pilot.parameters["vmc"].get("num_mcmc_warmup_steps") or 0
+        pilot_opt_steps = pilot.parameters["vmc"].get("num_opt_steps") or 0
+
+        # The last optimization step's error of the pilot run
+        pilot_energy, pilot_error = self._parse_last_opt_energy(pilot_dir, pilot.input_file)
+        if pilot_error is None:
+            raise RuntimeError(
+                f"Could not parse energy error from the last optimization step of the pilot VMC output ({pilot.output_file})."
+            )
+
+        logger.info(f"Pilot VMC last-step energy: {pilot_energy} +- {pilot_error} Ha (from {pilot.num_steps} MCMC steps/step)")
+
+        # Walker ratio: the pilot's own walker population over the production one
+        prod_mpi = get_num_mpi(load_queue_data(self.server_machine_name, self.queue_label))
+        prod_walkers = resolve_with_defaults("control", {"number_of_walkers": self.number_of_walkers})["number_of_walkers"]
+        walker_ratio = (pilot.num_mpi * pilot.num_walkers) / (prod_mpi * prod_walkers)
+
+        warmup = self.num_mcmc_warmup_steps or 0
+        # The CLI rejects an input with fewer measurement steps after
+        # warm-up than binning blocks, so the estimate must respect the
+        # bin-block count that will actually be written to the TOML: the
+        # explicit value, or the CLI default when none was given.
+        if self.num_mcmc_bin_blocks is not None:
+            bin_blocks = self.num_mcmc_bin_blocks
+        else:
+            from jqmc.jqmc_miscs import cli_parameters
+
+            bin_blocks = cli_parameters["mcmc"]["num_mcmc_bin_blocks"]
+        estimated_mcmc_steps = estimate_required_steps(
+            pilot.measurement_steps,
+            pilot_error,
+            self.target_error,
+            walker_ratio=walker_ratio,
+            min_steps=bin_blocks,
+        )
+        # Add warmup back: production also discards warmup steps
+        estimated_mcmc_steps += warmup
+
+        total_pilot_cost = pilot_opt_steps * pilot.num_steps
+        total_prod_cost = self.num_opt_steps * estimated_mcmc_steps
+        cost_ratio = total_prod_cost / total_pilot_cost if total_pilot_cost > 0 else 0
+
+        # Time estimate: only Net time scales with step count
+        pilot_wall_sec = pilot.wall_sec
+        net_pilot_sec = net_time_sec(job_run(pilot_dir, pilot.input_file))
+        if net_pilot_sec is not None and net_pilot_sec > 0:
+            overhead_sec = pilot_wall_sec - net_pilot_sec
+            est_prod_sec = overhead_sec + net_pilot_sec * cost_ratio
+        else:
+            est_prod_sec = pilot_wall_sec * cost_ratio
+        logger.info("")
+        logger.info("-- VMC Step Estimation Summary " + "-" * 19)
+        logger.info(
+            f"  pilot input         = {pilot.input_file}\n"
+            f"  pilot MCMC/step     = {pilot.num_steps}\n"
+            f"  pilot warmup steps  = {pilot_warmup}\n"
+            f"  warmup steps        = {warmup}\n"
+            f"  pilot VMC steps     = {pilot_opt_steps}\n"
+            f"  pilot error (last)  = {pilot_error:.6g} Ha\n"
+            f"  target error        = {self.target_error:.6g} Ha\n"
+            f"  pilot walkers       = {pilot.num_walkers} x {pilot.num_mpi} MPI procs\n"
+            f"  prod. walkers       = {prod_walkers} x {prod_mpi} MPI procs\n"
+            f"  walker ratio        = {walker_ratio:.4g}\n"
+            f"  estimated MCMC/step = {estimated_mcmc_steps}\n"
+            f"  production VMC steps= {self.num_opt_steps}\n"
+            f"  total pilot cost    = {total_pilot_cost} steps\n"
+            f"  total prod. cost    = {total_prod_cost} steps\n"
+            f"  pilot wall time     = {_format_duration(pilot_wall_sec)}\n"
+            f"  pilot net time      = "
+            f"{_format_duration(net_pilot_sec) if net_pilot_sec else 'N/A'}\n"
+            f"  est. production time= {_format_duration(est_prod_sec)}"
+        )
+        logger.info("-" * 50)
+
+        return estimated_mcmc_steps
+
     async def _launch_auto(self, _wd):
         """Automatic mode: pilot + target_error convergence."""
-        # -- Pilot estimation (skip on continuation) ---------------
-        estimation = get_estimation(_wd)
-
-        if estimation.get("estimated_mcmc_steps") is not None:
-            estimated_mcmc_steps = int(estimation["estimated_mcmc_steps"])
-            logger.info(
-                "Estimation already done (continuation): "
-                f"estimated_mcmc_steps={estimated_mcmc_steps} per opt step. "
-                "Skipping pilot."
-            )
-        else:
-            # -- Run pilot in a subdirectory -----------------------
-            pilot_dir = os.path.join(_wd, "_pilot")
-            os.makedirs(pilot_dir, exist_ok=True)
-
-            h5_src = os.path.join(_wd, self.hamiltonian_file)
-            h5_dst = os.path.join(pilot_dir, self.hamiltonian_file)
-            if os.path.isfile(h5_src) and not os.path.exists(h5_dst):
-                try:
-                    os.symlink(h5_src, h5_dst)
-                except OSError:
-                    # Some shared filesystems don't support symlinks (EOPNOTSUPP);
-                    # fall back to a plain copy for the pilot staging.
-                    shutil.copy(h5_src, h5_dst)
-
-            recorded_0 = get_job_by_step(pilot_dir, 0)
-            status_0 = recorded_0.get("status")
-            if status_0 in ("fetched", "submitted", "completed"):
-                input_0 = recorded_0["input_file"]
-                output_0 = recorded_0["output_file"]
-                run_id_0 = recorded_0.get("run_id", "")
-                if status_0 == "fetched":
-                    logger.info(f"  {input_0}: already fetched. Skipping pilot.")
-                else:
-                    logger.info(f"  {input_0}: already {status_0}. Resuming...")
-            else:
-                run_id_0 = self._new_run_id()
-                input_0 = self._input_filename(0, run_id_0)
-                output_0 = self._output_filename(0, run_id_0)
-                self._generate_input(
-                    self.pilot_mcmc_steps,
-                    self.pilot_vmc_steps,
-                    os.path.join(pilot_dir, input_0),
-                )
-            logger.info("")
-            logger.info("-- VMC pilot estimation " + "-" * 27)
-            logger.info(
-                f"  {input_0}: {self.pilot_vmc_steps} opt steps x {self.pilot_mcmc_steps} MCMC steps/step (queue: {self.pilot_queue_label})"
-            )
-
-            pilot_t0 = time.monotonic()
-            await self._submit_and_wait(
-                input_0, output_0, work_dir=pilot_dir, queue_label=self.pilot_queue_label, step=0, run_id=run_id_0
-            )
-            pilot_wall_sec = time.monotonic() - pilot_t0
-
-            # Parse the last optimization step's error from pilot output
-            pilot_output_path = os.path.join(pilot_dir, output_0)
-            pilot_energy, pilot_error = self._parse_last_opt_energy(pilot_output_path)
-            if pilot_error is None:
-                raise RuntimeError(
-                    f"Could not parse energy error from the last optimization step of the pilot VMC output ({output_0})."
-                )
-
-            logger.info(
-                f"Pilot VMC last-step energy: {pilot_energy} +- {pilot_error} Ha (from {self.pilot_mcmc_steps} MCMC steps/step)"
-            )
-
-            # Walker ratio: pilot queue may have different MPI count
-            pilot_qd = load_queue_data(self.server_machine_name, self.pilot_queue_label)
-            prod_qd = load_queue_data(self.server_machine_name, self.queue_label)
-            pilot_mpi = get_num_mpi(pilot_qd)
-            prod_mpi = get_num_mpi(prod_qd)
-            walker_ratio = pilot_mpi / prod_mpi
-
-            warmup = self.num_mcmc_warmup_steps or 0
-            # The CLI rejects an input with fewer measurement steps after
-            # warm-up than binning blocks, so the estimate must respect the
-            # bin-block count that will actually be written to the TOML: the
-            # explicit value, or the CLI default when none was given.
-            if self.num_mcmc_bin_blocks is not None:
-                bin_blocks = self.num_mcmc_bin_blocks
-            else:
-                from jqmc.jqmc_miscs import cli_parameters
-
-                bin_blocks = cli_parameters["mcmc"]["num_mcmc_bin_blocks"]
-            estimated_mcmc_steps = estimate_required_steps(
-                self.pilot_mcmc_steps - warmup,
-                pilot_error,
-                self.target_error,
-                walker_ratio=walker_ratio,
-                min_steps=bin_blocks,
-            )
-            # Add warmup back: production also discards warmup steps
-            estimated_mcmc_steps += warmup
-
-            total_pilot_cost = self.pilot_vmc_steps * self.pilot_mcmc_steps
-            total_prod_cost = self.num_opt_steps * estimated_mcmc_steps
-            cost_ratio = total_prod_cost / total_pilot_cost if total_pilot_cost > 0 else 0
-
-            # Time estimate: only Net time scales with step count
-            net_pilot_sec = parse_net_time(pilot_output_path)
-            if net_pilot_sec is not None and net_pilot_sec > 0:
-                overhead_sec = pilot_wall_sec - net_pilot_sec
-                est_prod_sec = overhead_sec + net_pilot_sec * cost_ratio
-            else:
-                est_prod_sec = pilot_wall_sec * cost_ratio
-            logger.info("")
-            logger.info("-- VMC Step Estimation Summary " + "-" * 19)
-            logger.info(
-                f"  pilot MCMC/step     = {self.pilot_mcmc_steps}\n"
-                f"  warmup steps        = {warmup}\n"
-                f"  pilot VMC steps     = {self.pilot_vmc_steps}\n"
-                f"  pilot error (last)  = {pilot_error:.6g} Ha\n"
-                f"  target error        = {self.target_error:.6g} Ha\n"
-                f"  pilot MPI procs     = {pilot_mpi}\n"
-                f"  prod. MPI procs     = {prod_mpi}\n"
-                f"  walker ratio        = {walker_ratio:.4g}\n"
-                f"  estimated MCMC/step = {estimated_mcmc_steps}\n"
-                f"  production VMC steps= {self.num_opt_steps}\n"
-                f"  total pilot cost    = {total_pilot_cost} steps\n"
-                f"  total prod. cost    = {total_prod_cost} steps\n"
-                f"  pilot wall time     = {_format_duration(pilot_wall_sec)}\n"
-                f"  pilot net time      = "
-                f"{_format_duration(net_pilot_sec) if net_pilot_sec else 'N/A'}\n"
-                f"  est. production time= {_format_duration(est_prod_sec)}"
-            )
-            logger.info("-" * 50)
-
-            # Save estimation to main working directory
-            set_estimation(
-                _wd,
-                pilot_mcmc_steps=self.pilot_mcmc_steps,
-                pilot_vmc_steps=self.pilot_vmc_steps,
-                pilot_error=pilot_error,
-                target_error=self.target_error,
-                estimated_mcmc_steps=estimated_mcmc_steps,
-                pilot_queue_label=self.pilot_queue_label,
-                walker_ratio=walker_ratio,
-                pilot_wall_sec=pilot_wall_sec,
-                net_pilot_sec=net_pilot_sec or 0,
-            )
+        # -- Pilot estimation (on every launch) --------------------
+        estimated_mcmc_steps = await self._estimate_mcmc_steps_from_pilot(_wd)
 
         # -- Production runs ---------------------------------------
         _has_convergence_criteria = self.target_snr is not None or self.energy_slope_sigma_threshold is not None
@@ -1192,19 +1166,17 @@ class VMC_Workflow(Workflow):
             for _j in range(i - 1, 0, -1):
                 if _j not in step_files:
                     continue
-                _ref_net = parse_net_time(os.path.join(_wd, step_files[_j][1]))
+                _ref_net = net_time_sec(job_run(_wd, step_files[_j][0]))
                 if _ref_net and _ref_net > 0:
                     # All production runs have the same step count
                     logger.info(f"  est. Net run time (w/o JAX compilation) = {_format_duration(_ref_net)}")
                     break
             else:
-                # First production run: use pilot output
-                _pilot_outs = sorted(glob.glob(os.path.join(_wd, "_pilot", "*.out")))
-                _ref_net = parse_net_time(_pilot_outs[-1]) if _pilot_outs else None
+                # First production run: use the pilot run
+                _pilot = self._pilot_run
+                _ref_net = net_time_sec(job_run(os.path.join(_wd, "_pilot"), _pilot.input_file)) if _pilot else None
                 if _ref_net and _ref_net > 0:
-                    _p_vmc = estimation.get("pilot_vmc_steps") or self.pilot_vmc_steps
-                    _p_mcmc = estimation.get("pilot_mcmc_steps") or self.pilot_mcmc_steps
-                    _pilot_cost = _p_vmc * _p_mcmc
+                    _pilot_cost = (_pilot.parameters["vmc"].get("num_opt_steps") or 0) * _pilot.num_steps
                     if _pilot_cost > 0:
                         logger.info(
                             f"  est. Net run time (w/o JAX compilation) = {_format_duration(_ref_net * _prod_cost / _pilot_cost)}"
@@ -1217,14 +1189,14 @@ class VMC_Workflow(Workflow):
 
             logger.info(f"  VMC production run {i}/{self.max_continuation} completed.")
 
-            # Refresh output_values["energy"] from THIS iteration's log
+            # Refresh output_values["energy"] from THIS iteration's run
             # before validating -- otherwise validate_completion sees a
             # stale or unset energy and the non-finite check at
             # ``state.py`` silently passes for diverged runs.
-            self._parse_output(os.path.join(_wd, output_i))
+            self._parse_output(_wd, input_i)
 
             # -- Abnormal-termination guard (single source of truth) --
-            # target_error=None -> only Program-ends / non-finite-energy
+            # target_error=None -> only run-ended / non-finite-energy
             # checks; SNR/slope convergence is evaluated separately below.
             vstatus, vmsg = validate_completion(_wd, self.output_values)
             if vstatus == CompletionStatus.FAILED:
@@ -1257,8 +1229,7 @@ class VMC_Workflow(Workflow):
 
         # Parse last production output for energy
         if last_run in step_files:
-            last_output = os.path.join(_wd, step_files[last_run][1])
-            self._parse_output(last_output)
+            self._parse_output(_wd, step_files[last_run][0])
 
         # -- Final convergence check -------------------------------
         if converged is None:
@@ -1309,8 +1280,7 @@ class VMC_Workflow(Workflow):
             for j in range(last_run, 0, -1):
                 if j not in step_files:
                     continue
-                out_j = os.path.join(work_dir, step_files[j][1])
-                all_snr = self._parse_all_snr(out_j) + all_snr
+                all_snr = self._parse_all_snr(work_dir, step_files[j][0]) + all_snr
                 if len(all_snr) >= self.snr_avg_window:
                     break
             if all_snr:
@@ -1330,8 +1300,7 @@ class VMC_Workflow(Workflow):
             for j in range(last_run, 0, -1):
                 if j not in step_files:
                     continue
-                out_j = os.path.join(work_dir, step_files[j][1])
-                all_energies = self._parse_all_energies(out_j) + all_energies
+                all_energies = self._parse_all_energies(work_dir, step_files[j][0]) + all_energies
                 if len(all_energies) >= self.energy_slope_window_size:
                     break
 
@@ -1387,14 +1356,6 @@ class VMC_Workflow(Workflow):
                 f"recursively) so the continuation actually resumes."
             )
         return name
-
-    def _find_restart_chk(self, work_dir: str) -> str | None:
-        """Locate a VMC restart checkpoint file in *work_dir*."""
-        for pattern in ["restart.h5", "vmc.h5", "*.h5"]:
-            matches = sorted(glob.glob(os.path.join(work_dir, pattern)))
-            if matches:
-                return os.path.basename(matches[-1])
-        return None
 
     def _latest_optimized_hamiltonian(self, work_dir: str) -> str:
         """Basename of the optimizer's newest wavefunction dump.
@@ -1548,74 +1509,66 @@ class VMC_Workflow(Workflow):
 
     # -- Output parsing --------------------------------------------
 
-    def _parse_output(self, output_file=None):
-        """Extract the last optimization step's energy from *output_file*.
+    def _parse_output(self, work_dir, input_file):
+        """Set ``output_values["energy"]`` from the last optimization step of the job *input_file*.
 
-        Delegates to :func:`output_parser._parse_vmc_log_text` so there
-        is a single source of truth for VMC log parsing -- any future
-        format change (or fix like nan/inf support) lives in one place.
+        Reads the job's run in ``jqmc_output.jsonl`` of *work_dir*; leaves
+        ``output_values`` unchanged when the run did not end normally (the
+        completion check reports that).
         """
-        if output_file is None or not os.path.isfile(output_file):
-            return
-        e, err = _last_opt_energy_from_log(output_file)
+        e, err = _last_opt_energy(job_run(work_dir, input_file))
         if e is not None and err is not None:
             self.output_values["energy"] = e
             self.output_values["energy_error"] = err
             logger.info(f"  VMC energy: {e} +- {err} Ha")
 
     @staticmethod
-    def _parse_all_snr(output_file):
-        """Parse all signal-to-noise ratios from a VMC output file.
+    def _parse_all_snr(work_dir, input_file):
+        """All maximum generalized-force signal-to-noise ratios of the job *input_file*.
 
         Returns:
             list[float]:
-                All maximum generalized-force signal-to-noise values in order, one per
-                optimization step.  Empty list if the file is missing
-                or contains no S/N lines.
-        """
-        if not os.path.isfile(output_file):
-            return []
+                One value per optimization step that has one, in order.
+                Empty list if the job's run did not end normally.
 
-        snr_pattern = re.compile(r"Max generalized force signal-to-noise = ([-+]?\d+(?:\.\d+)?)")
-        values = []
-        try:
-            with open(output_file) as f:
-                for line in f:
-                    m = snr_pattern.search(line)
-                    if m:
-                        values.append(float(m.group(1)))
-        except Exception:
+        Raises:
+            RuntimeError:
+                A step of the run has a non-finite (NaN or infinite) ratio:
+                the optimization diverged.
+        """
+        run = job_run(work_dir, input_file)
+        if run is None:
             return []
+        values = []
+        for step in run["steps"]:
+            snr = step["signal_to_noise_ratio"]
+            if snr is None:
+                continue
+            if not math.isfinite(snr):
+                raise RuntimeError(
+                    f"Non-finite signal-to-noise ({snr}) at optimization step {step['step']} of the run of "
+                    f"{input_file} in {work_dir}: the optimization diverged."
+                )
+            values.append(snr)
         return values
 
     @staticmethod
-    def _parse_all_energies(output_file: str) -> list[tuple[float, float]]:
-        """Extract per-step ``(energy, energy_error)`` from a VMC output file.
-
-        Uses the existing ``_parse_vmc_log_text()`` parser to obtain
-        :class:`VMC_Step_Data` and returns the energy/error pairs.
+    def _parse_all_energies(work_dir: str, input_file: str) -> list[tuple[float, float]]:
+        """Per-step ``(energy, energy_error)`` of the job *input_file*.
 
         Returns:
             list[tuple[float, float]]:
-                ``[(E_1, sigma_1), (E_2, sigma_2), ...]`` in file order.
-                Empty list if the file is missing or unparseable.
+                ``[(E_1, sigma_1), (E_2, sigma_2), ...]`` in step order.
+                Empty list if the job's run did not end normally.
         """
-        if not os.path.isfile(output_file):
+        run = job_run(work_dir, input_file)
+        if run is None:
             return []
-        try:
-            with open(output_file, errors="replace") as f:
-                text = f.read()
-            from .output_parser import _parse_vmc_log_text
-
-            steps = _parse_vmc_log_text(text)
-            return [(s.energy, s.energy_error) for s in steps if s.energy is not None and s.energy_error is not None]
-        except OSError as exc:
-            logger.warning(f"_parse_all_energies: cannot read {output_file}: {exc}")
-            return []
-        except Exception:
-            # Log unexpected parser failures rather than swallowing silently.
-            logger.exception(f"_parse_all_energies: unexpected error parsing {output_file}")
-            return []
+        return [
+            (step["energy"], step["energy_error"])
+            for step in run["steps"]
+            if step["energy"] is not None and step["energy_error"] is not None
+        ]
 
     @staticmethod
     def _fit_energy_slope(
@@ -1662,8 +1615,8 @@ class VMC_Workflow(Workflow):
         return float(b), float(sigma_b)
 
     @staticmethod
-    def _parse_last_opt_energy(output_file):
-        """Parse the last optimization step's energy from a VMC output file.
+    def _parse_last_opt_energy(work_dir, input_file):
+        """The last optimization step's energy of the job *input_file*.
 
         Returns:
             tuple:
@@ -1671,6 +1624,4 @@ class VMC_Workflow(Workflow):
                 are returned as :class:`float` (not ``None``), so callers
                 can apply ``math.isfinite`` to detect diverged runs.
         """
-        if not os.path.isfile(output_file):
-            return None, None
-        return _last_opt_energy_from_log(output_file)
+        return _last_opt_energy(job_run(work_dir, input_file))

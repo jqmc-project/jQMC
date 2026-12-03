@@ -24,7 +24,7 @@ required_evidence:
     - {cell_case: home}
     - {cell_case: translated}
   - pytest_node: tests/test_rs_kernel/test_bspline_nodal_geometry.py::test_native_real_spline_half_cell_nodal_planes
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {cell_case: home}
     - {cell_case: translated}

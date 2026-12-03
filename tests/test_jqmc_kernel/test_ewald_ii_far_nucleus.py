@@ -21,8 +21,8 @@ a far-shifted nucleus (issue #530). On a diagonal cell ``inv(cell) == inv(cell.T
 triclinic cells with in-cell ions the fold rounds every fractional difference to zero, so neither
 regime can tell the fold ``d - round(d @ inv(cell)) @ cell`` from a transposed-inverse variant.
 
-This file covers the XLA / numpy paths (``compute_ewald_potential_ii``, the cached
-``ewald_data.ii_energy`` precompute, ``_compute_ewald_potential_ii_debug``, the analytic
+This file covers the XLA / numpy paths (``compute_ewald_potential_ii``, the numpy
+``_ewald_ii_energy_np``, ``_compute_ewald_potential_ii_debug``, the analytic
 ``grad_Eii_wrt_R`` / ``grad_Eii_wrt_strain`` and the AD force / stress of the energy). The Rust
 kernels are covered by ``tests/test_rs_kernel/test_ewald_ii_far_nucleus_rs.py``.
 """
@@ -72,6 +72,7 @@ from jqmc._precision import get_tolerance  # noqa: E402
 from jqmc.coulomb_potential import (  # noqa: E402
     Coulomb_potential_data,
     _compute_ewald_potential_ii_debug,
+    _ewald_ii_energy_np,
     build_ewald_data,
     compute_ewald_potential_ii,
 )
@@ -183,9 +184,9 @@ def central_fd4(energy, x0: np.ndarray) -> np.ndarray:
 def test_ewald_ii_far_nucleus_energy_force_stress_are_translation_invariant(shift_name: str):
     """E_ii, dE_ii/dR and dE_ii/deps do not change when a nucleus is given several cells away.
 
-    Energy: ``compute_ewald_potential_ii`` (XLA), ``ewald_data.ii_energy`` (numpy precompute
-    stored by ``build_ewald_data``; the Rust production path recomputes ii from the current
-    structure) and ``_compute_ewald_potential_ii_debug`` at the far-shifted NaCl geometry all
+    Energy: ``compute_ewald_potential_ii`` (XLA), ``_ewald_ii_energy_np`` (numpy, at the
+    current structure, like the Rust production path) and
+    ``_compute_ewald_potential_ii_debug`` at the far-shifted NaCl geometry all
     equal ``-4 alpha_M``. Force / stress: the analytic
     ``grad_Eii_wrt_R`` / ``grad_Eii_wrt_strain`` and the AD derivatives of the XLA energy at the
     far-shifted, perturbed geometry equal fourth-order central FD of the in-cell energy.
@@ -197,10 +198,10 @@ def test_ewald_ii_far_nucleus_energy_force_stress_are_translation_invariant(shif
     # --- energy on the exact rocksalt geometry --------------------------------------------
     coulomb, ewald_data = make_nacl_cell(far_positions(NACL_SITES, shift))
     e_xla = float(compute_ewald_potential_ii(coulomb, ewald_data))
-    e_cached = float(ewald_data.ii_energy)
+    e_numpy = float(_ewald_ii_energy_np(coulomb._effective_charges, ewald_data))
     e_debug = float(_compute_ewald_potential_ii_debug(coulomb, ewald_data))
     np.testing.assert_allclose(e_xla, e_madelung, atol=atol, rtol=rtol)
-    np.testing.assert_allclose(e_cached, e_madelung, atol=atol, rtol=rtol)
+    np.testing.assert_allclose(e_numpy, e_madelung, atol=atol, rtol=rtol)
     np.testing.assert_allclose(e_debug, e_madelung, atol=atol, rtol=rtol)
 
     # --- force and stress on a perturbed geometry -----------------------------------------
@@ -257,7 +258,7 @@ def test_ewald_ii_far_nucleus_skewed_basis_force_stress_are_translation_invarian
     """On a strongly skewed cell basis, a far-shifted nucleus leaves E_ii and its R / strain derivatives unchanged.
 
     Four ions (Z = +1, +1, -1, -1) in SKEWED_CELL with an asymmetric perturbation; one ion is translated
-    by the lattice vector ``shift @ SKEWED_CELL``. The XLA energy, the cached numpy ``ii_energy`` and the
+    by the lattice vector ``shift @ SKEWED_CELL``. The XLA energy, the numpy ``_ewald_ii_energy_np`` and the
     ``_debug`` oracle at the far-shifted geometry equal the XLA energy of the same crystal written with
     every nucleus inside the home cell. The analytic ``grad_Eii_wrt_R`` / ``grad_Eii_wrt_strain`` and
     the AD derivatives of the XLA energy at the far-shifted geometry equal fourth-order central FD of
@@ -300,10 +301,10 @@ def test_ewald_ii_far_nucleus_skewed_basis_force_stress_are_translation_invarian
     positions_far = np.asarray(structure_far.positions, dtype=np.float64)
 
     e_xla = float(compute_ewald_potential_ii(coulomb_far, ewald_far))
-    e_cached = float(ewald_far.ii_energy)
+    e_numpy = float(_ewald_ii_energy_np(coulomb_far._effective_charges, ewald_far))
     e_debug = float(_compute_ewald_potential_ii_debug(coulomb_far, ewald_far))
     np.testing.assert_allclose(e_xla, e_in_cell, atol=atol, rtol=rtol)
-    np.testing.assert_allclose(e_cached, e_in_cell, atol=atol, rtol=rtol)
+    np.testing.assert_allclose(e_numpy, e_in_cell, atol=atol, rtol=rtol)
     np.testing.assert_allclose(e_debug, e_in_cell, atol=atol, rtol=rtol)
 
     force_analytic = np.asarray(ewald_derivatives.grad_Eii_wrt_R(coulomb_far, ewald_far))

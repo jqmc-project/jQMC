@@ -11,7 +11,7 @@ required_evidence:
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_atomic_orbital.py::TestPWLeaf::test_pw_periodicity_under_lattice_translation
     executable_checks:
-      d8-n-075:
+      pair-n-075:
         site: tests/test_jqmc_kernel/test_atomic_orbital.py::TestPWLeaf.test_pw_periodicity_under_lattice_translation#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -23,13 +23,13 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-FLOOR-MEDIUM-R-BIT-EXACT-001
+            pair: TOL-PAIR-FLOOR-MEDIUM-R-BIT-EXACT-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-FLOOR-MEDIUM-R-BIT-EXACT-001
+            pair: TOL-PAIR-FLOOR-MEDIUM-R-BIT-EXACT-001
   - pytest_node: tests/test_jqmc_kernel/test_atomic_orbital.py::TestBsplineLeaf::test_bspline_periodicity_under_lattice_translation
     executable_checks:
-      d8-n-076:
+      pair-n-076:
         site: tests/test_jqmc_kernel/test_atomic_orbital.py::TestBsplineLeaf.test_bspline_periodicity_under_lattice_translation#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -41,10 +41,10 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-FLOOR-MEDIUM-R-BIT-EXACT-001
+            pair: TOL-PAIR-FLOOR-MEDIUM-R-BIT-EXACT-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-FLOOR-MEDIUM-R-BIT-EXACT-001
+            pair: TOL-PAIR-FLOOR-MEDIUM-R-BIT-EXACT-001
   - pytest_node: tests/test_jqmc_kernel/test_complex_pgto.py::TestComplexPGTO::test_bloch_boundary_condition_non_gamma_cart
   - pytest_node: tests/test_jqmc_kernel/test_atomic_orbital.py::TestPGTOSemantics::test_pgto_complex_with_negated_k_is_TR_pair
     executable_checks:
@@ -70,7 +70,7 @@ required_evidence:
   - pytest_node: tests/test_jqmc_kernel/test_atomic_orbital.py::TestPGTOSeamContinuity::test_pgto_continuity_across_corner_and_edges
   - pytest_node: tests/test_jqmc_kernel/test_atomic_orbital.py::TestOverlapMatrix::test_overlap_matrix_complex_composite_is_hermitian
     executable_checks:
-      d8-n-077:
+      pair-n-077:
         site: tests/test_jqmc_kernel/test_atomic_orbital.py::TestOverlapMatrix.test_overlap_matrix_complex_composite_is_hermitian#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:

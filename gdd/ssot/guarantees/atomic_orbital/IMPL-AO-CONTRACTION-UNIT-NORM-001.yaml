@@ -1,0 +1,20 @@
+id: IMPL-AO-CONTRACTION-UNIT-NORM-001
+kind: implementation
+name: Every contracted Gaussian AO has unit norm for any stored contraction
+plain_language: >-
+  A Cartesian or real-spherical d shell of two primitives built from an unnormalized contraction has unit-norm AOs,
+  and its AO values equal those of the same contraction normalized independently in the closed-form primitive
+  overlap, also when the stored contraction is rescaled. A Cartesian shell whose components store different contraction
+  scales no longer describes one shell and is refused when projected to real spherical harmonics.
+verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001]
+required_evidence:
+- verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_ao_unit_norm.py::test_contracted_ao_is_normalized_for_any_contraction
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {kind: cart}
+    - {kind: sphe}
+  - pytest_node: tests/test_jqmc_kernel/test_molecular_orbital.py::TestMOsConversions::test_cart_to_spherical_refuses_per_component_scaled_contractions
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]

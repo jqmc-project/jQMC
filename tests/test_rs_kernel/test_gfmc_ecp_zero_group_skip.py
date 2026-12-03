@@ -17,8 +17,8 @@ tmove and dltmove) of the water ccECP fixture (O groups live, H groups zero) and
 the H2 ccECP fixture with J3 (every group zero): the skip and the hook give
 BYTE-identical e_L, w_L, final walkers, sub-step counts and keys; the skip
 counts zero groups (non-vacuity) and evaluates exactly the groups the hook
-counts as live minus those (``jqmc_rs.gfmc_route_counters`` indices 68 live /
-69 zero); the hook counts no zero group.
+counts as live minus those (``jqmc_rs.gfmc_route_counters`` indices 65 live /
+66 zero); the hook counts no zero group.
 """
 
 # Copyright (C) 2024- Kosuke Nakano
@@ -84,7 +84,7 @@ def _interval(ham, r_up, r_dn, mode, dltmove, keep, monkeypatch):
             r_up, r_dn, 0.30, -1.0, 8, int(key[0]), int(key[1]), np.zeros((0, 3, 3)), _MESH_W, _MESH_GP, **kw
         )
     counters = jqmc_rs.gfmc_route_counters()
-    return out, int(counters[68]), int(counters[69])
+    return out, int(counters[65]), int(counters[66])
 
 
 @pytest.mark.light

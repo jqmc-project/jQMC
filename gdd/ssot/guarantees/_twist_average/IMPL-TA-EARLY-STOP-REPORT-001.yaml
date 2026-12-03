@@ -1,0 +1,26 @@
+id: IMPL-TA-EARLY-STOP-REPORT-001
+kind: implementation
+name: A twist run that stops before a twist holds enough samples reports every stopped twist in its log
+plain_language: >-
+  A twist-averaged MCMC or LRDMC job that stops on max_time before a twist holds enough samples for the requested bins
+  ends without a Brillouin-zone average. World rank 0 writes the log, and it logs only its own sampler's stop line.
+  Before the driver returns, every rank shares its twist's stop record in one world collective and world rank 0 logs
+  every stopped twist with the stop report of the combining path, "Twist k stopped on max_time after N of M
+  measurements" (MCMC) or "branching steps" (LRDMC), also for twists sampled on other ranks. jqmc_output.jsonl records
+  each reported twist as an incomplete twist with its own stop reason (stopped_by), and each reported reason sets its
+  own top-level flag (stopped_by_max_time or stopped_by_stop_flag; both when the twists stopped for different
+  reasons). Two real ranks run the actual CLI on the first two lithium_twist_222.h5 twists, one rank each; the sampler
+  clock of twist 1 (world rank 1) passes max_time before its history holds the requested bins after the warmup, the
+  clock of twist 0 never passes it, and twist 0 completes. The run in jqmc_output.jsonl, which holds the values of
+  every line of the rank-0 stdout, must report stopped_by_max_time and not stopped_by_stop_flag, list twist 1 with the
+  step count saved in its checkpoint, the requested steps and stopped_by max_time, and give no BZ average. A restart
+  of the same directory ends without a stop and prints the BZ average of an uninterrupted run of the same input
+  exactly.
+verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001]
+required_evidence:
+- verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_twist_partial_resume_mpi.py::test_cli_twist_stopped_before_enough_samples_reports_the_stop
+    required_precision_modes: [full, mixed]
+    required_execution_profiles: [{name: mpi, world_size: 2}]
+    required_parameter_cases: [{job_type: mcmc}, {job_type: lrdmc-tau}]

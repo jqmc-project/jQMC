@@ -22,17 +22,14 @@ MO normalization convention: every kind emits MOs in
 the standard unit-cell-normalized convention ``integral_Omega |psi_n|^2 = 1``
 (QE's ``psi_n = Omega^{-1/2} sum_G c_{n,G} e^{i(G+k).r}``; the ``Omega^{-1/2}``
 is carried by the MO / spline coefficients, the basis functions are
-unchanged). Pure ``"pgto"`` MOs are additionally orthonormalized in the true
-periodic AO metric by a band-order Cholesky step (on by default,
-``orthonormalize=False`` disables it), so ``conj(C) S_AO C^T = I`` and the
-span of every lowest-N band subset is unchanged. ``"pw"`` / ``"bspline"`` /
-``"pgto+pw"`` / ``"pgto+bspline"`` MOs are normalized to ``1 - r_n`` (``r_n``
-the projection residual) and keep their natural, small non-orthogonality; the
-mixed kinds are never orthonormalized (their metric needs the PW / spline
-blocks and the cross overlap, and orthonormalizing only the pGTO part would
-break the pGTO / PW ratio). HDF5 files written before this change carry a
-common ``sqrt(Omega)`` MO factor and remain valid (single-determinant physics
-is unchanged).
+unchanged). After the occupation selection, the stored occupied rows of every
+kind are orthonormalized in the full AO metric of their leaf (the composite
+overlap includes the plane-wave / spline blocks and the cross blocks) with
+:meth:`jqmc.determinant.SD_data.orthonormalized`, so ``conj(C) S_AO C^T = I``
+and each determinant changes by a constant factor only (the occupied span is
+kept). For ``"bspline"`` the transform is folded into the per-band spline
+tables, so the MO matrix stays the identity. Linearly dependent projected MOs
+raise.
 
 Precision Zones:
     This module owns no Precision Zone; it computes in NumPy fp64.
@@ -89,6 +86,7 @@ from ._setting import (
     ATOL_PGTO_PRIMITIVE_CENTER_MATCH,
     ATOL_PYTHON_FP64_LOOSE,
     ATOL_TILING_INTEGER_RESIDUE,
+    OCCUPATION_INTEGER_TOL,
     PW_PGTO_SVD_RCOND,
     RTOL_BIT_EXACT,
 )
@@ -105,7 +103,7 @@ from .atomic_orbital import (
     compute_overlap_matrix,
 )
 from .coulomb_potential import Coulomb_potential_data, build_ewald_data
-from .determinant import Geminal_data, SD_data
+from .determinant import Geminal_data, SD_data, _lowdin_rows, _mo_metric_overlap, _require_rows_orthonormal
 from .hamiltonians import Hamiltonian_data
 from .jastrow_factor import (
     DTN_DEFAULT_CUTOFF_RATIO,
@@ -114,8 +112,18 @@ from .jastrow_factor import (
     Jastrow_one_body_data,
     Jastrow_three_body_data,
     Jastrow_two_body_data,
+    _DTN_PRESET_MAP,
 )
 from .molecular_orbital import MOs_data
+from .orbital_selection import (
+    OrbitalSelectionRecord,
+    TwistOrbitalSelection,
+    check_orbital_selection,
+    clip_occupations,
+    select_by_occupation,
+    twist_selection_from_spins,
+    write_orbital_selection,
+)
 from .pw_pgto_projection import CartPrimitive, ProjectionResult
 from .qe_wrapper import QEReference
 from .structure import Structure_data, normalize_tiling_matrix, tile_structure_data
@@ -126,13 +134,6 @@ logger = getLogger("jqmc").getChild(__name__)
 
 
 _SUPPORTED_KINDS = ("pw", "bspline", "pgto", "pgto+pw", "pgto+bspline")
-
-_DTN_PRESET_MAP: dict[str, tuple[bool, bool, bool]] = {
-    "u": (True, False, False),
-    "u_chi": (True, True, False),
-    "u_f": (True, False, True),
-    "u_chi_f": (True, True, True),
-}
 
 
 def build_jastrow_dtn_from_options(
@@ -243,41 +244,206 @@ def _build_structure_data(
 # ---------------------------------------------------------------------------
 # Electron / occupation bookkeeping
 # ---------------------------------------------------------------------------
-#: QMC fixes the electron numbers, so the QE -> jQMC conversion accepts only
-#: integer fillings: every band occupation must be 0 or 1 within this
-#: tolerance. Fractional occupations (metallic smearing, non-integer
-#: tot_magnetization) cannot be represented by a Slater determinant --
-#: silently rounding them would build a wavefunction that does not
-#: correspond to the DFT state.
-OCC_BINARY_TOL = 1.0e-6
+# QMC fixes the electron numbers. With ``orbital_selection="integer"`` the
+# QE -> jQMC conversion accepts only integer fillings: every band occupation
+# must be 0 or 1 within ``OCCUPATION_INTEGER_TOL`` (jqmc._setting), and the
+# occupied bands are those equal to 1. Fractional occupations (metallic
+# smearing) are never rounded; ``orbital_selection="occupation"`` instead
+# chooses N_up / N_dn bands by the rule of jqmc.orbital_selection
+# (:func:`select_qe_orbitals`).
 
 
 def check_binary_occupations(
     occupations: npt.NDArray[np.float64],
     *,
     channel: str = "",
-    tol: float = OCC_BINARY_TOL,
+    tol: float = OCCUPATION_INTEGER_TOL,
 ) -> None:
     """Raise ``ValueError`` unless every band occupation is 0 or 1 within ``tol``.
 
     ``channel`` is a short label ("up" / "dn" / "" for restricted) used in the
     error message. A tiny negative occupation (Methfessel-Paxton smearing on a
-    gapped state can produce ~-1e-26) counts as 0.
+    gapped state can produce ~-1e-26) counts as 0. A nonfinite occupation
+    (NaN, +/-inf) is neither 0 nor 1 and is refused the same way.
     """
     occ = np.asarray(occupations, dtype=np.float64)
     if occ.size == 0:
         return
-    dist = np.minimum(np.abs(occ), np.abs(occ - 1.0))
+    # NaN fails every comparison, so it gets an infinite distance instead of
+    # passing the check and being selected as an unoccupied band.
+    dist = np.where(np.isfinite(occ), np.minimum(np.abs(occ), np.abs(occ - 1.0)), np.inf)
     if float(dist.max()) > tol:
         bad = int(np.argmax(dist))
         chan = f"{channel}-channel " if channel else ""
         raise ValueError(
             f"QE -> jQMC: {chan}occupation of band {bad} is {occ[bad]:.6f}, "
             f"neither 0 nor 1 (tol {tol:.0e}). QMC fixes the electron numbers, "
-            "so only integer fillings with binary band occupations are accepted "
-            "(no grand-canonical TABC yet). Re-run QE with occupations='fixed' "
-            "(and, for nspin=2, an integer tot_magnetization); do not use smearing."
+            "so orbital_selection='integer' accepts only binary band occupations. "
+            "Re-run QE with occupations='fixed' (and, for nspin=2, an integer "
+            "tot_magnetization), or convert the smeared state with "
+            "orbital_selection='occupation' (--orbital-selection occupation)."
         )
+
+
+def occupied_band_mask(
+    occupations: npt.NDArray[np.float64],
+    *,
+    channel: str = "",
+    tol: float = OCCUPATION_INTEGER_TOL,
+) -> npt.NDArray[np.bool_]:
+    """Return the mask of the occupied bands after :func:`check_binary_occupations`.
+
+    Every occupation must be 0 or 1 within ``tol`` (otherwise the same
+    ``ValueError`` as :func:`check_binary_occupations` is raised), and the
+    occupied bands are exactly those equal to 1 within ``tol``. Every QE
+    conversion site that selects occupied bands goes through this function,
+    so a fractional occupation is refused where it is first used instead of
+    being split by a threshold.
+    """
+    check_binary_occupations(occupations, channel=channel, tol=tol)
+    return np.abs(np.asarray(occupations, dtype=np.float64) - 1.0) <= tol
+
+
+def qe_spin_populations(
+    n_electrons: float,
+    tot_magnetization: float | None,
+    *,
+    lsda: bool,
+    n_cells: int = 1,
+) -> tuple[int, int]:
+    """``(N_up, N_dn)`` of ``n_cells`` primitive cells from the QE run metadata.
+
+    The counts come from QE ``nelec`` and, for an LSDA run, its fixed
+    ``tot_magnetization``; they are never inferred from the occupations. A
+    restricted run puts ``N / 2`` electrons in each spin, so ``N`` must be
+    even; an LSDA run needs an integer ``tot_magnetization``. ``nelec`` and
+    ``tot_magnetization`` are checked per primitive cell, before scaling by
+    ``n_cells``; the parity of ``N`` (restricted) and of ``N + M`` (LSDA) is
+    checked in the converted cell. Non-integer populations raise
+    ``ValueError``.
+    """
+    remedy = "QMC fixes the number of electrons of each spin, so non-integer spin populations are refused."
+    if abs(float(n_electrons) - np.rint(float(n_electrons))) > OCCUPATION_INTEGER_TOL:
+        raise ValueError(f"QE -> jQMC: nelec = {float(n_electrons):g} per cell is not an integer. {remedy}")
+    total_int = int(np.rint(float(n_electrons))) * int(n_cells)
+    if not lsda:
+        if total_int % 2:
+            raise ValueError(
+                f"QE -> jQMC: a spin-restricted run puts N/2 = {total_int / 2:g} electrons in each spin of the "
+                f"converted cell (N = {total_int}). {remedy} Run nspin=2 with an integer tot_magnetization."
+            )
+        return total_int // 2, total_int // 2
+    if tot_magnetization is None:
+        raise ValueError(
+            "QE -> jQMC: the LSDA run has no fixed tot_magnetization, so its spin populations are not fixed. "
+            f"{remedy} Re-run QE with an integer tot_magnetization."
+        )
+    if abs(float(tot_magnetization) - np.rint(float(tot_magnetization))) > OCCUPATION_INTEGER_TOL:
+        raise ValueError(f"QE -> jQMC: tot_magnetization = {float(tot_magnetization):g} is not an integer. {remedy}")
+    magnetization_int = int(np.rint(float(tot_magnetization))) * int(n_cells)
+    if (total_int + magnetization_int) % 2 or abs(magnetization_int) > total_int:
+        raise ValueError(
+            f"QE -> jQMC: nelec = {total_int} and tot_magnetization = {magnetization_int} give non-integer or "
+            f"negative spin populations. {remedy}"
+        )
+    return (total_int + magnetization_int) // 2, (total_int - magnetization_int) // 2
+
+
+def select_qe_orbitals(
+    references: Sequence[QEReference],
+    references_dn: Sequence[QEReference] | None,
+    *,
+    orbital_selection: str,
+    source_k_indices: Sequence[int],
+    twist: str,
+    tot_magnetization: float | None = None,
+    untiled: bool = True,
+    log_warnings: bool = True,
+) -> tuple[list[QEReference], list[QEReference] | None, TwistOrbitalSelection]:
+    """Select the determinant bands of one twist and return references that occupy exactly them.
+
+    Args:
+        references: The up-spin (or restricted) reference of every source k
+            point of the twist: one for an untiled twist, the complete coset
+            for a tiled supercell twist.
+        references_dn: The down-spin references of an LSDA run, else ``None``.
+        orbital_selection: ``"integer"`` or ``"occupation"`` (see
+            :mod:`jqmc.orbital_selection`).
+        source_k_indices: Zero-based source k index of each reference.
+        twist: Twist label of the warning messages.
+        tot_magnetization: The run's fixed ``tot_magnetization`` (LSDA only).
+        untiled: ``True`` for an untiled twist; its restricted determinant
+            takes the first ``ceil(N / 2)`` / ``floor(N / 2)`` occupied bands.
+        log_warnings: Log warnings (a), (b) and (c).
+
+    Returns:
+        ``(references, references_dn, selection)``. ``"integer"`` returns the
+        references unchanged after checking that every occupation is 0 or 1.
+        ``"occupation"`` applies the rule once to all k points of the twist
+        and returns copies whose occupations are 1 on the selected bands and
+        0 elsewhere, so every later projection and determinant step reads
+        the selection from the occupations.
+    """
+    check_orbital_selection(orbital_selection)
+    references = list(references)
+    references_dn = None if references_dn is None else list(references_dn)
+    ks = [int(k) for k in source_k_indices]
+    lsda = references_dn is not None
+    if len(ks) != len(references) or (lsda and len(references_dn) != len(references)):
+        raise ValueError("select_qe_orbitals: one reference (per spin) per source k index is required.")
+    order = np.argsort(ks, kind="stable")
+    sorted_ks = [ks[i] for i in order]
+
+    if orbital_selection == "integer":
+        single = len(references) == 1
+
+        def label(spin: str, k: int) -> str:
+            return spin if single else (f"{spin} k[{k + 1}]" if spin else f"k[{k + 1}]")
+
+        def checked(reference: QEReference, channel: str) -> npt.NDArray[np.int64]:
+            # The checks and the occupied bands the conversion routes use.
+            check_binary_occupations(reference.bands.occupations, channel=channel)
+            return reference.bands.occupied_band_indices()
+
+        up = [checked(references[i], label("up" if lsda else "", ks[i])) for i in order]
+        if lsda:
+            dn = [checked(references_dn[i], label("dw", ks[i])) for i in order]
+        elif untiled:
+            n_total = int(round(float(references[0].bands.n_electrons)))
+            dn = [up[0][: n_total // 2]]
+            up = [up[0][: (n_total + 1) // 2]]
+        else:
+            dn = up
+        selection = TwistOrbitalSelection(
+            source_k_indices=tuple(sorted_ks),
+            up_band_indices=tuple(tuple(int(b) for b in bands) for bands in up),
+            dn_band_indices=tuple(tuple(int(b) for b in bands) for bands in dn),
+        )
+        return references, references_dn, selection
+
+    n_up, n_dn = qe_spin_populations(references[0].bands.n_electrons, tot_magnetization, lsda=lsda, n_cells=len(references))
+    occupations_up = [np.asarray(references[i].bands.occupations, dtype=np.float64) for i in order]
+    occupations_dn = (
+        occupations_up if not lsda else [np.asarray(references_dn[i].bands.occupations, dtype=np.float64) for i in order]
+    )
+    keys_up = [clip_occupations(f) for f in occupations_up]
+    keys_dn = keys_up if not lsda else [clip_occupations(f) for f in occupations_dn]
+    options = dict(source_k_indices=sorted_ks, twist=twist)
+    up = select_by_occupation(keys_up, occupations_up, n_up, spin="up", **options)
+    dn = select_by_occupation(keys_dn, occupations_dn, n_dn, spin="down", **options)
+    selection = twist_selection_from_spins(sorted_ks, up, dn, log=log_warnings)
+
+    def occupy(reference: QEReference, bands: tuple[int, ...]) -> QEReference:
+        indicator = np.zeros(np.asarray(reference.bands.occupations).shape, dtype=np.float64)
+        indicator[list(bands)] = 1.0
+        return replace(reference, bands=replace(reference.bands, occupations=indicator))
+
+    position = {int(i): rank for rank, i in enumerate(order)}
+    selected_up = [occupy(references[i], up.band_indices[position[i]]) for i in range(len(references))]
+    selected_dn = None
+    if lsda:
+        selected_dn = [occupy(references_dn[i], dn.band_indices[position[i]]) for i in range(len(references))]
+    return selected_up, selected_dn, selection
 
 
 # ---------------------------------------------------------------------------
@@ -696,7 +862,7 @@ def _build_pgto_bspline_composite(
 
 
 # ---------------------------------------------------------------------------
-# Band-order MO orthonormalization (pure pGTO kind)
+# Occupied pGTO block checks
 # ---------------------------------------------------------------------------
 def _mo_gram_matrix(
     mo_coefficients: npt.NDArray,
@@ -710,21 +876,6 @@ def _mo_gram_matrix(
     s = s.astype(dtype, copy=False)
     gram = c.conj() @ s @ c.T
     return 0.5 * (gram + gram.conj().T)
-
-
-def _normalized_non_orthogonality(gram: npt.NDArray) -> float:
-    r"""``max_ij |M_ij / sqrt(M_ii M_jj) - delta_ij|`` (zero for a single MO).
-
-    Dividing by the per-MO norms removes any common or per-MO scale, so this
-    reports the genuine projection non-orthogonality only.
-    """
-    diagonal = np.real(np.diag(gram))
-    if diagonal.size < 2:
-        return 0.0
-    scale = np.sqrt(np.clip(np.outer(diagonal, diagonal), 0.0, None))
-    ratio = np.divide(np.abs(gram), scale, out=np.zeros(scale.shape, dtype=np.float64), where=scale > 0.0)
-    np.fill_diagonal(ratio, 0.0)
-    return float(np.max(ratio))
 
 
 def _require_nonsingular_occupied_pgto_mos(
@@ -747,8 +898,10 @@ def _require_nonsingular_occupied_pgto_mos(
       ``lambda_min <= PW_PGTO_SVD_RCOND * lambda_max``, i.e. the occupied MOs
       are linearly dependent by the converter's own fp64 linear-dependence
       floor (the cond <= 1e8 criterion the projection applies to ``S``;
-      ``1e-8`` is also ``~ sqrt(eps64)``, so the band-order Cholesky residual
-      ``~ cond(M) eps64`` stays below ``~ 2e-8`` for every accepted block).
+      ``1e-8`` is also ``~ sqrt(eps64)``). A block that passes this check is
+      orthonormalized afterwards, and the orthonormalization postcondition
+      refuses any block whose result is not orthonormal to
+      ``mo_orthonormality_atol()``.
       This is the case when the fit kept fewer independent modes than
       occupied bands.
 
@@ -791,83 +944,6 @@ def _require_nonsingular_occupied_pgto_mos(
         )
 
 
-def _orthonormalize_mo_coefficients_band_order(
-    mo_coefficients: npt.NDArray,
-    overlap: npt.NDArray,
-    *,
-    label: str = "MO block",
-) -> tuple[npt.NDArray, bool]:
-    r"""Band-order (Cholesky) orthonormalization of MO rows in the AO metric ``S``.
-
-    ``mo_coefficients`` is ``(num_mo, num_ao)`` with one MO per row
-    (``phi_i = sum_mu C[i, mu] chi_mu``) and ``overlap`` is the AO overlap
-    ``S_mu,nu = integral conj(chi_mu) chi_nu`` of the SAME AO leaf (the
-    :func:`compute_overlap_matrix` convention). With
-    ``M = conj(C) S C^T = L L^H`` (``L`` lower triangular) the result is
-
-        ``C' = solve(conj(L), C) = conj(L)^{-1} C``,
-
-    which gives ``conj(C') S C'^T = I``. ``conj(L)^{-1}`` is lower
-    triangular, so new MO ``i`` is a combination of old MOs ``0..i`` only:
-    the span of every lowest-N subset is unchanged and a determinant of the
-    lowest N rows changes by the constant ``det(conj(L)^{-1})[:N, :N]``. A
-    real ``C`` and real ``S`` (Gamma) stay real. Never ``L^{-1} C`` (wrong at
-    a general k, invisible at Gamma) and never Loewdin ``M^{-1/2}`` (mixes
-    all bands and changes the occupied subspace).
-
-    The normalized non-orthogonality of the input
-    (``max_ij |M_ij / sqrt(M_ii M_jj) - delta_ij|``) and the residual
-    ``max|conj(C') S C'^T - I|`` are logged at info level.
-
-    Returns:
-        ``(coefficients, applied)``: the orthonormalized coefficients (float64
-        when ``C`` and ``S`` are both real, complex128 otherwise) and ``True``,
-        or -- when ``M`` is not positive definite
-        (linearly dependent projected MOs, Cholesky fails) -- the unchanged
-        input and ``False`` after a ``logger.warning``.
-    """
-    c_in = np.asarray(mo_coefficients)
-    if c_in.ndim != 2 or c_in.shape[1] != np.asarray(overlap).shape[0]:
-        raise ValueError(
-            f"_orthonormalize_mo_coefficients_band_order: MO block shape {c_in.shape} does not match "
-            f"the AO overlap shape {np.asarray(overlap).shape}."
-        )
-    if c_in.shape[0] == 0:
-        return c_in, False
-    gram = _mo_gram_matrix(c_in, overlap)
-    diagonal = np.real(np.diag(gram))
-    non_orthogonality = _normalized_non_orthogonality(gram)
-    try:
-        lower = np.linalg.cholesky(gram)
-    except np.linalg.LinAlgError:
-        logger.warning(
-            "MO orthonormalization skipped for %s (%d MOs): the MO Gram matrix conj(C) S C^T is not "
-            "positive definite (linearly dependent projected MOs); the block is left unchanged. "
-            "Normalized non-orthogonality %.3e, min diagonal %.3e.",
-            label,
-            int(c_in.shape[0]),
-            non_orthogonality,
-            float(np.min(diagonal)),
-        )
-        return c_in, False
-    work = c_in.astype(gram.dtype, copy=False)
-    c_out = scipy.linalg.solve_triangular(lower.conj(), work, lower=True)
-    residual = float(np.max(np.abs(_mo_gram_matrix(c_out, overlap) - np.eye(c_out.shape[0]))))
-    logger.info(
-        "MO orthonormalization (%s, %d MOs, band-order Cholesky in the AO metric): "
-        "normalized non-orthogonality before %.3e, MO norms^2 in [%.6e, %.6e] before, "
-        "max|conj(C) S C^T - I| after %.3e.",
-        label,
-        int(c_in.shape[0]),
-        non_orthogonality,
-        float(np.min(diagonal)),
-        float(np.max(diagonal)),
-        residual,
-    )
-    # float64 when both C and S are real (Gamma), complex128 otherwise.
-    return np.asarray(c_out, dtype=gram.dtype), True
-
-
 def _checked_pgto_block_overlap(
     aos_data: AOs_base_data,
     mo_coeffs: npt.NDArray,
@@ -880,54 +956,17 @@ def _checked_pgto_block_overlap(
 
     ``S`` is :func:`compute_overlap_matrix` of ``aos_data`` (or the supplied
     ``overlap`` of an identical leaf). The occupied rows of ``mo_coeffs``
-    (projection occupation > 0.5, the rows the determinant uses) must pass
-    :func:`_require_nonsingular_occupied_pgto_mos`, with or without the
-    orthonormalization step that follows.
+    (projection occupation 1 in :func:`occupied_band_mask`, the rows the
+    determinant uses; a fractional occupation is refused here) must pass
+    :func:`_require_nonsingular_occupied_pgto_mos`.
     """
     if overlap is None:
         overlap = np.asarray(compute_overlap_matrix(aos_data))
-    occupied = np.flatnonzero(np.asarray(projection_result.occupations, dtype=np.float64) > 0.5)
+    occupied = np.flatnonzero(occupied_band_mask(projection_result.occupations, channel=label))
     _require_nonsingular_occupied_pgto_mos(
         np.asarray(mo_coeffs)[occupied], overlap, label=label, projection_result=projection_result
     )
     return overlap
-
-
-def _orthonormalize_pgto_block(
-    aos_data: AOs_base_data,
-    mo_coeffs: npt.NDArray,
-    projection_result: ProjectionResult,
-    *,
-    label: str,
-    overlap: npt.NDArray | None = None,
-) -> tuple[npt.NDArray, npt.NDArray]:
-    """Orthonormalize one ``(k, sigma)`` pure-pGTO MO block; return ``(mo_coeffs, S)``.
-
-    ``S`` is :func:`compute_overlap_matrix` of the jQMC AO leaf actually built
-    for this block (so normalization, ordering and the Bloch phase match the
-    AOs jQMC evaluates); an ``overlap`` already computed for an identical leaf
-    (the other LSDA spin at the same k) is reused instead. The projected bands
-    must be in ascending QE band order, the order in which the Cholesky
-    factorization preserves every lowest-N subspace.
-    """
-    band_indices = np.asarray(projection_result.band_indices, dtype=np.int64)
-    if band_indices.size > 1 and not np.all(np.diff(band_indices) > 0):
-        raise ValueError(
-            f"MO orthonormalization ({label}): projected band indices must be strictly ascending "
-            f"(QE energy order), got {band_indices.tolist()}."
-        )
-    occupied = np.flatnonzero(np.asarray(projection_result.occupations, dtype=np.float64) > 0.5)
-    if not np.array_equal(occupied, np.arange(occupied.size)):
-        logger.warning(
-            "MO orthonormalization (%s): the occupied rows %s are not the lowest bands, so the "
-            "band-order Cholesky step may change the occupied subspace selected for the determinant.",
-            label,
-            occupied.tolist(),
-        )
-    if overlap is None:
-        overlap = np.asarray(compute_overlap_matrix(aos_data))
-    mo_out, _ = _orthonormalize_mo_coefficients_band_order(mo_coeffs, overlap, label=label)
-    return mo_out, overlap
 
 
 # ---------------------------------------------------------------------------
@@ -980,8 +1019,8 @@ def _make_geminal_from_mos(
         # UHF path accepts ONLY integer (N_up, N_dn): every band occupation
         # must be binary (0 or 1). The sums below are then exact integers
         # up to round-off.
-        check_binary_occupations(occupations, channel="up")
-        check_binary_occupations(occupations_dn, channel="dn")
+        occupied_up = np.flatnonzero(occupied_band_mask(occupations, channel="up"))
+        occupied_dn = np.flatnonzero(occupied_band_mask(occupations_dn, channel="dn"))
         ne_up = int(round(float(np.asarray(occupations, dtype=np.float64).sum())))
         ne_dn = int(round(float(np.asarray(occupations_dn, dtype=np.float64).sum())))
         if ne_dn > ne_up:
@@ -999,7 +1038,8 @@ def _make_geminal_from_mos(
         # feeding the Slater fill must be binary; the electron count itself
         # comes from ``n_electrons_total`` (QE nelec, always integer for a
         # fixed-occupation run).
-        check_binary_occupations(occupations)
+        occupied_up = np.flatnonzero(occupied_band_mask(occupations))
+        occupied_dn = occupied_up
         # Determine ``(num_electron_up, num_electron_dn)`` for the Slater
         # determinant. The projection returns the occupied bands of a
         # paramagnetic (spin-restricted) QE run; ``n_electrons_total`` is the
@@ -1013,8 +1053,6 @@ def _make_geminal_from_mos(
         _n_total_int = int(round(float(n_electrons_total)))
         ne_up = (_n_total_int + 1) // 2
         ne_dn = _n_total_int // 2
-    occupied_up = np.flatnonzero(np.asarray(occupations, dtype=np.float64) > 0.5)
-    occupied_dn = np.flatnonzero(np.asarray(occupations_dn, dtype=np.float64) > 0.5) if is_unrestricted else occupied_up
     if occupied_up.size < ne_up:
         raise ValueError(
             f"QE -> jQMC: occupation table contains only {occupied_up.size} occupied up bands, "
@@ -1059,6 +1097,52 @@ def _make_geminal_from_mos(
     return geminal_data
 
 
+def _orthonormal_occupied_geminal(geminal_data: SD_data, *, kind: str) -> SD_data:
+    """Orthonormalize the stored occupied rows of a converted SD in the AO metric of their leaf.
+
+    The rows are those the occupation selected (occupied first by
+    construction, whatever their band positions), so the Loewdin step of
+    :meth:`SD_data.orthonormalized` keeps the occupied span and changes each
+    determinant by a constant factor only; with time reversal an open shell is
+    orthonormalized paired rows first. Linearly dependent rows raise. For
+    ``kind="bspline"`` (one spline AO per band, identity MO matrix) the
+    transform is folded into the per-band spline tables: the leaf then holds
+    one orthonormal spline per occupied orbital and the MO matrix is again the
+    identity.
+    """
+    geminal_data = geminal_data.orthonormalized()
+    if kind != "bspline":
+        return geminal_data
+    up = geminal_data.orb_data_up_spin
+    up_leaf = up.aos_data._with_combined_bands(np.asarray(up.mo_coefficients))
+    mos_up = MOs_data(
+        num_mo=int(up.num_mo),
+        aos_data=up_leaf,
+        mo_coefficients=np.eye(int(up.num_mo), dtype=np.asarray(up.mo_coefficients).dtype),
+    )
+    if geminal_data.time_reversal:
+        return SD_data.build(
+            num_electron_up=geminal_data.num_electron_up,
+            num_electron_dn=geminal_data.num_electron_dn,
+            mos_up=mos_up,
+            time_reversal=True,
+        )
+    dn = geminal_data.orb_data_dn_spin
+    dn_leaf = dn.aos_data._with_combined_bands(np.asarray(dn.mo_coefficients))
+    mos_dn = MOs_data(
+        num_mo=int(dn.num_mo),
+        aos_data=dn_leaf,
+        mo_coefficients=np.eye(int(dn.num_mo), dtype=np.asarray(dn.mo_coefficients).dtype),
+    )
+    return SD_data.build(
+        num_electron_up=geminal_data.num_electron_up,
+        num_electron_dn=geminal_data.num_electron_dn,
+        mos_up=mos_up,
+        mos_dn=mos_dn,
+        time_reversal=False,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Public entry point
 # ---------------------------------------------------------------------------
@@ -1091,7 +1175,6 @@ def build_wavefunction_from_projection(
     qe_reference_dn: QEReference | None = None,
     projection_result_dn: ProjectionResult | None = None,
     force_complex_gamma: bool = False,
-    orthonormalize: bool = True,
 ) -> tuple[Structure_data, AOs_base_data, Geminal_data]:
     """Assemble jqmc data from a QE projection result.
 
@@ -1118,28 +1201,19 @@ def build_wavefunction_from_projection(
             writer, which requires one uniform representation across Gamma
             and non-Gamma entries. The default ``False`` preserves the
             established single-k real Gamma path.
-        orthonormalize: For ``kind="pgto"`` only: orthonormalize
-            each ``(k, sigma)`` MO block in the true periodic AO metric
-            ``S = compute_overlap_matrix(<built pGTO leaf>)`` by band-order
-            Cholesky (``C' = conj(L)^{-1} C`` with ``conj(C) S C^T = L L^H``),
-            after the per-AO normalization and the Gamma real-part step and
-            before ``MOs_data`` is built. The span of every lowest-N band
-            subset (hence the determinant up to a constant) is unchanged. The
-            LSDA dn block reuses the up-spin ``S`` of the same k; the
-            restricted dn channel is the conjugate of the orthonormalized up
-            block and is not orthonormalized again. Ignored for ``"pw"``,
-            ``"bspline"``, ``"pgto+pw"`` and ``"pgto+bspline"`` (never
-            orthonormalized). Default ``True``.
 
-    MO scale: every kind is unit-cell normalized; see the module
-    docstring.
+    MOs: every kind is unit-cell normalized, and the occupied rows of the
+    returned SD are orthonormal in the AO metric of their leaf
+    (:func:`_orthonormal_occupied_geminal`); see the module docstring.
 
     Returns:
         Tuple ``(structure_data, aos_data, geminal_data)``:
             * ``structure_data``: periodic :class:`Structure_data` for the cell.
-            * ``aos_data``: AO leaf (or composite) for the chosen ``kind``
+            * ``aos_data``: AO leaf (or composite) of the projection for the chosen ``kind``
               (the up-spin leaf on the LSDA path; the dn leaf lives on
-              ``geminal_data.orb_data_dn_spin.aos_data``).
+              ``geminal_data.orb_data_dn_spin.aos_data``). For ``bspline`` it
+              holds every projected band; the SD's own leaf holds the
+              orthonormalized occupied bands.
             * ``geminal_data``: Slater-via-Geminal wrapper that places one
               occupied MO per electron pair.
     """
@@ -1158,26 +1232,14 @@ def build_wavefunction_from_projection(
     aos_data, mo_coeffs = _build_leaf_and_mo_for_kind(kind, qe_reference, projection_result, structure_data, k_point_frac)
 
     aos_data.sanity_check()
-    # Band-order Cholesky orthonormalization of the pure pGTO block.
-    # Mixed kinds are deliberately excluded (orthonormalizing only their pGTO
-    # part would break the pGTO / PW (spline) coefficient ratio).
-    _orthonormalize_block = bool(orthonormalize) and kind == "pgto"
     overlap_up = None
     _label_up = "pgto up" if projection_result_dn is not None else "pgto"
     if kind == "pgto":
         # Issue #580: a fit that kept fewer independent modes than occupied
         # bands (or none) leaves a zero / rank-deficient occupied block whose
-        # determinant vanishes identically; reject it with or without the
-        # orthonormalization step.
+        # determinant vanishes identically; reject it with the converter's own
+        # linear-dependence floor and a fit-specific remedy.
         overlap_up = _checked_pgto_block_overlap(aos_data, mo_coeffs, projection_result, label=_label_up)
-    if _orthonormalize_block:
-        mo_coeffs, overlap_up = _orthonormalize_pgto_block(
-            aos_data,
-            mo_coeffs,
-            projection_result,
-            label=_label_up,
-            overlap=overlap_up,
-        )
     n_band = int(mo_coeffs.shape[0])
     # Preserve the MO coefficient dtype --
     # ``_build_pgto_leaf_and_mo`` (and the pgto composites) already return
@@ -1203,23 +1265,14 @@ def build_wavefunction_from_projection(
         if kind == "pgto":
             # S_AO(k) is spin independent: the dn leaf is built from the same
             # primitives at the same k, so the up-spin overlap is reused. Each
-            # spin block is checked (issue #580) and orthonormalized
-            # independently.
+            # spin block is checked (issue #580) independently.
             same_leaf = tuple(projection_result_dn.primitives) == tuple(projection_result.primitives)
-            overlap_dn = _checked_pgto_block_overlap(
+            _checked_pgto_block_overlap(
                 aos_data_dn,
                 mo_coeffs_dn,
                 projection_result_dn,
                 label="pgto dn",
                 overlap=overlap_up if same_leaf else None,
-            )
-        if _orthonormalize_block:
-            mo_coeffs_dn, _ = _orthonormalize_pgto_block(
-                aos_data_dn,
-                mo_coeffs_dn,
-                projection_result_dn,
-                label="pgto dn",
-                overlap=overlap_dn,
             )
         n_band_dn = int(mo_coeffs_dn.shape[0])
         mos_data_dn = MOs_data(
@@ -1241,6 +1294,7 @@ def build_wavefunction_from_projection(
             np.asarray(projection_result.occupations, dtype=np.float64),
             float(qe_reference.bands.n_electrons),
         )
+    geminal_data = _orthonormal_occupied_geminal(geminal_data, kind=kind)
 
     logger.info(
         "build_wavefunction_from_projection(kind=%s%s): %d AOs, %d MOs, ne_up=%d, ne_dn=%d.",
@@ -1266,7 +1320,8 @@ def build_tiled_bspline_wavefunction(
 
     The input must contain exactly ``|det(S)|`` primitive k points satisfying
     ``S @ k = 0 (mod Z^3)``.  Only occupied spline bands enter the returned
-    canonical :class:`SD_data`; the spline grid remains the primitive grid.
+    canonical :class:`SD_data`, orthonormalized per primitive k by folding the
+    Loewdin transform into their tables; the spline grid remains the primitive grid.
     Restricted inputs currently require an even primitive electron count so
     every k block has the same closed-shell occupied rows.  LSDA inputs carry
     independent up/down tiled leaves and may have unequal spin populations.
@@ -1304,15 +1359,37 @@ def build_tiled_bspline_wavefunction(
         *,
         channel: str,
     ) -> tuple[np.ndarray, int]:
+        """Occupied spline tables of one primitive k, orthonormal over the primitive cell.
+
+        The Loewdin transform of the occupied bands is folded into their tables
+        (the occupied span is kept). With the builder's ``1/sqrt(|det S|)``
+        table scale and ``|det S|`` cells, the unfolded supercell bands are
+        then orthonormal too.
+        """
         if projection.spline_coefficients.size == 0 or not projection.spline_shape:
             raise ValueError(f"tiled {channel} projection has no B-spline coefficient block.")
         occupations = np.asarray(projection.occupations, dtype=np.float64)
-        check_binary_occupations(occupations, channel=channel)
-        occupied = np.flatnonzero(occupations > 0.5)
+        occupied = np.flatnonzero(occupied_band_mask(occupations, channel=channel))
         if occupied.size == 0:
             raise ValueError(f"tiled {channel} projection has no occupied bands.")
         coefficients = np.asarray(projection.spline_coefficients, dtype=np.complex128)
-        return np.ascontiguousarray(coefficients[occupied]), int(occupied.size)
+        structure_k, k_point = _build_structure_data(reference)
+        primitive_leaf = AOs_bspline_complex_data.build(
+            structure_data=structure_k,
+            k_point=(0.0, 0.0, 0.0) if k_point is None else k_point,
+            spline_coefficients=np.ascontiguousarray(coefficients[occupied]),
+            spline_shape=tuple(int(n) for n in projection.spline_shape),
+            spline_order=int(projection.spline_order),
+        )
+        context = f"tiled B-spline {channel} orthonormalization"
+        transform = _lowdin_rows(
+            np.eye(int(occupied.size), dtype=np.complex128), _mo_metric_overlap(primitive_leaf), context=context
+        )
+        orthonormal_leaf = primitive_leaf._with_combined_bands(transform)
+        _require_rows_orthonormal(
+            np.eye(int(occupied.size), dtype=np.complex128), _mo_metric_overlap(orthonormal_leaf), context=context
+        )
+        return np.ascontiguousarray(orthonormal_leaf._spline_coefficients_np), int(occupied.size)
 
     for index, (reference, projection) in enumerate(zip(references, projections, strict=True)):
         structure_k, k_point = _build_structure_data(reference)
@@ -1500,8 +1577,15 @@ def _zero_ecp_placeholder_block(
     integer-indexing downstream (see _padded_parameters_tuple). To preserve
     the int-dtype contract on a system that physically has only a bare
     ECP core charge (e.g. the QE Cu sample), we emit two zero-coefficient
-    terms per atom: one local and one non-local (``ang_mom = 0``). Both
-    contribute identically zero to every observable.
+    terms per atom with a positive core charge: one local and one non-local
+    (``ang_mom = 0``). Both contribute identically zero to every observable.
+
+    An atom with core charge 0 removed no core electrons, so it is
+    all-electron: it gets no terms and ``max_ang_mom_plus_1 = 0``, and
+    ``Coulomb_potential_data.pseudized_per_atom`` is False for it (the DTN
+    then keeps its Kato e-n cusp). At least one core charge must be positive;
+    an all-zero list is the all-electron block of
+    :func:`_build_coulomb_potential_data`.
 
     l_max = 0 here (a single, contentless non-local channel), so per the
     local-first TREXIO convention the local term is tagged ``l_max + 1 = 1``,
@@ -1510,18 +1594,22 @@ def _zero_ecp_placeholder_block(
     that every declared l actually carries a term, so getting this wrong
     here fails loudly instead of silently.
     """
-    natom = int(structure_data.natom)
+    z_cores = tuple(float(z) for z in z_cores)
+    cored = [atom for atom, z_core in enumerate(z_cores) if z_core != 0.0]
+    if not cored:
+        raise ValueError("_zero_ecp_placeholder_block needs at least one atom with a nonzero core charge.")
+    n_cored = len(cored)
     return Coulomb_potential_data(
         structure_data=structure_data,
         ecp_flag=True,
-        z_cores=tuple(float(z) for z in z_cores),
-        max_ang_mom_plus_1=tuple([1] * natom),
-        num_ecps=2 * natom,
-        ang_moms=tuple([1] * natom + [0] * natom),
-        nucleus_index=tuple(list(range(natom)) + list(range(natom))),
-        exponents=tuple([1.0] * (2 * natom)),
-        coefficients=tuple([0.0] * (2 * natom)),
-        powers=tuple([2] * (2 * natom)),
+        z_cores=z_cores,
+        max_ang_mom_plus_1=tuple(0 if z_core == 0.0 else 1 for z_core in z_cores),
+        num_ecps=2 * n_cored,
+        ang_moms=tuple([1] * n_cored + [0] * n_cored),
+        nucleus_index=tuple(cored + cored),
+        exponents=tuple([1.0] * (2 * n_cored)),
+        coefficients=tuple([0.0] * (2 * n_cored)),
+        powers=tuple([2] * (2 * n_cored)),
     )
 
 
@@ -1662,16 +1750,18 @@ def _build_coulomb_potential_data(
     """Build the Coulomb block when no analytic ECP record is available.
 
     Two accepted cases:
-      * Explicit ``ecp_z_cores`` (one per atom): a core-charge-only block
-        (zero-coefficient ECP terms, see :func:`_zero_ecp_placeholder_block`)
-        with strict Ewald neutrality. The public conversion routes
+      * Explicit ``ecp_z_cores`` (one per atom) with at least one nonzero
+        entry: a core-charge-only block (zero-coefficient ECP terms on the
+        atoms with a nonzero core charge, see
+        :func:`_zero_ecp_placeholder_block`) with strict Ewald neutrality;
+        an atom with core charge 0 stays all-electron. The public conversion routes
         (``run_qe2jqmc`` and :func:`convert_qe_to_twist_average_input`)
         reject positive core charges without a UPF/ECP source before reaching
         here, so this block is only built on explicit request.
-      * ``ecp_z_cores is None`` and ``sum(Z) == n_electron``: all-electron;
-        Ewald neutrality is enforced.
+      * ``ecp_z_cores`` is None or all zero, and ``sum(Z) == n_electron``:
+        all-electron (``ecp_flag`` False); Ewald neutrality is enforced.
 
-    ``ecp_z_cores is None`` with ``sum(Z) != n_electron`` raises: the save
+    ``ecp_z_cores`` None or all zero with ``sum(Z) != n_electron`` raises: the save
     has core electrons removed by a pseudopotential, and without its UPF
     neither the ECP itself nor the per-species core charges are known.
     (Averaging ``(sum(Z) - n_electron) / natom`` into every atom with a
@@ -1694,8 +1784,12 @@ def _build_coulomb_potential_data(
         if len(ecp_z_cores) != natom:
             raise ValueError(f"ecp_z_cores length {len(ecp_z_cores)} must equal natom={natom}.")
         z_cores = tuple(float(z) for z in ecp_z_cores)
-        coulomb_potential_data = _zero_ecp_placeholder_block(structure_data, z_cores)
-        return coulomb_potential_data, int(n_electron)
+        if any(z != 0.0 for z in z_cores):
+            coulomb_potential_data = _zero_ecp_placeholder_block(structure_data, z_cores)
+            return coulomb_potential_data, int(n_electron)
+        # Every core charge is 0: no core electron was removed, so the save is
+        # all-electron and takes the all-electron block (and its neutrality
+        # check) below.
 
     if abs(z_total - float(n_electron)) <= 1.0e-9:
         coulomb_potential_data = Coulomb_potential_data(
@@ -1879,7 +1973,6 @@ def build_hamiltonian_from_projection(
     qe_reference_dn: QEReference | None = None,
     projection_result_dn: ProjectionResult | None = None,
     force_complex_gamma: bool = False,
-    orthonormalize: bool = True,
 ) -> Hamiltonian_data:
     """One-shot QE projection -> full :class:`Hamiltonian_data` pipeline.
 
@@ -1889,8 +1982,6 @@ def build_hamiltonian_from_projection(
     optional LSDA down-spin channel (``qe_reference_dn`` /
     ``projection_result_dn``). ``force_complex_gamma`` is forwarded to the
     wavefunction builder and is used by the multi-twist writer only.
-    ``orthonormalize`` (pure ``kind="pgto"`` band-order MO orthonormalization,
-    default ``True``) is forwarded to :func:`build_wavefunction_from_projection`.
 
     ``jastrow_three_body_data`` and ``jastrow_dtn_data`` are pre-built by the
     caller (the CLI layer holds the basis / orbital choices needed to
@@ -1903,7 +1994,6 @@ def build_hamiltonian_from_projection(
         qe_reference_dn=qe_reference_dn,
         projection_result_dn=projection_result_dn,
         force_complex_gamma=force_complex_gamma,
-        orthonormalize=orthonormalize,
     )
     return build_hamiltonian_from_wavefunction(
         structure_data,
@@ -1954,7 +2044,7 @@ def convert_qe_to_twist_average_input(
     ecutwfc: str | float | None = None,
     mesh_factor: float = 0.75,
     spline_order: int = 5,
-    orthonormalize: bool = True,
+    orbital_selection: str = "integer",
 ) -> None:
     """End-to-end multi-twist QE -> combined HDF5 conversion.
 
@@ -1993,9 +2083,13 @@ def convert_qe_to_twist_average_input(
     ``composite_child``; the bspline kinds additionally emit the
     beta-channel spline payload under ``composite_child_dn`` (the
     per-band control points encode the bands, hence spin-dependent).
-    Every twist must fill the SAME integer ``(N_up, N_dn)`` with binary
-    band occupations (insulator at fixed magnetization) -- a metallic
-    twist raises.
+    Every twist must fill the SAME integer ``(N_up, N_dn)``. With
+    ``orbital_selection="integer"`` every band occupation must be 0 or 1
+    (insulator at fixed magnetization) and a metallic twist raises; with
+    ``"occupation"`` each twist takes its ``N_up`` / ``N_dn`` bands by the
+    rule of :mod:`jqmc.orbital_selection`, the counts coming from ``nelec``
+    and ``tot_magnetization``. The selected bands of every twist are recorded
+    in the ``/orbital_selection`` group of ``output_path``.
 
     Args:
         qe_save_dir: Path to the QE ``*.save`` directory or its parent.
@@ -2086,8 +2180,7 @@ def convert_qe_to_twist_average_input(
             the twist-shared UPF shell seeds (after any twist-shared exponent
             optimisation), not the determinant's Bloch AO container.  It is
             phase-free, attached once to the shared template and therefore
-            identical for every twist.  ``"mo"`` is rejected: MO J3 orbitals
-            are twist-dependent Bloch MOs.
+            identical for every twist.
         jastrow_dtn: Optional DTN (Drummond-Towler-Needs) polynomial-Jastrow
             preset (``"u"``, ``"u_chi"``, ``"u_f"``, ``"u_chi_f"``; ``None``
             / ``"none"`` disables it).  DTN is twist-independent and is
@@ -2103,10 +2196,9 @@ def convert_qe_to_twist_average_input(
             inscribed radius R_ins.
         dtn_cutoff_ratio_chi: PBC chi cutoff ratio relative to R_ins.
         dtn_cutoff_ratio_f: PBC f cutoff ratio relative to R_ins/2.
-        orthonormalize: For ``kind="pgto"``: orthonormalize every per-twist
-            (and per-spin) MO block in that twist's periodic AO metric by
-            band-order Cholesky (see :func:`build_wavefunction_from_projection`).
-            Default ``True``; ignored for the other kinds.
+        orbital_selection: ``"integer"`` (default) or ``"occupation"``: the
+            rule choosing the determinant bands of every twist (see
+            :mod:`jqmc.orbital_selection`).
 
     Raises:
         ValueError: If ``kind`` is not one of the supported set.
@@ -2140,7 +2232,7 @@ def convert_qe_to_twist_average_input(
         project_pw_to_spline,
         taper_qe_reference,
     )
-    from .pgto_exponent_optimizer import optimize_pgto_exponents
+    from .pgto_exponent_optimizer import _optimize_auto_trial_exponents, optimize_pgto_exponents
     from .qe_wrapper import _find_save_dir, load_qe_kpoint_list, load_qe_reference
     from .upf_wrapper import UPFExponentInit
 
@@ -2225,12 +2317,33 @@ def convert_qe_to_twist_average_input(
 
     # 2) Build the shared template Hamiltonian from ik=1 (k-independent
     #    fields: structure, Coulomb / Ewald, Jastrow, AO basis shape).
+    check_orbital_selection(orbital_selection)
+    from .qe_wrapper import load_qe_tot_magnetization
+
+    # Only the occupation rule of an LSDA run reads the fixed magnetization.
+    _tot_magnetization = load_qe_tot_magnetization(xml_path) if orbital_selection == "occupation" and _is_lsda else None
+
+    def _select_twist(ik: int, ref_up_k: QEReference, ref_dn_k: QEReference | None, *, log: bool):
+        """Apply ``orbital_selection`` to twist ``ik`` (1-based)."""
+        (ref_up_k,), refs_dn_k, selection_k = select_qe_orbitals(
+            [ref_up_k],
+            None if ref_dn_k is None else [ref_dn_k],
+            orbital_selection=orbital_selection,
+            source_k_indices=[ik - 1],
+            twist=f"twist {ik - 1}",
+            tot_magnetization=_tot_magnetization,
+            log_warnings=log,
+        )
+        return ref_up_k, None if refs_dn_k is None else refs_dn_k[0], selection_k
+
     if _is_lsda:
         ref1 = load_qe_reference(qe_save_dir, ik=1, spin="up")
         ref1_dn = load_qe_reference(qe_save_dir, ik=1, spin="dw")
     else:
         ref1 = load_qe_reference(qe_save_dir, ik=1)
         ref1_dn = None
+    # The template's selection is repeated (and its warnings logged) as twist 0 below.
+    ref1, ref1_dn, _ = _select_twist(1, ref1, ref1_dn, log=False)
     # Vacuum cells only (bulk stays bit-identical): taper the PW coefficients
     # at the G-sphere edge before any plane-wave-carrying projection. The
     # decision depends on the geometry alone, so it is the same for every
@@ -2300,16 +2413,19 @@ def convert_qe_to_twist_average_input(
             active_shells = filter_shells_by_alpha_min(seed_shells, trial_floor)
             if not any(atom_shells for atom_shells in active_shells):
                 continue
-            exponent_opt = optimize_pgto_exponents(
+            # Same disposition as single-k ``run_qe2jqmc``: an infeasible
+            # exponent box at this trial's derived floor (``None``) skips
+            # only this candidate; a user-fixed alpha_min propagates it.
+            exponent_opt = _optimize_auto_trial_exponents(
                 opt_refs,
                 active_shells,
-                occ_only=True,
                 svd_rcond=svd_rcond,
                 g_cut=float(seed_trial.g_cut),
                 exponent_floor=trial_floor,
+                floor_is_user_fixed=user_fixed_alpha is not None,
                 exp_tail_eps=exp_tail_eps,
             )
-            if not exponent_opt.accepted:
+            if exponent_opt is None or not exponent_opt.accepted:
                 continue
             candidate = optimize_mixed_basis(
                 ref1,
@@ -2594,7 +2710,6 @@ def convert_qe_to_twist_average_input(
         qe_reference_dn=ref1_dn,
         projection_result_dn=proj1_dn,
         force_complex_gamma=True,
-        orthonormalize=orthonormalize,
     )
 
     # 3) Walk every twist; collect per-k occupied-MO blocks. The per-twist
@@ -2614,6 +2729,7 @@ def convert_qe_to_twist_average_input(
     from ._twist_average import TwistAverageWriter
 
     weights: list[float] = []
+    twist_selections: list[TwistOrbitalSelection] = []
     _t_gem = template_ham.wavefunction_data.geminal_data
     _writer = TwistAverageWriter(output_path, template_ham, n_twist)
     if pw_taper_meta is not None:
@@ -2627,6 +2743,8 @@ def convert_qe_to_twist_average_input(
             else:
                 ref_k = load_qe_reference(qe_save_dir, ik=ik)
                 ref_dn_k = None
+            ref_k, ref_dn_k, _selection_k = _select_twist(ik, ref_k, ref_dn_k, log=True)
+            twist_selections.append(_selection_k)
             if kind in PW_TAPER_KINDS:
                 ref_k, _meta_k = taper_qe_reference(ref_k, g_end=_taper_edge, label=f"_ik{ik}")
                 if _meta_k is not None:
@@ -2643,7 +2761,6 @@ def convert_qe_to_twist_average_input(
                 qe_reference_dn=ref_dn_k,
                 projection_result_dn=proj_dn_k,
                 force_complex_gamma=True,
-                orthonormalize=orthonormalize,
             )
             # The template's (ne_up, ne_dn) are shared by every twist at load
             # time (load_twist reads them from /shared), so the per-twist
@@ -2685,6 +2802,8 @@ def convert_qe_to_twist_average_input(
             if kind == "pgto":
                 _child_k = None
             else:
+                # The SD's own leaf (for bspline, the orthonormalized occupied bands).
+                aos_k = gem_k.orb_data_up_spin.aos_data
                 if isinstance(aos_k, AOs_composite_data):
                     if len(aos_k.children) < 2:
                         raise RuntimeError(
@@ -2709,7 +2828,12 @@ def convert_qe_to_twist_average_input(
             # PW G-list child is spin-shared -- equality asserted in
             # ``_project_pair``). Stored in the +k representation; the loader
             # applies the BCS / TR-pair -k flip.
-            if _is_lsda and kind in ("bspline", "pgto+bspline"):
+            if _is_lsda and kind == "bspline":
+                # The dn leaf holds the beta bands with the orthonormalization
+                # folded in; its stored table is the +k representation.
+                _dn_leaf = gem_k.orb_data_dn_spin.aos_data
+                _child_dn_k = ("bspline_complex", np.asarray(_dn_leaf.spline_coefficients, dtype=np.complex128))
+            elif _is_lsda and kind == "pgto+bspline":
                 _child_dn_k = ("bspline_complex", np.asarray(proj_dn_k.spline_coefficients, dtype=np.complex128))
             else:
                 _child_dn_k = None
@@ -2745,6 +2869,15 @@ def convert_qe_to_twist_average_input(
         _writer._f.close()
         raise
     _writer.close()
+    write_orbital_selection(
+        output_path,
+        OrbitalSelectionRecord(
+            selection=orbital_selection,
+            num_electron_up=int(_t_gem.num_electron_up),
+            num_electron_dn=int(_t_gem.num_electron_dn),
+            twists=tuple(twist_selections),
+        ),
+    )
     logger.info(
         "QE multi-twist convert: wrote combined HDF5 (n_twist=%d, sum_weights=%.6f) -> %s",
         n_twist,

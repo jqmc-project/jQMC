@@ -35,7 +35,7 @@
 import numpy as np
 import pytest
 
-from jqmc import jqmc_gfmc, jqmc_mcmc, jqmc_optimizer, output_parser
+from jqmc import _output_json, jqmc_gfmc, jqmc_mcmc, jqmc_optimizer
 from jqmc._checkpoint import load_hamiltonian_from_checkpoint, load_rank_checkpoint
 from jqmc._precision import get_tolerance_min
 from jqmc._setting import GFMC_MIN_STEPS
@@ -54,9 +54,10 @@ _DRIVERS = {
 
 def _run(root, job_type, steps, monkeypatch, *, restart=False):
     key = "num_opt_steps" if job_type == "vmc" else "num_mcmc_steps"
-    messages = _run_cli(root, job_type, restart, 1, monkeypatch, mcmc_seed=12345, overrides={job_type: {key: steps}})
+    _run_cli(root, job_type, restart, 1, monkeypatch, mcmc_seed=12345, overrides={job_type: {key: steps}})
     checkpoint = load_rank_checkpoint(str(root / "restart.h5"), rank=0)
-    return checkpoint, output_parser.parse_jqmc_log("\n".join(messages), job_type)
+    records = _output_json.read_runs(str(root / _output_json.OUTPUT_FILENAME))[-1]
+    return checkpoint, _output_json.merge_run(records)
 
 
 def _assert_stopped(root, job_type, partial, parsed, expected_stop):

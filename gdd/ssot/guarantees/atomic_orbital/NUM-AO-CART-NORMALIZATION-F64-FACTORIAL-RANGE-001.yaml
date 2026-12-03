@@ -1,0 +1,62 @@
+id: NUM-AO-CART-NORMALIZATION-F64-FACTORIAL-RANGE-001
+kind: numerical
+name: The Cartesian normalization factor prod_i n_i!/(2 n_i)! is exact beyond the float64 factorial range and refused where it is not a normal float64
+plain_language: >-
+  The Cartesian primitive normalization N = sqrt((2a/pi)^(3/2) (8a)^l prod_i n_i!/(2 n_i)!) of the XLA and Rust AO
+  kernels never forms (2nx)! (2ny)! (2nz)!, nx! ny! nz! or (8a)^l nx! ny! nz! as a float64 product (such a product
+  overflows once sum_i ln (2 n_i)! > 709, e.g. at (50,50,0), and silently makes N 0, Inf or NaN although the ratio and N
+  are representable). For one-primitive leaves built with AOs_cart_gto_data.build with the powers (3,2,1), (12,0,0),
+  (49,49,0), (82,0,0), (85,0,0), (50,50,0), (65,65,0), (70,70,0), (40,40,40) and (133,0,0) (the largest lone power
+  whose ratio is a normal float64), with dyadic exponents that keep (8a)^l below 1e300 (every AO has unit norm, so
+  the stored coefficient is 1), the XLA stored ratio equals the exact rational Fraction(prod_i n_i!, prod_i (2 n_i)!)
+  rounded once within the strict det_eval relative tolerance, and at the probe point with dyadic coordinate t on the
+  axes with n_i > 0 and 0 elsewhere (t = 1, monomial exactly 1, except t = 1.5 for (70,70,0) and t = 1.75 for
+  (133,0,0), which bring the value from 2.1e-7 and 1.0e-13 to O(1)) the XLA compute_AOs, compute_AOs_grad and
+  compute_AOs_laplacian and the Rust compute_AOs, compute_AOs_grad and compute_AOs_laplacian (fp64 only) equal N times the closed-form Gaussian and polynomial factors (monomial t^l as an exact rational
+  rounded once), with N^2 = (2a/pi)^(3/2) float(Fraction((8a)^l prod_i n_i!/(2 n_i)!)) (no jqmc
+  code), within the strict ao_eval (values) and ao_grad_lap (gradients, Laplacians) tolerances, and Rust agrees with
+  XLA within the strict XLA/Rust consistency tolerance. The probe values, N, t^n_i and exp(-a r^2) are normal float32
+  values, so the comparison also holds for the float32 XLA standalone value kernels in mixed precision. For the powers
+  (134,0,0), (100,100,0) and (60,60,60), whose exact ratio is below the smallest normal float64, every one of these
+  XLA and Rust AO entry points raises a ValueError naming the powers instead of returning AOs normalized with a ratio
+  rounded to 0 or a subnormal. XLA is judged in full and mixed separately, Rust in full. Not claimed: exponents for which (8a)^l itself
+  overflows float64, and the mixed-precision AO value range of such high-degree bases outside the probe point (see
+  the ao_eval range precondition).
+verdict_methods: [VM-MATH-REFERENCE-001, VM-ERROR-DISPOSITION-001]
+required_evidence:
+- verdict_method: VM-MATH-REFERENCE-001
+  nodes:
+  - pytest_node: tests/test_rs_kernel/test_cart_norm_factorial_overflow.py::test_cartesian_normalization_has_no_f64_factorial_product_overflow
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {case: control_3_2_1}
+    - {case: control_lone_12_0_0}
+    - {case: pair_49_49_0}
+    - {case: lone_82_0_0}
+    - {case: lone_85_0_0}
+    - {case: pair_50_50_0}
+    - {case: pair_65_65_0}
+    - {case: pair_70_70_0}
+    - {case: triple_40_40_40}
+    - {case: lone_133_0_0}
+  - pytest_node: tests/test_jqmc_kernel/test_cart_norm_factorial_overflow_xla.py::test_cartesian_normalization_has_no_f64_factorial_product_overflow
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {case: control_3_2_1}
+    - {case: control_lone_12_0_0}
+    - {case: pair_49_49_0}
+    - {case: lone_82_0_0}
+    - {case: lone_85_0_0}
+    - {case: pair_50_50_0}
+    - {case: pair_65_65_0}
+    - {case: pair_70_70_0}
+    - {case: triple_40_40_40}
+    - {case: lone_133_0_0}
+- verdict_method: VM-ERROR-DISPOSITION-001
+  nodes:
+  - pytest_node: tests/test_rs_kernel/test_cart_norm_factorial_overflow.py::test_cartesian_normalization_refuses_unrepresentable_factorial_ratio
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {case: lone_134_0_0}
+    - {case: pair_100_100_0}
+    - {case: triple_60_60_60}

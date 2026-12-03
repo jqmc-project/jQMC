@@ -43,7 +43,7 @@ import pytest
 from mpi4py import MPI
 
 import jqmc.jqmc_optimizer as opt
-from jqmc._setting import ATOL_C9_GAMMA_SR_UPDATE, ATOL_FD_VS_ANALYTIC_TIGHT, ATOL_PYTHON_FP64_LOOSE, RTOL_PYTHON_FP64_ZERO
+from jqmc._setting import ATOL_GAMMA_SR_UPDATE, ATOL_FD_VS_ANALYTIC_TIGHT, ATOL_PYTHON_FP64_LOOSE, RTOL_PYTHON_FP64_ZERO
 
 from .optimizer_metadata_helpers import TEST_STATE_TOKEN, make_test_block
 from .test_optimizer_lm_real import _device_batch
@@ -156,11 +156,9 @@ def test_constant_per_twist_energy_has_zero_shared_force_and_update(twist_comms,
         actual.metric_diagonal, np.ones(1, dtype=np.float64), atol=ATOL_PYTHON_FP64_LOOSE, rtol=RTOL_PYTHON_FP64_ZERO
     )
     np.testing.assert_allclose(
-        actual.sr_q, np.zeros(1, dtype=np.float64), atol=ATOL_C9_GAMMA_SR_UPDATE, rtol=RTOL_PYTHON_FP64_ZERO
+        actual.sr_q, np.zeros(1, dtype=np.float64), atol=ATOL_GAMMA_SR_UPDATE, rtol=RTOL_PYTHON_FP64_ZERO
     )
-    np.testing.assert_allclose(
-        actual.q, np.zeros(1, dtype=np.float64), atol=ATOL_C9_GAMMA_SR_UPDATE, rtol=RTOL_PYTHON_FP64_ZERO
-    )
+    np.testing.assert_allclose(actual.q, np.zeros(1, dtype=np.float64), atol=ATOL_GAMMA_SR_UPDATE, rtol=RTOL_PYTHON_FP64_ZERO)
 
 
 @pytest.mark.light
@@ -188,7 +186,7 @@ def test_fixed_bz_gradient_matches_normalized_energy_difference(twist_comms, dev
         actual.metric_diagonal, np.asarray([metric]), atol=ATOL_PYTHON_FP64_LOOSE, rtol=RTOL_PYTHON_FP64_ZERO
     )
     np.testing.assert_allclose(
-        actual.sr_q, np.asarray([force / (1.01 * metric)]), atol=ATOL_C9_GAMMA_SR_UPDATE, rtol=RTOL_PYTHON_FP64_ZERO
+        actual.sr_q, np.asarray([force / (1.01 * metric)]), atol=ATOL_GAMMA_SR_UPDATE, rtol=RTOL_PYTHON_FP64_ZERO
     )
 
 
@@ -205,7 +203,7 @@ def test_independent_twist_gauges_do_not_change_update(twist_comms, device, meth
     assert np.any(np.asarray(a.q) != 0.0)
     b = _target(o[k] + (7.0, -3.0)[k], h[k] + (11.0, -5.0)[k], twist_comms, device, method, weights[k])
     for name in ("coordinate_force", "coordinate_force_std", "metric_diagonal", "sr_q", "q"):
-        np.testing.assert_allclose(getattr(a, name), getattr(b, name), atol=ATOL_C9_GAMMA_SR_UPDATE, rtol=RTOL_PYTHON_FP64_ZERO)
+        np.testing.assert_allclose(getattr(a, name), getattr(b, name), atol=ATOL_GAMMA_SR_UPDATE, rtol=RTOL_PYTHON_FP64_ZERO)
 
 
 @pytest.mark.light
@@ -244,7 +242,7 @@ def test_single_twist_planb_identity(twist_comms, device, method):
     a = _target(o, h, (MPI.COMM_SELF, MPI.COMM_SELF, 0), device, method)
     b = _target(o, h, (world, world, 0), device, method)
     for name in ("coordinate_force", "metric_diagonal", "sr_q", "q"):
-        np.testing.assert_allclose(getattr(a, name), getattr(b, name), atol=ATOL_C9_GAMMA_SR_UPDATE, rtol=RTOL_PYTHON_FP64_ZERO)
+        np.testing.assert_allclose(getattr(a, name), getattr(b, name), atol=ATOL_GAMMA_SR_UPDATE, rtol=RTOL_PYTHON_FP64_ZERO)
 
 
 @pytest.mark.light
@@ -268,6 +266,13 @@ def test_twist_driver_produces_the_unequally_weighted_gradient(twist_comms, devi
             self.comm = mpi_comm_in
             self.world_comm = world_comm_in
             self.i_opt = 0
+
+        def _restart_size_terms(self, *, for_optimization=False):
+            del for_optimization
+            return (0, 0, 0)
+
+        def _set_job_restart_size_terms(self, terms):
+            self.job_restart_size_terms = tuple(terms)
 
     def consume_config(sampler, config):
         k = sampler.hamiltonian_data

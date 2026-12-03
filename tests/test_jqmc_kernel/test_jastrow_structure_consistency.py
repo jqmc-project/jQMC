@@ -335,67 +335,6 @@ def test_jastrow_data_rejects_components_with_mismatched_periodicity():
     assert accepted.jastrow_two_body_data.structure_data.pbc_flag is False
 
 
-@pytest.mark.light
-@pytest.mark.parametrize(
-    "case",
-    ["mo_control", "mo_other_cell_second_child", "mo_molecular_second_child"],
-)
-def test_composite_j3_basis_child_with_mismatched_periodicity_is_rejected(case):
-    """Reject mismatched composite children through public and recursive checks.
-
-    Public Jastrow/Hamiltonian builders identify the mismatched Jastrow child
-    before validating its composite. Require that child-path rejection, with
-    valid MO dimensions, on all three public routes. Independently call
-    check_structure_consistency to detect a regression that inspects only the
-    forwarded first-child structure; that check must name children[1]. The
-    matching-cell control is accepted by every route.
-    """
-    from tests.canonical_wavefunction_fixtures import _mos, _orbital
-
-    sd, _aos, _mu, _md, gem, coul = _read(_PBC_FILE)
-    cell = 1.1 * _cell(sd)
-    other = sd.replace(vec_a=cell[0], vec_b=cell[1], vec_c=cell[2])
-    first = _orbital("pgto-cartesian-real", sd)
-    if case == "mo_control":
-        second = _orbital("plane-wave-real", sd)
-    elif case == "mo_molecular_second_child":
-        second = _orbital("gto-cartesian-real", _molecular_copy(sd))
-    else:
-        second = _orbital("plane-wave-real", other)
-    # Build the MO matrix on a valid same-cell composite of the same size,
-    # then replace only the candidate child. A molecular GTO has fewer rows
-    # than the plane-wave fixture; its negative control must not fail shape.
-    matching_second = (
-        _orbital("pgto-cartesian-real", sd) if case == "mo_molecular_second_child" else _orbital("plane-wave-real", sd)
-    )
-    orb_data = _mos(first + matching_second, 953).replace(aos_data=first + second)
-    assert orb_data.mo_coefficients.shape == (orb_data.num_mo, orb_data.aos_data.num_ao)
-    j3 = Jastrow_three_body_data.init_jastrow_three_body_data(orb_data=orb_data)
-    zero_core = tuple(0.0 for _ in sd.atomic_numbers)
-    j1 = Jastrow_one_body_data.init_jastrow_one_body_data(jastrow_1b_param=1.0, structure_data=sd, core_electrons=zero_core)
-    ham = Hamiltonian_data(
-        structure_data=sd,
-        coulomb_potential_data=coul,
-        wavefunction_data=Wavefunction_data(jastrow_data=Jastrow_data(jastrow_three_body_data=j3), geminal_data=gem),
-    )
-    jas = ham.wavefunction_data.jastrow_data
-    if case == "mo_control":
-        Jastrow_data.build(jastrow_one_body_data=j1, jastrow_three_body_data=j3)
-        _build(ham)
-        ham.sanity_check()
-        jas.check_structure_consistency(sd)
-        return
-    with pytest.raises(ValueError, match=r"jastrow_three_body_data\.orb_data.*children\[1\]"):
-        jas.check_structure_consistency(sd)
-    # The lower-level MO/composite validator remains independently effective.
-    with pytest.raises(ValueError, match="AOs_composite_data children must share one molecular structure_data"):
-        orb_data.sanity_check()
-    match = r"jastrow_three_body_data\.orb_data.*children\[1\]"
-    with pytest.raises(ValueError, match=match):
-        Jastrow_data.build(jastrow_one_body_data=j1, jastrow_three_body_data=j3)
-    _assert_rejected(ham, match)
-
-
 def mcmc_restart_ln_psi(case: str, tmp_path):
     """Run 5 MCMC steps on a periodic candidate, checkpoint, restart; return (in-memory, restarted) ln Psi per walker.
 

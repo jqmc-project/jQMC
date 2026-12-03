@@ -2,8 +2,9 @@ id: IMPL-DET-CONVERSION-CONTRACTS-001
 kind: implementation
 name: Wavefunction subtype conversion contracts
 plain_language: SD/AGPn/AGP conversions dispatch on subtype, truncate rank as declared, never invent virtual rows, evaluate
-  through the duck-typed geminal interface identically on molecular and PBC (real and complex) systems, and reject impossible
-  conversions loudly.
+  through the duck-typed geminal interface identically on molecular and PBC (real and complex) systems, store the converted
+  MO coefficients C-ordered so that the rank-truncated AGPn of an AO AGP samples on the native route, and
+  reject impossible conversions loudly.
 verdict_methods:
 - VM-IMPL-REVIEWED-CONTRACT-001
 - VM-ERROR-DISPOSITION-001
@@ -22,6 +23,7 @@ required_evidence:
   - pytest_node: tests/test_jqmc_kernel/test_determinant.py::TestAGPnDataIntegration::test_AGPn_SD_eval_pbc_real
   - pytest_node: tests/test_jqmc_kernel/test_determinant.py::TestAGPnDataIntegration::test_AGPn_SD_apply_block_update_pbc_complex
   - pytest_node: tests/test_jqmc_kernel/test_determinant.py::TestAGPnDataIntegration::test_AGPn_SD_eval_pbc_complex
+  - pytest_node: tests/test_rs_kernel/test_driver_loops_rust.py::test_run_optimize_fix_geminal_rank_two_agp_runs_native
 - verdict_method: VM-ERROR-DISPOSITION-001
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_determinant.py::TestGeminalConversions::test_to_AGPn_n_exceeds_num_mo_is_rejected

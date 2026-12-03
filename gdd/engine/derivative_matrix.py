@@ -125,6 +125,18 @@ def _bc_allowed(ao: str) -> set[str]:
     return {"mol"}  # cart_gto / sphe_gto
 
 
+def _j3_basis_allowed(ao: str) -> bool:
+    """Whether a ``J3poly`` cell exists for AO family ``ao``.
+
+    The three-body Jastrow basis is a GTO (Cartesian/spherical) or periodic pGTO AO basis,
+    independent of the determinant basis; ``Jastrow_three_body_data`` refuses an MO,
+    plane-wave, B-spline or composite J3 basis. The ``J3poly`` cell reuses the determinant's AO
+    leaf as the J3 basis, so only the GTO/pGTO families have one. EXCLUDED: ``plane_wave`` /
+    ``bspline`` / ``composite`` and their complex-twist siblings.
+    """
+    return ao in _J3_KIND
+
+
 def _agp_dense_constructible(ao: str, bc: str) -> bool:
     """Whether a WELL-CONDITIONED dense-AO-AGP (``gem == AGP``) is constructible for AO family
     ``ao`` under boundary condition ``bc``. The dense-AO-AGP a==b compare is only MEANINGFUL when
@@ -212,12 +224,14 @@ def _predicate_valid(cell: tuple) -> bool:
     ``gdd/engine/derivative_exclusions.py``, and ``scripts/check_gdd_derivative_exclusions.py``
     requires this predicate and the table to exclude exactly the same cells.
     """
-    ao, _jas, _ecp, bc, gem = _split_cell(cell)
+    ao, jas, _ecp, bc, gem = _split_cell(cell)
     if bc not in _bc_allowed(ao):
         return False
     if gem == "AGP" and not _agp_dense_constructible(ao, bc):
         return False
     if gem == "AGP_MO" and not _agp_mo_constructible(ao):
+        return False
+    if jas == "J3poly" and not _j3_basis_allowed(ao):
         return False
     return True
 
@@ -261,9 +275,8 @@ _STEM_MAP = {
 }
 
 # J3-orbital leaf kind per AO family (see _j3_orbital below): reuse the AO leaf for a
-# molecular / real-pgto leaf, the complex leaf for twist, an MO-wrapped leaf for the
-# composite and the plane-wave / B-spline leaves (those flat leaves do not expose a
-# num_orb J3 accessor directly, so wrap them in an identity MOs_data).
+# molecular / real-pgto leaf, the complex leaf for twist. Only GTO/pGTO families carry a
+# J3 (``_j3_basis_allowed``).
 _J3_KIND = {
     "cart_gto": "pgto",
     "sphe_gto": "pgto",
@@ -271,11 +284,6 @@ _J3_KIND = {
     "sphe_pgto_complex": "complex",
     "cart_pgto": "pgto",
     "cart_pgto_complex": "complex",
-    "composite": "mo",
-    "plane_wave": "mo",
-    "plane_wave_complex": "mo",
-    "bspline": "mo",
-    "bspline_complex": "mo",
 }
 
 _QE_DIR = str(_ROOT / "tests" / "qe_example_files")
@@ -484,6 +492,74 @@ def _is_heavy(cell) -> bool:
     return _split_cell(cell)[3] != "mol"
 
 
+#: Reviewed SD cells placed first in the pairwise cover: the cells of the reviewed cover that
+#: remain in the universe, in their reviewed order. The greedy cover then adds cells only for
+#: the pairs these leave uncovered, so a change of the universe does not reshuffle reviewed
+#: cells (and their reviewed inactivity declarations) into unreviewed ones.
+_SD_SEED_CELLS: tuple[tuple[str, str, str, str], ...] = (
+    ("bspline", "DTN", "AE", "pbc_gamma"),
+    ("bspline_complex", "DTN", "ECP", "twist"),
+    ("cart_gto", "J1", "AE", "mol"),
+    ("cart_pgto", "J1", "ECP", "pbc_gamma"),
+    ("cart_pgto_complex", "J2", "AE", "twist"),
+    ("sphe_gto", "J2", "ECP", "mol"),
+    ("composite", "none", "ECP", "pbc_gamma"),
+    ("plane_wave_complex", "none", "AE", "twist"),
+    ("sphe_pgto", "J2", "AE", "pbc_gamma"),
+    ("sphe_pgto_complex", "J1", "AE", "twist"),
+    ("cart_gto", "DTN", "ECP", "mol"),
+    ("sphe_gto", "J3poly", "AE", "mol"),
+    ("bspline", "J1", "ECP", "pbc_gamma"),
+    ("bspline_complex", "J1", "AE", "twist"),
+    ("cart_gto", "none", "AE", "mol"),
+    ("cart_pgto", "DTN", "AE", "pbc_gamma"),
+    ("cart_pgto_complex", "DTN", "ECP", "twist"),
+    ("plane_wave", "DTN", "AE", "pbc_gamma"),
+    ("plane_wave_complex", "DTN", "ECP", "twist"),
+    ("sphe_pgto", "DTN", "ECP", "pbc_gamma"),
+    ("sphe_pgto_complex", "DTN", "ECP", "twist"),
+    ("bspline", "J2", "AE", "pbc_gamma"),
+    ("bspline", "none", "AE", "pbc_gamma"),
+    ("bspline_complex", "J2", "AE", "twist"),
+    ("bspline_complex", "none", "AE", "twist"),
+    ("cart_gto", "J2", "AE", "mol"),
+    ("cart_gto", "J3poly", "AE", "mol"),
+    ("cart_pgto", "J2", "AE", "pbc_gamma"),
+    ("cart_pgto", "J3poly", "AE", "pbc_gamma"),
+    ("cart_pgto", "none", "AE", "pbc_gamma"),
+    ("cart_pgto_complex", "J1", "AE", "twist"),
+    ("cart_pgto_complex", "J3poly", "AE", "twist"),
+    ("cart_pgto_complex", "none", "AE", "twist"),
+    ("composite", "DTN", "AE", "twist"),
+    ("composite", "J1", "AE", "twist"),
+    ("composite", "J2", "AE", "twist"),
+    ("plane_wave", "J1", "AE", "pbc_gamma"),
+    ("plane_wave", "J2", "AE", "pbc_gamma"),
+    ("plane_wave", "none", "AE", "pbc_gamma"),
+    ("plane_wave_complex", "J1", "AE", "twist"),
+    ("plane_wave_complex", "J2", "AE", "twist"),
+    ("sphe_gto", "DTN", "AE", "mol"),
+    ("sphe_gto", "J1", "AE", "mol"),
+    ("sphe_gto", "none", "AE", "mol"),
+    ("sphe_pgto", "J1", "AE", "pbc_gamma"),
+    ("sphe_pgto", "J3poly", "AE", "pbc_gamma"),
+    ("sphe_pgto", "none", "AE", "pbc_gamma"),
+    ("sphe_pgto_complex", "J2", "AE", "twist"),
+    ("sphe_pgto_complex", "J3poly", "AE", "twist"),
+    ("sphe_pgto_complex", "none", "AE", "twist"),
+    ("bspline_complex", "DTN", "AE", "twist"),
+    ("bspline_complex", "J1", "ECP", "twist"),
+    ("bspline_complex", "J2", "ECP", "twist"),
+    ("bspline_complex", "none", "ECP", "twist"),
+    ("cart_pgto", "DTN", "ECP", "pbc_gamma"),
+    ("cart_pgto", "J2", "ECP", "pbc_gamma"),
+    ("cart_pgto", "J3poly", "ECP", "pbc_gamma"),
+    ("sphe_pgto", "J1", "ECP", "pbc_gamma"),
+    ("sphe_pgto", "J2", "ECP", "pbc_gamma"),
+    ("sphe_pgto", "J3poly", "ECP", "pbc_gamma"),
+)
+
+
 def _generate_matrix() -> list[tuple[tuple, bool]]:
     """The generated cell list as ``[(cell, is_heavy), ...]``, DETERMINISTIC. Two phases:
 
@@ -495,7 +571,12 @@ def _generate_matrix() -> list[tuple[tuple, bool]]:
     """
     # (1) SD core over the 4-tuple universe (unchanged), then tag gem=SD.
     base = _base_candidates()
-    pairwise = _greedy_pairwise(base, _required_pairs(base, _PAIR_POSITIONS), _PAIR_POSITIONS)
+    seeds = [c for c in _SD_SEED_CELLS if c in base]
+    required = _required_pairs(base, _PAIR_POSITIONS)
+    for c in seeds:
+        for i, j in _PAIR_POSITIONS:
+            required.discard((i, j, c[i], c[j]))
+    pairwise = seeds + _greedy_pairwise(base, required, _PAIR_POSITIONS)
     three = _three_way_twist(base)
     sel_pbc = _selective_pbc_ecp_jastrow(base)  # forced periodic-ECP pGTO Jastrow c-axis coverage
     ordered: list[tuple] = []

@@ -12,7 +12,7 @@ required_evidence:
   - pytest_node: tests/test_jqmc_kernel/test_atomic_orbital.py::TestPerAtomRaggedLayout::test_bucketed_fold_matches_direct_sum
   - pytest_node: tests/test_jqmc_kernel/test_atomic_orbital.py::TestPerAtomRaggedLayout::test_ragged_fold_matches_direct_sum_jax
     executable_checks:
-      d8-n-093:
+      pair-n-093:
         site: tests/test_jqmc_kernel/test_atomic_orbital.py::TestPerAtomRaggedLayout.test_ragged_fold_matches_direct_sum_jax#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -28,7 +28,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-BIT-EXACT-001
-      d8-n-094:
+      pair-n-094:
         site: tests/test_jqmc_kernel/test_atomic_orbital.py::TestPerAtomRaggedLayout.test_ragged_fold_matches_direct_sum_jax#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -48,7 +48,7 @@ required_evidence:
   - pytest_node: tests/test_jqmc_kernel/test_periodic_fold_precision.py::test_ragged_fold_float32_single_column_bitwise_equals_full_width
   - pytest_node: tests/test_jqmc_kernel/test_atomic_orbital.py::TestPerAtomRaggedLayout::test_ragged_fold_reduces_to_uniform_single_bucket
     executable_checks:
-      d8-n-095:
+      pair-n-095:
         site: tests/test_jqmc_kernel/test_atomic_orbital.py::TestPerAtomRaggedLayout.test_ragged_fold_reduces_to_uniform_single_bucket#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:

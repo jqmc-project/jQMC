@@ -2,7 +2,11 @@
 """Check explicit parameter, precision, execution-profile and canonical requirements.
 
 This compares independently authored required tuples with current source-derived
-cases and, when supplied, real pytest collection.
+cases and, when supplied, real pytest collection. It also checks that every
+registration of a node declares one execution profile, that an MPI profile's
+test file is in MPI2_FILES (the test files the CI runs under mpirun -np 2),
+and that every mixed-precision skip names an existing alternative guarantee
+with a mixed obligation.
 No counts, snapshot digests, approval tables, or whole-test tracing are involved.
 """
 
@@ -41,6 +45,7 @@ No counts, snapshot digests, approval tables, or whole-test tracing are involved
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 from pathlib import Path
 import sys
@@ -53,9 +58,14 @@ sys.path.insert(0, str(ROOT))
 
 from gdd.engine.canonical_contract import canonical_requirement_errors
 from gdd.engine.derivative_closure import collection_closure_errors
+from gdd.engine.execution_tables import declared_profiles
 from gdd.engine.guarantee_store import load_module
 from gdd.engine.ledger import iter_registered_nodes, load_ledger
 from gdd.engine.parameter_requirements import parameter_case_errors
+from gdd.engine.precision_exclusions import document_exclusion_errors
+
+# The single list of test files the CI runs under ``mpirun -np 2``; the CI matrix imports it.
+MPI2_SOURCE = Path("scripts/ci_mpi2_files.py")
 
 
 def selector_key(selector):
@@ -71,6 +81,42 @@ def authored_contracts(root):
         document = load_ledger(source, root=root)
         for guarantee, _group, node in iter_registered_nodes(document, source):
             yield f"{guarantee['id']} / {node['pytest_node']}", node, node["case_binding"]
+
+
+def mpi2_files(root):
+    """The literal ``MPI2_FILES`` tuple: the test files the CI runs under ``mpirun -np 2``."""
+    tree = ast.parse((root / MPI2_SOURCE).read_text(encoding="utf-8"))
+    values = [
+        statement.value
+        for statement in tree.body
+        if isinstance(statement, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "MPI2_FILES" for target in statement.targets)
+    ]
+    if len(values) != 1:
+        raise ValueError(f"{MPI2_SOURCE}: expected exactly one MPI2_FILES assignment")
+    return frozenset(ast.literal_eval(values[0]))
+
+
+def execution_profile_declaration_errors(contracts, mpi_files):
+    """Every registration of a node declares one profile; an MPI profile runs in the MPI CI lane."""
+    by_node = {}
+    errors = []
+    for label, node, _binding in contracts:
+        try:
+            profiles = declared_profiles(node.get("required_execution_profiles"))
+        except ValueError as exc:
+            errors.append(f"{label}: {exc}")
+            continue
+        by_node.setdefault(node["pytest_node"], set()).add(json.dumps(profiles, sort_keys=True))
+        stem = Path(node["pytest_node"].split("::", 1)[0]).stem
+        if any(profile["world_size"] > 1 for profile in profiles) and stem not in mpi_files:
+            errors.append(f"{label}: an MPI execution profile requires {stem!r} in MPI2_FILES of {MPI2_SOURCE}")
+    errors.extend(
+        f"{pytest_node}: its registrations declare different execution profiles {sorted(values)}"
+        for pytest_node, values in sorted(by_node.items())
+        if len(values) > 1
+    )
+    return errors
 
 
 def required_node_errors(node, binding, *, canonical_suite=None):
@@ -166,7 +212,6 @@ def collection_requirement_errors(contracts, documents):
                 errors.append(f"{label}: required tuple absent from source cases: {key}")
                 continue
             modes = node.get("required_precision_modes", case.get("precision_modes", execution["precision_modes"]))
-            modes = ["full"] if modes == ["not-applicable"] else modes
             for precision in modes:
                 for profile in profiles:
                     expected = (node["pytest_node"], key, precision, profile["name"], profile["world_size"])
@@ -183,7 +228,8 @@ def main(argv=None):
     parser.add_argument("--collection-dir", type=Path)
     args = parser.parse_args(argv)
     try:
-        contracts = list(authored_contracts(args.root)) + list(gfmc_parameter_contracts(args.root))
+        authored = list(authored_contracts(args.root))
+        contracts = authored + list(gfmc_parameter_contracts(args.root))
         fixture_path = args.root / "gdd/ssot/fixtures/wavefunctions.yaml"
         suite = yaml.load(fixture_path.read_text(), Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))["canonical_suite"]
         errors = [
@@ -191,6 +237,9 @@ def main(argv=None):
             for label, node, binding in contracts
             for error in required_node_errors(node, binding, canonical_suite=suite)
         ]
+        errors.extend(execution_profile_declaration_errors(authored, mpi2_files(args.root)))
+        ledgers = sorted((args.root / "gdd/ssot/guarantees").glob("*.yaml"))
+        errors.extend(document_exclusion_errors((path, load_ledger(path, root=args.root)) for path in ledgers))
         if args.collection_dir:
             paths = sorted(args.collection_dir.rglob("gdd-collection-*.json"))
             if not paths:

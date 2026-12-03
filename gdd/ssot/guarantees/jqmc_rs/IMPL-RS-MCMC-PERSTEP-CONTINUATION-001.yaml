@@ -17,7 +17,7 @@ required_evidence:
 - verdict_method: VM-IMPL-ROUTE-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_driver_loops_rust.py::test_rust_perstep_continuation_equals_uninterrupted_run
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {case: real_param_deriv, continuation: split_calls}
     - {case: real_param_deriv, continuation: checkpoint}

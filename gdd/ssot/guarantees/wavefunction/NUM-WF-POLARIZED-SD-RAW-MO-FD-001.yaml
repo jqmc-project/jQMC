@@ -14,33 +14,40 @@ required_evidence:
 - verdict_method: VM-NUM-FIXED-INPUT-FD-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_polarized_sd_variational_blocks.py::test_polarized_sd_mcmc_parameters_match_raw_full_fd_or_mixed_fidelity
-    required_precision_modes:
-    - full
+    required_precision_modes: [full]
     required_parameter_cases:
-    - rust_on: false
-    - rust_on: true
+    - {rust_on: true}
     executable_checks:
       raw-coefficient-derivative:
+        site: tests/test_rs_kernel/test_polarized_sd_variational_blocks.py::test_polarized_sd_mcmc_parameters_match_raw_full_fd_or_mixed_fidelity#comparison-1
+        comparator: numpy.testing.assert_allclose
+        actual: {role: stored-driver-real-and-minus-imaginary-mo-gradient, expression: production_components}
+        reference: {role: raw-mo-coefficient-centered-lnabspsi-finite-difference, expression: primitive_fd}
+        precision:
+          full: {policy: CMP-FD-AUTODIFF-FULL-001}
+      centered-step-consistency:
         site: tests/test_rs_kernel/test_polarized_sd_variational_blocks.py::test_polarized_sd_mcmc_parameters_match_raw_full_fd_or_mixed_fidelity#comparison-2
         comparator: numpy.testing.assert_allclose
-        actual:
-          role: stored-driver-real-and-minus-imaginary-mo-gradient
-          expression: production_components
-        reference:
-          role: raw-mo-coefficient-centered-lnabspsi-finite-difference
-          expression: primitive_fd
+        actual: {role: raw-mo-coefficient-centered-finite-difference-at-h, expression: primitive_fd}
+        reference: {role: raw-mo-coefficient-centered-finite-difference-at-2h, expression: doubled_fd}
         precision:
-          full:
-            policy: CMP-FD-AUTODIFF-FULL-001
-      centered-step-consistency:
-        site: tests/test_rs_kernel/test_polarized_sd_variational_blocks.py::test_polarized_sd_mcmc_parameters_match_raw_full_fd_or_mixed_fidelity#comparison-3
+          full: {policy: CMP-FD-AUTODIFF-FULL-001}
+  - pytest_node: tests/test_jqmc_kernel/test_polarized_sd_variational_blocks_xla.py::test_polarized_sd_mcmc_parameters_match_raw_full_fd_or_mixed_fidelity
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {rust_on: false}
+    executable_checks:
+      raw-coefficient-derivative:
+        site: tests/test_jqmc_kernel/test_polarized_sd_variational_blocks_xla.py::test_polarized_sd_mcmc_parameters_match_raw_full_fd_or_mixed_fidelity#comparison-2
         comparator: numpy.testing.assert_allclose
-        actual:
-          role: raw-mo-coefficient-centered-finite-difference-at-h
-          expression: primitive_fd
-        reference:
-          role: raw-mo-coefficient-centered-finite-difference-at-2h
-          expression: doubled_fd
+        actual: {role: stored-driver-real-and-minus-imaginary-mo-gradient, expression: production_components}
+        reference: {role: raw-mo-coefficient-centered-lnabspsi-finite-difference, expression: primitive_fd}
         precision:
-          full:
-            policy: CMP-FD-AUTODIFF-FULL-001
+          full: {policy: CMP-FD-AUTODIFF-FULL-001}
+      centered-step-consistency:
+        site: tests/test_jqmc_kernel/test_polarized_sd_variational_blocks_xla.py::test_polarized_sd_mcmc_parameters_match_raw_full_fd_or_mixed_fidelity#comparison-3
+        comparator: numpy.testing.assert_allclose
+        actual: {role: raw-mo-coefficient-centered-finite-difference-at-h, expression: primitive_fd}
+        reference: {role: raw-mo-coefficient-centered-finite-difference-at-2h, expression: doubled_fd}
+        precision:
+          full: {policy: CMP-FD-AUTODIFF-FULL-001}

@@ -31,6 +31,9 @@ required_evidence:
   - pytest_node: tests/test_jqmc_kernel/test_integration_qe_non_gamma.py::TestQENonGamma::test_qe_bspline_only_at_non_gamma
   - pytest_node: tests/test_jqmc_kernel/test_integration_qe_non_gamma.py::TestQENonGamma::test_twist_fixed_cutoff_runs_one_shared_exponent_optimisation
   - pytest_node: tests/test_jqmc_kernel/test_integration_qe_non_gamma.py::TestQENonGamma::test_twist_auto_runs_shared_exponent_optimisation_before_k_loop
+  - pytest_node: tests/test_jqmc_kernel/test_qe_to_jqmc.py::TestQEBinaryOccupationSelection::test_near_binary_occupations_select_exactly_the_bands_at_one
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{spin: restricted}, {spin: unrestricted}]
 - verdict_method: VM-ERROR-DISPOSITION-001
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_qe_to_jqmc.py::TestQEToJQMCWavefunction::test_sd_restricted_conversion_rejects_too_few_occupied_bands
@@ -38,3 +41,42 @@ required_evidence:
   - pytest_node: tests/test_jqmc_kernel/test_qe_lsda.py::TestQEToJQMCUnrestricted::test_dn_kwargs_must_come_together
   - pytest_node: tests/test_jqmc_kernel/test_qe_lsda.py::TestQEToJQMCUnrestricted::test_fractional_occupations_rejected
   - pytest_node: tests/test_jqmc_kernel/test_qe_lsda.py::TestQEToJQMCUnrestricted::test_restricted_fractional_occupations_rejected
+  - pytest_node: tests/test_jqmc_kernel/test_qe_to_jqmc.py::TestQEBinaryOccupationSelection::test_fractional_projection_occupation_is_refused_before_the_occupied_block_is_selected
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {route: li-gamma, occupation: 0.7}
+    - {route: li-gamma, occupation: 0.3}
+    - {route: li-k-twist, occupation: 0.7}
+    - {route: li-k-twist, occupation: 0.3}
+    - {route: o-lsda-gamma-dn, occupation: 0.7}
+    - {route: o-lsda-gamma-dn, occupation: 0.3}
+  - pytest_node: tests/test_jqmc_kernel/test_qe_to_jqmc.py::TestQEBinaryOccupationSelection::test_fractional_projection_occupation_is_refused_by_the_tiled_bspline_builder
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]
+  - pytest_node: tests/test_jqmc_kernel/test_qe_to_jqmc.py::TestQEBinaryOccupationSelection::test_nonfinite_projection_occupation_is_refused_before_the_occupied_block_is_selected
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {route: li-gamma, occupation: 'nan'}
+    - {route: li-gamma, occupation: 'inf'}
+    - {route: li-gamma, occupation: '-inf'}
+    - {route: li-k-twist, occupation: 'nan'}
+    - {route: li-k-twist, occupation: 'inf'}
+    - {route: li-k-twist, occupation: '-inf'}
+    - {route: o-lsda-gamma-dn, occupation: 'nan'}
+    - {route: o-lsda-gamma-dn, occupation: 'inf'}
+    - {route: o-lsda-gamma-dn, occupation: '-inf'}
+  - pytest_node: tests/test_jqmc_kernel/test_qe_to_jqmc.py::TestQEBinaryOccupationSelection::test_nonfinite_qe_save_occupation_is_refused_at_the_first_occupation_check
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {route: li-gamma-pgto, occupation: 'nan'}
+    - {route: li-gamma-pgto, occupation: 'inf'}
+    - {route: li-gamma-pgto, occupation: '-inf'}
+    - {route: o-lsda-gamma-pgto-dn, occupation: 'nan'}
+    - {route: o-lsda-gamma-pgto-dn, occupation: 'inf'}
+    - {route: o-lsda-gamma-pgto-dn, occupation: '-inf'}
+    - {route: li-k-twist-average-pw, occupation: 'nan'}
+    - {route: li-k-twist-average-pw, occupation: 'inf'}
+    - {route: li-k-twist-average-pw, occupation: '-inf'}
+    - {route: li-tiling-supertwist-pw, occupation: 'nan'}
+    - {route: li-tiling-supertwist-pw, occupation: 'inf'}
+    - {route: li-tiling-supertwist-pw, occupation: '-inf'}

@@ -48,6 +48,7 @@ from jqmc.orbital_tiling import TiledOrbitalSet_data, compute_tiled_orbitals, co
 from jqmc.orbital_tiling_sources import read_tiled_trexio_sector, trexio_tiling_sectors
 from jqmc.trexio_wrapper import read_trexio_file
 from jqmc.wavefunction import evaluate_ln_wavefunction
+from tests._orthonormal_fixture_mos import orthonormal_tiled_blocks
 from tests.test_jqmc_kernel.test_orbital_tiling_hdf5 import _hamiltonian
 from tests.test_jqmc_kernel.test_orbital_tiling_j3 import _positions, _supercell_j3
 
@@ -68,10 +69,14 @@ def _shift_sector(ham):
         return backend.replace(**kwargs)
 
     def shifted(orb):
-        return TiledOrbitalSet_data.build(
-            blocks=tuple(b.replace(backend=shifted_backend(b.backend)) for b in orb.blocks),
-            tiling_matrix=orb.tiling_matrix,
-            supertwist=tuple(np.asarray(orb.supertwist) + np.asarray(orb.tiling_matrix) @ delta),
+        # The shifted blocks keep their rows; the overlap at k + delta differs, so the rows
+        # are constructed orthonormal again in it (NumPy Loewdin).
+        return orthonormal_tiled_blocks(
+            TiledOrbitalSet_data.build(
+                blocks=tuple(b.replace(backend=shifted_backend(b.backend)) for b in orb.blocks),
+                tiling_matrix=orb.tiling_matrix,
+                supertwist=tuple(np.asarray(orb.supertwist) + np.asarray(orb.tiling_matrix) @ delta),
+            )
         )
 
     up = shifted(sd.orb_data_up_spin)
@@ -86,7 +91,9 @@ def _shift_sector(ham):
     )
 
 
-@pytest.mark.parametrize("backend", ["pw", "bspline", "pgto_cart", "pgto_sphe", "composite_cart", "composite_sphe"])
+@pytest.mark.parametrize(
+    "backend", ["pw", "bspline", "pgto_cart", "pgto_sphe", "composite_cart", "composite_sphe", "composite_bspline"]
+)
 @pytest.mark.parametrize("restricted", [True, False])
 def test_tiled_ensemble_checkpoint_preserves_sectors_and_shared_j3(tmp_path, backend, restricted):
     """Repeated multi-sector dumps preserve orbital fields, sharing, J3 and atomic output."""

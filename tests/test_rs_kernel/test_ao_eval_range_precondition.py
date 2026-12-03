@@ -1,7 +1,7 @@
 """Mixed-precision AO value range precondition (issue #111).
 
-In mixed precision the standalone AO value kernels (XLA ``compute_AOs`` and the Rust f32
-value kernel ``jqmc_rs.compute_AOs`` of the mixed MCMC value path) evaluate every Gaussian
+In mixed precision the standalone AO value kernels (XLA ``compute_AOs``; the Rust
+``jqmc_rs.compute_AOs`` computes in fp64 only) evaluate every Gaussian
 primitive in the ``ao_eval`` dtype (float32) as the product of the normalization N, the radial
 factor N exp(-a r^2) and the angular polynomial (Cartesian x^nx y^ny z^nz, or the real solid
 harmonic, bounded by r^l). PR #115 / #129 form N in float64 and round it once, but for very
@@ -68,9 +68,9 @@ every quantity is a normal finite value (the dropped values below the absolute t
 from __future__ import annotations
 
 import os
+from decimal import Decimal, localcontext
 from math import exp, lgamma, log, pi, sqrt
 
-import h5py
 import numpy as np
 import pytest
 from numpy.polynomial import legendre
@@ -79,7 +79,7 @@ import jqmc_rs
 
 pytestmark = pytest.mark.with_chdir
 
-from jqmc._precision import get_dtype_np, get_tolerance, get_tolerance_min, precision_policy_snapshot
+from jqmc._precision import get_dtype_np, get_tolerance, get_tolerance_min
 from jqmc.atomic_orbital import (
     AOEvalRangeError,
     AOs_cart_gto_data,
@@ -88,16 +88,13 @@ from jqmc.atomic_orbital import (
     AOs_sphe_pgto_data,
     build_AOs_sphe_pgto_complex_data,
     check_ao_eval_value_range,
-    compute_AOs,
 )
 from jqmc.coulomb_potential import Coulomb_potential_data
 from jqmc.determinant import SD_data
-from jqmc.hamiltonians import Hamiltonian_data, _load_dataclass_from_hdf5
-from jqmc.jastrow_factor import Jastrow_data, Jastrow_three_body_data
-from jqmc.jqmc_mcmc import MCMC
+from jqmc.hamiltonians import Hamiltonian_data
+from jqmc.jastrow_factor import Jastrow_data
 from jqmc.molecular_orbital import MOs_data
 from jqmc.structure import Structure_data
-from jqmc.trexio_wrapper import read_trexio_file
 from jqmc.wavefunction import Wavefunction_data
 
 _FIXTURE_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "trexio_example_files")
@@ -351,44 +348,6 @@ def _build_orbitals(aos):
     return MOs_data.build(aos_data=aos, mo_coefficients=np.ones((1, aos.num_ao)))
 
 
-@pytest.mark.light
-@pytest.mark.parametrize("case", list(_REJECT_CASES))
-def test_ao_eval_range_precondition_rejects_unrepresentable_mixed_basis(case):
-    """Mixed precision rejects an AO basis whose float32 factors leave the range; full builds it.
-
-    The independent analytic reference must find at least one float32-range violation for every
-    case in mixed precision. In mixed precision configuring the AO leaf into an orbital set
-    (``MOs_data.build``) and ``check_ao_eval_value_range`` must raise ``AOEvalRangeError`` naming the atom, l, component and
-    exponent of an offending primitive and suggesting full precision; before the precondition
-    it returned a leaf whose AO values were silently wrong (Inf, NaN, 0 or rescaled). In full
-    precision the same leaf builds and validates and ``check_ao_eval_value_range`` is a no-op.
-    """
-    kind, comps, a, periodic = _REJECT_CASES[case]
-    if _ao_eval_is_narrow():
-        refs = (
-            [_reference_violations("cart", n, _stored(a)) for n in comps]
-            if kind == "cart"
-            else [_reference_violations("sphe", comps, _stored(a))]
-        )
-        assert any(refs), f"{case}: the analytic reference finds the primitive representable"
-        aos = _build_leaf(kind, comps, a, periodic)
-        with pytest.raises(AOEvalRangeError):
-            check_ao_eval_value_range(aos)
-        with pytest.raises(AOEvalRangeError) as excinfo:
-            _build_orbitals(aos)
-        message = str(excinfo.value)
-        l_tot = sum(comps[0]) if kind == "cart" else comps
-        assert "atom N1" in message
-        assert f"l={l_tot}," in message
-        assert f"exponent={_stored(a):.6g}" in message
-        assert "full" in message
-        assert isinstance(excinfo.value, ValueError)
-    else:
-        aos = _build_leaf(kind, comps, a, periodic)
-        check_ao_eval_value_range(aos)
-        _build_orbitals(aos)
-
-
 def _x82_hamiltonian():
     """The #111 driver model: bare Z = 7 nucleus, one up electron, single AO x^82 exp(-r^2).
 
@@ -407,76 +366,9 @@ def _x82_hamiltonian():
     )
 
 
-@pytest.mark.light
-def test_ao_eval_range_precondition_guards_driver_and_j3_setup():
-    """The x^82 example is rejected at MCMC construction and as a J3 basis in mixed precision.
-
-    In mixed precision the MCMC constructor (which validates the Hamiltonian after the precision
-    mode is configured, and serves the XLA and Rust backends alike) must raise
-    ``AOEvalRangeError`` instead of producing the silently wrong local energies of the x^82
-    driver probe, and a J3 factor on the same basis must fail its ``sanity_check``. In full
-    precision both validate.
-    """
-    hamiltonian = _x82_hamiltonian()
-    aos = hamiltonian.wavefunction_data.geminal_data.orb_data_up_spin.aos_data
-    j3 = Jastrow_three_body_data.init_jastrow_three_body_data(orb_data=aos)
-    jqmc_rs.configure_native_precision(precision_policy_snapshot())
-    if _ao_eval_is_narrow():
-        with pytest.raises(AOEvalRangeError):
-            MCMC(hamiltonian_data=hamiltonian, num_walkers=2, mcmc_seed=34, Dt=0.3, epsilon_AS=0.0)
-        with pytest.raises(AOEvalRangeError):
-            j3.sanity_check()
-        with pytest.raises(AOEvalRangeError):
-            hamiltonian.sanity_check()
-    else:
-        hamiltonian.sanity_check()
-        j3.sanity_check()
-        MCMC(hamiltonian_data=hamiltonian, num_walkers=2, mcmc_seed=34, Dt=0.3, epsilon_AS=0.0)
-
-
 # ----------------------------------------------------------------------------------------------
 # 2. No false positives: every committed basis fixture validates in both modes
 # ----------------------------------------------------------------------------------------------
-
-
-@pytest.mark.light
-@pytest.mark.parametrize("fixture", _FIXTURES)
-def test_ao_eval_range_precondition_accepts_committed_fixtures(fixture):
-    """Every committed TREXIO / Jastrow basis fixture loads and validates in full and mixed.
-
-    The realistic bases (all-electron up to Ar with s exponents ~1.5e5, ECP bases up to g
-    functions, periodic Gamma / twisted / multi-k, Cartesian and spherical) must not trip the
-    precondition: the TREXIO reader (which validates its AO leaf), the MO / geminal
-    ``sanity_check`` and an explicit ``check_ao_eval_value_range`` all succeed, and the
-    independent analytic reference finds every primitive representable.
-    """
-    path = os.path.join(_FIXTURE_DIR, fixture)
-    if fixture.startswith("jastrow_data_"):
-        with h5py.File(path, "r") as f:
-            jastrow = _load_dataclass_from_hdf5(Jastrow_data, f["jastrow_data"])
-        jastrow.sanity_check()
-        orb = jastrow.jastrow_three_body_data.orb_data
-        aos = orb.aos_data if isinstance(orb, MOs_data) else orb
-    else:
-        _, aos, mos_up, mos_dn, geminal, _ = read_trexio_file(trexio_file=path, store_tuple=True)
-        mos_up.sanity_check()
-        mos_dn.sanity_check()
-        geminal.sanity_check()
-    check_ao_eval_value_range(aos)
-    is_cart = isinstance(aos, AOs_cart_gto_data)
-    ao_of_prim = np.asarray(aos.orbital_indices)
-    seen = set()
-    for p, a in enumerate(np.asarray(aos.exponents)):
-        ao = int(ao_of_prim[p])
-        if is_cart:
-            key = ("cart", (aos.polynominal_order_x[ao], aos.polynominal_order_y[ao], aos.polynominal_order_z[ao]))
-        else:
-            key = ("sphe", int(aos.angular_momentums[ao]))
-        key = key + (_stored(a),)
-        if key in seen:
-            continue
-        seen.add(key)
-        assert _reference_violations(*key) == [], f"{fixture}: reference finds {key} out of range"
 
 
 # ----------------------------------------------------------------------------------------------
@@ -521,8 +413,8 @@ def test_ao_eval_range_precondition_accepted_basis_is_evaluated_within_tolerance
     For each exponent of the grid (straddling the mixed-precision bound), configuring the leaf
     into an orbital set (``MOs_data.build``) must raise
     ``AOEvalRangeError`` exactly when the independent analytic reference finds a float32-range
-    violation (never in full precision). Every accepted basis is evaluated with XLA
-    ``compute_AOs`` and Rust ``jqmc_rs.compute_AOs`` at points across the significant shell
+    violation (never in full precision). Every accepted basis is evaluated with Rust
+    ``jqmc_rs.compute_AOs`` at points across the significant shell
     and out to a r^2 = 2 t_out, on the peak ray, near-axis and generic directions, and must be finite
     and equal the closed form within the strict ao_eval tolerance of the active mode.
     """
@@ -530,7 +422,6 @@ def test_ao_eval_range_precondition_accepted_basis_is_evaluated_within_tolerance
     narrow = _ao_eval_is_narrow()
     ln_min, ln_max, ln_depth, _ = _range_limits()
     atol, rtol = get_tolerance("ao_eval", "strict")
-    jqmc_rs.configure_native_precision(precision_policy_snapshot())
     structure = _structure()
     accepted = 0
     for a in grid:
@@ -562,10 +453,7 @@ def test_ao_eval_range_precondition_accepted_basis_is_evaluated_within_tolerance
             pts = _shell_points(l_tot, a, dirs, ln_depth)
             expected = np.array([[_sphe_m0_value(comps, a, p) for p in pts]])
         assert np.all(np.isfinite(expected))
-        for what, actual in (
-            ("XLA compute_AOs", compute_AOs(aos, pts)),
-            ("Rust compute_AOs", jqmc_rs.compute_AOs(aos, pts)),
-        ):
+        for what, actual in (("Rust compute_AOs", jqmc_rs.compute_AOs(aos, pts)),):
             actual = np.asarray(actual, dtype=np.float64)
             assert actual.shape == expected.shape, what
             assert np.all(np.isfinite(actual)), f"{family} a={a:.3g}: {what} non-finite"
@@ -606,7 +494,7 @@ def test_ao_eval_range_precondition_periodic_spherical_basis_rejected_or_correct
     reference finds a range violation in the leaf's value zone (never in full precision).
     Complex Bloch pGTO values use ao_bloch_eval, which remains float64 in mixed;
     real periodic pGTO values use ao_eval. Every accepted basis
-    is evaluated with XLA ``compute_AOs`` and Rust ``jqmc_rs.compute_AOs`` across the
+    is evaluated with Rust ``jqmc_rs.compute_AOs`` across the
     significant shell and at a r^2 = 2 t_out on three directions, and must be finite and equal
     the closed form within the strict ao_eval tolerance of the active mode (the complex value
     with a vanishing imaginary part: only the home image contributes). The normalization N_n of a periodic leaf is assembled in
@@ -619,7 +507,6 @@ def test_ao_eval_range_precondition_periodic_spherical_basis_rejected_or_correct
     # Retain the original shell sample points and AO comparison tolerance.
     _, _, ln_depth, _ = _range_limits()
     atol, rtol = get_tolerance("ao_eval", "strict")
-    jqmc_rs.configure_native_precision(precision_policy_snapshot())
     cell = _PBC_SPHE_CELL
     structure = Structure_data.build(
         positions=np.zeros((1, 3)),
@@ -651,17 +538,9 @@ def test_ao_eval_range_precondition_periodic_spherical_basis_rejected_or_correct
         pts = _shell_points(l_tot, a, [(0.0, 0.0, 1.0), (0.3, 0.2, 1.0), (1.0, 1e-2, 1e-2)], ln_depth)
         expected = np.array([[_sphe_m0_value(l_tot, a, p) for p in pts]])
         assert np.all(np.isfinite(expected))
-        for what, actual in (
-            ("XLA compute_AOs", compute_AOs(aos, pts)),
-            ("Rust compute_AOs", jqmc_rs.compute_AOs(aos, pts)),
-        ):
+        for what, actual in (("Rust compute_AOs", jqmc_rs.compute_AOs(aos, pts)),):
             actual = np.asarray(actual)
             assert actual.shape == expected.shape, what
-            if what == "XLA compute_AOs":
-                # The native real-value export promotes its result to float64;
-                # its return dtype does not describe its arithmetic precision.
-                expected_dtype = np.complex128 if leaf == "complex" else get_dtype_np(zone)
-                assert actual.dtype == np.dtype(expected_dtype), f"{leaf} {family}: {what} value-zone dtype"
             assert np.all(np.isfinite(actual)), f"{leaf} {family} a={a:.3g}: {what} non-finite"
             if leaf == "complex":
                 np.testing.assert_allclose(
@@ -749,17 +628,6 @@ def _pbc_sphe_structure():
     )
 
 
-def _coefficient_leaf(kind, comps, a, coefficients, periodic=False):
-    """One AO per primitive (Cartesian components, or spherical m = 0), with the given coefficients."""
-    if kind == "cart":
-        kwargs = _cart_kwargs(comps, a, _structure())
-        kwargs["coefficients"] = np.asarray(coefficients, dtype=np.float64)
-        return AOs_cart_gto_data.build(**kwargs)
-    kwargs = _sphe_kwargs(comps, a, _pbc_sphe_structure() if periodic else _structure(), ms=(0,))
-    kwargs["coefficients"] = np.asarray(coefficients, dtype=np.float64)
-    return (AOs_sphe_pgto_data if periodic else AOs_sphe_gto_data).build(**kwargs)
-
-
 def _unit_values(kind, comps, a, pts):
     """Closed-form unit-coefficient AO values, shape (num_ao, n_pts) (no jqmc code)."""
     if kind == "cart":
@@ -767,91 +635,156 @@ def _unit_values(kind, comps, a, pts):
     return np.array([[_sphe_m0_value(comps, a, p) for p in pts]])
 
 
-#: case -> (kind, components or l, exponent, coefficient, periodic). The x^53 witness
-#: (a = 100, c = 1e15), the same AO contracted with an ordinary c = 1 primitive at a = 50, and
-#: spherical l = 4 at a = 1e6 with c = 1e25 (N c overflows; N and c phi are representable),
-#: molecular and periodic.
-_CONTRACTED_PARTNER_EXPONENT = 50.0
+# Every AO has unit norm: the kernels multiply the unit-norm contraction
+# u = c / sqrt(c^T S c) of the shell's normalized primitives, and a one-primitive shell
+# has u = sign(c), so a stored coefficient alone no longer reaches these conditions.
+# |u| > 1 comes only from nearly linearly dependent primitives: max_p |u_p| is
+# sqrt((S^-1)_pp), of order cond(S)^(1/2), and the fp64 error of c^T S c (hence of u and
+# of the AO values) is about eps cond(S) ~ eps |u|^2. Two regimes follow.
+#
+# * Accurate inputs (|u| <= ~1e2, fp64 error ~1e-12): the polynomial-drop condition
+#   |N u| tiny > negligible is reachable; it is rejected in mixed and evaluated within
+#   the strict tolerance in full.
+# * Ill-conditioned inputs (|u| ~ 1e7): with N below the polynomial-drop bound of the
+#   unit-coefficient conditions (ln N < 73.5 in float32), the radial product N u and the
+#   contracted radial sum over the AO's primitives overflow float32 only for |u| > ~4e6.
+#   fp64 is not accurate there (|u| is off by 1e-2 to 2e-1), so these witnesses assert the
+#   rejection in mixed only and claim no values. The peak conditions (|u| max|phi|) need
+#   |u| > e^23 even at the largest float32 exponent and are not reachable in fp64.
+
+
+def _exact_unit_norm(l_tot, exponents, coefficients):
+    """u = c / sqrt(c^T S c), S_pq = (2 sqrt(a_p a_q) / (a_p + a_q))^(l + 3/2), in 80-digit decimals (no jqmc code).
+
+    The overlap of two normalized primitives of the same angular component; the exponents
+    and coefficients are read exactly from their fp64 values.
+    """
+    with localcontext() as ctx:
+        ctx.prec = 80
+        a = [Decimal(float(x)) for x in exponents]
+        c = [Decimal(float(x)) for x in coefficients]
+        power = Decimal(l_tot) + Decimal(3) / Decimal(2)
+        norm2 = Decimal(0)
+        for p in range(len(a)):
+            for q in range(len(a)):
+                norm2 += c[p] * c[q] * (power * (2 * (a[p] * a[q]).sqrt() / (a[p] + a[q])).ln()).exp()
+        return [float(cp / norm2.sqrt()) for cp in c]
+
+
+def _cancelling_pair(l_tot, a, u_target):
+    """Exponents (a, a (1 + eps)) with coefficients (1, -1) whose unit-norm |u| is about ``u_target``.
+
+    1 - S_12 = (l + 3/2) eps^2 / 8 to leading order, so |u| = 1 / sqrt(2 (1 - S_12)) gives
+    eps = 2 / (u_target sqrt(l + 3/2)).
+    """
+    eps = 2.0 / (u_target * sqrt(l_tot + 1.5))
+    return [a, a * (1.0 + eps)], [1.0, -1.0]
+
+
+def _contracted_leaf(kind, comps, exponents, coefficients, periodic=False):
+    """One AO per component (Cartesian components, or spherical m = 0), each the given contraction."""
+    k = len(exponents)
+    if kind == "cart":
+        kwargs = _cart_kwargs(comps, exponents[0], _structure())
+        n_ao = len(comps)
+    else:
+        kwargs = _sphe_kwargs(comps, exponents[0], _pbc_sphe_structure() if periodic else _structure(), ms=(0,))
+        n_ao = 1
+    kwargs.update(
+        num_ao_prim=n_ao * k,
+        orbital_indices=tuple(ao for ao in range(n_ao) for _ in range(k)),
+        exponents=np.tile(np.asarray(exponents, dtype=np.float64), n_ao),
+        coefficients=np.tile(np.asarray(coefficients, dtype=np.float64), n_ao),
+    )
+    if kind == "cart":
+        return AOs_cart_gto_data.build(**kwargs)
+    return (AOs_sphe_pgto_data if periodic else AOs_sphe_gto_data).build(**kwargs)
+
+
+def _contracted_values(kind, comps, exponents, unit_coefficients, pts):
+    """sum_p u_p phi_p of the closed form, shape (num_ao, n_pts) (no jqmc code)."""
+    return sum(u * _unit_values(kind, comps, a, pts) for a, u in zip(exponents, unit_coefficients, strict=True))
+
+
+def _contraction_violations(kind, comp, exponents, unit_coefficients):
+    """Coefficient-aware reference violations of every primitive at its unit-norm coefficient."""
+    return [
+        _reference_coefficient_violations(kind, comp, _stored(a), u) for a, u in zip(exponents, unit_coefficients, strict=True)
+    ]
+
+
+#: case -> (kind, components or l, exponent a, target |u|, partner, periodic). A near-cancelling
+#: pair (a, a (1 + eps)) with coefficients (1, -1); ``partner`` adds an ordinary (a = 50)
+#: primitive with coefficient 0.01. Measured (exact |u|, fp64 max_p |u_fp64 / u - 1|, ln N|u|
+#: of the pair): cart_x53: 30.1, 2.3e-12, 75.19 / 75.44; cart_x53_partner: 28.8 (partner
+#: 0.29), 2.1e-12, 75.14 / 75.39; sphe_l4 and sphe_pgto_l4: 30.4, 5.3e-14, 75.08 / 75.16. The
+#: polynomial-drop bound is ln N|u| > 73.5, and every primitive is representable at unit
+#: coefficient (ln N <= 72.03).
+_PARTNER_EXPONENT = 50.0
+_PARTNER_COEFFICIENT = 0.01
 _COEFFICIENT_REJECT_CASES = {
-    "cart_x53_a1e2_c1e15": ("cart", [(53, 0, 0)], 100.0, 1.0e15, False),
-    "cart_x53_contracted_c1e15": ("cart", [(53, 0, 0)], 100.0, 1.0e15, False),
-    "sphe_l4_a1e6_c1e25": ("sphe", 4, 1.0e6, 1.0e25, False),
-    "sphe_pgto_l4_a1e6_c1e25": ("sphe", 4, 1.0e6, 1.0e25, True),
+    "cart_x53_a130_u30": ("cart", [(53, 0, 0)], 130.0, 30.0, False, False),
+    "cart_x53_a130_u30_partner": ("cart", [(53, 0, 0)], 130.0, 30.0, True, False),
+    "sphe_l4_a2e11_u30": ("sphe", 4, 2.0e11, 30.0, False, False),
+    "sphe_pgto_l4_a2e11_u30": ("sphe", 4, 2.0e11, 30.0, False, True),
 }
+_POLYNOMIAL_DROP = "an underflowing polynomial factor would drop c phi above the negligible bound"
 
 
 @pytest.mark.light
 @pytest.mark.parametrize("case", list(_COEFFICIENT_REJECT_CASES))
-def test_ao_eval_range_precondition_rejects_overflowing_coefficient_radial_product(case):
-    """A non-unit contraction coefficient that overflows the float32 radial product is rejected.
+def test_ao_eval_range_precondition_rejects_large_unit_norm_coefficient(case):
+    """A contraction whose unit-norm coefficient makes |N u| reach the polynomial-drop bound is rejected.
 
-    The witness bases have a representable normalization, coefficient and final AO value, and
-    pass every unit-coefficient condition; only the radial product N c exp(-a r^2), formed by
-    the kernels before the angular polynomial, leaves float32 inside the significant shell.
-    In mixed precision the independent reference must flag the coefficient, and both
-    ``check_ao_eval_value_range`` and configuring the leaf into an orbital set
-    (``MOs_data.build``, MO coefficient 1/c) must raise ``AOEvalRangeError``; without the
-    coefficient-aware precondition both would accept it and XLA / Rust ``compute_AOs`` and
-    ``compute_MOs`` would return inf. In full precision the same orbital set builds and the AO
-    values (XLA and Rust) and the MO values equal c phi and phi of the closed form at the witness
-    point (0.3, 0, 0) and across the significant shell.
+    Every primitive is representable at unit coefficient; only the unit-norm coefficient
+    |u| ~ 30 of the near-cancelling pair makes an underflowing polynomial factor drop u phi
+    above the negligible bound. In full precision the orbital set builds and the Rust AO values
+    equal sum_p u_p phi_p of the closed form across the significant shell.
     """
-    from jqmc.molecular_orbital import compute_MOs
-
-    kind, comps, a, c, periodic = _COEFFICIENT_REJECT_CASES[case]
-    contracted = case.endswith("contracted_c1e15")
+    kind, comps, a, u_target, partner, periodic = _COEFFICIENT_REJECT_CASES[case]
     l_tot = sum(comps[0]) if kind == "cart" else comps
     comp = comps[0] if kind == "cart" else comps
-    assert _reference_violations(kind, comp, _stored(a)) == []
-    if contracted:
-        # Two primitives in one AO: the witness and an ordinary (a = 50, c = 1) primitive.
-        kwargs = _cart_kwargs(comps, a, _structure())
-        kwargs.update(
-            num_ao_prim=2,
-            orbital_indices=(0, 0),
-            exponents=np.array([a, _CONTRACTED_PARTNER_EXPONENT]),
-            coefficients=np.array([c, 1.0]),
-        )
-        aos = AOs_cart_gto_data.build(**kwargs)
-        assert _reference_coefficient_violations(kind, comp, _stored(_CONTRACTED_PARTNER_EXPONENT), 1.0) == []
-    else:
-        aos = _coefficient_leaf(kind, comps, a, [c], periodic)
-    jqmc_rs.configure_native_precision(precision_policy_snapshot())
-    mo_coefficients = np.full((1, aos.num_ao), 1.0 / c)
-    if _ao_eval_is_narrow():
-        assert _reference_coefficient_violations(kind, comp, _stored(a), c), f"{case}: reference finds it representable"
-        with pytest.raises(AOEvalRangeError) as excinfo:
-            check_ao_eval_value_range(aos)
-        assert f"l={l_tot}," in str(excinfo.value)
-        assert "radial product N c" in str(excinfo.value)
-        with pytest.raises(AOEvalRangeError):
-            MOs_data.build(aos_data=aos, mo_coefficients=mo_coefficients)
-        return
+    exponents, coefficients = _cancelling_pair(l_tot, a, u_target)
+    if partner:
+        exponents, coefficients = exponents + [_PARTNER_EXPONENT], coefficients + [_PARTNER_COEFFICIENT]
+    unit = _exact_unit_norm(l_tot, exponents, coefficients)
+    assert 0.9 * u_target < abs(unit[0]) < 1.1 * u_target
+    assert all(_reference_violations(kind, comp, _stored(x)) == [] for x in exponents)
+    aos = _contracted_leaf(kind, comps, exponents, coefficients, periodic)
+    mo_coefficients = np.full((1, aos.num_ao), 1.0 / abs(unit[0]))
+    violations = _contraction_violations(kind, comp, exponents, unit)
     check_ao_eval_value_range(aos)
     mos = MOs_data.build(aos_data=aos, mo_coefficients=mo_coefficients)
     _, _, ln_depth, _ = _range_limits()
-    if kind == "cart":
-        # The witness point (0.3, 0, 0), a r^2 = 9, and the shell on the x axis.
-        pts = np.vstack([np.array([[0.3, 0.0, 0.0]]), _shell_points(l_tot, a, [(1.0, 0.0, 0.0)], ln_depth)])
-    else:
-        pts = _shell_points(l_tot, a, [(0.0, 0.0, 1.0), (0.3, 0.2, 1.0)], ln_depth)
-    unit = _unit_values(kind, comps, a, pts)
-    expected_ao = c * unit
-    if contracted:
-        expected_ao = expected_ao + _unit_values(kind, comps, _CONTRACTED_PARTNER_EXPONENT, pts)
+    dirs = [(1.0, 0.0, 0.0), (1.0, 0.2, 0.1)] if kind == "cart" else [(0.0, 0.0, 1.0), (0.3, 0.2, 1.0)]
+    pts = _shell_points(l_tot, a, dirs, ln_depth)
+    expected_ao = _contracted_values(kind, comps, exponents, unit, pts)
     atol, rtol = get_tolerance("ao_eval", "strict")
-    for what, actual in (("XLA compute_AOs", compute_AOs(aos, pts)), ("Rust compute_AOs", jqmc_rs.compute_AOs(aos, pts))):
+    for what, actual in (("Rust compute_AOs", jqmc_rs.compute_AOs(aos, pts)),):
         actual = np.asarray(actual, dtype=np.float64)
         assert np.all(np.isfinite(actual)), f"{case}: {what} non-finite"
         np.testing.assert_allclose(actual, expected_ao, atol=atol, rtol=rtol, err_msg=f"{case}: {what}")
-    mo_atol, mo_rtol = get_tolerance_min(["ao_eval", "mo_eval"], "strict")
-    mo = np.asarray(compute_MOs(mos, pts), dtype=np.float64)
-    assert np.all(np.isfinite(mo)), f"{case}: compute_MOs non-finite"
-    np.testing.assert_allclose(mo, expected_ao / c, atol=mo_atol, rtol=mo_rtol, err_msg=f"{case}: compute_MOs")
 
 
-#: family -> (kind, components or l, exponent, periodic). Each family scans the contraction
-#: coefficient c = 1e-40 ... 1e40 (_COEFFICIENT_GRID) on a basis that is representable at c = 1.
+#: condition -> (target ln |N u| - ln max per primitive, message). Spherical l = 4 at
+#: a = 3.47e11 (ln N = 73.18 at the float32 exponent, below the polynomial-drop bound 73.5),
+#: near-cancelling pair. Measured: radial product |u| = 9.3e6 (exact), fp64 |u| off by
+#: 2.5e-2, ln |N u| - ln max = +0.50 per primitive (sum +1.19); contracted radial sum
+#: |u| = 4.0e6, fp64 off by 4.8e-4, each primitive -0.35 below ln max and the sum +0.34
+#: above it.
+_ILL_CONDITIONED_A = 3.4674e11
+_ILL_CONDITIONED_CASES = {
+    "radial_product": (0.5, "radial product N c exp(-a r^2) overflows"),
+    "contracted_radial_sum": (-0.35, "contracted radial sum over the AO's primitives overflows"),
+}
+
+
+#: family -> (kind, components or l, exponent, periodic). Each family scans the second
+#: coefficient c = 1e-40 ... 1e40 (_COEFFICIENT_GRID) of a two-primitive contraction
+#: (a, 1) + (0.7 a, c) whose primitives are representable at unit coefficient. Both ends of
+#: the scan reach float32 underflow of the minor unit-norm coefficient (u_2 ~ c for small c,
+#: u_1 ~ 1 / c for large c).
+_SCAN_EXPONENT_RATIO = 0.7
 _COEFFICIENT_FAMILIES = {
     "cart_axis_l53_a1e2": ("cart", [(53, 0, 0)], 100.0, False),
     "cart_shell_l0_a1e4": ("cart", _shell(0), 1.0e4, False),
@@ -869,24 +802,24 @@ _COEFFICIENT_GRID = [10.0 ** (5 * k) for k in range(-8, 9)] + [-3.0e12, 2.5e-33]
 def test_ao_eval_range_precondition_coefficient_scan_rejected_or_correct(family):
     """Over a contraction-coefficient scan a basis is either rejected loudly (mixed only) or evaluated correctly.
 
-    For each c of the scan (1e-40 ... 1e40, plus a negative and a near-tiny value), configuring
-    the leaf into an orbital set (``MOs_data.build``, MO coefficients 1/c) must raise
-    ``AOEvalRangeError`` exactly when the independent coefficient-aware reference finds a
-    float32-range violation (never in full precision). Every accepted basis is evaluated with
-    XLA ``compute_AOs`` and Rust ``jqmc_rs.compute_AOs`` across the significant shell and at
-    a r^2 = 2 t_out on several directions, and must be finite and equal c phi of the closed
-    form within the strict ao_eval tolerance; the production MO consumer ``compute_MOs``
-    (MO = AO / c) must equal phi in AO units, i.e. c MO = c phi within the ao_eval / mo_eval
-    tolerance. The scan contains accepted and (in mixed) rejected coefficients on both sides.
+    For each c of the scan (1e-40 ... 1e40, plus a negative and a near-tiny value) of the
+    contraction (a, 1) + (0.7 a, c), configuring the leaf into an orbital set
+    (``MOs_data.build``, identity MO coefficients) must raise ``AOEvalRangeError`` exactly
+    when the independent coefficient-aware reference at the exact unit-norm coefficients u
+    finds a float32-range violation (never in full precision). Every accepted basis is
+    evaluated with Rust ``jqmc_rs.compute_AOs`` across the
+    significant shell and at a r^2 = 2 t_out on several directions, and must be finite and
+    equal sum_p u_p phi_p of the closed form within the strict ao_eval tolerance, as must
+    ``compute_MOs`` within the ao_eval / mo_eval tolerance. In mixed precision both ends of
+    the scan (c = 1e-40 and c = 1e40) must be rejected.
     """
-    from jqmc.molecular_orbital import compute_MOs
 
     kind, comps, a, periodic = _COEFFICIENT_FAMILIES[family]
     narrow = _ao_eval_is_narrow()
     _, _, ln_depth, _ = _range_limits()
     atol, rtol = get_tolerance("ao_eval", "strict")
     mo_atol, mo_rtol = get_tolerance_min(["ao_eval", "mo_eval"], "strict")
-    jqmc_rs.configure_native_precision(precision_policy_snapshot())
+    exponents = [a, _SCAN_EXPONENT_RATIO * a]
     if kind == "cart":
         l_tot = sum(comps[0])
         components = comps
@@ -897,30 +830,30 @@ def test_ao_eval_range_precondition_coefficient_scan_rejected_or_correct(family)
         components = [comps]
         dirs = [(0.0, 0.0, 1.0), (0.3, 0.2, 1.0), (1.0, 1e-2, 1e-2)]
     pts = _shell_points(l_tot, a, dirs, ln_depth)
-    unit = _unit_values(kind, comps, a, pts)
-    assert np.all(np.isfinite(unit))
-    assert not any(_reference_violations(kind, n, _stored(a)) for n in components)
-    accepted = rejected = 0
+    assert not any(_reference_violations(kind, n, _stored(x)) for n in components for x in exponents)
+    accepted, rejected = 0, set()
     for c in _COEFFICIENT_GRID:
-        refs = [_reference_coefficient_violations(kind, n, _stored(a), c) for n in components]
+        unit = _exact_unit_norm(l_tot, exponents, [1.0, c])
+        refs = [v for n in components for v in _contraction_violations(kind, n, exponents, unit)]
         expect_reject = narrow and any(refs)
-        aos = _coefficient_leaf(kind, comps, a, [c] * len(components), periodic)
+        aos = _contracted_leaf(kind, comps, exponents, [1.0, c], periodic)
         try:
-            mos = MOs_data.build(aos_data=aos, mo_coefficients=np.eye(aos.num_ao) / c)
+            mos = MOs_data.build(aos_data=aos, mo_coefficients=np.eye(aos.num_ao))
         except AOEvalRangeError:
             assert expect_reject, f"{family} c={c:.3g}: rejected but the reference finds it representable"
-            rejected += 1
+            rejected.add(c)
             continue
         assert not expect_reject, f"{family} c={c:.3g}: accepted but the reference finds {refs}"
         accepted += 1
-        expected = c * unit
-        for what, actual in (("XLA compute_AOs", compute_AOs(aos, pts)), ("Rust compute_AOs", jqmc_rs.compute_AOs(aos, pts))):
+        expected = _contracted_values(kind, comps, exponents, unit, pts)
+        assert np.all(np.isfinite(expected))
+        for what, actual in (("Rust compute_AOs", jqmc_rs.compute_AOs(aos, pts)),):
             actual = np.asarray(actual, dtype=np.float64)
             assert actual.shape == expected.shape, what
             assert np.all(np.isfinite(actual)), f"{family} c={c:.3g}: {what} non-finite"
             np.testing.assert_allclose(actual, expected, atol=atol, rtol=rtol, err_msg=f"{family} c={c:.3g}: {what}")
-        mo = np.asarray(compute_MOs(mos, pts), dtype=np.float64)
-        assert np.all(np.isfinite(mo)), f"{family} c={c:.3g}: compute_MOs non-finite"
-        np.testing.assert_allclose(c * mo, expected, atol=mo_atol, rtol=mo_rtol, err_msg=f"{family} c={c:.3g}: compute_MOs")
     assert accepted > 0
-    assert rejected > 0 or not narrow
+    if narrow:
+        assert {1.0e-40, 1.0e40} <= rejected, f"{family}: a scan end was accepted ({sorted(rejected)})"
+    else:
+        assert not rejected

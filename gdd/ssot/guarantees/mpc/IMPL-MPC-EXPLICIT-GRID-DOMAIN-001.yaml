@@ -1,0 +1,30 @@
+id: IMPL-MPC-EXPLICIT-GRID-DOMAIN-001
+kind: implementation
+name: An explicit MPC grid must be even and hold the whole cutoff sphere
+plain_language: >-
+  build_mpc_data accepts an explicit tabulation grid only as three positive even integers. g_G is extrapolated from the
+  N, 2N and 4N grids, which is consistent for even N only (an odd N leaves an offset in f_G about 10^3 times the
+  even-grid error), so an odd, fractional, zero or negative entry, and a grid without three entries, is refused with a
+  ValueError that names the grid. The cutoff mask works on the frequencies the grid holds, so an explicit grid must hold
+  every integer vector of the mpc_cutoff sphere: on a cubic, an orthorhombic and a skewed cell the smallest even grid
+  that holds them, from an independent enumeration of the sphere, is accepted and one that is two points coarser on any
+  single axis is refused with a ValueError that names that axis and the number of points it needs. The checks are
+  host-side and identical in both precision modes; no numerical tolerance is involved.
+verdict_methods: [VM-ERROR-DISPOSITION-001]
+required_evidence:
+- verdict_method: VM-ERROR-DISPOSITION-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_mpc_cutoff_validation.py::test_build_mpc_data_rejects_a_malformed_explicit_grid
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {grid_case: odd}
+    - {grid_case: fractional}
+    - {grid_case: zero}
+    - {grid_case: negative}
+    - {grid_case: two_entries}
+  - pytest_node: tests/test_jqmc_kernel/test_mpc_cutoff_validation.py::test_build_mpc_data_refuses_an_explicit_grid_that_cannot_hold_the_cutoff_sphere
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {cell_kind: cubic}
+    - {cell_kind: orthorhombic}
+    - {cell_kind: skewed}

@@ -9,10 +9,10 @@ Monte Carlo (VMC) and Lattice Regularized Diffusion Monte Carlo (LRDMC). JAX
 just-in-time compilation and vectorized mapping support both CPU and GPU
 execution.
 
-```{admonition} v0.3.0a1 alpha -- stability disclaimer
+```{admonition} v0.3.0a2 alpha -- stability disclaimer
 :class: warning
 
-This documentation describes **jQMC v0.3.0a1**, an *alpha* release. The public Python API and the CLI surface may still change in later 0.3 releases without backwards-compatibility shims. Pin the exact version in your environment when reproducing results.
+This documentation describes **jQMC v0.3.0a2**, an *alpha* release. The public Python API and the CLI surface may still change in later 0.3 releases without backwards-compatibility shims. Pin the exact version in your environment when reproducing results.
 ```
 
 (overview_concepts)=
@@ -69,6 +69,18 @@ Terms used throughout this manual:
   reduce one-body finite-size errors.
 - **Units**: energies in hartree (Ha), lengths in bohr, forces in Ha/bohr.
 
+(overview_related_repositories)=
+
+## Related repositories
+
+- [aiida-jQMC](https://github.com/jqmc-project/aiida-jQMC): the
+  [AiiDA](https://www.aiida.net) plugin for jQMC. It runs VMC, MCMC and LRDMC
+  calculations and `jqmc-tool` conversions as AiiDA calculations and
+  workflows, with full provenance tracking, checkpoint restarts and
+  structured output, and is the recommended way to automate jQMC studies.
+- [jQMC-benchmark](https://github.com/jqmc-project/jQMC-benchmark): the
+  validation and benchmark results of jQMC.
+
 ## Development
 
 Active development of jQMC, including the addition of new features, takes
@@ -92,9 +104,8 @@ for how to report problems and propose changes.
 ![python_version](https://img.shields.io/pypi/pyversions/jqmc)
 ![pypi_version](https://badge.fury.io/py/jqmc.svg)
 
-The Full Python coverage badge reports the line coverage of `jqmc` and
-`jqmc_workflow` measured for the latest source snapshot submitted to this
-repository, possibly before that snapshot is merged. It is not Rust line
+The Full Python coverage badge reports the line coverage of the Python
+packages of this repository measured for the latest source snapshot submitted
+to this repository, possibly before that snapshot is merged. It is not Rust line
 coverage or a measurement of every branch/release. Click the badge for the
-tested commit and update date. Until the first snapshot is submitted, no
-coverage value is published.
+tested commit and update date.

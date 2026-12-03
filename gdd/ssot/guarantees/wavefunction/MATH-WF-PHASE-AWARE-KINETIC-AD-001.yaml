@@ -8,6 +8,7 @@ plain_language: >-
   reference adds the same Coulomb potential and preserves the complex result.
   A constant real Gamma wave retains zero real kinetic energy and a real local
   energy equal to the potential. The cases run in Full and Mixed.
+  Each one-row MO is prepared orthonormal in the plane-wave overlap, a positive real scale that leaves the normalized references unchanged.
 verdict_methods: [VM-MATH-REVIEWED-IDENTITY-001]
 required_evidence:
 - verdict_method: VM-MATH-REVIEWED-IDENTITY-001

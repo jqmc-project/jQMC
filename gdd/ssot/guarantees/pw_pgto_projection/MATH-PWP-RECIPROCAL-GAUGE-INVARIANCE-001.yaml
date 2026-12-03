@@ -11,7 +11,7 @@ required_evidence:
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection::test_pw_to_pgto_converters_are_reciprocal_gauge_invariant
     executable_checks:
-      d8-n-458:
+      pair-n-458:
         site: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection.test_pw_to_pgto_converters_are_reciprocal_gauge_invariant#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -23,11 +23,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
+            pair: TOL-PAIR-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
-      d8-n-459:
+            pair: TOL-PAIR-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
+      pair-n-459:
         site: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection.test_pw_to_pgto_converters_are_reciprocal_gauge_invariant#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -39,11 +39,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
+            pair: TOL-PAIR-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
-      d8-n-460:
+            pair: TOL-PAIR-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
+      pair-n-460:
         site: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection.test_pw_to_pgto_converters_are_reciprocal_gauge_invariant#comparison-3
         comparator: numpy.testing.assert_allclose
         actual:
@@ -55,11 +55,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
+            pair: TOL-PAIR-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
-      d8-n-461:
+            pair: TOL-PAIR-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
+      pair-n-461:
         site: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection.test_pw_to_pgto_converters_are_reciprocal_gauge_invariant#comparison-4
         comparator: numpy.testing.assert_allclose
         actual:
@@ -71,11 +71,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
+            pair: TOL-PAIR-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
-      d8-n-462:
+            pair: TOL-PAIR-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
+      pair-n-462:
         site: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection.test_pw_to_pgto_converters_are_reciprocal_gauge_invariant#comparison-5
         comparator: numpy.testing.assert_allclose
         actual:
@@ -87,11 +87,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
+            pair: TOL-PAIR-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
-      d8-n-463:
+            pair: TOL-PAIR-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
+      pair-n-463:
         site: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection.test_pw_to_pgto_converters_are_reciprocal_gauge_invariant#comparison-6
         comparator: numpy.testing.assert_allclose
         actual:
@@ -103,13 +103,13 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
+            pair: TOL-PAIR-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
+            pair: TOL-PAIR-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
   - pytest_node: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection::test_truncated_pw_converter_is_reciprocal_gauge_invariant
     executable_checks:
-      d8-n-464:
+      pair-n-464:
         site: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection.test_truncated_pw_converter_is_reciprocal_gauge_invariant#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -121,11 +121,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
+            pair: TOL-PAIR-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
-      d8-n-465:
+            pair: TOL-PAIR-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
+      pair-n-465:
         site: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection.test_truncated_pw_converter_is_reciprocal_gauge_invariant#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -137,7 +137,7 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
+            pair: TOL-PAIR-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
+            pair: TOL-PAIR-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001

@@ -308,14 +308,12 @@ def _raw_domega(R_carts, r_carts):
 def _raw_omega(R_carts, r_carts):
     dtype_jnp = get_dtype_jnp("swct")
 
-    def one(R_cart, r_cart):
-        diff_one = (r_cart - R_cart).astype(dtype_jnp)
+    def one(r_cart):
         diff_all = (r_cart - R_carts).astype(dtype_jnp)
-        kappa = 1.0 / jnp.linalg.norm(diff_one) ** 4
-        kappa_sum = jnp.sum(1.0 / jnp.linalg.norm(diff_all, axis=1) ** 4)
-        return kappa / kappa_sum
+        kappa_all = 1.0 / jnp.linalg.norm(diff_all, axis=1) ** 4
+        return kappa_all / jnp.sum(kappa_all)
 
-    return jax.vmap(jax.vmap(one, in_axes=(None, 0)), in_axes=(0, None))(R_carts, r_carts)
+    return jax.vmap(one, out_axes=1)(r_carts)
 
 
 @pytest.mark.light

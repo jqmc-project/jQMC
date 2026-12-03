@@ -39,10 +39,10 @@ required_evidence:
         comparator: numpy.testing.assert_array_equal
         actual:
           role: complete-production-image-set
-          expression: sorted_indices(images_compact)
+          expression: images_compact
         reference:
           role: independent-active-set-enumeration
-          expression: independent_image_indices(cell, 5.0, 0, AO_IMAGE_TRUNCATION_ATOL) @ np.asarray(cell)
+          expression: independent_image_indices(cell, 5.0, 0, AO_IMAGE_TRUNCATION_ATOL)
         precision:
           full:
             policy: CMP-EXACT-VALUES-001
@@ -53,10 +53,10 @@ required_evidence:
         comparator: numpy.testing.assert_array_equal
         actual:
           role: complete-production-image-set
-          expression: sorted_indices(images_diffuse)
+          expression: images_diffuse
         reference:
           role: independent-active-set-enumeration
-          expression: independent_image_indices(cell, 0.1, 0, AO_IMAGE_TRUNCATION_ATOL) @ np.asarray(cell)
+          expression: independent_image_indices(cell, 0.1, 0, AO_IMAGE_TRUNCATION_ATOL)
         precision:
           full:
             policy: CMP-EXACT-VALUES-001
@@ -69,10 +69,10 @@ required_evidence:
         comparator: numpy.testing.assert_array_equal
         actual:
           role: complete-production-image-set
-          expression: sorted_indices(images_l0_mod)
+          expression: images_l0_mod
         reference:
           role: independent-active-set-enumeration
-          expression: independent_image_indices(cell, 1.0, 0, AO_IMAGE_TRUNCATION_ATOL) @ np.asarray(cell)
+          expression: independent_image_indices(cell, 1.0, 0, AO_IMAGE_TRUNCATION_ATOL)
         precision:
           full:
             policy: CMP-EXACT-VALUES-001
@@ -83,10 +83,10 @@ required_evidence:
         comparator: numpy.testing.assert_array_equal
         actual:
           role: complete-production-image-set
-          expression: sorted_indices(images_l1_mod)
+          expression: images_l1_mod
         reference:
           role: independent-active-set-enumeration
-          expression: independent_image_indices(cell, 1.0, 1, AO_IMAGE_TRUNCATION_ATOL) @ np.asarray(cell)
+          expression: independent_image_indices(cell, 1.0, 1, AO_IMAGE_TRUNCATION_ATOL)
         precision:
           full:
             policy: CMP-EXACT-VALUES-001
@@ -97,10 +97,10 @@ required_evidence:
         comparator: numpy.testing.assert_array_equal
         actual:
           role: complete-production-image-set
-          expression: sorted_indices(images_l0_diff)
+          expression: images_l0_diff
         reference:
           role: independent-active-set-enumeration
-          expression: independent_image_indices(cell, 0.05, 0, ATOL_PYTHON_FP64_LOOSE) @ np.asarray(cell)
+          expression: independent_image_indices(cell, 0.05, 0, ATOL_PYTHON_FP64_LOOSE)
         precision:
           full:
             policy: CMP-EXACT-VALUES-001
@@ -111,10 +111,10 @@ required_evidence:
         comparator: numpy.testing.assert_array_equal
         actual:
           role: complete-production-image-set
-          expression: sorted_indices(images_l1_diff)
+          expression: images_l1_diff
         reference:
           role: independent-active-set-enumeration
-          expression: independent_image_indices(cell, 0.05, 1, ATOL_PYTHON_FP64_LOOSE) @ np.asarray(cell)
+          expression: independent_image_indices(cell, 0.05, 1, ATOL_PYTHON_FP64_LOOSE)
         precision:
           full:
             policy: CMP-EXACT-VALUES-001

@@ -1,0 +1,38 @@
+id: IMPL-TA-SAMPLER-STOP-001
+kind: implementation
+name: A stop request ends every twist of a twist-averaged MCMC or LRDMC job
+plain_language: >-
+  The twist-averaged MCMC, GFMC_t (lrdmc-tau) and GFMC_n (lrdmc-bra) drivers keep one stop file for the whole job when
+  it has more than one twist: after every resume decision has been taken collectively, world rank 0 creates it with
+  stop = false before any twist is reused or sampled, the samplers only read it, each twist group on its own root at
+  its own read points, and world rank 0 removes it after a world barrier that every rank reaches once, after its twist
+  loop. A stop = true request therefore ends every twist that is still sampling, each at its next read point, and no
+  collective is added inside a sampling loop. One twist keeps the sampler's own file handling, and the debug function
+  _run_twist_average_gfmc_debug, whose GFMC debug drivers read no stop file, neither creates nor removes one. Two real ranks run the
+  committed Gamma and k025 H2 AE Cartesian twists, one per rank, with two walkers and seed 12345 (600 MCMC steps, 80
+  LRDMC branching steps). With the request written just before twist 0 (world rank 0) starts sampling and twist 1
+  starting only after twist 0 has stopped, both twists must stop before their requested steps and save a checkpoint
+  that is not marked complete. On a resume whose directory holds only the complete twist 0, so that world rank 0
+  samples nothing, a request written just before twist 1 starts must stop twist 1 before its requested steps while
+  twist 0 stays byte-identical; before it, a resume of the same directory with the BZ weights swapped must be refused
+  on both ranks, keep twist 0 byte-identical, write no twist 1 and leave no stop file. Every job ends normally and
+  removes its stop file. A two-twist _run_twist_average_gfmc_debug job (gfmc_kind tau or n, 20 branching steps) started with stop = true in
+  external_control_gfmc.toml must leave that file's text unchanged when each twist starts sampling and after the job.
+  A file reset when a twist starts, removed when the world-root twist stops, or created only by the world-root twist's
+  sampler fails these runs.
+verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001]
+required_evidence:
+- verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_twist_external_stop_mpi.py::test_stop_request_ends_a_twist_that_samples_after_another_stopped
+    required_precision_modes: [full, mixed]
+    required_execution_profiles: [{name: mpi, world_size: 2}]
+    required_parameter_cases: [{job_type: mcmc}, {job_type: lrdmc-tau}, {job_type: lrdmc-bra}]
+  - pytest_node: tests/test_jqmc_kernel/test_twist_external_stop_mpi.py::test_stop_request_ends_the_resumed_twist_when_the_world_root_twist_is_complete
+    required_precision_modes: [full, mixed]
+    required_execution_profiles: [{name: mpi, world_size: 2}]
+    required_parameter_cases: [{job_type: mcmc}, {job_type: lrdmc-tau}, {job_type: lrdmc-bra}]
+  - pytest_node: tests/test_jqmc_kernel/test_twist_external_stop_mpi.py::test_reference_gfmc_twist_run_keeps_an_existing_stop_file
+    required_precision_modes: [full, mixed]
+    required_execution_profiles: [{name: mpi, world_size: 2}]
+    required_parameter_cases: [{gfmc_kind: tau_debug}, {gfmc_kind: n_debug}]

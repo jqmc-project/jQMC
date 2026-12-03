@@ -1,0 +1,61 @@
+id: MATH-ORBITAL-SELECTION-DETERMINANT-001
+kind: mathematical
+name: The occupation rule builds the determinant of the source rows it selects, on every conversion route
+plain_language: >-
+  Smeared metallic inputs are built from the committed QE and periodic TREXIO fixtures by replacing their occupations
+  with Fermi-Dirac like values and Methfessel-Paxton like values above 1 and below 0. For QE (restricted Gamma, LSDA
+  non-Gamma with non-monotonic band occupations, a restricted twist average, a restricted tiled supercell twist whose
+  second k block is empty, for the pw, bspline, pgto and pgto+pw kinds, and an LSDA tiled twist average whose k blocks hold different numbers of bands), the
+  occupation conversion is bit-identical, apart from the selection record, to the integer conversion of the same
+  fixture whose occupations mark exactly the rows chosen by an independent stable sort written in the test, twist
+  weights included. For TREXIO (restricted Gamma and non-Gamma files, an LSDA twist average) the same holds; for a
+  restricted tiled twist with an empty k block and an LSDA tiled twist with different counts per block, every stored
+  block holds exactly the selected source rows of its k point with the coefficients the reader stores for those rows
+  (orthonormalized among themselves in the AO overlap of the k point). The record lists the
+  rule's rows per twist and k block and flags the warnings. With integer occupations the occupation and integer
+  conversions are identical and warn nothing. The empty-block metallic tiled conversion evaluates on XLA to the local
+  energy of the explicit supercell determinant (medium tiling, AO, Jastrow, Coulomb and local-energy tolerance), and
+  the Rust kinetic and local energy equal XLA within the medium XLA-Rust tolerance, without calling the XLA tiled
+  orbitals. Full and mixed are judged separately.
+verdict_methods: [VM-MATH-REFERENCE-001]
+contract_authority: cutover
+cutover_requirement: blocking
+required_evidence:
+- verdict_method: VM-MATH-REFERENCE-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_orbital_selection.py::test_qe_occupation_determinant_equals_rule_rows
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {name: Li_gamma, kind: pw}
+    - {name: O-lsda_k025, kind: pw}
+    - {name: Li_k_twist, kind: pw}
+    - {name: Li_tiling_sectors, kind: pw}
+    - {name: Li_tiling_sectors, kind: bspline}
+    - {name: Li_tiling_sectors, kind: pgto}
+    - {name: Li_tiling_sectors, kind: pgto+pw}
+    - {name: O_tiling_sectors, kind: pw}
+    - {name: O_tiling_sectors_general, kind: pw}
+  - pytest_node: tests/test_jqmc_kernel/test_orbital_selection.py::test_trexio_occupation_determinant_equals_rule_rows
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {name: Li_pbc_ae_ccpvdz_cart.h5}
+    - {name: lithium_k025.h5}
+    - {name: oxygen_tiling_sectors_sphe.h5}
+    - {name: lithium_tiling_sectors.h5}
+    - {name: oxygen_tiling_sectors_cart.h5}
+  - pytest_node: tests/test_jqmc_kernel/test_orbital_selection.py::test_occupation_equals_integer_for_integer_occupations
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {case: qe_restricted_gamma}
+    - {case: qe_lsda_non_gamma}
+    - {case: qe_twist_average}
+    - {case: qe_tiled_lsda_twist_average}
+    - {case: trexio_restricted_non_gamma}
+    - {case: trexio_lsda_twist_average}
+    - {case: trexio_tiled_twist_average}
+  - pytest_node: tests/test_jqmc_kernel/test_orbital_selection.py::test_metallic_tiled_conversion_energy_matches_explicit_supercell
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]
+  - pytest_node: tests/test_rs_kernel/test_orbital_selection_native.py::test_native_metallic_tiled_conversion_energy_matches_xla
+    required_precision_modes: [full]
+    required_parameter_cases: [{}]

@@ -2,7 +2,7 @@ id: NUM-JASTROW-SWCT-DERIVATIVE-MIXED-FIDELITY-001
 kind: numerical
 name: Jastrow electron derivatives and SWCT divergence retain full analytical fidelity
 plain_language: >-
-  For the deterministic molecular/periodic J1, J2, AO/MO J3 and combined-Jastrow
+  For the deterministic molecular/periodic J1, J2, GTO/pGTO AO J3 and combined-Jastrow
   cases and the triclinic SWCT case, each homogeneous electron-coordinate gradient,
   Laplacian or divergence block from the analytical production route in mixed
   precision agrees with the identical route independently rebuilt from the same
@@ -98,28 +98,6 @@ required_evidence:
     executable_checks:
       mixed-production-vs-full-production:
         site: tests/test_jqmc_kernel/test_jastrow.py::TestJastrowThreeBody.TestAOBasis.test_analytical_and_auto_grads_and_laplacian_Jastrow_threebody_part_with_AOs_data_periodic#helper-inequality-1
-        comparator: python.inequality
-        actual: {role: mixed-analytical-electron-derivative-block, expression: mixed_block}
-        reference: {role: full-analytical-electron-derivative-block, expression: full_block}
-        precision:
-          mixed: {policy: CMP-MIXED-FULL-FIDELITY-001, quantity_class: parameter_derivative}
-  - pytest_node: tests/test_jqmc_kernel/test_jastrow.py::TestJastrowThreeBody::TestMOBasis::test_analytical_and_auto_grads_and_laplacian_Jastrow_threebody_part_with_MOs_data_molecular
-    required_precision_modes: [mixed]
-    required_parameter_cases: [{}]
-    executable_checks:
-      mixed-production-vs-full-production:
-        site: tests/test_jqmc_kernel/test_jastrow.py::TestJastrowThreeBody.TestMOBasis.test_analytical_and_auto_grads_and_laplacian_Jastrow_threebody_part_with_MOs_data_molecular#helper-inequality-1
-        comparator: python.inequality
-        actual: {role: mixed-analytical-electron-derivative-block, expression: mixed_block}
-        reference: {role: full-analytical-electron-derivative-block, expression: full_block}
-        precision:
-          mixed: {policy: CMP-MIXED-FULL-FIDELITY-001, quantity_class: parameter_derivative}
-  - pytest_node: tests/test_jqmc_kernel/test_jastrow.py::TestJastrowThreeBody::TestMOBasis::test_analytical_and_auto_grads_and_laplacian_Jastrow_threebody_part_with_MOs_data_periodic
-    required_precision_modes: [mixed]
-    required_parameter_cases: [{}]
-    executable_checks:
-      mixed-production-vs-full-production:
-        site: tests/test_jqmc_kernel/test_jastrow.py::TestJastrowThreeBody.TestMOBasis.test_analytical_and_auto_grads_and_laplacian_Jastrow_threebody_part_with_MOs_data_periodic#helper-inequality-1
         comparator: python.inequality
         actual: {role: mixed-analytical-electron-derivative-block, expression: mixed_block}
         reference: {role: full-analytical-electron-derivative-block, expression: full_block}

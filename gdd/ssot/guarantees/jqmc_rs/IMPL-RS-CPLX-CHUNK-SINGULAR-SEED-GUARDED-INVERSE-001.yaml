@@ -1,0 +1,28 @@
+id: IMPL-RS-CPLX-CHUNK-SINGULAR-SEED-GUARDED-INVERSE-001
+kind: implementation
+name: The complex FAST MCMC chunk seeds its carried inverses with the guarded seed inverse and stays finite at an exactly singular start geminal
+plain_language: >-
+  The complex-twist FAST energy chunk (run_energy_chunk with complex=True) builds the geminal inverse it carries
+  through the Sherman-Morrison sweeps itself, once at the chunk start (determinant base carry) or at every step (the
+  test-only per-step rebuild route), and seeds the kinetic derivative tables with their own inverse. Each seed is the
+  guarded seed inverse (the LU inverse of the power-of-two-equilibrated geminal, kept when it is finite and its
+  scale-free probe residual is at most GEMINAL_LU_GUARD_RESIDUAL_THRESHOLD, otherwise the equilibrated SVD
+  pseudo-inverse). A Gauss-Jordan inverse of an exactly singular geminal is non-finite, and the chunk's carried-inverse
+  refresh fires only when the probe residual exceeds the threshold, which a NaN residual never does, so a non-finite
+  seed would reach every local energy of the chunk. The input is the open-shell O ccECP twist at
+  k = (1/4, 1/4, 1/4) (SD and AGP, no Jastrow) at the deterministic well-conditioned start with the second down electron
+  moved onto the first, so two columns of the complex geminal are identical (asserted). With the production refresh
+  threshold, both routes return finite local energies, AS weights and carried inverse, in full and mixed. Only
+  finiteness is claimed: the pseudo-inverse of an exactly singular geminal keeps a round-off direction, so the values
+  are not compared with another route.
+verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001]
+required_evidence:
+- verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
+  nodes:
+  - pytest_node: tests/test_rs_kernel/test_complex_chunk_singular_seed.py::test_complex_chunk_at_singular_seed_geminal_is_finite
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {case: sd_complex_twist_open, route: base_carry}
+    - {case: sd_complex_twist_open, route: per_step_base}
+    - {case: agp_complex_twist_open, route: base_carry}
+    - {case: agp_complex_twist_open, route: per_step_base}

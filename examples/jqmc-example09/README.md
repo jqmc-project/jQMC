@@ -1,9 +1,9 @@
-# jqmc-example09: twist-averaged silicon stress and MPC in mixed precision
+# jqmc-example09: twist-averaged silicon stress and MPC
 
 This tutorial runs an explicit eight-point twist average for bulk silicon,
 first with MCMC and then with LRDMC, and computes the BZ-averaged energy,
-stress, pressure and the passive MPC finite-size energy correction in mixed
-precision. It finishes with an `alat -> 0` extrapolation of the
+stress, pressure and the passive MPC finite-size energy correction. It
+finishes with an `alat -> 0` extrapolation of the
 twist-averaged LRDMC energy and a restart of a completed twist directory.
 
 The trial wavefunction is the converter's **unoptimized** QE determinant on
@@ -36,29 +36,24 @@ CPU only, `OMP_NUM_THREADS=1`). Wall times:
 |---|---|---|
 | 1. QE `pw.x`, 8 k points | 1.5 min | |
 | 2. `jqmc-tool qe --kind bspline --twist-average` (1 process) | 3 s | |
-| 3. MCMC, energy + force + stress, 1000 steps | 19 min | 17 min |
-| 4. LRDMC `alat = 0.30`, 2000 branching steps | 18 min | 16 min |
-| 5. LRDMC `alat = 0.20` / `0.40`, 2000 steps each | 22 / 15 min | 21 / 14 min |
-| Restart of the completed MCMC directory | 10 s | |
+| 3. MCMC, energy + force + stress, 1000 steps | 1.9 min | 1.2 min |
+| 4. LRDMC `alat = 0.30`, 2000 branching steps | 3.9 min | 3.3 min |
+| 5. LRDMC `alat = 0.20` / `0.40`, 2000 steps each | 6.0 / 3.2 min | 5.4 / 2.6 min |
+| Restart of the completed MCMC directory | 8 s | |
 
 The rest of each job is start-up (imports, reading the Hamiltonian, JIT
 compilation) and the one-time MPC table setup for `mpc_cutoff = 30.0` Ha,
 which rank 0 of each twist group builds and broadcasts; the log reports it
-(`MPC setup: done in 26.2 sec.` in the MCMC run).
+(`MPC setup: done in 27.4 sec.` in the MCMC run).
 
-Precision policy: `[precision].mode = "full"` (fp64 everywhere) is the jQMC
-default and the reference setting. This example opts into `mode = "mixed"` to
-reduce the cost of the eight-twist sampling; see
-[`doc/notes/mixed_precision.md`](../../doc/notes/mixed_precision.md) for which
-parts stay in fp64. To produce a reference value, rerun with `mode = "full"`
-and compare.
+Precision policy: every run uses `[precision].mode = "full"` (fp64
+everywhere), the jQMC default and the reference setting.
 
 ## What this example covers
 
 - QE multi-k output to one multi-twist jQMC Hamiltonian (B-spline orbitals).
 - Eight complex, non-Gamma Bloch twists with their QE weights.
 - MPI decomposition into one equal-size communicator per twist.
-- `[precision].mode = "mixed"` on a production-style input.
 - MCMC and `lrdmc-tau` stress/pressure with `compute_stress = true`.
 - Per-twist MPC estimates and their BZ-weighted correction and total energy.
 - Per-twist checkpoint directories, post-processing and restart.
@@ -99,7 +94,12 @@ ls out/silicon_twist.save/wfc*.hdf5
 
 `nosym = .true.` and `noinv = .true.` retain the full shifted 2x2x2 grid, so
 the save directory contains `wfc1.hdf5` through `wfc8.hdf5`. The calculation
-uses fixed occupations; jQMC does not convert fractionally occupied bands.
+uses fixed occupations, matching the default `--orbital-selection integer`
+used by the conversion command below. To convert a smeared QE source, select
+`--orbital-selection occupation` and satisfy its
+[fixed spin-population requirements](../../doc/api_reference_cli_tool.md).
+The resulting QMC determinant has an integer number of occupied orbitals
+per spin.
 
 Two properties of this grid matter for the QMC results below:
 
@@ -150,8 +150,11 @@ local B-spline blend. The spline is still an interpolation: the default
 `--mesh-factor 0.75` keeps the spline Nyquist frequency at 1.5x the PW cutoff,
 and you should converge the VMC energy and variance against the mesh before
 treating the spline determinant as equivalent to the QE one (see
-`jqmc-example07`). `--kind pgto+pw` is the other lossless choice; it is more
-expensive per evaluation.
+`jqmc-example07`). `--kind pgto+pw` is an approximate hybrid projection, not a
+lossless conversion: the plane-wave block is limited by the cutoff `g_cut` and
+the projection residual can be nonzero, so check its convergence (see
+[`doc/notes/ao.md`](../../doc/notes/ao.md#projection-to-hybrid-representations));
+it is also more expensive per evaluation.
 
 ```bash
 jqmc-tool hamiltonian show-info hamiltonian_twists.h5
@@ -201,7 +204,7 @@ automatically; an ordinary Hamiltonian file always selects a single-k
 calculation. The `--twist-average` option above belongs to the converter: it
 chooses which kind of Hamiltonian file to create.
 
-## 3. MCMC energy, force and stress in mixed precision
+## 3. MCMC energy, force and stress
 
 <!-- include: 02mcmc_twist_stress/mcmc.toml -->
 ```toml
@@ -233,7 +236,7 @@ mpc = true
 mpc_cutoff = 30.0
 
 [precision]
-mode = "mixed"
+mode = "full"
 ```
 
 `atomic_force = true` (with `use_swct = true`) adds the atomic forces to the
@@ -253,54 +256,54 @@ grep -A50 "Final output" out_mcmc
 
 ```text
 Final output(s):
-  BZ-averaged Energy: E_TA = -7.96597 +- 0.00051 Ha (s_twist = 0.16480 Ha).
-  BZ-averaged MPC correction: dE_MPC = +0.15950 +- 0.00016 Ha (cutoff = 30.0 Ha).
-  BZ-averaged Total Energy (MPC-corrected): E_MPC = -7.80647 +- 0.00062 Ha.
+  BZ-averaged Energy: E_TA = -7.96620 +- 0.00051 Ha (s_twist = 0.16361 Ha).
+  BZ-averaged MPC correction: dE_MPC = +0.15951 +- 0.00016 Ha (cutoff = 30.0 Ha).
+  BZ-averaged Total Energy (MPC-corrected): E_MPC = -7.80668 +- 0.00062 Ha.
   Per-twist energy (Level-1 outputs):
   ------------------------------------------------
   twist  k_point                 E_k (Ha)
   ------------------------------------------------
-      0  (+0.250,+0.250,+0.250)  -7.6814(15)
-      1  (+0.250,+0.250,-0.250)  -8.0580(15)
-      2  (+0.250,-0.250,+0.250)  -8.0598(14)
-      3  (+0.250,-0.250,-0.250)  -8.0622(14)
-      4  (-0.250,+0.250,+0.250)  -8.0626(14)
-      5  (-0.250,+0.250,-0.250)  -8.0620(14)
-      6  (-0.250,-0.250,+0.250)  -8.0620(14)
-      7  (-0.250,-0.250,-0.250)  -7.6797(15)
+      0  (+0.250,+0.250,+0.250)  -7.6824(16)
+      1  (+0.250,+0.250,-0.250)  -8.0597(14)
+      2  (+0.250,-0.250,+0.250)  -8.0625(14)
+      3  (+0.250,-0.250,-0.250)  -8.0587(14)
+      4  (-0.250,+0.250,+0.250)  -8.0598(14)
+      5  (-0.250,+0.250,-0.250)  -8.0621(15)
+      6  (-0.250,-0.250,+0.250)  -8.0611(14)
+      7  (-0.250,-0.250,-0.250)  -7.6832(15)
   ------------------------------------------------
   BZ-averaged Atomic Forces:
   ------------------------------------------------
   atom    Fx(Ha/bohr)  Fy(Ha/bohr)  Fz(Ha/bohr)
   ------------------------------------------------
-     0    -0.0142(23)  -0.0142(23)  -0.0127(23)
-     1    +0.0121(23)  +0.0185(23)  +0.0105(23)
+     0    -0.0115(22)  -0.0140(22)  -0.0103(23)
+     1    +0.0105(23)  +0.0111(23)  +0.0123(23)
   ------------------------------------------------
   Stress Tensor (sigma):
   ------------------------------------------------
   Component   Value (Ha/bohr^3)
   ------------------------------------------------
-  sigma_xx    +0.002169(8)
-  sigma_yy    +0.002175(8)
-  sigma_zz    +0.002167(8)
-  sigma_xy    +3(9)e-06
-  sigma_xz    +7(9)e-06
-  sigma_yz    -4(9)e-06
+  sigma_xx    +0.000653(9)
+  sigma_yy    +0.000654(9)
+  sigma_zz    +0.000650(9)
+  sigma_xy    +0.000150(9)
+  sigma_xz    +0.000157(9)
+  sigma_yz    +0.000149(9)
   ------------------------------------------------
   Pressure (P = -diag(sigma)):
   ------------------------------------------------
   Component   Value (Ha/bohr^3)
   ------------------------------------------------
-  P_x         -0.002169(8)
-  P_y         -0.002175(8)
-  P_z         -0.002167(8)
-  P_hydro     -0.002170(5)
+  P_x         -0.000653(9)
+  P_y         -0.000654(9)
+  P_z         -0.000650(9)
+  P_hydro     -0.000653(6)
   ------------------------------------------------
 ```
 
 ### Reading the result
 
-- `E_TA` is the BZ-weighted Ewald energy. `s_twist` (0.165 Ha here) is the
+- `E_TA` is the BZ-weighted Ewald energy. `s_twist` (0.164 Ha here) is the
   physical dispersion among twists; it is reported separately from the
   Monte Carlo error bar. The two [111] twists (0 and 7) lie 0.38 Ha above the
   other six.
@@ -325,9 +328,9 @@ jqmc-tool mcmc compute-energy restart_twists -b 10 -w 30
 ```text
 Read restart checkpoint file(s) from restart_twists.
 Found 8 twist checkpoints.
-E = -7.965973450963581 +- 0.0005121241783141448 Ha.
-MPC correction: dE_MPC = 0.1595034843082801 +- 0.0001639166589259954 Ha.
-Total Energy (MPC-corrected): E_MPC = -7.806469966655301 +- 0.0006178066278773538 Ha.
+E = -7.966195641774355 +- 0.0005148127754748964 Ha.
+MPC correction: dE_MPC = 0.1595129793598503 +- 0.0001636351972106518 Ha.
+Total Energy (MPC-corrected): E_MPC = -7.806682662414506 +- 0.0006218760621610263 Ha.
 ```
 
 ```bash
@@ -340,12 +343,12 @@ Atomic Forces:
 ------------------------------------------------
 Label   Fx(Ha/bohr) Fy(Ha/bohr) Fz(Ha/bohr)
 ------------------------------------------------
-Si      -0.0142(23)  -0.0142(23)  -0.0127(23)
-Si      +0.0121(23)  +0.0185(23)  +0.0105(23)
+Si      -0.0115(22)  -0.0140(22)  -0.0103(23)
+Si      +0.0105(23)  +0.0111(23)  +0.0123(23)
 ------------------------------------------------
 Hydrostatic Pressure:
 (per-twist pressure summaries stored by the run at its own warmup/bin settings; -b/-w/-c do not apply)
-P_hydro = -0.002170158179977045 +- 5.2789990630819e-06 Ha/bohr^3.
+P_hydro = -0.0006525367607630068 +- 6.496057501571934e-06 Ha/bohr^3.
 ```
 
 The full stress tensor is printed only in the live log above.
@@ -369,10 +372,10 @@ for another twist count or other weights (jqmc-tool would combine its stored
 weights); use a fresh directory instead. Completed twist groups are skipped; when all
 eight are complete, the run only re-reads their summaries. Doing that on a
 copy of the finished directory above (`restart = true`, `mpirun -np 128`)
-took 10 s and
+took 8 s and
 printed the same `Final output(s):` block (same energies, forces and stress).
 
-## 4. LRDMC energy and stress in mixed precision
+## 4. LRDMC energy and stress
 
 Copy the Hamiltonian and run the GFMC_t input:
 
@@ -413,7 +416,7 @@ mpc = true
 mpc_cutoff = 30.0
 
 [precision]
-mode = "mixed"
+mode = "full"
 ```
 
 `out_lrdmc` ends with the same kind of `Final output(s):` block as the MCMC
@@ -424,46 +427,46 @@ Survived walkers ratio = 98.53 %
 Average of the number of projections  = 27
 ...
 Final output(s):
-  BZ-averaged Energy: E_TA = -8.03658 +- 0.00095 Ha (s_twist = 0.16252 Ha).
-  BZ-averaged MPC correction: dE_MPC = +0.14445 +- 0.00027 Ha (cutoff = 30.0 Ha).
-  BZ-averaged Total Energy (MPC-corrected): E_MPC = -7.89213 +- 0.00115 Ha.
+  BZ-averaged Energy: E_TA = -8.03589 +- 0.00090 Ha (s_twist = 0.16196 Ha).
+  BZ-averaged MPC correction: dE_MPC = +0.14477 +- 0.00026 Ha (cutoff = 30.0 Ha).
+  BZ-averaged Total Energy (MPC-corrected): E_MPC = -7.89112 +- 0.00109 Ha.
   Per-twist energy (Level-1 outputs):
   ------------------------------------------------
   twist  k_point                 E_k (Ha)
   ------------------------------------------------
-      0  (+0.250,+0.250,+0.250)  -7.7555(25)
-      1  (+0.250,+0.250,-0.250)  -8.1302(27)
-      2  (+0.250,-0.250,+0.250)  -8.1298(25)
-      3  (+0.250,-0.250,-0.250)  -8.1340(24)
-      4  (-0.250,+0.250,+0.250)  -8.1308(23)
-      5  (-0.250,+0.250,-0.250)  -8.1274(28)
-      6  (-0.250,-0.250,+0.250)  -8.1302(33)
-      7  (-0.250,-0.250,-0.250)  -7.7547(29)
+      0  (+0.250,+0.250,+0.250)  -7.7548(22)
+      1  (+0.250,+0.250,-0.250)  -8.1304(23)
+      2  (+0.250,-0.250,+0.250)  -8.1239(28)
+      3  (+0.250,-0.250,-0.250)  -8.1307(25)
+      4  (-0.250,+0.250,+0.250)  -8.1317(21)
+      5  (-0.250,+0.250,-0.250)  -8.1311(29)
+      6  (-0.250,-0.250,+0.250)  -8.1286(29)
+      7  (-0.250,-0.250,-0.250)  -7.7559(27)
   ------------------------------------------------
   Stress Tensor (sigma):
   ------------------------------------------------
   Component   Value (Ha/bohr^3)
   ------------------------------------------------
-  sigma_xx    +0.002092(11)
-  sigma_yy    +0.002064(12)
-  sigma_zz    +0.002052(11)
-  sigma_xy    +7.5(1.4)e-05
-  sigma_xz    +5.6(1.4)e-05
-  sigma_yz    +7.2(1.4)e-05
+  sigma_xx    +0.000490(12)
+  sigma_yy    +0.000470(13)
+  sigma_zz    +0.000469(14)
+  sigma_xy    +0.000182(14)
+  sigma_xz    +0.000223(14)
+  sigma_yz    +0.000232(14)
   ------------------------------------------------
   Pressure (P = -diag(sigma)):
   ------------------------------------------------
   Component   Value (Ha/bohr^3)
   ------------------------------------------------
-  P_x         -0.002092(11)
-  P_y         -0.002064(12)
-  P_z         -0.002052(11)
-  P_hydro     -0.002069(8)
+  P_x         -0.000490(12)
+  P_y         -0.000470(13)
+  P_z         -0.000469(14)
+  P_hydro     -0.000476(10)
   ------------------------------------------------
 ```
 
-The LRDMC energy `E_TA = -8.0366(10)` Ha lies 70 mHa below the MCMC value
-`-7.9660(5)` Ha of the same trial wavefunction. To recompute the energy from
+The LRDMC energy `E_TA = -8.0359(9)` Ha lies 70 mHa below the MCMC value
+`-7.9662(5)` Ha of the same trial wavefunction. To recompute the energy from
 the checkpoint directory with the binning of `lrdmc_tau.toml`:
 
 ```bash
@@ -473,9 +476,9 @@ jqmc-tool lrdmc compute-energy restart_twists -b 50 -w 50 -c 20
 ```text
 Read restart checkpoint file(s) from restart_twists.
 Found 8 twist checkpoints.
-E = -8.03658310177796 +- 0.0009519215412618834 Ha.
-MPC correction: dE_MPC = 0.14445307766413712 +- 0.00026869966004806336 Ha.
-Total Energy (MPC-corrected): E_MPC = -7.892130024113824 +- 0.001149129979850813 Ha.
+E = -8.035887423291094 +- 0.0009036241601643341 Ha.
+MPC correction: dE_MPC = 0.14476670739204284 +- 0.00025516456627195435 Ha.
+Total Energy (MPC-corrected): E_MPC = -7.891120715899049 +- 0.001092737689557149 Ha.
 ```
 
 `-b`, `-w` and `-c` are the bin count, the discarded warmup measurements and
@@ -546,16 +549,16 @@ grep -E "For a|Polynomial|Extrapolation of|Graph" out_extrapolate
 ```
 
 ```text
-  For a = 0.2 bohr: E = -8.035272817402424 +- 0.000893204409924052 Ha.
-  For a = 0.2 bohr: E_MPC = -7.890853310901468 +- 0.0010921847106981838 Ha.
-  For a = 0.3 bohr: E = -8.03658310177796 +- 0.0009519215412618834 Ha.
-  For a = 0.3 bohr: E_MPC = -7.892130024113824 +- 0.001149129979850813 Ha.
-  For a = 0.4 bohr: E = -8.036250580835276 +- 0.0009312791912728943 Ha.
-  For a = 0.4 bohr: E_MPC = -7.89191983428457 +- 0.0011484160857156906 Ha.
+  For a = 0.2 bohr: E = -8.035924297534859 +- 0.0009235579681212855 Ha.
+  For a = 0.2 bohr: E_MPC = -7.891139198459695 +- 0.001126534160756584 Ha.
+  For a = 0.3 bohr: E = -8.035887423291094 +- 0.0009036241601643341 Ha.
+  For a = 0.3 bohr: E_MPC = -7.891120715899049 +- 0.001092737689557149 Ha.
+  For a = 0.4 bohr: E = -8.038848005369399 +- 0.0008720780537645737 Ha.
+  For a = 0.4 bohr: E_MPC = -7.894334618426335 +- 0.0010737672837847186 Ha.
 Extrapolation of the energy with respect to a^2.
   Polynomial order = 1.
-  For a -> 0 bohr: E = -8.03532792942767 +- 0.0011529000684979266 Ha.
-  For a -> 0 bohr: E_MPC = -7.890849060993272 +- 0.0014095976411083947 Ha.
+  For a -> 0 bohr: E = -8.034420059002475 +- 0.0011622028939519073 Ha.
+  For a -> 0 bohr: E_MPC = -7.8895043727171466 +- 0.0014182799804792587 Ha.
 Graph is saved in lrdmc_extrapolation.png.
 ```
 
@@ -565,8 +568,9 @@ closed form, so repeated calls give identical output.
 
 The CLI computes the independently weighted BZ energy and error at each
 `alat`, then fits those estimates versus `alat**2`; it rejects incomplete
-twist sets or mismatched k points/weights. Here the three energies agree
-within their error bars, so a linear fit in `alat**2` (`-p 1`) is used; the
+twist sets or mismatched k points/weights. Here the three energies differ by
+at most 3.0 mHa (2.4 combined standard errors), so a linear fit in `alat**2`
+(`-p 1`) is used; the
 default `-p 2` (quadratic in `alat**2`) has as many parameters as three points
 and leaves no check of the model. Add spacings before trusting a fit order.
 

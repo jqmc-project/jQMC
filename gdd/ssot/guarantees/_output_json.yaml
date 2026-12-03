@@ -1,0 +1,18 @@
+schema_version: 1
+document:
+  id: jqmc._output_json
+  version: 1
+  lifecycle: cutover
+  title: Machine-readable output guarantees
+  purpose: Which test guarantees what, by which verdict method, for the records jqmc writes to jqmc_output.jsonl and its per-rank files.
+symbol_contract:
+  status: governed
+  default_guarantee_refs:
+  - IMPL-OUTPUT-JSON-001
+  - IMPL-OUTPUT-JSON-002
+  - IMPL-OUTPUT-JSON-003
+  - IMPL-OUTPUT-JSON-004
+  overrides: {}
+  critical_private_symbols: []
+guarantees:
+  layout: one-file-per-guarantee

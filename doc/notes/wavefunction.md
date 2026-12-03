@@ -137,7 +137,7 @@ M_{l,l'}
 \right),
 $$ (threebody_jastrow)
 
-where the indices $l$ and $l'$ indicate different orbitals and $\{ M_{l,l'} \}$ are variational parameters.
+where the indices $l$ and $l'$ indicate different orbitals and $\{ M_{l,l'} \}$ are variational parameters. The orbitals $\chi_l$ form a Gaussian atomic-orbital basis, Cartesian or spherical GTOs for a molecule and periodic pGTOs for a crystal. This basis is independent of the determinant basis.
 
 jQMC evaluates the inhomogeneous one-body ($J_1^{\rm inh}$) and three/four-body ($J_{3/4}$) Jastrow factors as matrix-vector and matrix-matrix products. The one-body term ${J_1^{\rm inh}}\left(\ldots, {{\mathbf{r}}_i}, \ldots \right)$ is computed as:
 
@@ -223,7 +223,7 @@ alongside $M$ in a single $(L, L+1)$ Jastrow matrix.
 (sec:periodic_jastrow)=
 ## Periodic Jastrow factors
 
-For a periodic cell the Jastrow factor is real and invariant under lattice translations. jQMC keeps the molecular forms, using periodic interparticle distances in $J_1^{\rm h}$/$J_2$ and lattice-summed periodic atomic orbitals in $J_1^{\rm inh}$/$J_{3/4}$. $J_1^{\rm h}$ and $J_2$ use a real lattice-periodic distance with the physical coalescence cusp; oblique cells are supported. Kernels and options follow {ref}`sec:Jastrow`: `jastrow_1b_type` (`exp` default, or `pade`), `jastrow_2b_type` (`pade` default, or `exp`), with `jastrow_1b_param`/`-j1` and `jastrow_2b_param`/`-j2`. $J_1^{\rm inh}$ and $J_{3/4}$ use lattice-summed periodic atomic orbitals ({ref}`sec:atomic_orbitals`, Periodic AO representations). The Jastrow basis is phase-free, real, and shared across twists. For complex MO/PW/spline references, construct once and share. Detailed periodic formulations are work in progress.
+For a periodic cell the Jastrow factor is real and invariant under lattice translations. jQMC keeps the molecular forms, using periodic interparticle distances in $J_1^{\rm h}$/$J_2$ and lattice-summed periodic atomic orbitals in $J_1^{\rm inh}$/$J_{3/4}$. $J_1^{\rm h}$ and $J_2$ use a real lattice-periodic distance with the physical coalescence cusp; oblique cells are supported. Kernels and options follow {ref}`sec:Jastrow`: `jastrow_1b_type` (`exp` default, or `pade`), `jastrow_2b_type` (`pade` default, or `exp`), with `jastrow_1b_param`/`-j1` and `jastrow_2b_param`/`-j2`. $J_1^{\rm inh}$ and $J_{3/4}$ use lattice-summed periodic atomic orbitals ({ref}`sec:atomic_orbitals`, Periodic AO representations). The Jastrow basis is phase-free, real, and shared across twists: it is an ordinary periodic pGTO basis without the Bloch phase, built once and shared. Detailed periodic formulations are work in progress.
 
 (sec:Jastrow_DTN)=
 ## Drummond-Towler-Needs (DTN) Jastrow
@@ -254,7 +254,7 @@ The determinant part (SD, AGP, AGPn) inherits periodicity from the periodic AOs.
 (sec:periodic_fixed_electrons)=
 ### Fixed electron numbers and metals
 
-Determinants have integer electron numbers, and jQMC uses the same $(N_\uparrow,N_\downarrow)$ at every twist; grand-canonical twist averaging is not implemented. `jqmc-tool qe` accepts only binary band occupations; smeared states and non-integer `tot_magnetization` are rejected. Use `occupations='fixed'` (for `nspin=2`, integer `tot_magnetization`). Metals are not a production target: fixed occupations pass conversion, but every twist fills the same number of lowest bands regardless of the Fermi surface, so the twist average does not sample it; tutorials cover insulators and a spin-polarized atom in a box. For periodic TREXIO, every k-point block must have finite integer occupations summing to the file's electron numbers; in a restricted block (2 = up and down, 1 = up only), doubly and singly occupied orbitals must also give $(N_\uparrow,N_\downarrow)$. Smeared and metallic states with occupied bands differing between k-points are rejected.
+Determinants have integer electron numbers, and jQMC uses the same $(N_\uparrow,N_\downarrow)$ at every twist; grand-canonical twist averaging is not implemented. The QE and TREXIO converters choose the determinant orbitals by `--orbital-selection` ({ref}`sec:orbital_selection`). The default `integer` accepts only integer occupations: `jqmc-tool qe` requires binary band occupations (`occupations='fixed'`, for `nspin=2` with an integer `tot_magnetization`), and every periodic TREXIO k-point block must have finite integer occupations summing to the file's electron numbers; in a restricted block (2 = up and down, 1 = up only), doubly and singly occupied orbitals must also give $(N_\uparrow,N_\downarrow)$. Smeared states are rejected. `--orbital-selection occupation` converts smeared (metallic) states: each twist, or with tiling each supercell twist, takes the $N_\uparrow$ and $N_\downarrow$ orbitals of largest clipped occupation, and warns when the choice drops part of the mean-field occupation or is not unique. This is a canonical fixed-N twist-averaged trial state. It does not reproduce the fractional, finite-temperature density matrix of the smeared run, and the spin populations must be integers: a smeared `nspin=2` run needs an integer `tot_magnetization`. Without tiling every twist holds the same electron numbers whatever the Fermi surface, so the twist average does not sample it; with tiling the k blocks of one supercell twist may hold different numbers of orbitals. Tutorials cover insulators and a spin-polarized atom in a box.
 
 (sec:AGP)=
 
@@ -624,7 +624,7 @@ updates into matrix-matrix operations, see the delayed-update method of
 
 ## Periodic Gaussian basis optimization
 
-Periodic Gaussian basis optimization exposes physical exponents and contraction coefficients as optimization coordinates. Exponents must be finite and strictly positive; coefficients must be finite and may be positive or negative. Candidates outside these domains are rejected without clipping or changing the accepted wave function.
+Periodic Gaussian basis optimization exposes physical exponents and contraction coefficients as optimization coordinates. Exponents must be finite and strictly positive; coefficients must be finite and may be positive or negative. Candidates outside these domains are rejected without clipping or changing the accepted wave function. Every AO is evaluated with unit norm for any stored contraction (sec. {ref}`subsec:ao_unit_norm`), so only the direction of each contraction vector is optimized: a change of its scale has zero force (sec. {ref}`subsec:contraction_parameter_derivatives`), and the optimizer stores the contraction with unit norm after every step.
 
 Image-truncation tolerance is part of the restart contract: HDF5 restart state records the tolerance and physical basis needed to reconstruct the same image envelope, so AO/J3 values and checkpoint continuation remain consistent after reload. Invalid-candidate rejection is collective across participating sampler and twist ranks.
 

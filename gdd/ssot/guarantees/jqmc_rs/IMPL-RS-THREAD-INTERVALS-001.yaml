@@ -14,8 +14,9 @@ plain_language: >-
   For alat 0.30, compare GFMC_t tau 0.20 and GFMC_n three substeps with
   E_scf -1.0, each with native mesh randomness off/on and 12-point ECP
   quadrature. Require every coordinate, energy, weight, HF/Pulay force,
-  periodic stress and GFMC_n V_diag field in walker order at same-mode
-  central strict tolerance with finite values. RNG keys and integer
+  periodic stress, GFMC_n V_diag and GFMC_n minimum of V_diag - E_scf over
+  the hops in walker order at same-mode central strict tolerance with finite
+  values; the field sets must be identical. RNG keys and integer
   substep/potential-update counters are exact. Width mismatch, omitted e_L,
   reversed walker energies and a flipped RNG bit must be rejected. Require
   full and mixed separately, without cross-backend or cross-precision
@@ -26,7 +27,7 @@ required_evidence:
   - verdict_method: VM-IMPL-ROUTE-PARITY-001
     nodes:
       - pytest_node: tests/test_rs_kernel/test_native_thread_intervals.py::test_native_intervals_match_across_thread_counts
-        required_precision_modes: [full, mixed]
+        required_precision_modes: [full]
         required_parameter_cases:
           - {cell: mol_ae_sphe}
           - {cell: mol_ecp_tmove}
@@ -42,12 +43,9 @@ required_evidence:
             reference: {role: one-thread-native-interval-batch-identical-inputs, expression: expected_value}
             iterations:
               variable: field
-              required_values: [e_L, w_L, r_up, r_dn, hf_dR, hf_dr_up, hf_dr_dn, pp_dR, pp_dr_up, pp_dr_dn, V_diag]
+              required_values: [e_L, w_L, r_up, r_dn, hf_dR, hf_dr_up, hf_dr_dn, pp_dR, pp_dr_up, pp_dr_dn, V_diag, min_V_diag_minus_E_scf]
             precision:
               full:
-                policy: CMP-ZONE-ALLCLOSE-STRICT-001
-                zones: [ao_eval, det_eval, det_ratio, wf_eval, wf_kinetic, coulomb, local_energy, jastrow_eval, jastrow_grad_lap, ewald]
-              mixed:
                 policy: CMP-ZONE-ALLCLOSE-STRICT-001
                 zones: [ao_eval, det_eval, det_ratio, wf_eval, wf_kinetic, coulomb, local_energy, jastrow_eval, jastrow_grad_lap, ewald]
           native-interval-periodic-stress:
@@ -62,9 +60,6 @@ required_evidence:
               full:
                 policy: CMP-ZONE-ALLCLOSE-STRICT-001
                 zones: [ao_eval, det_eval, det_ratio, wf_eval, wf_kinetic, coulomb, local_energy, jastrow_eval, jastrow_grad_lap, ewald]
-              mixed:
-                policy: CMP-ZONE-ALLCLOSE-STRICT-001
-                zones: [ao_eval, det_eval, det_ratio, wf_eval, wf_kinetic, coulomb, local_energy, jastrow_eval, jastrow_grad_lap, ewald]
           native-interval-discrete-fields:
             site: tests/test_rs_kernel/test_native_thread_intervals.py::_compare_interval_batches#exact-comparison-1
             comparator: numpy.testing.assert_array_equal
@@ -75,4 +70,3 @@ required_evidence:
               required_values: [final_key, n_substeps, n_pot_updates]
             precision:
               full: {policy: CMP-EXACT-VALUES-001}
-              mixed: {policy: CMP-EXACT-VALUES-001}

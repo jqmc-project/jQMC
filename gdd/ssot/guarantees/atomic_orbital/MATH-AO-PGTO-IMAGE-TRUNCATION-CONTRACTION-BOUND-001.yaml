@@ -21,5 +21,10 @@ required_evidence:
 - verdict_method: VM-MATH-REFERENCE-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_pgto_image_truncation_normalization.py::test_pgto_contracted_shell_keeps_image_whose_primitive_sum_exceeds_truncation_tolerance
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {}
+  - pytest_node: tests/test_jqmc_kernel/test_pgto_image_truncation_normalization_xla.py::test_pgto_contracted_shell_keeps_image_whose_primitive_sum_exceeds_truncation_tolerance
     required_precision_modes: [full, mixed]
-    required_parameter_cases: [{}]
+    required_parameter_cases:
+    - {}

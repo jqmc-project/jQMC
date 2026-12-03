@@ -51,6 +51,7 @@ from jqmc._setting import (
     atol_consistency,
     rtol_consistency,
 )
+from jqmc.determinant import SD_data
 from jqmc.jqmc_optimizer import BlockDerivativeSource, DeviceBlockDerivativeSource, OptimizationCoordinateMap
 from jqmc.trexio_wrapper import read_trexio_file
 from jqmc.wavefunction import (
@@ -58,6 +59,7 @@ from jqmc.wavefunction import (
     ParameterTangentSpec,
     VariationalParameterBlock,
     Wavefunction_data,
+    with_orbital_tangent_metrics,
     _hermitian_paired_linear_tie,
     _symmetric_real_linear_tie,
 )
@@ -110,6 +112,25 @@ def _stiefel_block(name: str, rng: np.random.Generator, *, rows: int, columns: i
         state_token=TEST_STATE_TOKEN,
     )
     return block, whitened
+
+
+def _independent_horizontal_action(delta, coefficients, sqrt, inv_sqrt, row_stages):
+    """Reference SD row action: each stage's whitened rows keep only their part outside the span of the rows up to its end.
+
+    The complement of that span is taken from an SVD of the whitened rows (not
+    from their Gram inverse, which the production uses).
+    """
+    whitened = coefficients @ sqrt.T
+    z = delta @ sqrt.T
+    projected = np.zeros_like(z, dtype=np.result_type(z.dtype, whitened.dtype))
+    start = 0
+    for stop in row_stages:
+        _, singular_values, vh = np.linalg.svd(whitened[:stop])
+        assert np.all(singular_values > 0.0)
+        complement = vh[stop:]
+        projected[start:stop] = (z[start:stop] @ complement.conj().T) @ complement
+        start = stop
+    return projected @ inv_sqrt.T
 
 
 def _independent_stiefel_action(delta, coefficients, sqrt, inv_sqrt):
@@ -435,16 +456,23 @@ def test_factor_tangent_obeys_independent_dense_rank_projector_oracle(time_rever
 
 @pytest.mark.parametrize("trexio_file", ["H2_pbc_ae_cart.h5", "H2_pbc_ae_k025_cart.h5"])
 def test_actual_gamma_and_twist_sd_publishers_build_matched_factor_actions(trexio_file):
-    """Gamma/twist SD actions satisfy tangent, adjoint and dense amplitude references."""
+    """Gamma/twist SD actions satisfy tangent, adjoint and dense amplitude references.
+
+    The SD row action is the horizontal one (no change inside the occupied
+    span), which also satisfies the S-Stiefel tangent constraint.
+    """
     fixture = os.path.join(os.path.dirname(os.path.dirname(__file__)), "trexio_example_files", trexio_file)
     geminal = read_trexio_file(fixture, store_tuple=True)[4]
     wavefunction = Wavefunction_data(jastrow_data=None, geminal_data=geminal)
-    blocks = wavefunction.get_variational_blocks(
-        state_token=TEST_STATE_TOKEN,
-        opt_J1_param=False,
-        opt_J2_param=False,
-        opt_J3_param=False,
-        opt_geminal=True,
+    blocks = with_orbital_tangent_metrics(
+        wavefunction,
+        wavefunction.get_variational_blocks(
+            state_token=TEST_STATE_TOKEN,
+            opt_J1_param=False,
+            opt_J2_param=False,
+            opt_J3_param=False,
+            opt_geminal=True,
+        ),
     )
     coordinate_map = OptimizationCoordinateMap.from_blocks(blocks)
     rng = np.random.default_rng(706)
@@ -459,7 +487,7 @@ def test_actual_gamma_and_twist_sd_publishers_build_matched_factor_actions(trexi
     rhs = np.sum(pulled_back * q, axis=-1)
     np.testing.assert_allclose(lhs, rhs, rtol=RTOL_PYTHON_FP64_ZERO, atol=ATOL_PYTHON_FP64_LOOSE)
     assert [block.name for block in blocks] == ["mo_coefficients_up"]
-    assert blocks[0].tangent_spec.kind == "s_stiefel_rows"
+    assert blocks[0].tangent_spec.kind == "s_horizontal_rows"
     block = blocks[0]
     sqrt = block.tangent_spec.metric_sqrt
     assert sqrt is not None
@@ -483,13 +511,105 @@ def test_actual_gamma_and_twist_sd_publishers_build_matched_factor_actions(trexi
     ambient = coordinate_map.field_map.encode(q)
     expected = np.stack(
         [
-            _independent_stiefel_action(
-                direction.reshape(block.shape), np.asarray(block.values), sqrt, block.tangent_spec.metric_inv_sqrt
+            _independent_horizontal_action(
+                direction.reshape(block.shape),
+                np.asarray(block.values),
+                sqrt,
+                block.tangent_spec.metric_inv_sqrt,
+                (block.shape[0],),
             ).reshape(-1)
             for direction in ambient
         ]
     )
     np.testing.assert_allclose(encoded, expected, rtol=RTOL_PYTHON_FP64_ZERO, atol=ATOL_PYTHON_FP64_LOOSE)
+
+
+def _open_shell_sd(case):
+    fixtures = os.path.join(os.path.dirname(os.path.dirname(__file__)), "trexio_example_files")
+    if case == "real-independent-spins":
+        return read_trexio_file(os.path.join(fixtures, "N_ae_ccpvdz_cart.h5"), store_tuple=True)[4]
+    if case == "real-time-reversal":
+        sd = read_trexio_file(os.path.join(fixtures, "N_ae_ccpvdz_cart.h5"), store_tuple=True)[4]
+        rotation, _ = np.linalg.qr(np.random.default_rng(5).normal(size=(5, 5)))
+        mos_up = sd.orb_data_up_spin.replace(
+            mo_coefficients=np.ascontiguousarray(rotation @ np.asarray(sd.orb_data_up_spin.mo_coefficients))
+        )
+        return SD_data.build(num_electron_up=5, num_electron_dn=2, mos_up=mos_up, time_reversal=True)
+    sd = read_trexio_file(os.path.join(fixtures, "H4_pbc_ae_k025_cart.h5"), store_tuple=True)[4]
+    return SD_data.build(num_electron_up=2, num_electron_dn=1, mos_up=sd.orb_data_up_spin, time_reversal=True)
+
+
+#: Expected row stages of the SD MO blocks of each open-shell case: the rows of one
+#: stage may not take rows up to its end (with time reversal the first N_dn up rows
+#: are the dn rows, so a paired row may not take unpaired rows, while an unpaired row
+#: may take any occupied row).
+_OPEN_SHELL_ROW_STAGES = {
+    "real-independent-spins": {"mo_coefficients_up": (5,), "mo_coefficients_dn": (2,)},
+    "real-time-reversal": {"mo_coefficients_up": (2, 5)},
+    "complex-time-reversal": {"mo_coefficients_up": (1, 2)},
+}
+
+
+@pytest.mark.parametrize("case", list(_OPEN_SHELL_ROW_STAGES))
+def test_open_shell_sd_row_action_removes_only_span_keeping_changes(case):
+    """Open-shell SD row actions remove exactly the row changes that keep each stage's span.
+
+    Independent spins (N atom, real), time reversal (N atom ROHF, real; a complex
+    twist 2/1 open shell). The production action equals an independent SVD
+    reference of the orthogonal projection, the projected rows of each stage have
+    no component in the span of the rows up to its end, a paired-to-unpaired
+    mixing (time reversal: it changes the dn determinant) is kept unchanged, and
+    the forward action and the real adjoint are adjoint to each other.
+    """
+    geminal = _open_shell_sd(case)
+    wavefunction = Wavefunction_data(jastrow_data=None, geminal_data=geminal)
+    blocks = with_orbital_tangent_metrics(
+        wavefunction,
+        wavefunction.get_variational_blocks(
+            state_token=TEST_STATE_TOKEN, opt_J1_param=False, opt_J2_param=False, opt_J3_param=False, opt_geminal=True
+        ),
+    )
+    expected_stages = _OPEN_SHELL_ROW_STAGES[case]
+    assert {block.name: block.tangent_spec.row_stages for block in blocks} == expected_stages
+    assert all(block.tangent_spec.kind == "s_horizontal_rows" for block in blocks)
+    coordinate_map = OptimizationCoordinateMap.from_blocks(blocks)
+    rng = np.random.default_rng(1424)
+    q = rng.standard_normal((3, coordinate_map.coordinate_size))
+    encoded = coordinate_map.encode(q)
+    ambient = coordinate_map.field_map.encode(q)
+    for block, storage in zip(blocks, coordinate_map.block_storage_slices, strict=True):
+        coefficients = np.asarray(block.values)
+        sqrt, inv_sqrt = block.tangent_spec.metric_sqrt, block.tangent_spec.metric_inv_sqrt
+        stages = expected_stages[block.name]
+        expected = np.stack(
+            [
+                _independent_horizontal_action(direction.reshape(block.shape), coefficients, sqrt, inv_sqrt, stages)
+                for direction in ambient[:, storage]
+            ]
+        )
+        actual = encoded[:, storage].reshape(expected.shape)
+        np.testing.assert_allclose(actual, expected, rtol=RTOL_PYTHON_FP64_ZERO, atol=ATOL_PYTHON_FP64_LOOSE)
+        whitened = coefficients @ sqrt.T
+        start = 0
+        for stop in stages:
+            in_span = (actual[:, start:stop] @ sqrt.T) @ whitened[:stop].conj().T
+            np.testing.assert_allclose(in_span, np.zeros_like(in_span), rtol=RTOL_PYTHON_FP64_ZERO, atol=ATOL_PYTHON_FP64_LOOSE)
+            start = stop
+        if len(stages) == 2:
+            # Paired rows take unpaired rows: kept, since the dn rows change.
+            mixing = np.zeros_like(whitened)
+            mixing[: stages[0]] = rng.standard_normal((stages[0], stages[1] - stages[0])) @ whitened[stages[0] :]
+            mixing_storage = np.zeros(coordinate_map.storage_size, dtype=encoded.dtype)
+            mixing_storage[storage] = (mixing @ inv_sqrt.T).reshape(-1)
+            kept = coordinate_map.encode(coordinate_map.field_map.real_adjoint(mixing_storage))
+            np.testing.assert_allclose(kept, mixing_storage, rtol=RTOL_PYTHON_FP64_ZERO, atol=ATOL_PYTHON_FP64_LOOSE)
+
+    covector = rng.standard_normal((3, coordinate_map.storage_size)) + 1.0j * rng.standard_normal(
+        (3, coordinate_map.storage_size)
+    )
+    lhs = np.real(np.sum(covector.conj() * encoded, axis=-1))
+    rhs = np.sum(coordinate_map.real_adjoint(covector) * q, axis=-1)
+    np.testing.assert_allclose(lhs, rhs, rtol=RTOL_PYTHON_FP64_ZERO, atol=ATOL_PYTHON_FP64_LOOSE)
 
 
 def test_actual_open_shell_agpn_publishes_independent_spin_and_unpaired_coordinates():
@@ -500,12 +620,15 @@ def test_actual_open_shell_agpn_publishes_independent_spin_and_unpaired_coordina
     sd = read_trexio_file(fixture, store_tuple=True)[4]
     agpn = build_explicit_common_rank_agpn_from_sd(sd)
     wavefunction = Wavefunction_data(jastrow_data=None, geminal_data=agpn)
-    blocks = wavefunction.get_variational_blocks(
-        state_token=TEST_STATE_TOKEN,
-        opt_J1_param=False,
-        opt_J2_param=False,
-        opt_J3_param=False,
-        opt_geminal=True,
+    blocks = with_orbital_tangent_metrics(
+        wavefunction,
+        wavefunction.get_variational_blocks(
+            state_token=TEST_STATE_TOKEN,
+            opt_J1_param=False,
+            opt_J2_param=False,
+            opt_J3_param=False,
+            opt_geminal=True,
+        ),
     )
     coordinate_map = OptimizationCoordinateMap.from_blocks(blocks)
     names = [block.name for block in blocks]
@@ -674,17 +797,17 @@ def test_device_tie_adjoint_dispatch_structure_is_independent_of_nonzeros():
 def test_real_wavefunction_device_transform_is_real_and_equals_complex_route_real_part(contraction):
     """A real wave function's device transform is real and equals Re of the complex route.
 
-    J2 (Euclidean), J3 (symmetric linear tie) and SD MO (S-Stiefel rows) blocks with
+    J2 (Euclidean), J3 (symmetric linear tie) and SD MO (horizontal rows) blocks with
     real sources take the device real route, both for the full columns and for the
     blockwise ``right=`` contraction used by reduced LM. The same sources cast to
     complex128 with a zero imaginary part force the complex route, which forms the
-    imaginary covector branch and runs the S-Stiefel projection in complex
+    imaginary covector branch and runs the MO-row projection in complex
     arithmetic; the two agree within the coordinate-map pair. The route of a
     rank-local call is the publication's own (``all_real=None``) and equals the
     explicit entry decision ``all_real=True``.
     """
     blocks = case_blocks("j2-j3-sd-real-source")
-    assert {block.tangent_spec.kind for block in blocks} == {"euclidean", "linear_tie", "s_stiefel_rows"}
+    assert {block.tangent_spec.kind for block in blocks} == {"euclidean", "linear_tie", "s_horizontal_rows"}
     cmap = OptimizationCoordinateMap.from_blocks(blocks)
     components = source_components(blocks, (37,), complex_source=False, seed=8860)
     complex_components = [{name: values.astype(np.complex128) for name, values in parts.items()} for parts in components]

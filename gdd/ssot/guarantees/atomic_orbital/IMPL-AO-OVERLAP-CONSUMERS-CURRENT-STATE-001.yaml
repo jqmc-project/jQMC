@@ -1,0 +1,22 @@
+id: IMPL-AO-OVERLAP-CONSUMERS-CURRENT-STATE-001
+kind: implementation
+name: AO-overlap consumers are evaluated from the current AO and MO data
+plain_language: >-
+  The periodic pGTO overlap of compute_overlap_matrix, the S-Stiefel metric (S^{1/2}, S^{-1/2}) that
+  with_orbital_tangent_metrics attaches to an MO-coefficient block, and the MO orthonormality refusal of the Hamiltonian
+  check keep no value between evaluations. After the AO exponents (H2 periodic Cartesian overlap; H2 molecular metric)
+  or the up-spin MO coefficients (H2 molecular orthonormality refusal) are scaled in place through their NumPy
+  storage, a second evaluation on the same objects differs from the first and equals the evaluation on an
+  independently loaded object carrying the same edit: bitwise for the arrays; for the refusal, the untouched
+  orthonormal MOs are accepted and the edited ones are refused with the same message as the fresh load. Full and
+  mixed are judged separately.
+verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001]
+required_evidence:
+- verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_overlap_consumers_follow_in_place_edits.py::test_overlap_consumers_follow_in_place_edits
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {consumer: periodic-overlap}
+    - {consumer: s-stiefel-metric}
+    - {consumer: mo-orthonormality}

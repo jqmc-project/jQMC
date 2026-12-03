@@ -1,5 +1,49 @@
-"""Autograd-free arbitrary-order derivatives for Cartesian-GTO AOs.
+"""AO Cartesian derivative table: autograd-free arbitrary-order AO derivatives.
 
+The quantity
+------------
+:func:`ao_deriv_set` is the one production of this quantity. For a Cartesian GTO leaf
+(molecular ``AOs_cart_gto_data`` or periodic ``AOs_cart_pgto_data`` /
+``AOs_cart_pgto_complex_data``) and electron coordinates ``r_carts`` (N, 3) it returns the
+table of AO derivatives ``d^ax_x d^ay_y d^az_z AO`` for every order ``(ax, ay, az)`` in
+``orders`` (total order <= 3), shape ``(len(orders), num_ao, N)``:
+
+* molecular leaf: the AOs of the leaf;
+* periodic leaf: the image-folded AOs at molecular rank, as :func:`jqmc.atomic_orbital.compute_AOs`
+  returns them (home-cell wrap, image sum with the Bloch phase, wrap-restore phase);
+* ``kernel_rank=True`` (periodic leaf): the image-resolved table of the kernel AOs
+  (``n_image * num_ao`` rows before the fold) at ``r_carts`` as given; the callers pass
+  home-cell coordinates. The stress image-T correction and the tiled-orbital fields
+  need each image separately.
+
+The value, gradient, Laplacian, Hessian and gradient-of-Laplacian are slices or sums of the
+table (:func:`ao_deriv`, :func:`ao_grad`, :func:`ao_laplacian`, :func:`ao_hessian`,
+:func:`ao_gradlap`, :func:`ao_grad_gradlap_hessian`); :func:`j3_basis_derivs` adds the
+spherical-to-Cartesian transform of a spherical leaf. Its debug is
+:func:`_ao_deriv_set_debug`, forward-mode autodiff of the AO value production.
+
+Precision: the table is fp64 in both precision modes (a complex leaf folds in the
+``ao_grad_lap`` complex dtype, which is fp64 in mixed too).
+
+Users: the J3 and determinant sides of the analytic derivatives -- the force
+(``derivatives/force.py``), the periodic stress (``pbc_stress.py``), the kinetic-energy
+gradients (``kinetic.py``), the tiled-orbital fields (``orbital_tiling.py``) and, through
+:func:`j3_basis_derivs`, ``basis.py`` and ``one_move_mesh.py``.
+
+Why it is separate from ``compute_AOs_value_grad_lap``
+------------------------------------------------------
+These callers need the Hessian and the gradient of the Laplacian as well as the value,
+gradient and Laplacian; this table forms all of them from one primitive sweep. Taking the
+value, gradient and Laplacian from ``compute_AOs_value_grad_lap`` instead and only the
+Hessian and gradient-of-Laplacian from this table (measured for issue #1384: CPU, jit of
+``j3_basis_derivs`` over 16 walkers, full precision) costs a second primitive sweep: XLA
+bytes accessed rise 1.4-3.1x and the wall time rises by 15-27% (water ccECP, spherical),
+40% (Ar, spherical), 85% (lithium, spherical pGTO), 70% (lithium, Cartesian pGTO) and 10%
+(lithium k = 0.25). The two routes agree to 1e-16 - 2.5e-15 (normwise, full). So the J3 and
+determinant-side derivatives keep this table.
+
+Method
+------
 Each contracted Cartesian GTO primitive factorizes as
 ``N c * [x^nx e^{-Z x^2}][y^ny e^{-Z y^2}][z^nz e^{-Z z^2}]`` (x = coord - center),
 so any mixed derivative ``d^ax_x d^ay_y d^az_z`` is a product of 1D Hermite-Gaussian
@@ -47,14 +91,22 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from jqmc._precision import get_complex_dtype_jnp
 from jqmc.atomic_orbital import (
     AOs_base_data,
     AOs_cart_gto_data,
+    AOs_cart_pgto_complex_data,
+    AOs_cart_pgto_data,
+    AOs_pGTO_base_data,
     _cart_max_polynomial_order,
     _int_pow_unrolled_cart,
     _reduce_primitives_to_aos,
+    compute_AOs,
 )
 from jqmc.molecular_orbital import MOs_data
+from jqmc.structure import _wrap_into_cell_if_pbc
+
+from .pgto_deriv import _is_complex_pgto, _pgto_kernel_image, sphe_leaf_to_cart
 
 
 def orb_to_cart_pieces(
@@ -168,16 +220,16 @@ def _hermite_z_coeffs(t: jax.Array, n: jax.Array, k: int, pw: dict[int, jax.Arra
     raise ValueError(k)
 
 
-def ao_deriv_set(
+def _kernel_deriv_set(
     aos: AOs_cart_gto_data,
     r_carts: jax.Array,
     orders: tuple[AxisOrder, ...],
 ) -> jax.Array:
-    """Cartesian-GTO AO derivatives of every order in ``orders`` in ONE primitive sweep.
+    """Cartesian-GTO derivatives of the leaf's kernel AOs for every order in ``orders``, in ONE
+    primitive sweep, at ``r_carts`` as given (no wrap, no image fold).
 
     Returns shape ``(len(orders), num_ao_kernel, N)`` (``num_ao_kernel == num_ao`` for a
-    molecular leaf; the kernel rank before the image fold for an image-tiled pGTO leaf, see
-    :func:`jqmc.derivatives.pgto_deriv.pgto_deriv_set`).
+    molecular leaf; the image-tiled kernel rank for a pGTO leaf).
 
     The primitives of a contracted AO share its center and angular powers, so every derivative
     ``prod_i P_{a_i}(t_i; n_i, Z) e^{-Z r^2}`` is a polynomial of degree ``a_x + a_y + a_z`` in Z
@@ -222,6 +274,79 @@ def ao_deriv_set(
     return jnp.stack(out, 0)
 
 
+def ao_deriv_set(
+    aos: AOs_cart_gto_data | AOs_cart_pgto_data | AOs_cart_pgto_complex_data,
+    r_carts: jax.Array,
+    orders: tuple[AxisOrder, ...],
+    *,
+    kernel_rank: bool = False,
+) -> jax.Array:
+    """The AO Cartesian derivative table (the production of this module's quantity).
+
+    Returns shape ``(len(orders), num_ao, N)``: the derivative of every order in ``orders`` of
+    the AOs that :func:`jqmc.atomic_orbital.compute_AOs` returns. A molecular leaf is one
+    primitive sweep (:func:`_kernel_deriv_set`). A periodic pGTO leaf wraps the electrons into
+    the home cell (as ``_compute_AOs`` does) once, sweeps the image-tiled kernel AOs, folds the
+    image axis of all orders with one product against the kernel-AO -> AO map (Bloch phase
+    e^{ik.T} for a complex leaf) and applies the wrap-restore phase once. The restore phase is
+    locally constant in r, so it multiplies every order alike.
+
+    ``kernel_rank=True`` returns the periodic leaf's table before the fold, shape
+    ``(len(orders), num_ao_kernel, N)``, at ``r_carts`` as given (the callers pass home-cell
+    coordinates). For a molecular leaf it changes nothing.
+
+    Pure ``jnp``, so it composes inside the ``jit(vmap(...))`` walker batch -- no host sync."""
+    if kernel_rank or not isinstance(aos, AOs_pGTO_base_data):
+        return _kernel_deriv_set(aos, r_carts, orders)
+    r_j = jnp.asarray(r_carts, jnp.float64)
+    r_w = _wrap_into_cell_if_pbc(aos.structure_data, r_j)
+    raw = _kernel_deriv_set(aos, r_w, orders)  # (n_ord, n_image*num_ao, N) kernel rank
+    # Image fold of all orders as ONE matrix product with the static kernel-AO -> AO map
+    # (one-hot, Bloch phase e^{ik.T} for a complex leaf): the same sum as the leaf's
+    # ``_fold_image_axis``, for a stacked table.
+    _, phase, home = _pgto_kernel_image(aos)
+    fold = (home[:, None] == jnp.arange(int(aos.num_ao))[None, :]) * phase[:, None]  # (n_kernel, num_ao)
+    if _is_complex_pgto(aos):
+        fold = fold.astype(get_complex_dtype_jnp("ao_grad_lap"))
+        raw = raw.astype(fold.dtype)
+    folded = jnp.stack([fold.T @ raw[i] for i in range(raw.shape[0])], 0)  # (n_ord, num_ao, N)
+    if _is_complex_pgto(aos):
+        folded = folded * aos._restore_phase(r_j, "ao_grad_lap")[None, None, :]
+    return folded
+
+
+def _ao_deriv_set_debug(
+    aos: AOs_cart_gto_data | AOs_cart_pgto_data | AOs_cart_pgto_complex_data,
+    r_carts: jax.Array,
+    orders: tuple[AxisOrder, ...],
+    *,
+    kernel_rank: bool = False,
+) -> jax.Array:
+    """Debug of :func:`ao_deriv_set`: forward-mode autodiff of the AO value production.
+
+    Differentiates :func:`jqmc.atomic_orbital.compute_AOs` (``kernel_rank=False``) or, for
+    ``kernel_rank=True``, the Cartesian value kernel that ``compute_AOs`` folds
+    (``AOs_cart_gto_data._compute_AOs``; it wraps r into the home cell itself, which equals the
+    production for home-cell coordinates). Nested ``jax.jacfwd`` per electron, one tensor per
+    total order; same signature and output shape as the production. Compare in full precision:
+    in mixed the AO value is the fp32 ``ao_eval`` zone, while the production is fp64."""
+    orders = tuple(tuple(int(v) for v in o) for o in orders)
+    value_of = AOs_cart_gto_data._compute_AOs if kernel_rank else compute_AOs
+
+    def value(x: jax.Array) -> jax.Array:
+        return value_of(aos, x[None, :])[:, 0]
+
+    tensors = [value]
+    for _ in range(max(sum(o) for o in orders)):
+        tensors.append(jax.jacfwd(tensors[-1]))
+
+    def at(x: jax.Array) -> jax.Array:
+        t = [f(x) for f in tensors]  # t[k]: (num_ao, 3, ..., 3) with k derivative axes
+        return jnp.stack([t[sum(o)][(slice(None),) + (0,) * o[0] + (1,) * o[1] + (2,) * o[2]] for o in orders], 0)
+
+    return jax.vmap(at, out_axes=2)(jnp.asarray(r_carts, jnp.float64))
+
+
 def fields_from_deriv_set(deriv_set: jax.Array, orders: tuple[AxisOrder, ...]) -> tuple[jax.Array, jax.Array, jax.Array]:
     """(grad (3, nao, N), gradlap (3, nao, N), hessian (3, 3, nao, N)) from a ``*_deriv_set``
     output computed for ``orders`` (which must contain :data:`GRAD_GRADLAP_HESS_ORDERS`)."""
@@ -233,166 +358,84 @@ def fields_from_deriv_set(deriv_set: jax.Array, orders: tuple[AxisOrder, ...]) -
 
 
 def ao_deriv(
-    aos: AOs_cart_gto_data,
+    aos: AOs_cart_gto_data | AOs_cart_pgto_data | AOs_cart_pgto_complex_data,
     r_carts: jax.Array,
     order: AxisOrder,
 ) -> jax.Array:
-    """Cartesian-GTO AO derivative of order (ax,ay,az); shape (num_ao, N)."""
+    """AO derivative of order (ax,ay,az); shape (num_ao, N). Order (0, 0, 0) is the AO value."""
     return ao_deriv_set(aos, r_carts, (order,))[0]
 
 
-def ao_grad(aos: AOs_cart_gto_data, r: jax.Array) -> jax.Array:
-    return ao_deriv_set(aos, r, GRAD_ORDERS)
+def ao_grad(aos: AOs_cart_gto_data, r: jax.Array, *, kernel_rank: bool = False) -> jax.Array:
+    """(3, num_ao, N) AO gradient."""
+    return ao_deriv_set(aos, r, GRAD_ORDERS, kernel_rank=kernel_rank)
 
 
 def ao_laplacian(aos: AOs_cart_gto_data, r: jax.Array) -> jax.Array:
+    """(num_ao, N) AO Laplacian."""
     return jnp.sum(ao_deriv_set(aos, r, LAP_ORDERS), axis=0)
 
 
-def ao_gradlap(aos: AOs_cart_gto_data, r: jax.Array) -> jax.Array:
+def ao_gradlap(aos: AOs_cart_gto_data, r: jax.Array, *, kernel_rank: bool = False) -> jax.Array:
     """grad(laplacian AO): (3, num_ao, N) -- the 3rd-order term the kinetic force needs."""
-    terms = ao_deriv_set(aos, r, sum(GRADLAP_ORDERS, ()))  # (9, nao, N), row-major (c, term)
+    terms = ao_deriv_set(aos, r, sum(GRADLAP_ORDERS, ()), kernel_rank=kernel_rank)  # (9, nao, N), row-major (c, term)
     return jnp.sum(terms.reshape((3, 3) + terms.shape[1:]), axis=1)
 
 
-def ao_hessian(aos: AOs_cart_gto_data, r: jax.Array) -> jax.Array:
+def ao_hessian(aos: AOs_cart_gto_data, r: jax.Array, *, kernel_rank: bool = False) -> jax.Array:
     """(3, 3, num_ao, N) symmetric AO Hessian."""
     orders = HESS_ORDERS[0] + (HESS_ORDERS[1][1], HESS_ORDERS[1][2], HESS_ORDERS[2][2])
-    at = dict(zip(orders, ao_deriv_set(aos, r, orders)))
+    at = dict(zip(orders, ao_deriv_set(aos, r, orders, kernel_rank=kernel_rank)))
     return jnp.stack([jnp.stack([at[o] for o in row], 0) for row in HESS_ORDERS], 0)
 
 
-def ao_grad_gradlap_hessian(aos: AOs_cart_gto_data, r: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+def ao_grad_gradlap_hessian(
+    aos: AOs_cart_gto_data, r: jax.Array, *, kernel_rank: bool = False
+) -> tuple[jax.Array, jax.Array, jax.Array]:
     """(grad (3, nao, N), gradlap (3, nao, N), hessian (3, 3, nao, N)) in one primitive sweep
     (the 18 distinct orders of :data:`GRAD_GRADLAP_HESS_ORDERS`)."""
-    return fields_from_deriv_set(ao_deriv_set(aos, r, GRAD_GRADLAP_HESS_ORDERS), GRAD_GRADLAP_HESS_ORDERS)
+    orders = GRAD_GRADLAP_HESS_ORDERS
+    return fields_from_deriv_set(ao_deriv_set(aos, r, orders, kernel_rank=kernel_rank), orders)
 
 
 _J3Fields = tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]
 
 
-def j3_basis_derivs(aos: AOs_base_data | MOs_data, r: jax.Array) -> _J3Fields:
-    """(value, grad, laplacian, hessian, gradlap) of the J3 orbital FIELD, sphe->cart aware.
+def j3_basis_derivs(aos: AOs_base_data, r: jax.Array) -> _J3Fields:
+    """(value, grad, laplacian, hessian, gradlap) of the J3 AO FIELD, sphe->cart aware.
 
-    The three-body Jastrow consumes the real field ``Re(orb)`` (``Jastrow_three_body_data``
-    Re-projects ``compute_orb_api``), and ``Re`` commutes with d/dr, so every returned field is
-    ``Re`` of the matching derivative of the orbital:
-
-    * a bare AO leaf (GTO / pGTO / plane wave / B-spline / composite): ``Re(d^n AO)``;
-    * an MO-backed leaf (``MOs_data``, ``orb = C @ AO``): ``Re(C @ d^n AO)``, contracted on the
-      RAW (pre-``Re``) AO tower of :func:`j3_ao_basis_derivs_raw`. For a complex ``C`` over an AO
-      leaf with a nonzero ``Im AO`` (a twisted plane-wave / pGTO / B-spline leaf or composite
-      child), ``Re(C) @ Re(AO)`` would drop ``-Im(C) @ Im(AO)``, so the projection must
-      come after the MO contraction. For a real ``C`` (or a real AO tower) the two coincide.
-
-    The fields are MO-rank for an MO leaf: the downstream kinetic basis contraction
-    (basis._basis_contract_kinetic_general) chains the MO-level cotangents back through ``C`` to
-    the AO radial params."""
-    if type(aos).__name__ == "MOs_data":
-        C = jnp.asarray(aos._mo_coefficients_jnp)  # (num_mo, num_ao)
-        Av, Ag, Al, Ah, Agl = j3_ao_basis_derivs_raw(aos.aos_data, r)
-        return (
-            jnp.real(C @ Av),
-            jnp.real(jnp.einsum("ma,dan->dmn", C, Ag)),
-            jnp.real(C @ Al),
-            jnp.real(jnp.einsum("ma,dean->demn", C, Ah)),
-            jnp.real(jnp.einsum("ma,dan->dmn", C, Agl)),
-        )
-    return tuple(jnp.real(f) for f in j3_ao_basis_derivs_raw(aos, r))
-
-
-def j3_ao_basis_derivs_raw(aos: AOs_base_data, r: jax.Array) -> _J3Fields:
-    """RAW (pre-``Re``) field tower (value, grad, laplacian, hessian, gradlap) of any J3 AO leaf.
-
-    Shapes: value/laplacian (num_ao, N), grad/gradlap (3, num_ao, N), hessian (3, 3, num_ao, N).
-    Complex for a complex-Bloch (twist) leaf, real otherwise. :func:`j3_basis_derivs` takes ``Re``
-    of it for a bare AO J3 and of ``C @`` it for an MO J3.
-
-    * cart / sphe GTO and cart / sphe pGTO: :func:`j3_gto_basis_derivs_raw` (a sphe-pGTO leaf is
-      de-tiled -> molecular c2s -> re-expanded, with the complex Bloch promotion for a twist);
-    * plane wave (real Gamma or complex twist): ``grad[d] = G_d dval``, ``lap = -|G|^2 val``,
-      ``hess[c,d] = -G_c G_d val``, ``gradlap = -|G|^2 grad`` (``ao.pw_*``);
-    * B-spline (real Gamma or complex twist): value / Laplacian from the forward separable spline,
-      grad / grad-of-Laplacian / Hessian from the shared kinetic kernels (ao._bspline_*_fields), as
-      the geminal kinetic path does;
-    * composite: the CONCATENATION of the child towers along the AO axis (axis -2 in all five
-      shapes), mirroring ``AOs_composite_data._compute_AOs*`` and pgto_deriv.orbital_leaves."""
-    tn = type(aos).__name__
-    if tn == "AOs_composite_data":
-        parts = []
-        for child in aos.children:
-            ctn = type(child).__name__
-            if not ("plane_wave" in ctn or "gto" in ctn or "bspline" in ctn):
-                # Defensive guard: every composite child the builder can emit is handled.
-                raise NotImplementedError(f"j3_basis_derivs: composite child {ctn} not implemented")
-            parts.append(j3_ao_basis_derivs_raw(child, r))
-        return tuple(jnp.concatenate([p[i] for p in parts], axis=-2) for i in range(5))
-    if "plane_wave" in tn:
-        from . import ao as A
-
-        G, val, _dval = A._pw_val_dval(aos, r)
-        g2 = jnp.sum(G * G, axis=1)
-        return val, A.pw_grad(aos, r), -g2[:, None] * val, A.pw_hessian(aos, r), A.pw_gradlap(aos, r)
-    if tn in ("AOs_bspline_data", "AOs_bspline_complex_data"):
-        # A B-spline band has no cart-vs-sphe form / radial basis params (dAO/dR = 0, dAO/dc = 0).
-        from . import ao as A
-
-        val, _gx, _gy, _gz, lap = aos._compute_AOs_value_grad_lap(r)
-        kernel = A._bspline_complex_kinetic_fields if tn == "AOs_bspline_complex_data" else A._bspline_kinetic_fields
-        grad, gradlap, hess = kernel(aos, r)
-        return val, grad, lap, hess, gradlap
-    if tn in ("AOs_cart_gto_data", "AOs_sphe_gto_data") or "pgto" in tn:
-        return j3_gto_basis_derivs_raw(aos, r)
-    # Defensive guard: every J3-orbital AO leaf type is handled above.
-    raise NotImplementedError(f"{tn}: J3-orbital basis -> cart not implemented for this AO leaf type")
+    The three-body Jastrow consumes the real field ``Re(AO)`` of its GTO/pGTO basis
+    (``Jastrow_three_body_data`` Re-projects ``compute_orb_api``), and ``Re`` commutes with d/dr,
+    so every returned field is ``Re`` of the matching derivative of the AO
+    (:func:`j3_gto_basis_derivs_raw`). Shapes: value/laplacian (num_ao, N), grad/gradlap
+    (3, num_ao, N), hessian (3, 3, num_ao, N)."""
+    return tuple(jnp.real(f) for f in j3_gto_basis_derivs_raw(aos, r))
 
 
 def j3_gto_basis_derivs_raw(aos: AOs_base_data, r: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
-    """Raw field tower for one atom-centred GTO/pGTO J3 leaf.
+    """RAW (pre-``Re``) field tower for one atom-centred GTO/pGTO J3 leaf.
 
-    A complex MO J3 needs these pre-``Re`` AO fields after its real MO-rank
-    cotangents are mapped back through ``C.T``.  This preserves
-    ``Re(C @ AO)`` and avoids the invalid ``Re(C) @ Re(AO)`` lowering.
+    Complex for a complex-storage pGTO leaf, real otherwise. A spherical leaf is converted to
+    its Cartesian leaf (:func:`jqmc.derivatives.pgto_deriv.sphe_leaf_to_cart`; a sphe-pGTO leaf is
+    de-tiled -> molecular c2s -> re-expanded) and the fields are transformed back.
     """
     tn = type(aos).__name__
-    if tn == "AOs_cart_gto_data":
+    if tn not in ("AOs_cart_gto_data", "AOs_sphe_gto_data") and "pgto" not in tn:
+        raise NotImplementedError(f"j3_gto_basis_derivs_raw: unsupported AO leaf {tn}")
+    cart, transform = sphe_leaf_to_cart(aos)
+    if "sphe" not in tn:
         return (
-            ao_deriv(aos, r, (0, 0, 0)),
-            ao_grad(aos, r),
-            ao_laplacian(aos, r),
-            ao_hessian(aos, r),
-            ao_gradlap(aos, r),
+            ao_deriv(cart, r, (0, 0, 0)),
+            ao_grad(cart, r),
+            ao_laplacian(cart, r),
+            ao_hessian(cart, r),
+            ao_gradlap(cart, r),
         )
-    if tn == "AOs_sphe_gto_data":
-        from jqmc.atomic_orbital import _aos_sphe_to_cart
-
-        cart, transform = _aos_sphe_to_cart(aos)
-        transform = jnp.asarray(np.asarray(transform))
-        return (
-            transform @ ao_deriv(cart, r, (0, 0, 0)),
-            jnp.einsum("sc,dcn->dsn", transform, ao_grad(cart, r)),
-            transform @ ao_laplacian(cart, r),
-            jnp.einsum("sc,decn->desn", transform, ao_hessian(cart, r)),
-            jnp.einsum("sc,dcn->dsn", transform, ao_gradlap(cart, r)),
-        )
-    if "pgto" in tn:
-        from . import pgto_deriv as P
-
-        if "sphe" in tn:
-            cart, transform = P.sphe_leaf_to_cart(aos)
-            transform = jnp.asarray(np.asarray(transform))
-            return (
-                transform @ P.pgto_value(cart, r),
-                jnp.einsum("sc,dcn->dsn", transform, P.pgto_grad(cart, r)),
-                transform @ P.pgto_laplacian(cart, r),
-                jnp.einsum("sc,decn->desn", transform, P.pgto_hessian(cart, r)),
-                jnp.einsum("sc,dcn->dsn", transform, P.pgto_gradlap(cart, r)),
-            )
-        return (
-            P.pgto_value(aos, r),
-            P.pgto_grad(aos, r),
-            P.pgto_laplacian(aos, r),
-            P.pgto_hessian(aos, r),
-            P.pgto_gradlap(aos, r),
-        )
-    raise NotImplementedError(f"j3_gto_basis_derivs_raw: unsupported AO leaf {tn}")
+    transform = jnp.asarray(np.asarray(transform))
+    return (
+        transform @ ao_deriv(cart, r, (0, 0, 0)),
+        jnp.einsum("sc,dcn->dsn", transform, ao_grad(cart, r)),
+        transform @ ao_laplacian(cart, r),
+        jnp.einsum("sc,decn->desn", transform, ao_hessian(cart, r)),
+        jnp.einsum("sc,dcn->dsn", transform, ao_gradlap(cart, r)),
+    )

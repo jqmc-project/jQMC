@@ -1,0 +1,333 @@
+# The tolerance table of the ledger comparisons.
+#
+# One [zone.<name>] per precision zone of jqmc._precision (ALL_ZONES), plus the
+# host-fp64 zone "host_fp64" for host-side fp64 computations that belong to no
+# other zone. Each zone has:
+#   owner  the layer whose comparisons measure the zone's entries;
+#   fp64   the entry that judges its full comparisons (production vs debug,
+#          debug vs debug, and invariance rows judged by the zone);
+#   mixed  the entry that judges its mixed-vs-full comparisons.
+# An entry is "unmeasured" until the owning layer is migrated; it is then
+# 10 x the largest normwise difference measured over those comparisons in
+# every lane that judges by it, rounded up to a 1-2-5 step. The owner of
+# "host_fp64" is the first migrated layer whose comparisons name it; it is
+# "unassigned" until then.
+#
+# Judgement (normwise, atol = rtol = t): ||a - b||_inf <= t + t * ||ref||_inf.
+# A comparison whose functions cross several zones (a derivative, for example)
+# is judged by the loosest entry over the zones crossed.
+#
+# One [bound.<name>] per error source that is not implementation, route or
+# precision mode. A row that names a bound is judged by it instead of the zone
+# entry and does not enter the measurement of any entry. A bound's value is
+# derived, not measured: it is "underived" here and is evaluated from its
+# derivation with the parameters of the comparison that first names it (a
+# comparison with other parameters gets its own bound entry of the same
+# source).
+#
+# No other number lives in the ledger. The production MO-orthonormality and
+# lambda-normalization checks keep their own constant in jqmc._setting and do
+# not read this table (it is not part of the installed package).
+
+schema = "jqmc-tolerances/1"
+
+# --- layer: AO (atomic_orbital.py) ---
+
+[zone.ao_eval]
+owner = "ao"
+fp64 = "unmeasured"
+mixed = "unmeasured"
+
+[zone.ao_bloch_eval]
+owner = "ao"
+fp64 = "unmeasured"
+mixed = "unmeasured"
+
+[zone.ao_grad_lap]
+owner = "ao"
+fp64 = "unmeasured"
+mixed = "unmeasured"
+
+# --- layer: MO (molecular_orbital.py, orbital_tiling.py) ---
+
+[zone.mo_eval]
+owner = "mo"
+fp64 = "unmeasured"
+mixed = "unmeasured"
+
+[zone.mo_grad]
+owner = "mo"
+fp64 = "unmeasured"
+mixed = "unmeasured"
+
+[zone.mo_lap]
+owner = "mo"
+fp64 = "unmeasured"
+mixed = "unmeasured"
+
+[zone.tiling_eval]
+owner = "mo"
+fp64 = "unmeasured"
+mixed = "unmeasured"
+
+[zone.tiling_grad]
+owner = "mo"
+fp64 = "unmeasured"
+mixed = "unmeasured"
+
+[zone.tiling_lap]
+owner = "mo"
+fp64 = "unmeasured"
+mixed = "unmeasured"
+
+# --- layer: determinant and Jastrow (jastrow_factor.py, determinant.py) ---
+
+[zone.jastrow_eval]
+owner = "determinant-and-jastrow"
+fp64 = "unmeasured"
+mixed = "unmeasured"
+
+[zone.jastrow_grad_lap]
+owner = "determinant-and-jastrow"
+fp64 = "unmeasured"
+mixed = "unmeasured"
+
+[zone.jastrow_grad_lap_carry]
+owner = "determinant-and-jastrow"
+fp64 = "unmeasured"
+mixed = "unmeasured"
+
+[zone.jastrow_ratio]
+owner = "determinant-and-jastrow"
+fp64 = "unmeasured"
+mixed = "unmeasured"
+
+[zone.det_eval]
+owner = "determinant-and-jastrow"
+fp64 = "unmeasured"
+mixed = "unmeasured"
+
+[zone.det_grad_lap]
+owner = "determinant-and-jastrow"
+fp64 = "unmeasured"
+mixed = "unmeasured"
+
+[zone.det_ratio]
+owner = "determinant-and-jastrow"
+fp64 = "unmeasured"
+mixed = "unmeasured"
+
+# --- layer: wavefunction (wavefunction.py) ---
+
+[zone.wf_eval]
+owner = "wavefunction"
+fp64 = "unmeasured"
+mixed = "unmeasured"
+
+[zone.wf_kinetic]
+owner = "wavefunction"
+fp64 = "unmeasured"
+mixed = "unmeasured"
+
+[zone.wf_ratio]
+owner = "wavefunction"
+fp64 = "unmeasured"
+mixed = "unmeasured"
+
+# --- layer: Hamiltonian (coulomb_potential.py, hamiltonians.py) ---
+
+[zone.coulomb]
+owner = "hamiltonian"
+fp64 = "unmeasured"
+mixed = "unmeasured"
+
+[zone.ewald]
+owner = "hamiltonian"
+fp64 = "unmeasured"
+mixed = "unmeasured"
+
+[zone.local_energy]
+owner = "hamiltonian"
+fp64 = "unmeasured"
+mixed = "unmeasured"
+
+# --- layer: drivers (swct.py, used by the MCMC and GFMC drivers only) ---
+
+[zone.swct]
+owner = "drivers"
+fp64 = "unmeasured"
+mixed = "unmeasured"
+
+# --- host-side fp64 computations ---
+
+[zone.host_fp64]
+owner = "unassigned"
+fp64 = "unmeasured"
+mixed = "unmeasured"
+
+# --- named bounds ---
+
+[bound.finite-difference]
+source = "finite-difference"
+value = "underived"
+derivation = """
+Central differences of f with step h, with absolute evaluation errors e_f for
+f and e_a for the analytic derivative.
+Order 2, D f = (f(x+h) - f(x-h)) / (2h):
+  |D f - f'| <= h^2 M3 / 6 + e_f / h + e_a.
+Order 4, D f = (-f(x+2h) + 8 f(x+h) - 8 f(x-h) + f(x-2h)) / (12h):
+  |D f - f'| <= h^4 M5 / 30 + 3 e_f / (2h) + e_a.
+The five-point second difference obeys
+  |D2 f - f''| <= h^4 M6 / 90 + 16 e_f / (3h^2) + e_a.
+A Laplacian sums the truncation and e_f terms over its three axes and includes
+e_a once. M_k is the maximum of |f^(k)| over the stencil. A coordinate
+reduction (phase, fractional or grid coordinate) with error dx adds dx M1 to
+e_f and dx M_(k+1) to e_a. A spline is differenced only inside one polynomial
+piece. Stencil points are exact when x and h are multiples of 2^-q and
+|x| + 2h < 2^(53-q); otherwise add eps64 |x| M1/h for an order-2 or order-4
+first difference, and 17 eps64 |x| M1/(12h^2) per axis for a second
+difference. The value is the bound E maximised over the compared outputs;
+the normwise rule holds with t = E. Finite-difference comparisons run in full
+only.
+"""
+
+[bound.statistics]
+source = "statistics"
+value = "underived"
+derivation = """
+An estimator m of a population value mu from N samples, one sample having
+standard deviation sigma, with effective sample size N_eff = N / tau_int
+(tau_int the integrated autocorrelation time; 1 for independent samples):
+  |m - mu| <= k sigma / sqrt(N_eff),
+k fixed by the accepted false-failure probability p: k = 1 / sqrt(p) for any
+distribution (Chebyshev), or erfc(k / sqrt(2)) = p in the normal limit
+(k = 5 gives p = 5.7e-7). sigma is the exact value where the sampled
+distribution is known; for N(0,1) samples, to leading order in 1/N:
+var(mean) = 1/N, var(sample variance) = 2/N, var(sample skewness) = 6/N,
+var(sample excess kurtosis) = 24/N. With a fixed seed the outcome is
+deterministic; p states how unlikely a correct implementation is to fail for
+an arbitrary seed. The value is k sigma / sqrt(N_eff) maximised over the
+compared outputs (an absolute bound, so t = that value).
+"""
+
+[bound.fit]
+source = "fit"
+value = "underived"
+derivation = """
+A fit (least squares, projection, exponent optimisation) is judged by the
+residual of the represented function on its evaluation set, not by its
+coefficients, whose error scales with a condition number. Value:
+  t = r_stop + e_eval,
+r_stop the stopping rule or acceptance level of the fit on that same residual
+norm, e_eval the fp64 rounding of the residual evaluation (a small multiple of
+eps64 times max(|target|, |fitted|) over the set). For an interpolation of
+order q on a grid of spacing h, r_stop is the interpolation remainder
+C_q h^q M_q (M_q = max |f^(q)| on the grid cell; cubic spline: C_4 = 5/384).
+"""
+
+[bound.iterative-solver]
+source = "iterative-solver"
+value = "underived"
+derivation = """
+An iterative solve is judged by its residual, not by its solution, whose
+error scales with a condition number. For A x = b solved to the relative
+stopping rule ||r|| <= tol ||b|| (tol the solver's own tolerance; the SR
+conjugate gradient uses OPTIMIZER_DEFAULT_CG_TOL unless set), the residual
+recomputed in fp64 after the solve satisfies
+  ||A x - b|| <= tol ||b|| + g + gamma_n (||A|| ||x|| + ||b||),
+gamma_n = n eps64 / (1 - n eps64), n the dimension, and g the gap between the
+residual the solver tests and the true residual (zero when the solver tests
+the recomputed residual; for a recursively updated residual of order eps64
+times the iteration count times ||A|| ||x||). Eigenpairs (H v = lambda S v)
+follow the same rule on ||(H - lambda S) v|| with the eigensolver's stopping
+rule. The norms are those of the stopping rule; the max norm of the normwise
+rule follows from ||r||_inf <= ||r||_2 <= sqrt(n) ||r||_inf.
+"""
+
+[bound.image-sum-truncation]
+source = "image-sum-truncation"
+value = "underived"
+derivation = """
+A periodic AO is the lattice sum of its primitive images. The image list keeps
+each image that can come within its cutoff radius of the home cell, the cutoff
+chosen per primitive so that a dropped image contributes at most tau to the AO
+value at every point of the home cell (tau the per-instance image truncation
+tolerance, default AO_IMAGE_TRUNCATION_ATOL). The error of one AO value is the
+sum over its dropped images:
+  |delta chi| <= tau S,
+S the sum over the dropped images of their maximum over the home cell divided
+by tau, a convergent tail sum fixed by the smallest exponent, the angular
+momentum and the cell (computed from the basis and the cell, not measured).
+An MO value adds the factor max_k sum_mu |C_k,mu|. The value cutoff does not
+bound the tails of AO derivatives; a derivative output needs its own tail sum.
+Instead of this bound a test may set tau <= 1e-12 and compare at the zone
+entry.
+"""
+
+[bound.ewald-tolerance]
+source = "ewald-tolerance"
+value = "underived"
+derivation = """
+The Ewald sum with splitting parameter eta cuts the real-space sum at
+r_c = sqrt(-ln tol) / eta and the reciprocal sum at G_max = 2 eta sqrt(-ln tol)
+(tol the Ewald truncation tolerance, 0 < tol <= exp(-1)). With Q = sum_i |q_i|
+over all charges, the dropped energy is bounded by
+  |delta E| <= Q^2 (T_real / 2 + 2 pi T_recip / V),
+T_real = max over pair displacements x of the sum over images with
+|x + n| > r_c of erfc(eta |x + n|) / |x + n|, and T_recip = the sum over
+|G| > G_max of exp(-G^2 / (4 eta^2)) / G^2 (|S(G)|^2 <= Q^2). Each sum is
+bounded by its tail integral with a lattice-point count bound (a lattice of
+cell volume V and cell diameter d has at most 4 pi (R + d)^3 / (3 V) points
+within radius R of any point; likewise for the reciprocal lattice), evaluated
+for the cell, the charges, eta and tol of the comparison. The bound is
+absolute in Hartree, so t = that value. Instead of this bound a test may run
+at tol = 1e-14 and compare at the zone entry.
+"""
+
+[bound.screen]
+source = "screen"
+value = "underived"
+derivation = """
+A screened production drops AO values, gradient components and Laplacians
+whose absolute value (normalisation and contraction coefficients included) is
+below eps_s = FAST_AO_SCREEN_ABS_BOUND. Each dropped AO quantity is off by at
+most eps_s, so an MO value, gradient component or Laplacian built from them is
+off by at most
+  eps_s max_k sum_mu |C_k,mu|
+(the row-sum norm of the MO coefficients). That is the value for MO-level
+outputs. For an output downstream of the MO values the same per-element
+perturbation of G is carried to the compared form (the scale-free form for a
+quantity with a pole) by first-order propagation, evaluated for the
+comparison that names the bound.
+"""
+
+[bound.ecp-radial-cut]
+source = "ecp-radial-cut"
+value = "underived"
+derivation = """
+A production that applies the radial cut skips the whole angular quadrature
+of an (electron, non-local term) pair whose radial factor |v_t(r)| is below
+eps_c = FAST_ECP_NONLOCAL_RADIAL_CUT. The skipped contribution to the local
+energy of one configuration is v_t(r) (2l + 1) sum_q w_q P_l(cos theta_q)
+Psi(r_q) / Psi(r), with sum_q w_q = 1 and |P_l| <= 1, so
+  |delta e_L| <= eps_c sum over the skipped pairs of (2l + 1) R,
+R = max over the quadrature points of |Psi(r_q) / Psi(r)|. R is unbounded
+near a node of Psi: the comparison is made on inputs away from the nodes,
+and the value takes R from those inputs (a computation on the inputs, not a
+measured error). The bound is absolute in Hartree, so t = that value.
+"""
+
+[bound.screen-and-ecp-radial-cut]
+source = "screen-and-ecp-radial-cut"
+value = "underived"
+derivation = """
+When AO screening and the ECP radial cut are both active, the omitted local
+energy is bounded by the sum of their separately propagated absolute errors.
+For every retained ECP pair, propagate the screen perturbation
+eps_s max_k sum_mu |C_k,mu| through the wavefunction ratio at all angular
+quadrature points. For every radially skipped pair, add
+eps_c (2l + 1) R, with R the maximum absolute wavefunction ratio on that
+pair's quadrature. The comparison is away from wavefunction nodes and both
+terms are evaluated from its inputs. The sum is an absolute Hartree bound,
+so t is that value.
+"""

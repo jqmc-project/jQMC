@@ -36,15 +36,9 @@ cells mean physical cell strain, while molecular cells mean the explicitly non-o
 ``molecular_affine`` coordinate deformation. Both are Rust/XLA implementation capabilities,
 so every generated cell evaluates the XLA oracle and invokes the native kernel. There is no
 N/A subtraction. A missing entry point, refused leaf, shape mismatch, or numerical mismatch
-fails; there is no skip/xfail/allowlist path. The two known port
-gaps exposed this way are:
+fails; there is no skip/xfail/allowlist path. Every J3 cell is a single-leaf GTO / pGTO J3
+(``_J3_KIND in {pgto, complex}``) and IS served. The known port gap exposed this way is:
 
-  * MO-wrapped J3 (``_J3_KIND[ao] == "mo"`` -- composite / plane-wave / B-spline, real OR complex)
-    force/stress: the J3-leaf force/stress kernel needs an atom-centered index the MO-wrapped flat /
-    composite J3 orbital lacks (measured: ``AOs_{bspline,plane_wave}_data`` has no
-    ``_nucleus_index_j3`` / ``_num_ao_kernel``; ``MOs_data`` / ``AOs_composite_data`` mismatch on
-    ``num_ao`` / ``aos_data``). The SAME MO-wrapped-J3 exclusion the c-axis module documents in
-    ``_J3_OK``. (Single-leaf GTO / pGTO J3 -- ``_J3_KIND in {pgto, complex}`` -- IS served.)
   * dense-AO-AGP (``gem == "AGP"``) on a COMPOSITE leaf: the dense-AGP force/stress is ported only
     for the molecular GTO leaves (measured: the composite geminal's ``AOs_composite_data`` orb has no
     ``mo_coefficients`` / ``aos_data`` the kernel reads). Mirrors the c-axis ``_det_okay`` support:

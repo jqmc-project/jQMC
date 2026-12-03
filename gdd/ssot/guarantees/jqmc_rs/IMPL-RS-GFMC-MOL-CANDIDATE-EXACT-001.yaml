@@ -36,14 +36,14 @@ plain_language: >-
   1 to 300 around the 8-MO tile, an AO count with a 16-lane tail, a wrong-shape transpose falling back to the dense
   loop, and five hops of the J3 advance with the mirror checked against a fresh rebuild after each row write. On a
   live three-hop GFMC_n interval that agrees with XLA, the molecular SD leaves (Cartesian and spherical) take the
-  lane-tiled projection (jqmc_rs.gfmc_route_counters index 66), no molecular leaf (SD, AGP, AGPn) ever takes the
-  dense fallback (index 67), and non-molecular leaves reach neither. Full and mixed are judged separately.
+  lane-tiled projection (jqmc_rs.gfmc_route_counters index 63), no molecular leaf (SD, AGP, AGPn) ever takes the
+  dense fallback (index 64), and non-molecular leaves reach neither. Full and mixed are judged separately.
 verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001]
 required_evidence:
 - verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_gfmc_projection.py::test_winv_covers_supported_determinant_and_ao_types
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {pattern: mol_cart_sd_jnone, complex_path: false, build_idx: 3, refresh_idx: 4}
     - {pattern: mol_sphe_sd_jnone, complex_path: false, build_idx: 3, refresh_idx: 4}

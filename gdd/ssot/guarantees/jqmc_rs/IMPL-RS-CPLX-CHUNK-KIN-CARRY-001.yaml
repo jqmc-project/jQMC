@@ -37,7 +37,7 @@ required_evidence:
 - verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_complex_chunk_kin_carry.py::test_complex_chunk_kin_carry_matches_fresh
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {pattern: twist_sphepgto_j12}
     - {pattern: twist_sphepgto_j123}
@@ -45,7 +45,7 @@ required_evidence:
     - {pattern: pgto_pw_twist_jnone}
     - {pattern: bspline_twist_jnone}
   - pytest_node: tests/test_rs_kernel/test_complex_chunk_kin_carry.py::test_complex_chunk_det_base_carry_matches_rebuild
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {pattern: twist_sphepgto_j12}
     - {pattern: twist_sphepgto_j123}
@@ -53,7 +53,7 @@ required_evidence:
     - {pattern: pgto_pw_twist_jnone}
     - {pattern: bspline_twist_jnone}
   - pytest_node: tests/test_rs_kernel/test_complex_chunk_kin_carry.py::test_complex_chunk_carries_match_pre_carry_route
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {pattern: twist_sphepgto_j12}
     - {pattern: twist_sphepgto_j123}
@@ -62,7 +62,7 @@ required_evidence:
     - {pattern: bspline_twist_jnone}
   - pytest_node: tests/test_rs_kernel/test_obs_ctx_equivalence.py::test_run_energy_chunk_complex_fast_equiv_per_step
   - pytest_node: tests/test_rs_kernel/test_rust_route_predicate_counters.py::test_mcmc_chunk_complex_carry_route_counters
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {pattern: twist_sphepgto_j12, hooked: false}
     - {pattern: twist_sphepgto_j12, hooked: true}

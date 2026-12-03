@@ -11,7 +11,8 @@ plain_language: On the all-electron H4 periodic twist H4_pbc_ae_k025_cart.h5 (k_
   over the production AO values and differentiates that complex ln Psi with XLA automatic differentiation; the
   potential is the production real Coulomb/Ewald sum. Re and Im are compared together, strictly in each precision
   mode, and the real-projected reference must be rejected by the same tolerance, so a real projection of Psi, the
-  geminal, the kinetic energy or a derivative fails. The AO leaf, ECP, J3 at a twist and the Rust route
+  geminal, the kinetic energy or a derivative fails. The debug lattice kinetic elements of the AGPn case at its first
+  configuration equal the same reference, Re and Im together. The AO leaf, ECP, J3 at a twist and the Rust route
   are outside this claim.
 verdict_methods:
 - VM-MATH-REFERENCE-001
@@ -141,6 +142,34 @@ required_evidence:
         reference:
           role: independent-complex-reference
           expression: det_ratio_refs
+        precision:
+          full:
+            policy: CMP-ZONE-ALLCLOSE-STRICT-001
+            zones:
+            - ao_eval
+            - jastrow_eval
+            - det_eval
+            - det_ratio
+            - wf_ratio
+          mixed:
+            policy: CMP-ZONE-ALLCLOSE-STRICT-001
+            zones:
+            - ao_eval
+            - jastrow_eval
+            - det_eval
+            - det_ratio
+            - wf_ratio
+  - pytest_node: tests/test_jqmc_kernel/test_complex_twist_value_oracle.py::test_twist_discretized_kinetic_debug_keeps_complex_ratio
+    executable_checks:
+      debug-kinetic-elements:
+        site: tests/test_jqmc_kernel/test_complex_twist_value_oracle.py::test_twist_discretized_kinetic_debug_keeps_complex_ratio#comparison-1
+        comparator: numpy.testing.assert_allclose
+        actual:
+          role: existing-complex-actual
+          expression: np.asarray(elements)
+        reference:
+          role: independent-complex-reference
+          expression: reference
         precision:
           full:
             policy: CMP-ZONE-ALLCLOSE-STRICT-001

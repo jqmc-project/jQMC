@@ -12,7 +12,7 @@ required_evidence:
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection::test_build_pw_design_matrix_orthogonal
     executable_checks:
-      d8-n-443:
+      pair-n-443:
         site: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection.test_build_pw_design_matrix_orthogonal#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -24,14 +24,14 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-LOOSE-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-PW-PROJECTION-FP64-LOOSE-R-PYTHON-FP64-LOOSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-LOOSE-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-PW-PROJECTION-FP64-LOOSE-R-PYTHON-FP64-LOOSE-001
   - pytest_node: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection::test_bspline_weights_partition_of_unity
   - pytest_node: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection::test_spline_interpolates_at_knots
     executable_checks:
-      d8-n-444:
+      pair-n-444:
         site: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection.test_spline_interpolates_at_knots#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -43,15 +43,15 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-PW-PROJECTION-FP64-R-PYTHON-FP64-LOOSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-PW-PROJECTION-FP64-R-PYTHON-FP64-LOOSE-001
   - pytest_node: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection::test_project_pw_to_pw_exact_and_truncation
   - pytest_node: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection::test_fourier_vs_real_pgto_cu
   - pytest_node: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection::test_fourier_vs_real_mixed_li
     executable_checks:
-      d8-n-445:
+      pair-n-445:
         site: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection.test_fourier_vs_real_mixed_li#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -63,14 +63,14 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-RELAXED-R-PW-PROJECTION-FP64-RELAXED-001
+            pair: TOL-PAIR-PW-PROJECTION-FP64-RELAXED-R-PW-PROJECTION-FP64-RELAXED-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-RELAXED-R-PW-PROJECTION-FP64-RELAXED-001
+            pair: TOL-PAIR-PW-PROJECTION-FP64-RELAXED-R-PW-PROJECTION-FP64-RELAXED-001
   - pytest_node: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection::test_fourier_vs_real_pgto_spline_li
   - pytest_node: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection::test_build_gto_pw_matrix_matches_fft_of_real
     executable_checks:
-      d8-n-446:
+      pair-n-446:
         site: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection.test_build_gto_pw_matrix_matches_fft_of_real#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -82,13 +82,13 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-GRID-R-PW-PROJECTION-FP64-LOOSE-001
+            pair: TOL-PAIR-PW-PROJECTION-FP64-GRID-R-PW-PROJECTION-FP64-LOOSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-GRID-R-PW-PROJECTION-FP64-LOOSE-001
+            pair: TOL-PAIR-PW-PROJECTION-FP64-GRID-R-PW-PROJECTION-FP64-LOOSE-001
   - pytest_node: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection::test_project_from_blocks_matches_full_eigh
     executable_checks:
-      d8-n-447:
+      pair-n-447:
         site: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection.test_project_from_blocks_matches_full_eigh#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -100,11 +100,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
+            pair: TOL-PAIR-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
-      d8-n-448:
+            pair: TOL-PAIR-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
+      pair-n-448:
         site: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection.test_project_from_blocks_matches_full_eigh#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -116,11 +116,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-GRID-R-PW-PROJECTION-FP64-GRID-001
+            pair: TOL-PAIR-PW-PROJECTION-FP64-GRID-R-PW-PROJECTION-FP64-GRID-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-GRID-R-PW-PROJECTION-FP64-GRID-001
-      d8-n-449:
+            pair: TOL-PAIR-PW-PROJECTION-FP64-GRID-R-PW-PROJECTION-FP64-GRID-001
+      pair-n-449:
         site: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection.test_project_from_blocks_matches_full_eigh#comparison-3
         comparator: numpy.testing.assert_allclose
         actual:
@@ -132,13 +132,13 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-GRID-R-PW-PROJECTION-FP64-GRID-001
+            pair: TOL-PAIR-PW-PROJECTION-FP64-GRID-R-PW-PROJECTION-FP64-GRID-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-GRID-R-PW-PROJECTION-FP64-GRID-001
+            pair: TOL-PAIR-PW-PROJECTION-FP64-GRID-R-PW-PROJECTION-FP64-GRID-001
   - pytest_node: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection::test_mixed_basis_projection_schur_consistency_cu
     executable_checks:
-      d8-n-450:
+      pair-n-450:
         site: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection.test_mixed_basis_projection_schur_consistency_cu#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -150,13 +150,13 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-SPLINE-RESIDUAL-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-PW-PROJECTION-FP64-SPLINE-RESIDUAL-R-PYTHON-FP64-LOOSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-SPLINE-RESIDUAL-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-PW-PROJECTION-FP64-SPLINE-RESIDUAL-R-PYTHON-FP64-LOOSE-001
   - pytest_node: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection::test_build_gto_design_matrix_batched_matches_per_primitive
     executable_checks:
-      d8-n-451:
+      pair-n-451:
         site: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection.test_build_gto_design_matrix_batched_matches_per_primitive#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -168,13 +168,13 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-LOOSE-R-ATOL-PW-PROJECTION-FP64-LOOSE-001
+            pair: TOL-PAIR-PW-PROJECTION-FP64-LOOSE-R-ATOL-PW-PROJECTION-FP64-LOOSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-LOOSE-R-ATOL-PW-PROJECTION-FP64-LOOSE-001
+            pair: TOL-PAIR-PW-PROJECTION-FP64-LOOSE-R-ATOL-PW-PROJECTION-FP64-LOOSE-001
   - pytest_node: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection::test_reconstruct_pw_orbitals_norm
     executable_checks:
-      d8-n-452:
+      pair-n-452:
         site: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection.test_reconstruct_pw_orbitals_norm#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -186,8 +186,8 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PW-PROJECTION-FP64-NORM-001
+            pair: TOL-PAIR-BIT-EXACT-R-PW-PROJECTION-FP64-NORM-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PW-PROJECTION-FP64-NORM-001
+            pair: TOL-PAIR-BIT-EXACT-R-PW-PROJECTION-FP64-NORM-001
   - pytest_node: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection::test_mixed_full_overlap_condition_qr_reduction_matches_direct_matrix

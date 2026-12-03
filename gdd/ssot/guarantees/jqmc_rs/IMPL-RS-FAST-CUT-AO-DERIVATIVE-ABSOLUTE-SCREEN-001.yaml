@@ -21,7 +21,7 @@ required_evidence:
 - verdict_method: VM-IMPL-BACKEND-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_fast_cut_derivative_screen_bound.py::test_fast_cut_ao_derivative_screen_drops_only_negligible_absolute_terms
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {kind: cart}
     - {kind: sphe}
@@ -33,4 +33,3 @@ required_evidence:
         reference: {role: exact-xla-ao-grad-lap, expression: ref}
         precision:
           full: {policy: CMP-XLA-RUST-STRICT-001, zones: [ao_grad_lap]}
-          mixed: {policy: CMP-XLA-RUST-STRICT-001, zones: [ao_grad_lap]}

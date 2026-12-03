@@ -44,6 +44,11 @@ from tests.test_rs_kernel.conftest import assert_native_ran, assert_no_native_ra
 from tests.test_rs_kernel.test_gfmc_projection import _backend_env
 
 
+_RUST_FP64_ONLY = pytest.mark.skip_mixed_precision(
+    reason="the Rust route computes in fp64 only; mixed precision on it is refused",
+    alternative_guarantee_ref="IMPL-DRVH-RUST-ROUTE-MIXED-REFUSAL-001",
+)
+
 pytestmark = [pytest.mark.with_chdir]
 
 
@@ -92,12 +97,7 @@ def _require_effect(wrong, reference, atol, rtol):
     )
 
 
-@pytest.mark.heavy
-@pytest.mark.parametrize("algorithm", ["conventional", "load-balanced"])
-@pytest.mark.parametrize("backend", ["xla", "rust"])
-@pytest.mark.parametrize("use_swct", [False, True])
-@pytest.mark.parametrize("regime", ["disabled", "outside", "interior"])
-def test_gfmc_sampler_force_moments_match_warped_primal_derivatives(algorithm, backend, use_swct, regime):
+def _gfmc_sampler_force_moments_match_warped_primal_derivatives(algorithm, backend, use_swct, regime):
     """Actual GFMC force buffers equal independently differentiated fixed-state walker moments.
 
     Committed tests/trexio_example_files/H2_ae_ccpvdz_cart.h5: open-boundary AE
@@ -188,3 +188,26 @@ def test_gfmc_sampler_force_moments_match_warped_primal_derivatives(algorithm, b
     np.testing.assert_allclose(actual_hf, expected_hf, atol=atol, rtol=rtol, equal_nan=False)
     np.testing.assert_allclose(actual_pp, expected_pp, atol=atol, rtol=rtol, equal_nan=False)
     np.testing.assert_allclose(actual_cross, expected_cross, atol=atol, rtol=rtol, equal_nan=False)
+
+
+@pytest.mark.heavy
+@pytest.mark.parametrize("algorithm", ["conventional", "load-balanced"])
+@pytest.mark.parametrize("use_swct", [False, True])
+@pytest.mark.parametrize("regime", ["disabled", "outside", "interior"])
+def test_gfmc_sampler_force_moments_match_warped_primal_derivatives(algorithm, use_swct, regime):
+    """XLA route of ``_gfmc_sampler_force_moments_match_warped_primal_derivatives``."""
+    _gfmc_sampler_force_moments_match_warped_primal_derivatives(
+        algorithm=algorithm, backend="xla", use_swct=use_swct, regime=regime
+    )
+
+
+@_RUST_FP64_ONLY
+@pytest.mark.heavy
+@pytest.mark.parametrize("algorithm", ["conventional", "load-balanced"])
+@pytest.mark.parametrize("use_swct", [False, True])
+@pytest.mark.parametrize("regime", ["disabled", "outside", "interior"])
+def test_gfmc_sampler_force_moments_match_warped_primal_derivatives_rust(algorithm, use_swct, regime):
+    """Rust route of ``_gfmc_sampler_force_moments_match_warped_primal_derivatives``; the Rust route computes in fp64 only."""
+    _gfmc_sampler_force_moments_match_warped_primal_derivatives(
+        algorithm=algorithm, backend="rust", use_swct=use_swct, regime=regime
+    )

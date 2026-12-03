@@ -16,7 +16,12 @@ static check fails in the static GDD preflight instead:
   unreviewed ``PYMATGEN_E_*`` constant appears;
 * every case of the TurboRVB provenance record names an existing test
   function, and every recorded reference literal (``historical``) is still
-  assigned in that function with exactly the recorded value.
+  assigned in that function with exactly the recorded value. The values are
+  read with ``ast.literal_eval``: a reference must be written as a literal,
+  and no code of a test module is run. A recorded name is written only by
+  plain top-level assignments before its first read; any other write (an
+  element or attribute store, an augmented assignment, a method call on the
+  name, a write in a nested block or after the first read) is reported.
 """
 
 # Copyright (C) 2024- Kosuke Nakano
@@ -130,44 +135,129 @@ def pymatgen_errors(source: str, reviewed: tuple[str, ...] = REVIEWED_PYMATGEN_C
     return errors
 
 
-def _function_literals(function: ast.FunctionDef) -> dict:
-    """Evaluate only the fixed ``*_turborvb`` / ``*_turbo`` reference assignments of a test body."""
-    namespace: dict = {"np": np}
+def _function_assignments(function: ast.FunctionDef) -> dict[str, ast.expr]:
+    """The value expression of each name assigned by a statement of a test body (the last assignment of a name)."""
+    assigned: dict[str, ast.expr] = {}
     for statement in function.body:
-        if not isinstance(statement, ast.Assign):
-            continue
-        target = statement.targets[0]
-        base = target.value if isinstance(target, ast.Subscript) else target
-        if not isinstance(base, ast.Name):
-            continue
-        if base.id.startswith(("old_r_", "new_r_", "R_AS_turborvb_")) or base.id.endswith(("_turborvb", "_turbo")):
-            exec(compile(ast.Module(body=[statement], type_ignores=[]), "<committed-reference-literal>", "exec"), namespace)
-    return namespace
+        if isinstance(statement, ast.Assign) and len(statement.targets) == 1 and isinstance(statement.targets[0], ast.Name):
+            assigned[statement.targets[0].id] = statement.value
+    return assigned
 
 
-def _recorded_literal(names: dict, key: str):
-    """The source value the provenance record's quantity ``key`` pins, or ``None`` if a name is missing."""
+def _recorded_names(key: str) -> tuple[str, ...]:
+    """The names of the test body that hold the reference literal of the provenance quantity ``key``."""
+    if key == "kinetic":
+        return ("kinc_ref_turborvb",)
+    if key == "potential":
+        return ("vpot_ref_turborvb", "vpotoff_ref_turborvb")
+    if key == "wavefunction_ratio":
+        return ("WF_ratio_ref_turborvb",)
+    if key == "reweight":
+        return ("reweight_turborvb",)
+    if key in ("fa", "fb", "T_ratio", "final_ratio"):
+        return (f"{key}_turbo",)
+    side, _, what = key.partition("_")
+    mapping = {
+        "geminal": f"geminal_{side}_turborvb",
+        "inverse": f"geminal_{side}_inv_turborvb",
+        "S": f"S_{side}_turborvb",
+        "F": f"F_{side}_turborvb",
+        "R_AS": f"R_AS_turborvb_{side}",
+    }
+    return (mapping[what],) if what in mapping else ()
+
+
+def _root_name(node: ast.AST) -> str | None:
+    """The name a subscript or attribute chain starts from (``a`` for ``a[0].b[1]``)."""
+    while isinstance(node, (ast.Subscript, ast.Attribute, ast.Starred)):
+        node = node.value
+    return node.id if isinstance(node, ast.Name) else None
+
+
+def _written_names(target: ast.AST) -> set[str]:
+    """Every name a store target writes to, directly or through an element or attribute."""
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return set().union(*(_written_names(element) for element in target.elts)) if target.elts else set()
+    root = _root_name(target)
+    return {root} if root is not None else set()
+
+
+def _plain_top_level_assignment(statement: ast.stmt) -> str | None:
+    """The name of ``name = <value>``, the one form in which a reference literal may be written."""
+    if isinstance(statement, ast.Assign) and len(statement.targets) == 1 and isinstance(statement.targets[0], ast.Name):
+        return statement.targets[0].id
+    return None
+
+
+def reference_write_errors(function: ast.FunctionDef, names: set[str]) -> list[str]:
+    """Writes to a recorded reference name other than plain assignments before its first use.
+
+    A reference literal may only be written by a top-level statement
+    ``name = <literal>`` of the test body that comes before the first
+    statement reading ``name``. Every other write is reported: an element or
+    attribute store (``name[0] = ...``), an augmented or annotated
+    assignment, ``del``, a loop, ``with``, ``except`` or walrus target, a
+    write inside a nested block, a plain assignment after the first read, and
+    a method call on the name (``name.fill(...)``), which can change the value
+    in place.
+    """
+    errors: list[str] = []
+    plain = {id(statement) for statement in function.body if _plain_top_level_assignment(statement) in names}
+    first_read: dict[str, int] = {}
+    for index, statement in enumerate(function.body):
+        for node in ast.walk(statement):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in names:
+                first_read.setdefault(node.id, index)
+    for index, statement in enumerate(function.body):
+        name = _plain_top_level_assignment(statement)
+        if name in names and index > first_read.get(name, len(function.body)):
+            errors.append(f"{name} is assigned again at line {statement.lineno} after it is read")
+    for node in ast.walk(function):
+        written: set[str] = set()
+        if isinstance(node, ast.Assign) and id(node) not in plain:
+            for target in node.targets:
+                written |= _written_names(target)
+        elif isinstance(node, (ast.AugAssign, ast.AnnAssign)):
+            written |= _written_names(node.target)
+        elif isinstance(node, ast.Delete):
+            for target in node.targets:
+                written |= _written_names(target)
+        elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+            written |= _written_names(node.target)
+        elif isinstance(node, ast.withitem) and node.optional_vars is not None:
+            written |= _written_names(node.optional_vars)
+        elif isinstance(node, ast.NamedExpr):
+            written |= _written_names(node.target)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            written.add(node.name)
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            root = _root_name(node.func.value)
+            if root in names:
+                errors.append(f"{root} is the receiver of a method call at line {node.lineno}")
+        for name in sorted(written & names):
+            errors.append(f"{name} is written at line {node.lineno} other than by a plain assignment before its use")
+    return errors
+
+
+def _recorded_literal(assigned: dict[str, ast.expr], key: str):
+    """The source literal the provenance record's quantity ``key`` pins, or ``None`` if a name is missing.
+
+    The values are read with ``ast.literal_eval``; no code of the test module is
+    run. ``ValueError`` when an assigned value is not a literal.
+    """
+
+    def literal(name: str):
+        return ast.literal_eval(assigned[name])
+
     try:
-        if key == "kinetic":
-            return names["kinc_ref_turborvb"]
         if key == "potential":
-            return names["vpot_ref_turborvb"] + names.get("vpotoff_ref_turborvb", 0)
-        if key == "wavefunction_ratio":
-            return names["WF_ratio_ref_turborvb"]
-        if key == "reweight":
-            return names["reweight_turborvb"]
-        if key in ("fa", "fb", "T_ratio", "final_ratio"):
-            return names[f"{key}_turbo"]
-        side, what = key.split("_", 1)
-        mapping = {
-            "geminal": f"geminal_{side}_turborvb",
-            "inverse": f"geminal_{side}_inv_turborvb",
-            "S": f"S_{side}_turborvb",
-            "F": f"F_{side}_turborvb",
-            "R_AS": f"R_AS_turborvb_{side}",
-        }
-        return names[mapping[what]]
-    except (KeyError, ValueError):
+            offset = literal("vpotoff_ref_turborvb") if "vpotoff_ref_turborvb" in assigned else 0
+            return literal("vpot_ref_turborvb") + offset
+        names = _recorded_names(key)
+        if not names:
+            return None
+        return literal(names[0])
+    except KeyError:
         return None
 
 
@@ -185,9 +275,18 @@ def turborvb_errors(report: dict, module_sources: dict[str, str]) -> list[str]:
         if name not in functions:
             errors.append(f"TurboRVB reference case {name} has no test function in {', '.join(module_sources)}")
             continue
-        names = _function_literals(functions[name])
-        for key, row in sorted(case.get("quantities", {}).items()):
-            literal = _recorded_literal(names, key)
+        assigned = _function_assignments(functions[name])
+        quantities = case.get("quantities", {})
+        reference_names = {recorded_name for key in quantities for recorded_name in _recorded_names(key)}
+        errors.extend(
+            f"TurboRVB reference of {name}: {message}" for message in reference_write_errors(functions[name], reference_names)
+        )
+        for key, row in sorted(quantities.items()):
+            try:
+                literal = _recorded_literal(assigned, key)
+            except ValueError:
+                errors.append(f"TurboRVB reference for {name}/{key} is not written as a literal in its test")
+                continue
             if literal is None:
                 errors.append(f"TurboRVB reference literal for {name}/{key} is missing from its test")
                 continue

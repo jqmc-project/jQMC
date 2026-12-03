@@ -25,7 +25,7 @@ required_evidence:
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_coordinate_map.py::test_layout_fingerprint_is_structural_and_excludes_state_values_and_token
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_coordinate_map.py::test_actual_gamma_and_twist_sd_publishers_build_matched_factor_actions
     executable_checks:
-      d8-n-306:
+      pair-n-306:
         site: tests/test_jqmc_kernel/test_optimizer_coordinate_map.py::test_actual_gamma_and_twist_sd_publishers_build_matched_factor_actions#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -41,7 +41,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-      d8-n-307:
+      pair-n-307:
         site: tests/test_jqmc_kernel/test_optimizer_coordinate_map.py::test_actual_gamma_and_twist_sd_publishers_build_matched_factor_actions#comparison-3
         comparator: numpy.testing.assert_allclose
         actual:
@@ -57,7 +57,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-      d8-n-308:
+      pair-n-308:
         site: tests/test_jqmc_kernel/test_optimizer_coordinate_map.py::test_actual_gamma_and_twist_sd_publishers_build_matched_factor_actions#comparison-4
         comparator: numpy.testing.assert_allclose
         actual:
@@ -75,7 +75,7 @@ required_evidence:
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_coordinate_map.py::test_actual_open_shell_agpn_publishes_independent_spin_and_unpaired_coordinates
     executable_checks:
-      d8-n-309:
+      pair-n-309:
         site: tests/test_jqmc_kernel/test_optimizer_coordinate_map.py::test_actual_open_shell_agpn_publishes_independent_spin_and_unpaired_coordinates#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -96,7 +96,7 @@ required_evidence:
           required_values:
           - '0'
           - '1'
-      d8-n-311:
+      pair-n-311:
         site: tests/test_jqmc_kernel/test_optimizer_coordinate_map.py::test_actual_open_shell_agpn_publishes_independent_spin_and_unpaired_coordinates#comparison-3
         comparator: numpy.testing.assert_allclose
         actual:
@@ -117,7 +117,7 @@ required_evidence:
           required_values:
           - '0'
           - '1'
-      d8-n-310:
+      pair-n-310:
         site: tests/test_jqmc_kernel/test_optimizer_coordinate_map.py::test_actual_open_shell_agpn_publishes_independent_spin_and_unpaired_coordinates#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -129,10 +129,10 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_real_coordinate_map.py::test_encode_exact_real_complex_and_mixed_layouts
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_real_coordinate_map.py::test_mixed_layout_metadata_uses_block_c_order_then_xy_pairs
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_real_coordinate_map.py::test_actions_preserve_float32_complex64_field_precision
@@ -143,11 +143,12 @@ required_evidence:
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_block_metadata.py::test_stiefel_metric_validation_uses_scaled_backward_error
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_block_metadata.py::test_stiefel_backward_error_depends_on_real_precision_not_complex_storage_width
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_block_metadata.py::test_stiefel_metric_builder_accepts_roundoff_negative_overlap
+  - pytest_node: tests/test_jqmc_kernel/test_optimizer_block_metadata.py::test_stiefel_metric_pair_of_near_singular_overlap_is_accepted_under_roundoff
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_sr_tall_real.py::test_local_layout_is_rank_component_sample_order_with_gather_counts
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_sr_tall_real.py::test_tall_routes_preserve_explicit_float32_real_coordinate_dtype
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_sr_tall_real.py::test_internal_tall_target_decodes_once_and_never_persists_sample_dual
     executable_checks:
-      d8-n-312:
+      pair-n-312:
         site: tests/test_jqmc_kernel/test_optimizer_sr_tall_real.py::test_internal_tall_target_decodes_once_and_never_persists_sample_dual#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -159,11 +160,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
-      d8-n-313:
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+      pair-n-313:
         site: tests/test_jqmc_kernel/test_optimizer_sr_tall_real.py::test_internal_tall_target_decodes_once_and_never_persists_sample_dual#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -175,13 +176,13 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-C9-GAMMA-SR-UPDATE-R-C9-GAMMA-SR-UPDATE-001
+            pair: TOL-PAIR-GAMMA-SR-UPDATE-R-GAMMA-SR-UPDATE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-C9-GAMMA-SR-UPDATE-R-C9-GAMMA-SR-UPDATE-001
+            pair: TOL-PAIR-GAMMA-SR-UPDATE-R-GAMMA-SR-UPDATE-001
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_sr_wide_real.py::test_exact_batch_sources_are_transformed_and_centered_once_in_coordinate_order
     executable_checks:
-      d8-n-314:
+      pair-n-314:
         site: tests/test_jqmc_kernel/test_optimizer_sr_wide_real.py::test_exact_batch_sources_are_transformed_and_centered_once_in_coordinate_order#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -193,11 +194,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
-      d8-n-315:
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+      pair-n-315:
         site: tests/test_jqmc_kernel/test_optimizer_sr_wide_real.py::test_exact_batch_sources_are_transformed_and_centered_once_in_coordinate_order#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -209,14 +210,14 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_sr_wide_real.py::test_internal_target_path_covers_uniform_real_and_complex_manifolds
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_sr_wide_real.py::test_mixed_coordinate_decode_matches_real_and_complex_storage_blocks
     executable_checks:
-      d8-n-316:
+      pair-n-316:
         site: tests/test_jqmc_kernel/test_optimizer_sr_wide_real.py::test_mixed_coordinate_decode_matches_real_and_complex_storage_blocks#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -228,13 +229,14 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_sr_tall_real_mpi.py::test_coordinate_force_jackknife_uses_distributed_allreduce_moments
+    required_execution_profiles: [{name: mpi, world_size: 2}]
     executable_checks:
-      d8-n-317:
+      pair-n-317:
         site: tests/test_jqmc_kernel/test_optimizer_sr_tall_real_mpi.py::test_coordinate_force_jackknife_uses_distributed_allreduce_moments#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -246,11 +248,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
-      d8-n-318:
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+      pair-n-318:
         site: tests/test_jqmc_kernel/test_optimizer_sr_tall_real_mpi.py::test_coordinate_force_jackknife_uses_distributed_allreduce_moments#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -262,13 +264,14 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_sr_tall_real_mpi.py::test_unequal_count_full_target_uses_valid_gather_and_nonpersistent_dual
+    required_execution_profiles: [{name: mpi, world_size: 2}]
     executable_checks:
-      d8-n-319:
+      pair-n-319:
         site: tests/test_jqmc_kernel/test_optimizer_sr_tall_real_mpi.py::test_unequal_count_full_target_uses_valid_gather_and_nonpersistent_dual#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -280,10 +283,10 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-C9-GAMMA-SR-UPDATE-R-C9-GAMMA-SR-UPDATE-001
+            pair: TOL-PAIR-GAMMA-SR-UPDATE-R-GAMMA-SR-UPDATE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-C9-GAMMA-SR-UPDATE-R-C9-GAMMA-SR-UPDATE-001
+            pair: TOL-PAIR-GAMMA-SR-UPDATE-R-GAMMA-SR-UPDATE-001
         iterations:
           variable: comparison_iteration
           required_values:
@@ -300,7 +303,7 @@ required_evidence:
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_batch.py::test_jackknife_metadata_rejects_empty_local_bins_and_moment_order
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_step_result.py::test_atomic_update_rejects_bad_publication_before_constructing_candidate
     executable_checks:
-      d8-n-320:
+      pair-n-320:
         site: tests/test_jqmc_kernel/test_optimizer_step_result.py::test_atomic_update_rejects_bad_publication_before_constructing_candidate#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -312,11 +315,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
-      d8-n-321:
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+      pair-n-321:
         site: tests/test_jqmc_kernel/test_optimizer_step_result.py::test_atomic_update_rejects_bad_publication_before_constructing_candidate#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -328,13 +331,15 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_block_metadata.py::test_block_rejects_inconsistent_field_policy_and_storage
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_block_metadata.py::test_coordinate_map_rejects_duplicate_mixed_and_mismatched_tokens
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_block_metadata.py::test_block_rejects_incomplete_structural_metadata
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_block_metadata.py::test_tangent_spec_rejects_invalid_payload_and_mutable_input
+  - pytest_node: tests/test_jqmc_kernel/test_optimizer_block_metadata.py::test_horizontal_row_stages_are_refused_unless_increasing_to_the_row_count
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_block_metadata.py::test_stiefel_metric_builder_rejects_significant_negative_overlap_at_every_scale
+  - pytest_node: tests/test_jqmc_kernel/test_optimizer_block_metadata.py::test_stiefel_metric_builder_rejects_non_positive_definite_near_singular_overlap
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_real_coordinate_map.py::test_scalar_map_rejects_invalid_blocks_and_action_shapes

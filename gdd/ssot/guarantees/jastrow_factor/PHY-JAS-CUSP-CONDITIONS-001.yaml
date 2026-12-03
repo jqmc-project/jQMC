@@ -8,7 +8,7 @@ plain_language: 'The DTN Jastrow always satisfies the physical cusp conditions: 
   and zero-core H-ccECP where Z_eff equals the bare Z, and a jqmc-tool trexio convert-to file of the H2 all-electron
   cc-pVDZ input written with explicit valid molecular cutoffs (--dtn-Lu 3.0 --dtn-Lchi 2.5 --dtn-Lf 2.0), which stores
   them as given and keeps the antiparallel e-e cusp +1/2 and the e-n cusp -1, measured as the jump of the production XLA
-  gradient across each coalescence point. A species mixing elements is refused, and legacy serialized data
+  gradient across each coalescence point. The same convert-to of water with the O ccECP and each H written as a PySCF vanishing ECP (z_core 0, only zero coefficients) keeps the e-e cusp +1/2, the all-electron e-n cusp -1 at the H and zero e-n slope at the O. A species mixing elements is refused, and legacy serialized data
   with apply_en_cusp=False is hard-rejected because its unconstrained chi kink creates a raw local-energy -chi''(0)/r divergence.'
 verdict_methods:
 - VM-PHY-INVARIANT-001
@@ -121,6 +121,18 @@ required_evidence:
         precision:
           full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [jastrow_grad_lap]}
           mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [jastrow_grad_lap]}
+  - pytest_node: tests/test_jqmc_kernel/test_jastrow_dtn.py::test_trexio_convert_to_vanishing_ecp_atom_keeps_all_electron_kato_cusp
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]
+    executable_checks:
+      coalescence-slopes:
+        site: tests/test_jqmc_kernel/test_jastrow_dtn.py::test_trexio_convert_to_vanishing_ecp_atom_keeps_all_electron_kato_cusp#comparison-1
+        comparator: numpy.testing.assert_allclose
+        actual: {role: xla-gradient-coalescence-slopes, expression: slopes}
+        reference: {role: kato-cusp-slopes, expression: '[0.5, -1.0, 0.0]'}
+        precision:
+          full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [jastrow_grad_lap]}
+          mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [jastrow_grad_lap]}
 - verdict_method: VM-ERROR-DISPOSITION-001
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_jastrow_dtn.py::TestDTNElectronNucleusCuspPerSpecies::test_a_species_mixing_elements_is_refused
@@ -167,7 +179,7 @@ required_evidence:
     - {C: 3}
     - {C: 5}
   - pytest_node: tests/test_rs_kernel/test_jastrow_dtn.py::TestDTNRustCuspSlopeEverySmoothness::test_rust_gradient_has_kato_cusps_for_every_smoothness
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {geometry: molecular, C: 3, shape: L1.5-low-order}
     - {geometry: molecular, C: 3, shape: L2.5-high-order}
@@ -193,9 +205,8 @@ required_evidence:
         reference: {role: kato-cusp-slopes, expression: _CUSP_PROBE_EXPECTED}
         precision:
           full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [jastrow_grad_lap]}
-          mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [jastrow_grad_lap]}
   - pytest_node: tests/test_rs_kernel/test_jastrow_dtn.py::TestDTNRustCuspSlopeEverySmoothness::test_rust_cusp_verdict_rejects_legacy_odd_smoothness_sign
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {C: 3}
     - {C: 5}

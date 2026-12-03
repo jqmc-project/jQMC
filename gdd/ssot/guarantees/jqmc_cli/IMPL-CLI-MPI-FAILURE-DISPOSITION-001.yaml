@@ -8,7 +8,8 @@ plain_language: >-
   before runtime cleanup. Successful calls, clean SystemExit(0/None), single-rank jobs,
   uninitialized MPI and finalized MPI do not abort. If control returns from the abort
   interface, the original exception is preserved. Shutdown of an initialized JAX
-  runtime precedes any active MPI finalization. The branch detector uses typed process-runtime interfaces and no
+  runtime precedes any active MPI finalization. The CLI initializes JAX distributed only when the MPI world has
+  several processes, and a failed initialization raises at once; a single-process run does not initialize it. The branch detector uses typed process-runtime interfaces and no
   scientific calculation or electronic fixture.
 verdict_methods: [VM-ERROR-DISPOSITION-001]
 required_evidence:
@@ -26,3 +27,8 @@ required_evidence:
     - {outcome: runtime-error, size: 1, initialized: true, finalized: false, expected_abort: false}
     - {outcome: runtime-error, size: 2, initialized: false, finalized: false, expected_abort: false}
     - {outcome: runtime-error, size: 2, initialized: true, finalized: true, expected_abort: false}
+  - pytest_node: tests/test_jqmc_kernel/test_cli_twist_dispatch.py::test_cli_initializes_jax_distributed_only_for_several_processes
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {size: 1}
+    - {size: 2}

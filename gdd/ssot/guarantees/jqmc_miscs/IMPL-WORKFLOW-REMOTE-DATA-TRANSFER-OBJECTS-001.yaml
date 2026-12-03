@@ -1,0 +1,33 @@
+id: IMPL-WORKFLOW-REMOTE-DATA-TRANSFER-OBJECTS-001
+kind: implementation
+name: Workspace objects put to or fetched from a remote machine arrive at the mapped remote or local directory
+plain_language: >-
+  For a server machine with machine_type remote, Data_transfer.put_objects copies objects of a
+  local work directory under the localhost workspace root to the same relative directory under
+  the remote workspace root, and Data_transfer.get_objects copies them back. Without a list of
+  objects the whole work directory tree is copied, empty directories included. With a list, a
+  named file arrives byte-identical, a named directory arrives with its whole subtree, every
+  top-level file matching a listed glob arrives, and no other entry of the source appears at
+  the target. In both cases the source is left unchanged, and exclude patterns naming entries
+  exactly remove those entries at every depth (a matching directory with everything below it)
+  while every other entry arrives. get_objects skips a listed object that is missing on the
+  server when it matches an optional pattern and still fetches the other listed objects; a
+  missing object that is not optional raises FileNotFoundError naming the remote path. A work
+  directory in a tree disjoint from the localhost workspace root (its path does not contain the
+  root path) raises ValueError in both directions and nothing is moved, and put_objects in safe mode raises FileNotFoundError when the remote
+  workspace root does not exist, without writing on the server. The reference is the file
+  system: the tree written at the source compared with the tree read back at the target, with
+  the remote side served by an in-process paramiko SSH/SFTP server on a socket pair (no
+  network). This is a precision-independent Python workflow contract, judged in full and mixed
+  precision.
+verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001]
+required_evidence:
+- verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
+  nodes:
+  - pytest_node: tests/test_jqmc_workflow/test_machine_remote_dir_transfer.py::test_objects_without_a_list_sync_the_whole_work_dir
+  - pytest_node: tests/test_jqmc_workflow/test_machine_remote_dir_transfer.py::test_listed_objects_files_directories_and_globs_are_moved
+  - pytest_node: tests/test_jqmc_workflow/test_machine_remote_dir_transfer.py::test_objects_exclude_patterns_apply_at_every_depth
+  - pytest_node: tests/test_jqmc_workflow/test_machine_remote_dir_transfer.py::test_get_objects_skips_a_missing_optional_object_and_fetches_the_rest
+  - pytest_node: tests/test_jqmc_workflow/test_machine_remote_dir_transfer.py::test_get_objects_of_a_missing_required_object_raises
+  - pytest_node: tests/test_jqmc_workflow/test_machine_remote_dir_transfer.py::test_objects_with_a_work_dir_in_a_disjoint_tree_raise
+  - pytest_node: tests/test_jqmc_workflow/test_machine_remote_dir_transfer.py::test_put_objects_in_safe_mode_refuses_a_missing_server_root

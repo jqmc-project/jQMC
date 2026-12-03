@@ -1,9 +1,9 @@
 """Coherent value-scale bias of the periodic spherical pGTO value routes (issue #145).
 
 In mixed precision the standalone AO value kernels (XLA ``compute_AOs`` through the
-non-guarded periodic branch of ``AOs_sphe_gto_data._compute_AOs``, and the Rust f32 value
-kernel behind ``jqmc_rs.compute_AOs`` / ``compute_AOs_exact``) evaluate the coordinate
-dependent part (r^2, exp) in float32. The electron-independent radial factor
+non-guarded periodic branch of ``AOs_sphe_gto_data._compute_AOs``) evaluates the coordinate
+dependent part (r^2, exp) in float32; the Rust ``jqmc_rs.compute_AOs`` / ``compute_AOs_exact``
+compute in fp64 only. The electron-independent radial factor
 N_n N_lm c and the exponent Z must stay at storage precision and enter the value through ONE
 rounding of the primitive product; otherwise the float32 rounding of N_n, N_lm, c or of Z
 inside exp(-Z r^2) is carried coherently into every value of that primitive.
@@ -13,7 +13,7 @@ inverse of the geminal built from these values with the float64 AO gradient / La
 kernels, so such a coherent value bias shifts e_L systematically. Rounding the
 normalization pieces to float32 separately gives the mixed periodic value a ~0.9
 float32-eps coherent bias on the diffuse s shell of the periodic Gamma sphe-pGTO fixture,
-and the native e_L then does not close with its components
+and the e_L then does not close with its components
 (``test_mcmc_e_L_component_closure[pbc_gamma_sphepgto_j12_pade]``).
 
 The reference route is the fused value of ``compute_AOs_value_grad_lap``, whose radial and
@@ -146,12 +146,6 @@ def _assert_no_coherent_scale_bias(route):
 
 
 @pytest.mark.light
-def test_sphe_pgto_xla_value_has_no_coherent_scale_bias():
-    """XLA ``compute_AOs`` periodic sphe-pGTO s-AO values carry no coherent scale bias vs the fused value."""
-    _assert_no_coherent_scale_bias("xla_compute_AOs")
-
-
-@pytest.mark.light
 @pytest.mark.parametrize("route", ["rust_compute_AOs_exact", "rust_compute_AOs"])
 def test_sphe_pgto_rust_value_has_no_coherent_scale_bias(route):
     """Rust periodic sphe-pGTO s-AO values carry no coherent scale bias vs the (XLA) fused value."""
@@ -230,7 +224,7 @@ def _independent_s_lattice_sums(aos, points):
 
 
 @pytest.mark.light
-@pytest.mark.parametrize("route", list(_INDEPENDENT_ROUTES))
+@pytest.mark.parametrize("route", ["rust_compute_AOs_exact", "rust_compute_AOs"])
 def test_sphe_pgto_value_has_no_coherent_scale_bias_vs_independent_lattice_sum(route):
     """Periodic sphe-pGTO s-AO values carry no coherent scale bias vs an independent fp64 lattice sum."""
     aos, points = _leaf_and_points()

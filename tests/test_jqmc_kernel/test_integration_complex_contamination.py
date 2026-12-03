@@ -80,7 +80,7 @@ from jqmc.hamiltonians import Hamiltonian_data, compute_local_energy
 from jqmc.jastrow_factor import Jastrow_data
 from jqmc.jqmc_mcmc import MCMC
 from jqmc.trexio_wrapper import read_trexio_file
-from jqmc.wavefunction import Wavefunction_data
+from jqmc.wavefunction import Wavefunction_data, with_orbital_tangent_metrics
 
 
 @pytest.fixture(scope="module")
@@ -203,16 +203,16 @@ class TestComplexBlochPath:
             comput_log_WF_param_deriv=True,
         )
         mcmc.run(num_mcmc_steps=30)
-        blocks = lithium_k025_ham.wavefunction_data.get_variational_blocks(
-            state_token=("test", 0),
-            opt_geminal=True,
+        blocks = with_orbital_tangent_metrics(
+            lithium_k025_ham.wavefunction_data,
+            lithium_k025_ham.wavefunction_data.get_variational_blocks(state_token=("test", 0), opt_geminal=True),
         )
         mo_up = next(block for block in blocks if block.name == "mo_coefficients_up")
         assert (mo_up.field, mo_up.derivative_policy, mo_up.sync_scope, mo_up.tangent_spec.kind) == (
             "complex",
             "wirtinger_pair",
             "sampler",
-            "s_stiefel_rows",
+            "s_horizontal_rows",
         )
         gF_mean, gF_std = mcmc.get_gF(num_mcmc_warmup_steps=5, num_mcmc_bin_blocks=5, blocks=blocks)
         assert np.all(np.isfinite(gF_mean))

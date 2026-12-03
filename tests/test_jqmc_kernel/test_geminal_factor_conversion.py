@@ -224,8 +224,10 @@ class TestAOToMOFactorConversion:
         occupations = np.diag(np.asarray(converted.lambda_matrix)[:, :4])
 
         np.testing.assert_allclose(C_up.conj() @ C_up.T, np.eye(4), atol=ATOL_PYTHON_FP64_TIGHT, rtol=RTOL_PYTHON_FP64_LOOSE)
+        # The retained spectrum, normalized to <G|G> = sum_k lambda_k^2 = N_dn = 2.
+        retained = np.array([5.0, 4.0, 3.0, 0.0])
         np.testing.assert_allclose(
-            occupations, np.array([5.0, 4.0, 3.0, 0.0]), atol=ATOL_PYTHON_FP64_TIGHT, rtol=RTOL_PYTHON_FP64_LOOSE
+            occupations, retained * np.sqrt(2.0 / np.sum(retained**2)), atol=ATOL_PYTHON_FP64_TIGHT, rtol=RTOL_PYTHON_FP64_LOOSE
         )
 
     def test_ao_factorization_rejects_ambiguous_magnitude_cutoff(self, monkeypatch):
@@ -280,8 +282,10 @@ class TestAOToMOFactorConversion:
         occupations = np.diag(np.asarray(converted.lambda_matrix)[:, :4])
         round_trip = AGP_data.convert_from_MOs_to_AOs(converted)
 
+        # The retained spectrum, normalized to <G|G> = sum_k lambda_k^2 = N_dn = 2.
+        retained = np.array([5.0, -4.0, 3.0, 0.0])
         np.testing.assert_allclose(
-            occupations, np.array([5.0, -4.0, 3.0, 0.0]), atol=ATOL_PYTHON_FP64_TIGHT, rtol=RTOL_PYTHON_FP64_LOOSE
+            occupations, retained * np.sqrt(2.0 / np.sum(retained**2)), atol=ATOL_PYTHON_FP64_TIGHT, rtol=RTOL_PYTHON_FP64_LOOSE
         )
         np.testing.assert_allclose(C_dn, np.conj(C_up), atol=ATOL_PYTHON_FP64_TIGHT, rtol=RTOL_PYTHON_FP64_LOOSE)
         np.testing.assert_allclose(

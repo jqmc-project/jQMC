@@ -15,7 +15,7 @@ required_evidence:
 - verdict_method: VM-IMPL-BACKEND-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_rs_complex_twist_param_parity.py::test_rs_open_shell_twist_agpn_real_el_matches_xla
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {block: paired}
     - {block: unpaired}

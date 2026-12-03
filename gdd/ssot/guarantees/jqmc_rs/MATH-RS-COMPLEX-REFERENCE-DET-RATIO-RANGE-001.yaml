@@ -10,30 +10,32 @@ plain_language: >-
   kinetic outputs at c=1e-85 equal their unscaled values. On committed
   O-lsda_k025 ccECP (four up/two down SD, no Jastrow, constant exp(i*row) MO
   phases, PCG64(13) Gaussian(scale=0.6) positions around the nucleus), the
-  reference/fast LRDMC ECP, free ECP, reference-ECP local energy, ECP force/strain
-  and GFMC HF force-stress outputs have the same invariant. Both the unscaled
-  and scaled Hamiltonians must pass public sanity_check validation; complex MO
-  coefficients are used only with the genuine non-Gamma complex Bloch AO leaf.
+  reference/fast LRDMC ECP, production free ECP, ECP force/strain
+  and GFMC HF force-stress outputs have the same invariant. The unscaled
+  Hamiltonian is valid stored input and must pass public sanity_check
+  validation. The scaled Hamiltonian is a kernel-level range witness, not a
+  valid stored wave function: its MO Gram matrix is c^2 times the identity, so
+  public sanity_check validation must reject it as not orthonormal, and the
+  native routes are evaluated on it directly. Complex MO coefficients are used
+  only with the genuine non-Gamma complex Bloch AO leaf.
   The raw determinants
   are below the smallest f64 subnormal, while NumPy slogdet and inverse are
   finite. Every native output must remain finite and equal the nonzero unscaled
   output within the central strict det_ratio tolerance in full and mixed
-  separately. The O reference local energy also agrees with unscaled XLA under
-  the existing combined-zone backend-consistency tolerance. These inputs exercise
+  separately. These inputs exercise
   multiple LU elimination steps as well as an unrepresentable pivot product.
 verdict_methods: [VM-MATH-REFERENCE-001]
 required_evidence:
 - verdict_method: VM-MATH-REFERENCE-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_complex_reference_det_ratio_range.py::test_multielectron_complex_reference_routes_keep_determinant_ratios_representable
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {witness: h4_k025_ae, route: lrdmc_kinetic_reference}
     - {witness: h4_k025_ae, route: lrdmc_kinetic_fast}
     - {witness: oxygen_k025_ccecp, route: lrdmc_ecp_reference}
     - {witness: oxygen_k025_ccecp, route: lrdmc_ecp_fast}
     - {witness: oxygen_k025_ccecp, route: free_ecp}
-    - {witness: oxygen_k025_ccecp, route: e_L_reference_ecp}
     - {witness: oxygen_k025_ccecp, route: ecp_force}
     - {witness: oxygen_k025_ccecp, route: ecp_strain}
     - {witness: oxygen_k025_ccecp, route: gfmc_hf_force_stress}

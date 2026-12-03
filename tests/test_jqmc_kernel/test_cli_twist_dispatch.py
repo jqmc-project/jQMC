@@ -125,6 +125,57 @@ def test_cli_process_entrypoint_finalizes_distributed_runtimes(monkeypatch, rais
 
 
 @pytest.mark.light
+@pytest.mark.parametrize("size", [1, 2])
+@pytest.mark.gdd_electron_configuration(
+    mode="not-required", reason="CLI start-up control flow stopped before any Hamiltonian is read."
+)
+def test_cli_initializes_jax_distributed_only_for_several_processes(monkeypatch, tmp_path, size):
+    """Several MPI processes initialize JAX distributed and a failed initialization raises; one process does not initialize.
+
+    The MPI world size is supplied and JAX distributed is reported not yet
+    initialized; the run is stopped at the rank-count check that follows the
+    initialization.
+    """
+    import logging
+    from types import SimpleNamespace
+
+    import toml
+
+    class _ReachedRankCheck(Exception):
+        pass
+
+    calls = []
+
+    def failing_initialize():
+        calls.append("initialize")
+        raise RuntimeError("distributed initialization sentinel")
+
+    def stop_at_rank_check():
+        raise _ReachedRankCheck
+
+    path = tmp_path / "start.toml"
+    path.write_text(toml.dumps({"control": {}}), encoding="utf-8")
+    for proxy_var in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
+        monkeypatch.delenv(proxy_var, raising=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["jqmc", str(path)])
+    monkeypatch.setattr(jqmc_cli, "MPI", SimpleNamespace(COMM_WORLD=SimpleNamespace(Get_rank=lambda: 0, Get_size=lambda: size)))
+    monkeypatch.setattr(jqmc_cli, "getLogger", lambda name: logging.Logger("cli-distributed-start"))
+    monkeypatch.setattr(jqmc_cli.jax.distributed, "is_initialized", lambda: False)
+    monkeypatch.setattr(jqmc_cli, "_initialize_jax_distributed", failing_initialize)
+    monkeypatch.setattr(jqmc_cli, "_check_mpi4py_jax_distribution_consistency", stop_at_rank_check)
+
+    if size > 1:
+        with pytest.raises(RuntimeError, match="distributed initialization sentinel"):
+            jqmc_cli._cli()
+        assert calls == ["initialize"]
+    else:
+        with pytest.raises(_ReachedRankCheck):
+            jqmc_cli._cli()
+        assert calls == []
+
+
+@pytest.mark.light
 @pytest.mark.parametrize(
     "outcome,size,initialized,finalized,expected_abort",
     [
@@ -624,7 +675,7 @@ def test_twist_dispatch_prints_the_hamiltonian_summary_once(tmp_path, monkeypatc
 
     import jqmc._twist_average as twist_average
     from jqmc.jqmc_miscs import cli_parameters
-    from jqmc.output_parser import parse_system_info
+    from tests.test_jqmc_kernel._printed_output import recorded_values
 
     class _ReachedDriver(Exception):
         pass
@@ -657,5 +708,5 @@ def test_twist_dispatch_prints_the_hamiltonian_summary_once(tmp_path, monkeypatc
         )
     text = "\n".join(record.getMessage() for record in caplog.records)
     assert text.count("Printing out information in hamiltonian_data instance.") == 1
-    system = parse_system_info(text)
+    system = recorded_values([record.msg for record in caplog.records])["system"]
     assert system["pbc"] is True and system["lattice_vectors"] is not None

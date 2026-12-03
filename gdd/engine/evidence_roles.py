@@ -47,8 +47,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 ROLE_PATH = "gdd/ssot/evidence_roles.yaml"
-OBSERVATION_FIELDS = ("kind", "expression", "actual", "reference", "tolerance_arguments")
-COMPARISON_KINDS = {"exact-comparison", "tolerance-comparison", "numerical-bound"}
+OBSERVATION_FIELDS = ("expression", "actual", "reference", "tolerance_arguments")
 TOLERANCE_METHODS = {
     "VM-NUM-COMPLEX-ECP-FD-001",
     "VM-MATH-COMPLEX-ECP-CONSUMPTION-001",
@@ -128,11 +127,6 @@ def role_errors(declaration, observations, checks, methods):
             errors.append(f"{name}: role requires explicit observations")
             continue
         assigned.extend(role["observations"])
-        kinds = {source[identity]["kind"] for identity in role["observations"] if identity in source}
-        if role["method"] in TOLERANCE_METHODS and "tolerance-comparison" not in kinds:
-            errors.append(f"{name}: this role's method requires its own direct tolerance comparison")
-        if role["method"] in COMPARISON_METHODS and not kinds.intersection(COMPARISON_KINDS):
-            errors.append(f"{name}: this role's method requires its own direct comparison")
         if not isinstance(role["checks"], list) or not isinstance(role["source_only"], dict):
             errors.append(f"{name}: invalid check or source-only declaration")
             continue

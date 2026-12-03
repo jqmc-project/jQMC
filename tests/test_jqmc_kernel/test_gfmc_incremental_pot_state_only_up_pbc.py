@@ -76,6 +76,8 @@ from jqmc.jqmc_gfmc import (
     _gfmc_pot_active,
 )
 from jqmc.molecular_orbital import MOs_data
+from tests._orthonormal_fixture_mos import loewdin_rows
+from tests._pairing_matrix_norm import orbital_gram
 from tests.test_jqmc_kernel.test_gfmc_incremental_pot_state_ae_pbc import (
     _ALAT,
     _assert_state_matches_full,
@@ -93,11 +95,16 @@ _SEED = 20261012
 
 
 def _build_only_up_ham(n_up):
-    """H4_pbc_ae_cart.h5 Coulomb data with an ``n_up``-up / 0-down Slater determinant (identity MO rows)."""
+    """H4_pbc_ae_cart.h5 Coulomb data with an ``n_up``-up / 0-down Slater determinant.
+
+    The MO rows are the first ``n_up`` AO rows, constructed orthonormal in the AO overlap
+    (NumPy Loewdin).
+    """
     ham = _build_ham()
     aos = ham.wavefunction_data.geminal_data.orb_data_up_spin.aos_data
     assert aos.num_ao >= n_up
-    mos = MOs_data.build(aos_data=aos, mo_coefficients=jnp.eye(aos.num_ao)[:n_up])
+    rows = loewdin_rows(np.eye(aos.num_ao)[:n_up], orbital_gram(aos))
+    mos = MOs_data.build(aos_data=aos, mo_coefficients=jnp.asarray(rows))
     geminal = SD_data.build(num_electron_up=n_up, num_electron_dn=0, mos_up=mos, mos_dn=mos, time_reversal=False)
     ham = ham.replace(wavefunction_data=ham.wavefunction_data.replace(geminal_data=geminal))
     ham.sanity_check()

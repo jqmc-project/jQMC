@@ -2,7 +2,8 @@ id: NUM-ORBITAL-ELEMENTARY-DERIVATIVE-MIXED-FIDELITY-001
 kind: numerical
 name: Complex orbital and elementary derivatives retain full production fidelity in mixed
 plain_language: On the existing deterministic AO leaves (including complex twist, high l and straddling-cell points),
-  complex-coefficient periodic MOs, AO-converted H2 geminal, isolated Cartesian-twist ECP basis blocks, Legendre
+  complex-coefficient periodic MOs, AO-converted H2 geminal, isolated Cartesian-twist ECP basis blocks, the rank-one
+  twist ECP parameter source and the twist e_L c-source with a real J3 basis, Legendre
   l=0..6 closed-interval grid and Li QE twist-grid corners, mixed analytical derivatives retain the same independently
   rebuilt full analytical route. Each finite nonempty homogeneous component or parameter leaf is judged by the central
   orbital_derivative or parameter_derivative block infinity-norm budget, without new constants. Factories rebuild
@@ -86,6 +87,47 @@ required_evidence:
           mixed:
             policy: CMP-MIXED-FULL-FIDELITY-001
             quantity_class: orbital_derivative
+  - pytest_node: tests/test_jqmc_kernel/test_jqmc_derivatives.py::test_twist_real_j3_ecp_c_source_matches_per_config_recompute
+    required_precision_modes:
+    - mixed
+    required_parameter_cases:
+    - {}
+    executable_checks:
+      mixed-production-vs-full-production:
+        site: tests/test_jqmc_kernel/_orbital_mixed_fidelity.py::assert_mixed_parameter_derivative_fidelity#helper-inequality-1
+        comparator: python.inequality
+        actual:
+          role: mixed-analytical-derivative-block
+          expression: mixed_block
+        reference:
+          role: independently-rebuilt-full-analytical-derivative-block
+          expression: full_block
+        precision:
+          mixed:
+            policy: CMP-MIXED-FULL-FIDELITY-001
+            quantity_class: parameter_derivative
+  - pytest_node: tests/test_jqmc_kernel/test_jqmc_derivatives.py::test_twist_real_j3_e_l_c_source_matches_autodiff
+    required_precision_modes:
+    - mixed
+    required_parameter_cases:
+    - twist_stem: lithium_k025.h5
+      gamma_stem: lithium.h5
+    - twist_stem: H2_pbc_ae_k025_sphe.h5
+      gamma_stem: H2_pbc_ae_sphe.h5
+    executable_checks:
+      mixed-production-vs-full-production:
+        site: tests/test_jqmc_kernel/_orbital_mixed_fidelity.py::assert_mixed_parameter_derivative_fidelity#helper-inequality-1
+        comparator: python.inequality
+        actual:
+          role: mixed-analytical-derivative-block
+          expression: mixed_block
+        reference:
+          role: independently-rebuilt-full-analytical-derivative-block
+          expression: full_block
+        precision:
+          mixed:
+            policy: CMP-MIXED-FULL-FIDELITY-001
+            quantity_class: parameter_derivative
   - pytest_node: tests/test_jqmc_kernel/test_cart_twist_ecp_basis.py::test_cart_twist_nonlocal_basis_matches_autodiff
     required_precision_modes:
     - mixed
@@ -340,3 +382,61 @@ required_evidence:
           mixed:
             policy: CMP-MIXED-FULL-FIDELITY-001
             quantity_class: orbital_derivative
+  - pytest_node: tests/test_jqmc_kernel/test_cart_twist_ecp_basis.py::test_cart_twist_nonlocal_contracted_basis_matches_autodiff
+    required_precision_modes:
+    - mixed
+    required_parameter_cases:
+    - {}
+    executable_checks:
+      mixed-production-vs-full-production:
+        site: tests/test_jqmc_kernel/_orbital_mixed_fidelity.py::assert_mixed_parameter_derivative_fidelity#helper-inequality-1
+        comparator: python.inequality
+        actual:
+          role: mixed-analytical-derivative-block
+          expression: mixed_block
+        reference:
+          role: independently-rebuilt-full-analytical-derivative-block
+          expression: full_block
+        precision:
+          mixed:
+            policy: CMP-MIXED-FULL-FIDELITY-001
+            quantity_class: parameter_derivative
+  - pytest_node: tests/test_jqmc_kernel/test_qe_twist_grid_composite.py::test_twist_grid_composite_contracted_basis_is_live
+    required_precision_modes:
+    - mixed
+    required_parameter_cases:
+    - quantity: ln_Psi
+    - quantity: e_L
+    executable_checks:
+      mixed-production-vs-full-production:
+        site: tests/test_jqmc_kernel/_orbital_mixed_fidelity.py::assert_mixed_parameter_derivative_fidelity#helper-inequality-1
+        comparator: python.inequality
+        actual:
+          role: mixed-analytical-derivative-block
+          expression: mixed_block
+        reference:
+          role: independently-rebuilt-full-analytical-derivative-block
+          expression: full_block
+        precision:
+          mixed:
+            policy: CMP-MIXED-FULL-FIDELITY-001
+            quantity_class: parameter_derivative
+  - pytest_node: tests/test_jqmc_kernel/test_cart_twist_ecp_basis.py::test_cart_twist_nonlocal_contracted_basis_rejects_real_projected_weights
+    required_precision_modes:
+    - mixed
+    required_parameter_cases:
+    - {}
+    executable_checks:
+      mixed-production-vs-full-production:
+        site: tests/test_jqmc_kernel/_orbital_mixed_fidelity.py::assert_mixed_parameter_derivative_fidelity#helper-inequality-1
+        comparator: python.inequality
+        actual:
+          role: mixed-analytical-derivative-block
+          expression: mixed_block
+        reference:
+          role: independently-rebuilt-full-analytical-derivative-block
+          expression: full_block
+        precision:
+          mixed:
+            policy: CMP-MIXED-FULL-FIDELITY-001
+            quantity_class: parameter_derivative

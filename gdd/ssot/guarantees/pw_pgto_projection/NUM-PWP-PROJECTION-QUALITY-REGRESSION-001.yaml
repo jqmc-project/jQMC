@@ -12,7 +12,7 @@ required_evidence:
   - pytest_node: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection::test_project_pw_to_pgto_li_fidelity
   - pytest_node: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection::test_projection_coefficients_reproduce_residual
     executable_checks:
-      d8-n-453:
+      pair-n-453:
         site: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection.test_projection_coefficients_reproduce_residual#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -24,10 +24,10 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-SPLINE-RESIDUAL-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-PW-PROJECTION-FP64-SPLINE-RESIDUAL-R-PYTHON-FP64-LOOSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-SPLINE-RESIDUAL-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-PW-PROJECTION-FP64-SPLINE-RESIDUAL-R-PYTHON-FP64-LOOSE-001
   - pytest_node: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection::test_project_pw_to_spline_fidelity_and_mesh
   - pytest_node: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection::test_project_pw_to_pgto_spline_additive_beats_parts
 - verdict_method: VM-NUM-REVIEWED-REGRESSION-001

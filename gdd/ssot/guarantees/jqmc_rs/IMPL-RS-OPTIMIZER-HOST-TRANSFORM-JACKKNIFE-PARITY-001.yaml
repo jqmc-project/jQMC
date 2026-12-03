@@ -27,7 +27,7 @@ required_evidence:
 - verdict_method: VM-IMPL-BACKEND-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_optimizer_host_transform_jackknife_rust.py::test_rust_host_transform_derivatives_matches_xla_twin
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {case: j2-j3-sd-real-source, rows: '37'}
     - {case: j2-j3-sd-real-source, rows: 2x3}
@@ -40,7 +40,7 @@ required_evidence:
     - {case: complex-tied-lambda-stiefel, rows: '37'}
     - {case: complex-tied-lambda-stiefel, rows: 2x3}
   - pytest_node: tests/test_rs_kernel/test_optimizer_host_transform_jackknife_rust.py::test_rust_host_coordinate_force_jackknife_matches_xla_twin
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {case: j2-j3-sd-real-source, complex_energy: false}
     - {case: j2-j3-sd-real-source, complex_energy: true}
@@ -53,7 +53,8 @@ required_evidence:
     - {case: complex-tied-lambda-stiefel, complex_energy: false}
     - {case: complex-tied-lambda-stiefel, complex_energy: true}
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_sr_tall_real_mpi.py::test_rust_coordinate_force_jackknife_matches_device_twin_on_two_ranks
-    required_precision_modes: [full, mixed]
+    required_execution_profiles: [{name: mpi, world_size: 2}]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {case: j2-j3-sd-real-source}
     - {case: complex-tied-lambda-stiefel}

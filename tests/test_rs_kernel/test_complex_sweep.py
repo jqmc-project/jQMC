@@ -388,6 +388,7 @@ def test_native_vmc_complex(pattern):
     verified by assembling the same standalone Rust complex wrappers the driver
     uses."""
     from jqmc.coulomb_potential import (
+        _ewald_ii_energy_np,
         compute_ecp_local_parts_all_pairs,
         compute_ewald_potential_ee,
         compute_ewald_potential_ei,
@@ -423,7 +424,7 @@ def test_native_vmc_complex(pattern):
         v = (
             float(compute_ewald_potential_ee(ru, rd, ed))
             + ei
-            + float(ed.ii_energy)
+            + _ewald_ii_energy_np(cd._effective_charges, ed)
             + float(compute_ecp_local_parts_all_pairs(cd, ru, rd))
         )
         assembled = tre + v + vnl_re

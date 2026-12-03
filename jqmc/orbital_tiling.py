@@ -47,6 +47,7 @@ import numpy as np
 import numpy.typing as npt
 from flax import struct
 
+from . import _output_json as jsonl
 from ._precision import cast_to_zone, get_complex_dtype_np
 from ._setting import ATOL_TWIST_CHECKPOINT_KPOINT_MATCH
 from .atomic_orbital import (
@@ -59,12 +60,9 @@ from .atomic_orbital import (
     _compute_AOs_debug,
     _structure_data_equal,
     check_ao_eval_value_range,
-    compute_AOs,
-    compute_AOs_grad,
-    compute_AOs_laplacian,
-    compute_AOs_value_grad_lap,
 )
-from .orbital_tiling_geometry import evaluate_physical_block
+from .molecular_orbital import _MO_ROUTES, _contract_plane_wave_rows
+from .orbital_tiling_geometry import evaluate_physical_block, physical_block_backend
 from .structure import (
     Structure_data,
     _tiling_determinant_adjugate,
@@ -238,10 +236,10 @@ class OrbitalKBlock_data:
         if type(self.backend) is AOs_composite_data:
             if (
                 len(children) != 2
-                or sum(type(c) is AOs_plane_wave_complex_data for c in children) != 1
+                or sum(type(c) in (AOs_plane_wave_complex_data, AOs_bspline_complex_data) for c in children) != 1
                 or sum(type(c) in (AOs_cart_pgto_complex_data, AOs_sphe_pgto_complex_data) for c in children) != 1
             ):
-                raise ValueError("tiled composites require one complex pGTO and one complex PW child.")
+                raise ValueError("tiled composites require one complex pGTO child and one complex PW or B-spline child.")
             reference_k = _validated_twist(children[0].k_point)
             if any(
                 np.max(np.abs(_validated_twist(c.k_point) - reference_k)) > ATOL_TWIST_CHECKPOINT_KPOINT_MATCH
@@ -345,15 +343,50 @@ class TiledOrbitalSet_data:
     def _get_info(self) -> list[str]:
         return [
             "**TiledOrbitalSet_data (frozen)",
-            f"  spin={self.spin}, supertwist={tuple(float(v) for v in self.supertwist)}, tiling={self.tiling_matrix}",
-            f"  primitive k blocks={len(self.blocks)}, occupied orbitals={self.num_mo}",
-            f"  local basis sizes={tuple(block.backend.num_ao for block in self.blocks)}",
-            f"  orbital offsets={self.orbital_offsets}, normalization={self.normalization}",
+            jsonl.TILED_SPIN(spin=self.spin, supertwist=tuple(float(v) for v in self.supertwist), tiling=self.tiling_matrix),
+            jsonl.TILED_BLOCKS(num_k_blocks=len(self.blocks), num_occupied_orbitals=self.num_mo),
+            jsonl.TILED_BASIS_SIZES(local_basis_sizes=tuple(block.backend.num_ao for block in self.blocks)),
+            jsonl.TILED_OFFSETS(orbital_offsets=self.orbital_offsets, normalization=self.normalization),
         ]
 
     def _logger_info(self) -> None:
         for line in self._get_info():
             logger.info(line)
+
+
+def orthonormalized_block(block: OrbitalKBlock_data) -> OrbitalKBlock_data:
+    """Return ``block`` with its orbitals orthonormal in the primitive-cell overlap of its backend.
+
+    The final supercell orbitals of a k block are its block orbitals divided by
+    ``sqrt(N_k)`` over ``N_k`` primitive cells, and orbitals of different
+    primitive k are orthogonal, so a set of orthonormal blocks is an
+    orthonormal tiled set. The rows of the local operator ``C`` are
+    Loewdin-orthonormalized in the backend's structured Gram (the occupied
+    span, hence each determinant up to a constant, is kept). A block whose
+    backend supplies the final bands (``C = 1``, a B-spline leaf) gets the
+    transform folded into its per-band spline tables. Logical conjugation acts
+    after the contraction and keeps orthonormality. Linearly dependent rows
+    raise ``FloatingPointError``.
+    """
+    from .determinant import _lowdin_rows, _mo_metric_overlap, _require_rows_orthonormal
+
+    context = "tiled k-block orthonormalization"
+    if block.num_orbitals == 0:
+        return block
+    metric = _mo_metric_overlap(block.backend)
+    if block.coefficients is None:
+        if not isinstance(block.backend, AOs_bspline_complex_data):
+            raise ValueError(
+                f"{context}: a block without a local operator must have a B-spline backend; got {type(block.backend).__name__}."
+            )
+        transform = _lowdin_rows(np.eye(block.num_orbitals, dtype=np.complex128), metric, context=context)
+        backend = block.backend._with_combined_bands(transform)
+        identity = np.eye(block.num_orbitals, dtype=np.complex128)
+        _require_rows_orthonormal(identity, _mo_metric_overlap(backend), context=context)
+        return block.replace(backend=backend)
+    coefficients = _lowdin_rows(np.asarray(block.coefficients, dtype=np.complex128), metric, context=context)
+    _require_rows_orthonormal(coefficients, metric, context=context)
+    return block.replace(coefficients=np.ascontiguousarray(coefficients))
 
 
 def conjugate_tiled_orbitals(orbitals: TiledOrbitalSet_data, *, spin: str) -> TiledOrbitalSet_data:
@@ -380,52 +413,77 @@ def _contract_block(block: OrbitalKBlock_data, values: jax.Array, zone: str) -> 
     return jnp.conj(contracted) if block.conjugate else contracted
 
 
+_TILING_ZONES = {
+    "value": ("tiling_eval",),
+    "grad": ("tiling_grad", "tiling_grad", "tiling_grad"),
+    "lap": ("tiling_lap",),
+    "vgl": ("tiling_eval", "tiling_grad", "tiling_grad", "tiling_grad", "tiling_lap"),
+}
+
+
+def _contracted_block_outputs(
+    orbitals: TiledOrbitalSet_data, block: OrbitalKBlock_data, r_carts: jax.Array, route: str
+) -> tuple[jax.Array, ...]:
+    """Final (unnormalised) orbital outputs of one block for ``route`` (``value`` / ``grad`` / ``lap`` / ``vgl``).
+
+    A plane-wave backend leaf (alone or as a composite child) is contracted with
+    its columns of the local C over chunks of plane-wave rows
+    (:func:`jqmc.molecular_orbital._contract_plane_wave_rows`), so its
+    ``N_PW x N`` AO matrix is never held at once; the other children are
+    contracted with their columns, and the blocks are summed before the logical
+    conjugation. Other blocks contract the whole backend matrix.
+    """
+    zones = _TILING_ZONES[route]
+    dense_eval = _MO_ROUTES[route][0]
+    children = block.backend.children if isinstance(block.backend, AOs_composite_data) else (block.backend,)
+    if block.coefficients is None or not any(isinstance(child, AOs_plane_wave_complex_data) for child in children):
+        values = evaluate_physical_block(orbitals, block, r_carts, dense_eval)
+        return tuple(_contract_block(block, value, zone) for value, zone in zip(values, zones, strict=True))
+
+    def contract(coefficients: jax.Array, values: tuple[jax.Array, ...]) -> tuple[jax.Array, ...]:
+        frozen = jax.lax.stop_gradient(jnp.asarray(coefficients))
+        return tuple(cast_to_zone(frozen, zone) @ cast_to_zone(value, zone) for value, zone in zip(values, zones, strict=True))
+
+    coefficients = jnp.asarray(block.coefficients)
+    total = None
+    offset = 0
+    for child in children:
+        columns = coefficients[:, offset : offset + int(child.num_ao)]
+        offset += int(child.num_ao)
+        if isinstance(child, AOs_plane_wave_complex_data):
+            leaf = physical_block_backend(orbitals, child)
+            part = _contract_plane_wave_rows(leaf, columns, r_carts, route, contract)
+        else:
+            part = contract(columns, evaluate_physical_block(orbitals, block.replace(backend=child), r_carts, dense_eval))
+        total = part if total is None else tuple(t + p for t, p in zip(total, part, strict=True))
+    return tuple(jnp.conj(t) if block.conjugate else t for t in total)
+
+
 @jax.jit
 def compute_tiled_orbitals(orbitals: TiledOrbitalSet_data, r_carts: jax.Array) -> jax.Array:
     """Return final orbital rows, with supercell normalization applied once."""
-    values = [
-        _contract_block(block, evaluate_physical_block(orbitals, block, r_carts, compute_AOs), "tiling_eval")
-        for block in orbitals.blocks
-    ]
+    values = [_contracted_block_outputs(orbitals, block, r_carts, "value")[0] for block in orbitals.blocks]
     return jnp.concatenate(values, axis=0) / np.sqrt(len(orbitals.blocks))
 
 
 @jax.jit
 def compute_tiled_orbitals_grad(orbitals: TiledOrbitalSet_data, r_carts: jax.Array) -> tuple[jax.Array, ...]:
     """Return analytic Cartesian gradients of final orbitals."""
-    gradients = [
-        tuple(
-            _contract_block(block, v, "tiling_grad")
-            for v in evaluate_physical_block(orbitals, block, r_carts, compute_AOs_grad)
-        )
-        for block in orbitals.blocks
-    ]
+    gradients = [_contracted_block_outputs(orbitals, block, r_carts, "grad") for block in orbitals.blocks]
     return tuple(jnp.concatenate([g[axis] for g in gradients], axis=0) / np.sqrt(len(orbitals.blocks)) for axis in range(3))
 
 
 @jax.jit
 def compute_tiled_orbitals_laplacian(orbitals: TiledOrbitalSet_data, r_carts: jax.Array) -> jax.Array:
     """Return analytic Laplacians of final orbitals."""
-    values = [
-        _contract_block(block, evaluate_physical_block(orbitals, block, r_carts, compute_AOs_laplacian), "tiling_lap")
-        for block in orbitals.blocks
-    ]
+    values = [_contracted_block_outputs(orbitals, block, r_carts, "lap")[0] for block in orbitals.blocks]
     return jnp.concatenate(values, axis=0) / np.sqrt(len(orbitals.blocks))
 
 
 @jax.jit
 def compute_tiled_orbitals_value_grad_lap(orbitals: TiledOrbitalSet_data, r_carts: jax.Array) -> tuple[jax.Array, ...]:
     """Return fused (value, gx, gy, gz, lap), retaining each component's zone."""
-    zones = ("tiling_eval", "tiling_grad", "tiling_grad", "tiling_grad", "tiling_lap")
-    blocks = [
-        tuple(
-            _contract_block(block, value, zone)
-            for value, zone in zip(
-                evaluate_physical_block(orbitals, block, r_carts, compute_AOs_value_grad_lap), zones, strict=True
-            )
-        )
-        for block in orbitals.blocks
-    ]
+    blocks = [_contracted_block_outputs(orbitals, block, r_carts, "vgl") for block in orbitals.blocks]
     return tuple(jnp.concatenate([block[i] for block in blocks], axis=0) / np.sqrt(len(orbitals.blocks)) for i in range(5))
 
 

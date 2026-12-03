@@ -16,6 +16,7 @@ required_evidence:
 - verdict_method: VM-IMPL-ROUTE-PARITY-001
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_twist_tool_values_mpi.py::test_tool_values_match_actual_twist_driver
+    required_execution_profiles: [{name: mpi, world_size: 2}]
     required_precision_modes: [full, mixed]
     required_parameter_cases: [{mcmc_seed: 12345}]
     executable_checks:
@@ -31,5 +32,6 @@ required_evidence:
 - verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_twist_tool_values_mpi.py::test_tool_twist_verdict_rejects_reduction_corruption
+    required_execution_profiles: [{name: mpi, world_size: 2}]
     required_precision_modes: [full, mixed]
     required_parameter_cases: [{fault: reversed-energy-weights}, {fault: doubled-force}, {fault: shifted-pressure}]

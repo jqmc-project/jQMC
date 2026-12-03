@@ -1,0 +1,22 @@
+id: MATH-DERIVAPI-GRADED-GEMINAL-INVERSE-001
+kind: mathematical
+name: The fresh geminal inverse of the analytic derivative kernels is the equilibrated inverse of the ln|det G| backward pass
+plain_language: 'Without a supplied running inverse, the analytic derivative kernels invert G with the inverse that the
+  ln|det G| custom VJP uses: rows and then columns of G scaled by powers of two, an SVD pseudo-inverse with the det_eval
+  rcond_svd cutoff, and the scales undone. A badly scaled but invertible G therefore keeps its scaled direction. Evidence:
+  a real AGPn bare-lambda case (6 orbitals, 4 up / 2 dn) whose last unpaired column of G is scaled by 1e-13, once on an
+  otherwise well-conditioned G and once after that column is first moved to within 1e-3 of the other unpaired column.
+  The analytic lambda_diag and lambda_unpaired derivatives of ln|det G| equal the LU autodiff of slogdet within the
+  strict det_eval pair, in full and in mixed precision. An SVD pseudo-inverse of the raw G fails the near-singular case.'
+verdict_methods:
+- VM-MATH-AD-ORACLE-001
+required_evidence:
+- verdict_method: VM-MATH-AD-ORACLE-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_derivatives_geminal.py::test_dln_det_dlambda_on_graded_geminal_matches_slogdet_autodiff
+    required_precision_modes:
+    - full
+    - mixed
+    required_parameter_cases:
+    - near_singular: false
+    - near_singular: true

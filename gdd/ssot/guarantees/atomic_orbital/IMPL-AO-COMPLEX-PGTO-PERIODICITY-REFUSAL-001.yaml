@@ -1,0 +1,15 @@
+id: IMPL-AO-COMPLEX-PGTO-PERIODICITY-REFUSAL-001
+kind: implementation
+name: A complex Bloch pGTO leaf requires a periodic structure
+plain_language: >-
+  A complex Bloch pGTO leaf on a non-periodic structure is refused by its own
+  sanity_check with a clear ValueError naming pbc_flag. The invalid leaf is
+  rejected before an overlap calculation can fail with an unrelated linear
+  algebra error. Full and mixed are judged separately.
+verdict_methods: [VM-ERROR-DISPOSITION-001]
+required_evidence:
+- verdict_method: VM-ERROR-DISPOSITION-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_complex_pgto.py::TestComplexPGTO::test_complex_pgto_refuses_nonperiodic_structure
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]

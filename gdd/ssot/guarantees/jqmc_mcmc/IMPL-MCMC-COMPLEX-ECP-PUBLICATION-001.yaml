@@ -13,6 +13,7 @@ plain_language: >-
   existing host-reduction budget. Full/mixed forward comparisons use their
   own strict/medium zone policies; this is deterministic fixed-sample algebra,
   not a Monte Carlo energy confidence interval or a mixed-versus-full test.
+  The perturbed untied up and down MO rows are prepared orthonormal in their own AO overlaps before sampling.
 verdict_methods: [VM-MATH-COMPLEX-ECP-CONSUMPTION-001]
 required_evidence:
 - verdict_method: VM-MATH-COMPLEX-ECP-CONSUMPTION-001

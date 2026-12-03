@@ -31,13 +31,14 @@
 // POSSIBILITY OF SUCH DAMAGE.
 
 //! Wavefunction-level value functions (`wavefunction.py`): the local kinetic
-//! energy assembled from the analytic grad/Laplacian of `ln|det G|` and the
-//! Jastrow part. Pure value function (autodiff-free), 1:1 with
+//! energy assembled from the analytic gradient of `ln|det G|`, the Laplacian
+//! ratio `grad^2 det G / det G` and the Jastrow part. Pure value function (autodiff-free), 1:1 with
 //! `compute_kinetic_energy` (wavefunction.py).
 
 use crate::data::JastrowData;
 use crate::determinant::{
-    compute_grads_and_laplacian_ln_det, compute_grads_and_laplacian_ln_det_with_inv, GeminalData,
+    compute_grads_and_laplacian_ratio_det, compute_grads_and_laplacian_ratio_det_with_inv,
+    GeminalData,
 };
 use crate::jastrow_factor::{
     compute_grads_and_laplacian_jastrow_part, compute_grads_and_laplacian_jastrow_three_body,
@@ -66,7 +67,8 @@ impl WavefunctionData {
 
 /// Local kinetic energy
 /// `T_L = 1/2[ -(Sum grad^2lnPsi) - Sum_i |grad_i lnPsi|^2 ]`, with `lnPsi = ln|det G| + J`
-/// (`gradlnPsi = gradln|det G| + gradJ`, `J = J1+J2+J3`). 1:1 with `compute_kinetic_energy`.
+/// (`gradlnPsi = gradln|det G| + gradJ`, `J = J1+J2+J3`), assembled directly
+/// ([`assemble_kinetic`]). 1:1 with `compute_kinetic_energy`.
 /// `j3` supplies the three-body `(orb, j_matrix)` when present (None => J1+J2 only).
 pub fn compute_kinetic_energy(
     geminal_data: &GeminalData,
@@ -92,21 +94,14 @@ pub fn compute_kinetic_energy(
                 r_dn
             )
         );
-        if jastrow_data.precision_policy.is_f32("jastrow_grad_lap") {
-            gj_up = (gj_up.mapv(|x| x as f32) + g3u.mapv(|x| x as f32)).mapv(f64::from);
-            gj_dn = (gj_dn.mapv(|x| x as f32) + g3d.mapv(|x| x as f32)).mapv(f64::from);
-            lj_up = (lj_up.mapv(|x| x as f32) + l3u.mapv(|x| x as f32)).mapv(f64::from);
-            lj_dn = (lj_dn.mapv(|x| x as f32) + l3d.mapv(|x| x as f32)).mapv(f64::from);
-        } else {
-            gj_up = gj_up + g3u;
-            gj_dn = gj_dn + g3d;
-            lj_up = lj_up + l3u;
-            lj_dn = lj_dn + l3d;
-        }
+        gj_up = gj_up + g3u;
+        gj_dn = gj_dn + g3d;
+        lj_up = lj_up + l3u;
+        lj_dn = lj_dn + l3d;
     }
     let (gd_up, gd_dn, ld_up, ld_dn) = crate::timed!(
         "kin.det",
-        compute_grads_and_laplacian_ln_det(geminal_data, r_up, r_dn)
+        compute_grads_and_laplacian_ratio_det(geminal_data, r_up, r_dn)
     );
     assemble_kinetic(
         r_up, r_dn, &gj_up, &gj_dn, &lj_up, &lj_dn, &gd_up, &gd_dn, &ld_up, &ld_dn,
@@ -116,7 +111,7 @@ pub fn compute_kinetic_energy(
 /// Local kinetic energy reusing a caller-supplied geminal inverse. Identical to
 /// `compute_kinetic_energy` except the determinant
 /// grad/laplacian is evaluated with the Sherman-Morrison running inverse the
-/// MCMC sweep emits (`compute_grads_and_laplacian_ln_det_with_inv`), matching
+/// MCMC sweep emits (`compute_grads_and_laplacian_ratio_det_with_inv`), matching
 /// jqmc's `compute_kinetic_energy_all_elements_fast_update` -- avoids the
 /// fresh-LU NaN at a near-singular geminal (jqmc `compute_local_energy_fast`).
 ///
@@ -152,21 +147,14 @@ pub fn compute_kinetic_energy_with_inv(
                 r_dn,
             )
         );
-        if jastrow_data.precision_policy.is_f32("jastrow_grad_lap") {
-            gj_up = (gj_up.mapv(|x| x as f32) + g3u.mapv(|x| x as f32)).mapv(f64::from);
-            gj_dn = (gj_dn.mapv(|x| x as f32) + g3d.mapv(|x| x as f32)).mapv(f64::from);
-            lj_up = (lj_up.mapv(|x| x as f32) + l3u.mapv(|x| x as f32)).mapv(f64::from);
-            lj_dn = (lj_dn.mapv(|x| x as f32) + l3d.mapv(|x| x as f32)).mapv(f64::from);
-        } else {
-            gj_up = gj_up + g3u;
-            gj_dn = gj_dn + g3d;
-            lj_up = lj_up + l3u;
-            lj_dn = lj_dn + l3d;
-        }
+        gj_up = gj_up + g3u;
+        gj_dn = gj_dn + g3d;
+        lj_up = lj_up + l3u;
+        lj_dn = lj_dn + l3d;
     }
     let (gd_up, gd_dn, ld_up, ld_dn) = crate::timed!(
         "kin.det",
-        compute_grads_and_laplacian_ln_det_with_inv(geminal_data, r_up, r_dn, g_inv, true)
+        compute_grads_and_laplacian_ratio_det_with_inv(geminal_data, r_up, r_dn, g_inv, true)
     );
     assemble_kinetic(
         r_up, r_dn, &gj_up, &gj_dn, &lj_up, &lj_dn, &gd_up, &gd_dn, &ld_up, &ld_dn,
@@ -177,7 +165,7 @@ pub fn compute_kinetic_energy_with_inv(
 /// [`compute_kinetic_energy_with_inv`] but the det part reuses the sweep's
 /// streaming state for the orbital VALUE matrices + paired product and applies
 /// the molecular LEPSBAS cutoff to the AO grad/lap sweep
-/// (`compute_grads_and_laplacian_ln_det_fast`). Molecular MO-GTO only
+/// (`compute_grads_and_laplacian_ratio_det_fast`). Molecular MO-GTO only
 /// (caller-gated). J1/J2/J3 identical to the exact path.
 #[allow(
     clippy::too_many_arguments,
@@ -222,24 +210,17 @@ pub fn compute_kinetic_energy_fast(
                 ),
             }
         );
-        if jastrow_data.precision_policy.is_f32("jastrow_grad_lap") {
-            gj_up = (gj_up.mapv(|x| x as f32) + g3u.mapv(|x| x as f32)).mapv(f64::from);
-            gj_dn = (gj_dn.mapv(|x| x as f32) + g3d.mapv(|x| x as f32)).mapv(f64::from);
-            lj_up = (lj_up.mapv(|x| x as f32) + l3u.mapv(|x| x as f32)).mapv(f64::from);
-            lj_dn = (lj_dn.mapv(|x| x as f32) + l3d.mapv(|x| x as f32)).mapv(f64::from);
-        } else {
-            gj_up = gj_up + g3u;
-            gj_dn = gj_dn + g3d;
-            lj_up = lj_up + l3u;
-            lj_dn = lj_dn + l3d;
-        }
+        gj_up = gj_up + g3u;
+        gj_dn = gj_dn + g3d;
+        lj_up = lj_up + l3u;
+        lj_dn = lj_dn + l3d;
     }
     let (gd_up, gd_dn, ld_up, ld_dn) = crate::timed!(
         "kin.det",
         match det_gl_cache {
             Some(cache) =>
                 crate::determinant::contract_det_grad_lap_cache(geminal_data, g_inv, st, cache),
-            None => crate::determinant::compute_grads_and_laplacian_ln_det_fast(
+            None => crate::determinant::compute_grads_and_laplacian_ratio_det_fast(
                 geminal_data,
                 r_up,
                 r_dn,
@@ -253,9 +234,14 @@ pub fn compute_kinetic_energy_fast(
     )
 }
 
-/// Shared kinetic assembly `0.5 * (-sum_lap - sum |grad J + grad ln|det||^2)`
-/// from the Jastrow + determinant grad/laplacian pieces (identical accumulation
-/// order for the fresh-inverse and reused-inverse kinetic entries).
+/// Shared kinetic assembly from the Jastrow grad/laplacian and the determinant
+/// gradient `gd = grad ln|det G|` and Laplacian ratio `ld = grad^2 det G / det G`
+/// (identical accumulation order for the fresh-inverse and reused-inverse kinetic
+/// entries):
+/// `T = -1/2 Sum_i [ld_i + lj_i + gj_i . (gj_i + 2 gd_i)]`, equal to
+/// `-1/2 Sum_i (grad^2_i lnPsi + |grad_i lnPsi|^2)`. Near a node `|gd|^2 ~ 1/sigma^2`
+/// while `T ~ 1/sigma`; this form never subtracts and re-adds `|gd|^2`, so it
+/// carries no `eps * cond(G)` rounding of its own (issue #1384).
 #[allow(clippy::too_many_arguments)]
 fn assemble_kinetic(
     r_up: &ArrayView2<f64>,
@@ -271,19 +257,19 @@ fn assemble_kinetic(
 ) -> f64 {
     let sum_lap: f64 = lj_up.sum() + lj_dn.sum() + ld_up.sum() + ld_dn.sum();
 
-    let mut sum_grad2 = 0.0_f64;
+    let mut sum_cross = 0.0_f64;
     for i in 0..r_up.nrows() {
         for c in 0..3 {
-            let v = gj_up[[i, c]] + gd_up[[i, c]];
-            sum_grad2 += v * v;
+            let gj = gj_up[[i, c]];
+            sum_cross += gj * (gj + 2.0 * gd_up[[i, c]]);
         }
     }
     for i in 0..r_dn.nrows() {
         for c in 0..3 {
-            let v = gj_dn[[i, c]] + gd_dn[[i, c]];
-            sum_grad2 += v * v;
+            let gj = gj_dn[[i, c]];
+            sum_cross += gj * (gj + 2.0 * gd_dn[[i, c]]);
         }
     }
 
-    0.5 * (-sum_lap - sum_grad2)
+    0.5 * (-sum_lap - sum_cross)
 }

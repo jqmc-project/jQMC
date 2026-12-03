@@ -80,6 +80,8 @@ def _fake_git(monkeypatch, responses, calls=None):
         if calls is not None:
             calls.append(key)
         outcome = responses.get(key, subprocess.CalledProcessError(128, command))
+        if isinstance(outcome, subprocess.CompletedProcess):
+            return subprocess.CompletedProcess(command, outcome.returncode, outcome.stdout, outcome.stderr)
         if isinstance(outcome, BaseException):
             if isinstance(outcome, subprocess.CalledProcessError):
                 return subprocess.CompletedProcess(command, outcome.returncode, "", "fatal")
@@ -108,6 +110,12 @@ def _built_version_module(monkeypatch, **attributes):
 
     monkeypatch.setattr(jqmc, "_version", module, raising=False)
 
+
+#: git's own answer for a package directory it does not track.
+UNTRACKED = subprocess.CompletedProcess(
+    [], 1, "", "error: pathspec '__init__.py' did not match any file(s) known to git\nDid you forget to 'git add'?\n"
+)
+NOT_TRACKED_GIT = {"ls-files --error-unmatch __init__.py": UNTRACKED}
 
 LIVE_GIT = {
     "ls-files --error-unmatch __init__.py": "__init__.py",
@@ -138,24 +146,64 @@ def test_live_git_without_setuptools_scm_marks_the_metadata_version_stale(monkey
     assert info.git_commit == LIVE_HEAD
 
 
+_GIT_STALL = subprocess.TimeoutExpired("git", _build_info.GIT_TIMEOUT_SECONDS)
+
+
 def _git_failure(name):
-    """The git response that produces each fallback case."""
+    """The git responses that produce each failure case inside a checkout."""
     return {
-        "untracked": {"ls-files --error-unmatch __init__.py": subprocess.CalledProcessError(1, "git")},
-        "no-git-binary": {"ls-files --error-unmatch __init__.py": FileNotFoundError("git")},
-        "timeout": {"rev-parse HEAD": subprocess.TimeoutExpired("git", _build_info.GIT_TIMEOUT_SECONDS)},
+        "no-git-binary": dict.fromkeys(LIVE_GIT, FileNotFoundError("git")),
+        "git-stall": dict.fromkeys(LIVE_GIT, _GIT_STALL),
+        "fatal-query": dict.fromkeys(LIVE_GIT, subprocess.CalledProcessError(128, "git")),
+        "head-error": {"rev-parse HEAD": subprocess.CalledProcessError(128, "git")},
+        "head-timeout": {"rev-parse HEAD": _GIT_STALL},
         "malformed-head": {"rev-parse HEAD": "not-a-hash"},
     }[name]
 
 
-@pytest.mark.parametrize("failure", ["untracked", "no-git-binary", "timeout", "malformed-head"])
-def test_git_failures_fall_back_to_the_build_time_commit(monkeypatch, tmp_path, failure):
-    """An untracked package, a missing git, a timeout or a bad HEAD use the commit written at build time."""
+@pytest.mark.parametrize(
+    "failure", ["no-git-binary", "git-stall", "fatal-query", "head-error", "head-timeout", "malformed-head"]
+)
+def test_git_failures_in_a_checkout_report_an_unknown_commit(monkeypatch, tmp_path, failure):
+    """Below a ``.git``, a missing git, a timeout, a git error or a bad HEAD give ``unknown``, never the build-time commit.
+
+    The build-time commit of ``_version.py`` is present and differs from HEAD: in a
+    checkout it records the install, not the code that runs.
+    """
     _checkout(monkeypatch, tmp_path)
     _fake_git(monkeypatch, {**LIVE_GIT, **_git_failure(failure)})
     _built_version_module(monkeypatch, __git_commit_full__="g" + BUILT_HEAD)
+    monkeypatch.setattr(_build_info, "_live_version", lambda toplevel: "1.2.4")
+    monkeypatch.setattr(_build_info, "_metadata_version", lambda: "1.2.3")
+    info = _build_info.build_info()
+    assert info == _build_info.BuildInfo(version="1.2.3 (metadata, may be stale)", git_commit="unknown")
+
+
+def test_untracked_package_in_a_repository_reports_the_build_time_commit(monkeypatch, tmp_path):
+    """A package below a ``.git`` that git reports as untracked (a virtual environment in a project) is no checkout."""
+    _checkout(monkeypatch, tmp_path)
+    calls = []
+    _fake_git(monkeypatch, {**LIVE_GIT, **NOT_TRACKED_GIT}, calls)
+    _built_version_module(monkeypatch, __git_commit_full__="g" + BUILT_HEAD)
     monkeypatch.setattr(_build_info, "_metadata_version", lambda: "1.2.3")
     assert _build_info.build_info() == _build_info.BuildInfo(version="1.2.3", git_commit=BUILT_HEAD)
+    assert not any(call.startswith("rev-parse") for call in calls), calls
+
+
+def test_run_header_under_a_git_stall_in_a_checkout_reports_an_unknown_commit(monkeypatch, tmp_path, caplog):
+    """The jqmc run header of a checkout whose git stalls past the timeout says ``git commit = unknown``.
+
+    It must not show the install-time commit of ``_version.py``, which can be stale in a checkout.
+    """
+    from jqmc import jqmc_cli
+
+    _checkout(monkeypatch, tmp_path)
+    _fake_git(monkeypatch, _git_failure("git-stall"))
+    _built_version_module(monkeypatch, __git_commit_full__="g" + BUILT_HEAD)
+    caplog.set_level(INFO, logger="jqmc")
+    jqmc_cli._print_header()
+    commit_lines = [message for message in caplog.messages if message.startswith("git commit = ")]
+    assert commit_lines == ["git commit = unknown"]
 
 
 def test_installed_distribution_without_git_reports_the_build_time_commit(monkeypatch, tmp_path):
@@ -168,7 +216,7 @@ def test_installed_distribution_without_git_reports_the_build_time_commit(monkey
     package.mkdir(parents=True)
     monkeypatch.setattr(_build_info, "_PACKAGE_DIR", package)
     calls = []
-    _fake_git(monkeypatch, {}, calls)
+    _fake_git(monkeypatch, NOT_TRACKED_GIT, calls)
     _built_version_module(monkeypatch, __git_commit_full__="g" + BUILT_HEAD)
     monkeypatch.setattr(_build_info, "_metadata_version", lambda: "1.2.3")
     assert _build_info.build_info() == _build_info.BuildInfo(version="1.2.3", git_commit=BUILT_HEAD)
@@ -189,7 +237,7 @@ def test_missing_full_commit_is_reported_as_unknown(monkeypatch, tmp_path, versi
     package = tmp_path / "jqmc"
     package.mkdir()
     monkeypatch.setattr(_build_info, "_PACKAGE_DIR", package)
-    _fake_git(monkeypatch, {})
+    _fake_git(monkeypatch, NOT_TRACKED_GIT)
     attributes = _INCOMPLETE_VERSION_FILES[version_file]
     if attributes is None:
         monkeypatch.setitem(sys.modules, "jqmc._version", None)

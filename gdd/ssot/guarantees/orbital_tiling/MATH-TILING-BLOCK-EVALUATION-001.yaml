@@ -1,7 +1,7 @@
 id: MATH-TILING-BLOCK-EVALUATION-001
 kind: mathematical
 name: Primitive ragged operators supply normalized final orbitals through one interface
-plain_language: PW+pGTO composite cases are required in addition to the separate leaves. B-spline final-band identity blocks and nonidentity PW and Cartesian/spherical pGTO blocks share the same
+plain_language: PW+pGTO and B-spline+pGTO composite cases are required in addition to the separate leaves. B-spline final-band identity blocks and nonidentity PW and Cartesian/spherical pGTO blocks share the same
   outer provider. Values agree with independent NumPy backend oracles; analytic VGL agrees with coordinate AD and separate
   evaluation. Supercell translations carry the declared general supertwist. Logical conjugation shares the backend and local
   coefficient allocations and reverses the whole orbital. Ragged PW blocks also reproduce an independent dense explicit-supercell
@@ -43,6 +43,7 @@ required_evidence:
     - backend: pgto_sphe
     - {backend: composite_cart}
     - {backend: composite_sphe}
+    - {backend: composite_bspline}
 
 - verdict_method: VM-MATH-REVIEWED-IDENTITY-001
   nodes:

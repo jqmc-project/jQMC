@@ -61,9 +61,10 @@ from scipy.special import eval_legendre
 
 from contextlib import AbstractContextManager, nullcontext
 
+from . import _output_json as jsonl
 from ._precision import cast_to_zone, get_dtype_jnp, get_dtype_np
 from ._route_probe import note_route, route_site
-from ._setting import ATOL_EWALD_CHARGE_NEUTRALITY, EPS_safe_distance, NN_default, Nv_default
+from ._setting import ATOL_EWALD_CHARGE_NEUTRALITY, NN_default, Nv_default
 from .determinant import (
     Det_candidate_mesh_state,
     Det_ratio_streaming_state,
@@ -72,8 +73,10 @@ from .determinant import (
     _compute_ratio_determinant_from_winv_state,
     _compute_ratio_determinant_part_split_spin,
     _init_det_candidate_mesh_state,
+    _compute_det_ratio_from_slogdet_debug,
+    _compute_slogdet_geminal_all_elements_debug,
     _init_det_winv_state,
-    compute_det_geminal_all_elements,
+    compute_det_ratio_geminal_all_elements,
     compute_geminal_all_elements,
 )
 from .jastrow_factor import (
@@ -238,31 +241,25 @@ class Ewald_data:
     Populated by :py:func:`build_ewald_data` from a ``Structure_data`` and
     ``Coulomb_potential_data`` pair under tin-foil boundary conditions.
     Detailed Ewald parameter-selection and channel decomposition are work in
-    progress; this container exposes the setup scalars and cached tables
-    needed by the periodic Coulomb API.
+    progress; this container exposes the setup scalars and the integer
+    image / reciprocal index sets needed by the periodic Coulomb API.
 
     Attributes:
         eta (float): Ewald splitting parameter.
         r_real_cut (float): Real-space lattice-image cutoff in Bohr.
         g_max (float): Reciprocal-space cutoff in Bohr^-1.
-        real_image_list (array-like | None): Cached Cartesian lattice-image
-            list, shape ``(N_n, 3)``.
-        g_vectors (array-like | None): Cached reciprocal vectors, shape
-            ``(N_g, 3)``.
-        g_factors (array-like | None): Cached per-G factors, shape ``(N_g,)``.
-        ii_energy (float | None): Cached setup-time ion-ion energy in Ha.
-        structure_data (Structure_data): Structure used at build time.
+        structure_data (Structure_data): Structure the tables resolve against.
 
     Notes:
         * fp64 throughout (``ewald`` precision zone, see
           :mod:`jqmc._precision`) in both ``"full"`` and ``"mixed"`` modes.
-        * HDF5 round-trip persists only ``(eta, r_real_cut, g_max)``, integer
-          index tuples and ``structure_data``; heavy tables are rebuilt on
-          load via :py:func:`build_ewald_data`.
-        * The cached Cartesian fields describe the structure at build time.
-          Runtime backends rebuild tables from the static integer index sets
-          and the current ``structure_data`` cell, so moved ions or a strained
-          cell are evaluated for the current structure.
+        * HDF5 round-trip persists ``(eta, r_real_cut, g_max)``, the integer
+          index tuples and ``structure_data``.
+        * No Cartesian table or energy is stored. Every consumer builds the
+          Cartesian images, reciprocal vectors and per-G factors from the
+          integer index sets and the current ``structure_data`` cell
+          (:py:func:`_ewald_cartesian_tables` on the host), so moved ions or
+          a strained cell are evaluated for the current structure.
     """
 
     #: Structure (positions + cell) the Ewald tables were built for.
@@ -276,16 +273,6 @@ class Ewald_data:
     #: Reciprocal-space cutoff (Bohr^-1). Reciprocal vectors G with
     #: ``|G| <= g_max`` (and ``G != 0``) are enumerated.
     g_max: float = struct.field(pytree_node=True, default=0.0)
-    #: Real-space lattice translations T_n, shape ``(N_n, 3)``, fp64.
-    #: Always includes ``T_0 = (0, 0, 0)``.
-    real_image_list: jax.Array | None = struct.field(pytree_node=True, default=None)
-    #: Non-zero reciprocal vectors G, shape ``(N_g, 3)``, fp64.
-    g_vectors: jax.Array | None = struct.field(pytree_node=True, default=None)
-    #: Per-G factor ``(4 pi / V) * exp(-G^2 / (4 eta^2)) / G^2``, shape ``(N_g,)``, fp64.
-    g_factors: jax.Array | None = struct.field(pytree_node=True, default=None)
-    #: Precomputed ion-ion Ewald energy (Ha, scalar fp64). Includes the
-    #: ion self-energy ``-(eta / sqrt(pi)) * sum_I Z_I**2``.
-    ii_energy: float = struct.field(pytree_node=True, default=0.0)
     #: Integer lattice indices for the real-space images, flat tuple of
     #: length ``3 * N_n`` (row-major over ``(N_n, 3)``). Static
     #: ``pytree_node=False`` so the index set is fixed at construction
@@ -313,49 +300,32 @@ class Ewald_data:
     def sanity_check(self) -> None:
         """Validate internal consistency.
 
-        Heavy arrays may be ``None`` for default-constructed instances
-        (the convention used while a ``Coulomb_potential_data`` is still
-        being assembled before :py:func:`build_ewald_data` runs). Once
-        populated, ``real_image_list`` shape ``(N_n, 3)``, ``g_vectors``
-        shape ``(N_g, 3)``, and ``g_factors`` shape ``(N_g,)`` must
-        agree on ``N_g``.
-
         Raises:
-            ValueError: If field shapes or scalar types are inconsistent.
+            ValueError: If the scalar types are inconsistent.
         """
         if not isinstance(self.eta, (float, np.floating, jnp.floating)):
             raise ValueError(f"eta = {type(self.eta)} must be a float.")
-        if self.real_image_list is not None:
-            arr = np.asarray(self.real_image_list)
-            if arr.ndim != 2 or arr.shape[1] != 3:
-                raise ValueError(f"real_image_list.shape = {arr.shape} must be (N_n, 3).")
-        if self.g_vectors is not None and self.g_factors is not None:
-            gv = np.asarray(self.g_vectors)
-            gf = np.asarray(self.g_factors)
-            if gv.ndim != 2 or gv.shape[1] != 3:
-                raise ValueError(f"g_vectors.shape = {gv.shape} must be (N_g, 3).")
-            if gf.ndim != 1 or gf.shape[0] != gv.shape[0]:
-                raise ValueError(f"g_factors.shape = {gf.shape} must be (N_g,) with N_g = {gv.shape[0]}.")
         self.structure_data.sanity_check()
 
-    def _get_info(self) -> list[str]:
-        """Return a human-readable summary."""
+    def _get_info(self, charges: npt.ArrayLike) -> list[str]:
+        """Return a human-readable summary.
+
+        ``charges`` are the effective ionic charges; the ion-ion energy is
+        evaluated at the current structure.
+        """
         info_lines = ["**" + self.__class__.__name__]
-        info_lines.append(f"  eta = {float(self.eta):.6f} Bohr^-1")
-        info_lines.append(f"  r_real_cut = {float(self.r_real_cut):.4f} Bohr")
-        info_lines.append(f"  g_max = {float(self.g_max):.4f} Bohr^-1")
-        if self.real_image_list is not None:
-            n_images = int(np.asarray(self.real_image_list).shape[0])
-            info_lines.append(f"  N_real_images = {n_images}")
-        if self.g_vectors is not None:
-            n_g = int(np.asarray(self.g_vectors).shape[0])
-            info_lines.append(f"  N_g = {n_g}")
-        info_lines.append(f"  ii_energy = {float(self.ii_energy):.10f} Ha")
+        info_lines.append(jsonl.EWALD_ETA(eta=float(self.eta)))
+        info_lines.append(jsonl.EWALD_R_REAL_CUT(r_real_cut=float(self.r_real_cut)))
+        info_lines.append(jsonl.EWALD_G_MAX(g_max=float(self.g_max)))
+        if self.real_image_indices:
+            info_lines.append(jsonl.EWALD_N_REAL_IMAGES(N_real_images=len(self.real_image_indices) // 3))
+            info_lines.append(jsonl.EWALD_N_G(N_g=len(self.g_indices) // 3))
+            info_lines.append(jsonl.EWALD_II_ENERGY(ii_energy=_ewald_ii_energy_np(charges, self)))
         return info_lines
 
-    def _logger_info(self) -> None:
+    def _logger_info(self, charges: npt.ArrayLike) -> None:
         """Log the information from :py:meth:`_get_info` via logger.info."""
-        for line in self._get_info():
+        for line in self._get_info(charges):
             logger.info(line)
 
     @classmethod
@@ -373,10 +343,10 @@ class Ewald_data:
         """Build a validated :class:`Ewald_data` for a periodic system.
 
         Blessed factory: delegates to :py:func:`build_ewald_data` (which
-        selects ``(eta, r_real_cut, g_max)``, enumerates the real / reciprocal
-        image sets, and precomputes the ion-ion energy), then runs
+        selects ``(eta, r_real_cut, g_max)`` and enumerates the real /
+        reciprocal image sets), then runs
         :py:meth:`sanity_check`. Direct construction remains supported (used
-        by the HDF5 loader, which rebuilds heavy tables separately).
+        by the HDF5 loader).
         """
         data = build_ewald_data(
             structure_data,
@@ -608,9 +578,9 @@ class Coulomb_potential_data:
     def _get_info(self) -> list[str]:
         """Return a list of strings containing the attribute information."""
         info_lines = ["**" + self.__class__.__name__]
-        info_lines.append(f"  ecp_flag = {self.ecp_flag}")
+        info_lines.append(jsonl.ECP_FLAG(ecp=self.ecp_flag))
         if self.ewald_data is not None:
-            info_lines.extend(self.ewald_data._get_info())
+            info_lines.extend(self.ewald_data._get_info(self._effective_charges))
         return info_lines
 
     def _logger_info(self) -> None:
@@ -1130,7 +1100,7 @@ def _compute_ecp_non_local_parts_all_pairs_debug(
             r_dn_carts=r_dn_carts,
         )
 
-    det_denominator = compute_det_geminal_all_elements(
+    slogdet_denominator = _compute_slogdet_geminal_all_elements_debug(
         geminal_data=wavefunction_data.geminal_data,
         r_up_carts=r_up_carts,
         r_dn_carts=r_dn_carts,
@@ -1185,13 +1155,15 @@ def _compute_ecp_non_local_parts_all_pairs_debug(
                             r_dn_carts=r_dn_carts,
                         )
 
-                    det_numerator = compute_det_geminal_all_elements(
+                    slogdet_numerator = _compute_slogdet_geminal_all_elements_debug(
                         geminal_data=wavefunction_data.geminal_data,
                         r_up_carts=r_up_carts_on_mesh,
                         r_dn_carts=r_dn_carts,
                     )
 
-                    wf_ratio = np.exp(jastrow_numerator - jastrow_denominator) * det_numerator / det_denominator
+                    wf_ratio = np.exp(jastrow_numerator - jastrow_denominator) * _compute_det_ratio_from_slogdet_debug(
+                        slogdet_numerator, slogdet_denominator
+                    )
 
                     P_l = (2 * ang_mom + 1) * eval_legendre(ang_mom, cos_theta) * weight * wf_ratio
 
@@ -1232,13 +1204,15 @@ def _compute_ecp_non_local_parts_all_pairs_debug(
                             r_up_carts=r_up_carts,
                             r_dn_carts=r_dn_carts_on_mesh,
                         )
-                    det_numerator = compute_det_geminal_all_elements(
+                    slogdet_numerator = _compute_slogdet_geminal_all_elements_debug(
                         geminal_data=wavefunction_data.geminal_data,
                         r_up_carts=r_up_carts,
                         r_dn_carts=r_dn_carts_on_mesh,
                     )
 
-                    wf_ratio = np.exp(jastrow_numerator - jastrow_denominator) * det_numerator / det_denominator
+                    wf_ratio = np.exp(jastrow_numerator - jastrow_denominator) * _compute_det_ratio_from_slogdet_debug(
+                        slogdet_numerator, slogdet_denominator
+                    )
 
                     P_l = (2 * ang_mom + 1) * eval_legendre(ang_mom, cos_theta) * weight * wf_ratio
                     mesh_non_local_ecp_part.append((r_up_carts, r_dn_carts_on_mesh))
@@ -1336,7 +1310,7 @@ def _compute_ecp_non_local_parts_nearest_neighbors_debug(
             r_dn_carts=r_dn_carts,
         )
 
-    det_denominator = compute_det_geminal_all_elements(
+    slogdet_denominator = _compute_slogdet_geminal_all_elements_debug(
         geminal_data=wavefunction_data.geminal_data,
         r_up_carts=r_up_carts,
         r_dn_carts=r_dn_carts,
@@ -1408,13 +1382,15 @@ def _compute_ecp_non_local_parts_nearest_neighbors_debug(
                         r_dn_carts=r_dn_carts,
                     )
 
-                det_numerator = compute_det_geminal_all_elements(
+                slogdet_numerator = _compute_slogdet_geminal_all_elements_debug(
                     geminal_data=wavefunction_data.geminal_data,
                     r_up_carts=r_up_carts_on_mesh,
                     r_dn_carts=r_dn_carts,
                 )
 
-                wf_ratio = np.exp(jastrow_numerator - jastrow_denominator) * det_numerator / det_denominator
+                wf_ratio = np.exp(jastrow_numerator - jastrow_denominator) * _compute_det_ratio_from_slogdet_debug(
+                    slogdet_numerator, slogdet_denominator
+                )
                 wf_ratio_list.append(wf_ratio)
 
             for ang_mom in range(max_ang_mom_plus_1):
@@ -1490,13 +1466,15 @@ def _compute_ecp_non_local_parts_nearest_neighbors_debug(
                         r_dn_carts=r_dn_carts_on_mesh,
                     )
 
-                det_numerator = compute_det_geminal_all_elements(
+                slogdet_numerator = _compute_slogdet_geminal_all_elements_debug(
                     geminal_data=wavefunction_data.geminal_data,
                     r_up_carts=r_up_carts,
                     r_dn_carts=r_dn_carts_on_mesh,
                 )
 
-                wf_ratio = np.exp(jastrow_numerator - jastrow_denominator) * det_numerator / det_denominator
+                wf_ratio = np.exp(jastrow_numerator - jastrow_denominator) * _compute_det_ratio_from_slogdet_debug(
+                    slogdet_numerator, slogdet_denominator
+                )
                 wf_ratio_list.append(wf_ratio)
 
             for ang_mom in range(max_ang_mom_plus_1):
@@ -1719,7 +1697,7 @@ def _compute_ecp_non_local_parts_nearest_neighbors_impl(
             - Scalar sum of all non-local contributions.
     """
     # NOTE: Do NOT pre-cast r_up_carts/r_dn_carts here. They are forwarded to
-    # compute_Jastrow_part / compute_det_geminal_all_elements (fp64 zones); pre-casting
+    # compute_Jastrow_part / compute_det_ratio_geminal_all_elements (fp64 zones); pre-casting
     # to the coulomb (fp32) zone would silently down-cast inputs to those fp64 zones.
     # RT is also forwarded as-is (Principle 3a); cast at the use site below.
     # ``dtype_jnp`` keeps the real ``coulomb`` zone for
@@ -1890,10 +1868,9 @@ def _compute_ecp_non_local_parts_nearest_neighbors_impl(
             wavefunction_data.jastrow_data, non_local_ecp_part_r_carts_up, non_local_ecp_part_r_carts_dn
         )
 
-    # det_ratio
-    det_x = compute_det_geminal_all_elements(wavefunction_data.geminal_data, r_up_carts, r_dn_carts)
-    det_xp = vmap(compute_det_geminal_all_elements, in_axes=(None, 0, 0))(
-        wavefunction_data.geminal_data, non_local_ecp_part_r_carts_up, non_local_ecp_part_r_carts_dn
+    # det_ratio through the shared scale-free, node-safe helper (issue #1253).
+    det_ratio = vmap(compute_det_ratio_geminal_all_elements, in_axes=(None, None, None, 0, 0))(
+        wavefunction_data.geminal_data, r_up_carts, r_dn_carts, non_local_ecp_part_r_carts_up, non_local_ecp_part_r_carts_dn
     )
 
     # Cast all ratio inputs to the local coulomb zone dtype before arithmetic.
@@ -1903,12 +1880,11 @@ def _compute_ecp_non_local_parts_nearest_neighbors_impl(
     # ``complex128`` when any input is complex (non-Gamma) and stays real at
     # Gamma (bit-identical to the real Gamma-point path). Note ``jastrow_x/xp`` are Python
     # ``1.0`` under ``flag_determinant_only=True``, so promote via the
-    # already-jnp ``det_*`` only.
-    jastrow_x = cast_to_zone(jastrow_x, "coulomb", det_x.dtype, det_xp.dtype)
-    jastrow_xp = cast_to_zone(jastrow_xp, "coulomb", det_x.dtype, det_xp.dtype)
-    det_x = cast_to_zone(det_x, "coulomb", det_xp.dtype)
-    det_xp = cast_to_zone(det_xp, "coulomb", det_x.dtype)
-    wf_ratio_all = jnp.exp(jastrow_xp - jastrow_x) * det_xp / det_x
+    # already-jnp ``det_ratio`` only.
+    jastrow_x = cast_to_zone(jastrow_x, "coulomb", det_ratio.dtype)
+    jastrow_xp = cast_to_zone(jastrow_xp, "coulomb", det_ratio.dtype)
+    det_ratio = cast_to_zone(det_ratio, "coulomb")
+    wf_ratio_all = jnp.exp(jastrow_xp - jastrow_x) * det_ratio
 
     # Split ratios for up/dn blocks to avoid big concat of V_l / cos / weight.
     g_up = cos_up.shape[0]
@@ -2818,7 +2794,7 @@ def compute_ecp_non_local_part_all_pairs_jax_weights_grid_points(
     coulomb_potential_data._validate_xla_projector_channels()
 
     # NOTE: Do NOT pre-cast r_up_carts/r_dn_carts here. They are forwarded to
-    # compute_Jastrow_part / compute_det_geminal_all_elements (fp64 zones); pre-casting
+    # compute_Jastrow_part / compute_det_ratio_geminal_all_elements (fp64 zones); pre-casting
     # to the coulomb (fp32) zone would silently down-cast inputs to those fp64 zones.
     dtype_jnp = get_dtype_jnp("coulomb")
     weights = jnp.array(weights, dtype=dtype_jnp)
@@ -2832,8 +2808,6 @@ def compute_ecp_non_local_part_all_pairs_jax_weights_grid_points(
         ),
         *(wavefunction_data.jastrow_data, r_up_carts, r_dn_carts),
     )
-
-    det_denominator = compute_det_geminal_all_elements(wavefunction_data.geminal_data, r_up_carts, r_dn_carts)
 
     # Compute the local part. To understand the flow, please refer to the debug version.
     @jit
@@ -2895,7 +2869,9 @@ def compute_ecp_non_local_part_all_pairs_jax_weights_grid_points(
             *(wavefunction_data.jastrow_data, r_up_carts_on_mesh, r_dn_carts),
         )
 
-        det_numerator_up = compute_det_geminal_all_elements(wavefunction_data.geminal_data, r_up_carts_on_mesh, r_dn_carts)
+        det_ratio_up = compute_det_ratio_geminal_all_elements(
+            wavefunction_data.geminal_data, r_up_carts, r_dn_carts, r_up_carts_on_mesh, r_dn_carts
+        )
 
         # Consumer-zone explicit cast: cast ALL upstream values to the local
         # coulomb zone dtype before any arithmetic, so the wf_ratio computation
@@ -2903,9 +2879,8 @@ def compute_ecp_non_local_part_all_pairs_jax_weights_grid_points(
         # borrows another zone's dtype.
         jastrow_numerator_up = jnp.asarray(jastrow_numerator_up, dtype=dtype_jnp)
         jastrow_denominator_c = jnp.asarray(jastrow_denominator, dtype=dtype_jnp)
-        det_numerator_up = jnp.asarray(det_numerator_up, dtype=dtype_jnp)
-        det_denominator_c = jnp.asarray(det_denominator, dtype=dtype_jnp)
-        wf_ratio_up = jnp.exp(jastrow_numerator_up - jastrow_denominator_c) * det_numerator_up / det_denominator_c
+        det_ratio_up = jnp.asarray(det_ratio_up, dtype=dtype_jnp)
+        wf_ratio_up = jnp.exp(jastrow_numerator_up - jastrow_denominator_c) * det_ratio_up
 
         P_l_up = (2 * ang_mom + 1) * _legendre_tablated(ang_mom, cos_theta_up) * weight * wf_ratio_up
 
@@ -2947,14 +2922,15 @@ def compute_ecp_non_local_part_all_pairs_jax_weights_grid_points(
             *(wavefunction_data.jastrow_data, r_up_carts, r_dn_carts_on_mesh),
         )
 
-        det_numerator_dn = compute_det_geminal_all_elements(wavefunction_data.geminal_data, r_up_carts, r_dn_carts_on_mesh)
+        det_ratio_dn = compute_det_ratio_geminal_all_elements(
+            wavefunction_data.geminal_data, r_up_carts, r_dn_carts, r_up_carts, r_dn_carts_on_mesh
+        )
 
         # Consumer-zone explicit cast (see compute_P_l_up).
         jastrow_numerator_dn = jnp.asarray(jastrow_numerator_dn, dtype=dtype_jnp)
         jastrow_denominator_c = jnp.asarray(jastrow_denominator, dtype=dtype_jnp)
-        det_numerator_dn = jnp.asarray(det_numerator_dn, dtype=dtype_jnp)
-        det_denominator_c = jnp.asarray(det_denominator, dtype=dtype_jnp)
-        wf_ratio_dn = jnp.exp(jastrow_numerator_dn - jastrow_denominator_c) * det_numerator_dn / det_denominator_c
+        det_ratio_dn = jnp.asarray(det_ratio_dn, dtype=dtype_jnp)
+        wf_ratio_dn = jnp.exp(jastrow_numerator_dn - jastrow_denominator_c) * det_ratio_dn
 
         P_l_dn = (2 * ang_mom + 1) * _legendre_tablated(ang_mom, cos_theta_dn) * weight * wf_ratio_dn
         return r_dn_carts_on_mesh, P_l_dn
@@ -3198,15 +3174,16 @@ def _compute_ecp_coulomb_potential_fast_debug(
 ) -> jax.Array:
     """Debug oracle for :func:`compute_ecp_coulomb_potential_fast`.
 
-    Mirrors the fast signature but discards ``A_old_inv`` (and
-    ``det_ratio_state``) and routes through the non-fast sibling
-    :func:`compute_ecp_coulomb_potential`, which performs a fresh LU
-    factorisation of the current-configuration geminal matrix. The guardrail
-    test asserts the fast Sherman-Morrison path reproduces this from-scratch
-    reference whenever ``A_old_inv`` is exact (see the ``Warning`` in
-    :func:`compute_ecp_coulomb_potential_fast`).
+    Mirrors the fast signature but discards ``A_old_inv`` and
+    ``det_ratio_state``: the non-local part is the full recompute
+    :func:`compute_ecp_non_local_parts_nearest_neighbors_holomorphic`, which
+    evaluates the wavefunction at every quadrature point from scratch and shares
+    no inverse update or rank-one kernel with the fast path (issue #1384, W9.6).
     """
-    return compute_ecp_coulomb_potential(
+    ecp_local_parts = compute_ecp_local_parts_all_pairs(
+        coulomb_potential_data=coulomb_potential_data, r_up_carts=r_up_carts, r_dn_carts=r_dn_carts
+    )
+    _, _, _, ecp_nonlocal_parts = compute_ecp_non_local_parts_nearest_neighbors_holomorphic(
         coulomb_potential_data=coulomb_potential_data,
         wavefunction_data=wavefunction_data,
         r_up_carts=r_up_carts,
@@ -3214,7 +3191,9 @@ def _compute_ecp_coulomb_potential_fast_debug(
         RT=RT,
         NN=NN,
         Nv=Nv,
+        flag_determinant_only=False,
     )
+    return ecp_local_parts + ecp_nonlocal_parts
 
 
 def _compute_bare_coulomb_potential_debug(
@@ -3254,24 +3233,26 @@ def compute_bare_coulomb_potential(
     coulomb_potential_data: Coulomb_potential_data,
     r_up_carts: jax.Array,
     r_dn_carts: jax.Array,
-) -> float:
-    """Compute the total Coulomb interaction (ion-ion, electron-ion, electron-electron).
+) -> jax.Array:
+    """Compute the ion-ion, electron-ion and electron-electron energy in Hartree.
 
-    Despite the ``bare`` in the name (preserved for API stability),
-    this composite routes through the
-    Coulomb dispatch shims and therefore returns the **Ewald lattice
-    sum under tin-foil BC** for periodic ``coulomb_potential_data``
-    (``structure_data.pbc_flag == True``). For molecular inputs the
-    dispatch falls through to the bare 1/r implementations and the
-    emitted HLO matches the pre-PBC molecular path byte-for-byte.
+    For molecular inputs (``structure_data.pbc_flag == False``), sum the
+    bare 1/r interactions. For periodic inputs, return the Ewald total
+    under tin-foil boundary conditions using the prepared ``ewald_data``.
+    Ionic charges are effective charges when ECPs are present; use
+    :py:func:`compute_coulomb_potential` to also include the local and
+    non-local ECP terms.
 
     Args:
-        coulomb_potential_data (Coulomb_potential_data): Structure and charges (effective if ECPs present).
-        r_up_carts (jax.Array): Up-spin electron Cartesian coordinates with shape ``(N_up, 3)`` and ``float64`` dtype.
-        r_dn_carts (jax.Array): Down-spin electron Cartesian coordinates with shape ``(N_dn, 3)`` and ``float64`` dtype.
+        coulomb_potential_data (Coulomb_potential_data): Structure and ionic charges
+            (effective if ECPs are present). Periodic inputs require populated ``ewald_data``.
+        r_up_carts (jax.Array): Up-spin electron Cartesian coordinates in Bohr,
+            with shape ``(N_up, 3)`` and ``float64`` dtype.
+        r_dn_carts (jax.Array): Down-spin electron Cartesian coordinates in Bohr,
+            with shape ``(N_dn, 3)`` and ``float64`` dtype.
 
     Returns:
-        float: Total Coulomb energy (Ewald total for periodic inputs).
+        jax.Array: Scalar with shape ``()`` containing the total energy in Hartree.
     """
     # NOTE: Do NOT pre-cast r_up_carts/r_dn_carts here. Downstream el_ion / el_el helpers
     # reconstruct r_i - r_j in fp64 internally; pre-casting would destroy that precision.
@@ -3295,15 +3276,24 @@ def compute_bare_coulomb_potential_el_ion_element_wise(
     r_up_carts: jax.Array,
     r_dn_carts: jax.Array,
 ) -> tuple[jax.Array, jax.Array]:
-    """Element-wise electron-ion Coulomb interactions.
+    """Compute bare electron-ion energies per electron in Hartree.
+
+    Each entry sums the interactions with all ions using direct Cartesian
+    distances. This kernel does not apply periodic boundary conditions;
+    use :py:func:`compute_coulomb_potential_ei_dispatch` for molecular/PBC
+    dispatch.
 
     Args:
-        coulomb_potential_data (Coulomb_potential_data): Structure and charges (effective if ECPs present).
-        r_up_carts (jax.Array): Up-spin electron Cartesian coordinates with shape ``(N_up, 3)`` and ``float64`` dtype.
-        r_dn_carts (jax.Array): Down-spin electron Cartesian coordinates with shape ``(N_dn, 3)`` and ``float64`` dtype.
+        coulomb_potential_data (Coulomb_potential_data): Structure and ionic charges
+            (effective if ECPs are present). ``structure_data.pbc_flag`` is not used.
+        r_up_carts (jax.Array): Up-spin electron Cartesian coordinates in Bohr,
+            with shape ``(N_up, 3)`` and ``float64`` dtype.
+        r_dn_carts (jax.Array): Down-spin electron Cartesian coordinates in Bohr,
+            with shape ``(N_dn, 3)`` and ``float64`` dtype.
 
     Returns:
-        tuple[jax.Array, jax.Array]: Element-wise ion-electron interactions for up spins and down spins (shape ``(N_up,)`` and ``(N_dn,)``).
+        tuple[jax.Array, jax.Array]: Up-spin and down-spin energies in Hartree,
+            with shapes ``(N_up,)`` and ``(N_dn,)``. Each value is summed over ions.
     """
     # NOTE: Do NOT pre-cast r_up_carts/r_dn_carts. el_ion_interaction reconstructs
     # r_i - r_j in fp64 internally to avoid catastrophic cancellation; a fp32 pre-cast
@@ -3348,16 +3338,27 @@ def compute_discretized_bare_coulomb_potential_el_ion_element_wise(
     r_dn_carts: jax.Array,
     alat: float,
 ) -> tuple[jax.Array, jax.Array]:
-    """Element-wise electron-ion Coulomb interactions with distance floor ``alat``.
+    """Compute bare electron-ion energies per electron with a distance floor.
+
+    Each entry sums the interactions with all ions, replacing each direct
+    Cartesian pair distance by ``max(distance, alat)``. This kernel does
+    not apply periodic boundary conditions; use
+    :py:func:`compute_coulomb_potential_ei_discretized_dispatch` for
+    molecular/PBC dispatch.
 
     Args:
-        coulomb_potential_data (Coulomb_potential_data): Structure and charges (effective if ECPs present).
-        r_up_carts (jax.Array): Up-spin electron Cartesian coordinates with shape ``(N_up, 3)`` and ``float64`` dtype.
-        r_dn_carts (jax.Array): Down-spin electron Cartesian coordinates with shape ``(N_dn, 3)`` and ``float64`` dtype.
-        alat (float): Minimum allowed distance to avoid divergence.
+        coulomb_potential_data (Coulomb_potential_data): Structure and ionic charges
+            (effective if ECPs are present). ``structure_data.pbc_flag`` is not used.
+        r_up_carts (jax.Array): Up-spin electron Cartesian coordinates in Bohr,
+            with shape ``(N_up, 3)`` and ``float64`` dtype.
+        r_dn_carts (jax.Array): Down-spin electron Cartesian coordinates in Bohr,
+            with shape ``(N_dn, 3)`` and ``float64`` dtype.
+        alat (float): Pair-distance floor in Bohr. A positive value regularizes
+            electron-ion coalescence.
 
     Returns:
-        tuple[jax.Array, jax.Array]: Element-wise ion-electron interactions for up spins and down spins (shape ``(N_up,)`` and ``(N_dn,)``).
+        tuple[jax.Array, jax.Array]: Up-spin and down-spin energies in Hartree,
+            with shapes ``(N_up,)`` and ``(N_dn,)``. Each value is summed over ions.
     """
     # NOTE: Do NOT pre-cast r_up_carts/r_dn_carts. el_ion_interaction reconstructs
     # r_i - r_j in fp64 internally to avoid catastrophic cancellation.
@@ -3407,38 +3408,37 @@ def _compute_bare_coulomb_potential_el_ion_element_wise_debug(
     Straightforward (slow) numpy implementation returning the per-electron sums over nuclei;
     just for debugging purposes.
     """
-    # Forward r_up/dn_carts as-is (Principle 3a -- no parameter rebind). The
-    # accumulators are cast to the coulomb zone before return (Principle 3b).
+    # Preserve the input coordinates; cast each per-electron energy to the
+    # configured Coulomb dtype only after summing over ions.
     dtype_np = get_dtype_np("coulomb")
     R_carts = coulomb_potential_data.structure_data._positions_cart_np  # fp64 storage accessor
     R_charges = coulomb_potential_data._effective_charges
-    r_up_charges = [-1 for _ in range(len(r_up_carts))]
-    r_dn_charges = [-1 for _ in range(len(r_dn_carts))]
 
-    interactions_R_r_up = np.zeros(len(r_up_carts))
-    interactions_R_r_dn = np.zeros(len(r_dn_carts))
+    energies_up = np.zeros(len(r_up_carts))
+    energies_dn = np.zeros(len(r_dn_carts))
 
-    for i, (r_up_charge, r_up_cart) in enumerate(zip(r_up_charges, r_up_carts, strict=True)):
+    # Every electron has charge -1 in atomic units.
+    for i, r_up_cart in enumerate(r_up_carts):
         # Reconstruct R - r in caller-supplied precision then downcast to the
-        # coulomb zone at the use site (Principle 3b).
-        interactions_R_r_up[i] = np.sum(
+        # configured Coulomb dtype before computing the distance.
+        energies_up[i] = np.sum(
             [
-                (R_charge * r_up_charge) / np.linalg.norm((R_cart - r_up_cart).astype(dtype_np))
+                (R_charge * -1) / np.linalg.norm((R_cart - r_up_cart).astype(dtype_np))
                 for R_charge, R_cart in zip(R_charges, R_carts, strict=True)
             ]
         )
 
-    for i, (r_dn_charge, r_dn_cart) in enumerate(zip(r_dn_charges, r_dn_carts, strict=True)):
-        interactions_R_r_dn[i] = np.sum(
+    for i, r_dn_cart in enumerate(r_dn_carts):
+        energies_dn[i] = np.sum(
             [
-                (R_charge * r_dn_charge) / np.linalg.norm((R_cart - r_dn_cart).astype(dtype_np))
+                (R_charge * -1) / np.linalg.norm((R_cart - r_dn_cart).astype(dtype_np))
                 for R_charge, R_cart in zip(R_charges, R_carts, strict=True)
             ]
         )
 
     return (
-        np.asarray(interactions_R_r_up, dtype=dtype_np),
-        np.asarray(interactions_R_r_dn, dtype=dtype_np),
+        np.asarray(energies_up, dtype=dtype_np),
+        np.asarray(energies_dn, dtype=dtype_np),
     )
 
 
@@ -3453,38 +3453,37 @@ def _compute_discretized_bare_coulomb_potential_el_ion_element_wise_debug(
     Straightforward (slow) numpy implementation of the per-electron sums over nuclei, with the
     pair distance floored at ``alat``; just for debugging purposes.
     """
-    # Forward r_up/dn_carts as-is (Principle 3a -- no parameter rebind). The
-    # accumulators are cast to the coulomb zone before return (Principle 3b).
+    # Preserve the input coordinates; cast each per-electron energy to the
+    # configured Coulomb dtype only after summing over ions.
     dtype_np = get_dtype_np("coulomb")
     R_carts = coulomb_potential_data.structure_data._positions_cart_np  # fp64 storage accessor
     R_charges = coulomb_potential_data._effective_charges
-    r_up_charges = [-1 for _ in range(len(r_up_carts))]
-    r_dn_charges = [-1 for _ in range(len(r_dn_carts))]
 
-    interactions_R_r_up = np.zeros(len(r_up_carts))
-    interactions_R_r_dn = np.zeros(len(r_dn_carts))
+    energies_up = np.zeros(len(r_up_carts))
+    energies_dn = np.zeros(len(r_dn_carts))
 
-    for i, (r_up_charge, r_up_cart) in enumerate(zip(r_up_charges, r_up_carts, strict=True)):
+    # Every electron has charge -1 in atomic units.
+    for i, r_up_cart in enumerate(r_up_carts):
         # Reconstruct R - r in caller-supplied precision then downcast to the
-        # coulomb zone at the use site (Principle 3b).
-        interactions_R_r_up[i] = np.sum(
+        # configured Coulomb dtype before computing the distance.
+        energies_up[i] = np.sum(
             [
-                (R_charge * r_up_charge) / np.maximum(np.linalg.norm((R_cart - r_up_cart).astype(dtype_np)), alat)
+                (R_charge * -1) / np.maximum(np.linalg.norm((R_cart - r_up_cart).astype(dtype_np)), alat)
                 for R_charge, R_cart in zip(R_charges, R_carts, strict=True)
             ]
         )
 
-    for i, (r_dn_charge, r_dn_cart) in enumerate(zip(r_dn_charges, r_dn_carts, strict=True)):
-        interactions_R_r_dn[i] = np.sum(
+    for i, r_dn_cart in enumerate(r_dn_carts):
+        energies_dn[i] = np.sum(
             [
-                (R_charge * r_dn_charge) / np.maximum(np.linalg.norm((R_cart - r_dn_cart).astype(dtype_np)), alat)
+                (R_charge * -1) / np.maximum(np.linalg.norm((R_cart - r_dn_cart).astype(dtype_np)), alat)
                 for R_charge, R_cart in zip(R_charges, R_carts, strict=True)
             ]
         )
 
     return (
-        np.asarray(interactions_R_r_up, dtype=dtype_np),
-        np.asarray(interactions_R_r_dn, dtype=dtype_np),
+        np.asarray(energies_up, dtype=dtype_np),
+        np.asarray(energies_dn, dtype=dtype_np),
     )
 
 
@@ -3654,6 +3653,37 @@ _EWALD_ETA_GRID_POINTS = 200
 
 
 _EWALD_DEFAULT_TOL = 1e-10
+#: Largest accepted Ewald truncation tolerance, ``exp(-1)``. The automatic
+#: setup pins ``r_real_cut = sqrt(-ln tol) / eta`` and
+#: ``g_max = 2 eta sqrt(-ln tol)``; a larger ``tol`` (``-ln tol < 1``, and any
+#: ``tol >= 1``) was silently replaced by ``exp(-1)`` (issue #1045), so it is
+#: rejected instead (:py:func:`_validate_ewald_tol`).
+_EWALD_MAX_TOL = float(np.exp(-1.0))
+
+
+def _validate_ewald_tol(tol: object) -> float:
+    """Return ``tol`` as a float, or raise if it is not a supported Ewald truncation tolerance.
+
+    Accepted: a finite real scalar with ``0 < tol <= exp(-1)`` (default
+    ``1e-10``). Zero, negative and non-finite values have no meaning, and a
+    ``tol > exp(-1)`` (including ``tol >= 1``) cannot be honoured by the
+    pinned cutoffs ``sqrt(-ln tol)``; booleans are rejected rather than read
+    as 0 or 1. Shared by :py:func:`build_ewald_data` and the ``jqmc-tool qe``
+    entry point (``--ewald-tol``).
+    """
+    value = np.asarray(tol)
+    if (
+        isinstance(tol, (bool, np.bool_))
+        or value.ndim != 0
+        or value.dtype.kind not in "fiu"
+        or not np.isfinite(value)
+        or not 0.0 < float(value) <= _EWALD_MAX_TOL
+    ):
+        raise ValueError(
+            f"ewald_tol must be a finite real scalar with 0 < ewald_tol <= exp(-1) = {_EWALD_MAX_TOL!r} "
+            f"(per-channel Ewald truncation tolerance, default 1e-10); got {tol!r}."
+        )
+    return float(value)
 
 
 def _enumerate_real_images(
@@ -3758,20 +3788,7 @@ def _enumerate_g_vectors(
         ``(N_g,)``, both fp64.
     """
     cell = np.asarray(cell, dtype=np.float64)
-    volume = float(np.abs(np.dot(cell[0], np.cross(cell[1], cell[2]))))
-    # Reciprocal lattice rows: G_i = 2 pi (T_j x T_k) / V (cyclic permutation).
-    recip = (
-        (2.0 * np.pi)
-        * np.array(
-            [
-                np.cross(cell[1], cell[2]),
-                np.cross(cell[2], cell[0]),
-                np.cross(cell[0], cell[1]),
-            ],
-            dtype=np.float64,
-        )
-        / volume
-    )
+    recip, volume = _reciprocal_lattice(cell)
     # Per-axis index box. For G = n @ recip the direct lattice vectors are the
     # dual basis (a_i . b_j = 2 pi delta_ij), so n_i = G . a_i / (2 pi) and
     # |G| <= g_max => |n_i| <= g_max |a_i| / (2 pi). This holds for any basis;
@@ -3861,7 +3878,8 @@ def _eta_iteration_heuristic(
     Args:
         cell: Lattice vectors as rows, shape ``(3, 3)``, Bohr.
         tol: Numerical tolerance on the per-channel truncation error
-            (default 1e-10 in :py:func:`build_ewald_data`).
+            (default 1e-10 in :py:func:`build_ewald_data`), with
+            ``0 < tol <= exp(-1)`` as validated there.
         eta_override: Caller-supplied eta to bypass the selection.
             ``None`` selects via the cost scan above.
         n_ion: Number of ions in the cell (cost weight). Default 1.
@@ -3873,7 +3891,8 @@ def _eta_iteration_heuristic(
     """
     cell = np.asarray(cell, dtype=np.float64)
     volume = float(np.abs(np.linalg.det(cell)))
-    log_inv_tol = max(-float(np.log(tol)), 1.0)
+    # ``build_ewald_data`` admits only 0 < tol <= exp(-1), so ``-ln tol >= 1``.
+    log_inv_tol = -float(np.log(tol))
     sqrt_log = float(np.sqrt(log_inv_tol))
 
     if eta_override is not None:
@@ -3911,6 +3930,72 @@ def _eta_iteration_heuristic(
     eta = float(etas[int(np.argmin(cost))])
 
     return eta, sqrt_log / eta, 2.0 * eta * sqrt_log
+
+
+def _reciprocal_lattice(cell: np.ndarray) -> tuple[np.ndarray, float]:
+    """Reciprocal rows ``G_i = 2 pi (T_j x T_k) / V`` (cyclic) and the cell volume ``V``. fp64 numpy."""
+    cell = np.asarray(cell, dtype=np.float64)
+    volume = float(np.abs(np.dot(cell[0], np.cross(cell[1], cell[2]))))
+    recip = (
+        (2.0 * np.pi)
+        * np.array(
+            [
+                np.cross(cell[1], cell[2]),
+                np.cross(cell[2], cell[0]),
+                np.cross(cell[0], cell[1]),
+            ],
+            dtype=np.float64,
+        )
+        / volume
+    )
+    return recip, volume
+
+
+def _ewald_cartesian_tables(ewald_data: "Ewald_data") -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    r"""Cartesian Ewald tables of ``ewald_data`` at its current cell. fp64 numpy.
+
+    Returns ``(real_images, g_vectors, g_factors)``: the lattice translations
+    ``T_n = n @ cell`` ``(N_n, 3)``, the reciprocal vectors ``G = g @ recip``
+    ``(N_g, 3)`` and the per-G factors
+    :math:`(4 \pi / V) \exp(-G^2 / 4 \eta^2) / G^2` ``(N_g,)``, built from
+    the integer index sets and ``ewald_data.structure_data.cell`` with the
+    arithmetic of :py:func:`_enumerate_real_images` and
+    :py:func:`_enumerate_g_vectors`.
+    """
+    cell = np.asarray(ewald_data.structure_data.cell, dtype=np.float64)
+    real_indices = np.asarray(ewald_data.real_image_indices, dtype=np.int64).reshape(-1, 3)
+    real_images = real_indices.astype(np.float64) @ cell
+    g_indices = np.asarray(ewald_data.g_indices, dtype=np.int64).reshape(-1, 3)
+    if g_indices.shape[0] == 0:
+        return real_images, np.zeros((0, 3), dtype=np.float64), np.zeros((0,), dtype=np.float64)
+    recip, volume = _reciprocal_lattice(cell)
+    g = g_indices.astype(np.float64)
+    g_vectors = g[:, 0][:, None] * recip[0] + g[:, 1][:, None] * recip[1] + g[:, 2][:, None] * recip[2]
+    g2 = np.linalg.norm(g_vectors, axis=-1) ** 2
+    eta = float(ewald_data.eta)
+    g_factors = (4.0 * np.pi / volume) * np.exp(-g2 / (4.0 * eta * eta)) / g2
+    return real_images, g_vectors, g_factors
+
+
+def _ewald_ii_energy_np(charges: npt.ArrayLike, ewald_data: "Ewald_data") -> float:
+    """Ion-ion Ewald energy (Ha) at the current ``ewald_data.structure_data``. fp64 numpy.
+
+    ``charges`` are the effective ionic charges. Evaluates
+    :py:func:`_compute_ewald_ii_energy` on :py:func:`_ewald_cartesian_tables`.
+    """
+    structure_data = ewald_data.structure_data
+    cell = np.asarray(structure_data.cell, dtype=np.float64)
+    real_images, g_vectors, g_factors = _ewald_cartesian_tables(ewald_data)
+    return _compute_ewald_ii_energy(
+        np.asarray(charges, dtype=np.float64),
+        np.asarray(structure_data._positions_cart_np, dtype=np.float64),
+        float(ewald_data.eta),
+        real_images,
+        g_vectors,
+        g_factors,
+        float(np.abs(np.linalg.det(cell))),
+        cell,
+    )
 
 
 def _compute_ewald_ii_energy(
@@ -3994,10 +4079,9 @@ def _compute_ewald_ii_energy(
 # In-trace Ewald rebuild for cell-AD.
 # -----------------------------------------------------------------------------
 # Under stress AD, the cell flows as a JAX leaf, so the Ewald tables T_n,
-# G_m, g_factors, and the ion-ion energy must be derived from the cell at
-# trace time rather than read from cached buffers. We keep the cached
-# fields on Ewald_data as a non-AD fast path for the no-AD case (the
-# numpy _compute_ewald_ii_energy oracle above) and add the JAX in-trace
+# G_m, g_factors, and the ion-ion energy are derived from the cell at
+# trace time; Ewald_data stores no Cartesian table. The numpy
+# _compute_ewald_ii_energy oracle above has these JAX in-trace
 # equivalents below. Storage layout: ``real_image_indices_int`` and
 # ``g_indices_int`` (pytree_node=False static tuples) carry the integer
 # triples; helpers below reconstitute the Cartesian tables on demand.
@@ -4196,7 +4280,8 @@ def build_ewald_data(
         coulomb_potential_data: Provides the effective charges
             (``_effective_charges``: bare Z for all-electron, ``Z - z_core``
             for ECP).
-        tol: Per-channel truncation tolerance. Default ``1e-10``;
+        tol: Per-channel truncation tolerance, a finite value with
+            ``0 < tol <= exp(-1)``. Default ``1e-10``;
             ``1e-12`` is the default for
             the AO image-list truncation (a separate knob).
         eta_override: Optional caller-supplied eta to bypass the iteration
@@ -4219,15 +4304,17 @@ def build_ewald_data(
             than selecting it again, whatever enumeration policy wrote it.
 
     Returns:
-        Ewald_data: Populated with ``eta``, ``r_real_cut``, ``g_max``,
-        ``real_image_list``, ``g_vectors``, ``g_factors``, and ``ii_energy``.
-        The ``structure_data`` field is set to the input ``structure_data``.
+        Ewald_data: Populated with ``eta``, ``r_real_cut``, ``g_max`` and the
+        integer image / reciprocal index sets. The ``structure_data`` field is
+        set to the input ``structure_data``.
 
     Raises:
-        ValueError: When ``structure_data.pbc_flag`` is ``False`` or when
-            ``n_electron`` is supplied and disagrees with the total ionic
-            valence charge.
+        ValueError: When ``tol`` is not a finite value with
+            ``0 < tol <= exp(-1)``, when ``structure_data.pbc_flag`` is
+            ``False``, or when ``n_electron`` is supplied and disagrees with
+            the total ionic valence charge.
     """
+    tol = _validate_ewald_tol(tol)
     if not structure_data.pbc_flag:
         raise ValueError("build_ewald_data requires structure_data.pbc_flag=True.")
     if n_electron is not None:
@@ -4248,7 +4335,7 @@ def build_ewald_data(
     # and the existing default tolerance so reload does not depend on its tol.
     legacy_envelope = r_real_cut < float(np.sqrt(-np.log(_EWALD_DEFAULT_TOL))) / eta
     if real_image_indices_override is None:
-        real_image_list, real_image_indices = _enumerate_real_images(cell, r_real_cut, legacy_envelope=legacy_envelope)
+        _, real_image_indices = _enumerate_real_images(cell, r_real_cut, legacy_envelope=legacy_envelope)
     else:
         saved_indices = np.asarray(real_image_indices_override)
         if (
@@ -4260,30 +4347,12 @@ def build_ewald_data(
         ):
             raise ValueError("Saved Ewald real image indices must be flattened integer triples with the origin first.")
         real_image_indices = saved_indices.astype(np.int64).reshape(-1, 3)
-        real_image_list = real_image_indices.astype(np.float64) @ cell
-    g_vectors, g_factors, g_indices = _enumerate_g_vectors(cell, g_max, eta)
-    charges = np.asarray(coulomb_potential_data._effective_charges, dtype=np.float64)
-    positions = np.asarray(structure_data._positions_cart_np, dtype=np.float64)
-    volume = float(np.abs(np.linalg.det(cell)))
-    ii_energy = _compute_ewald_ii_energy(
-        charges,
-        positions,
-        eta,
-        real_image_list,
-        g_vectors,
-        g_factors,
-        volume,
-        cell,
-    )
+    _, _, g_indices = _enumerate_g_vectors(cell, g_max, eta)
     return Ewald_data(
         structure_data=structure_data,
         eta=float(eta),
         r_real_cut=float(r_real_cut),
         g_max=float(g_max),
-        real_image_list=jnp.asarray(real_image_list, dtype=jnp.float64),
-        g_vectors=jnp.asarray(g_vectors, dtype=jnp.float64),
-        g_factors=jnp.asarray(g_factors, dtype=jnp.float64),
-        ii_energy=float(ii_energy),
         real_image_indices=tuple(int(x) for x in real_image_indices.reshape(-1)),
         g_indices=tuple(int(x) for x in g_indices.reshape(-1)),
     )
@@ -4301,11 +4370,9 @@ def compute_ewald_potential_ii(
     from the integer index sets ``ewald_data.real_image_indices`` and
     ``ewald_data.g_indices`` and ``ewald_data.structure_data._cell_jnp``,
     so the energy is differentiable w.r.t. both positions (force path)
-    and cell (stress path). The cached ``ii_energy`` field on
-    ``ewald_data`` is a setup-time value for the structure given to
-    :py:func:`build_ewald_data`; no runtime path consumes it. The native
-    Rust route likewise rebuilds the tables from the same index sets and
-    evaluates the ion-ion energy at ``ewald_data.structure_data``.
+    and cell (stress path). The native Rust route likewise rebuilds the
+    tables from the same index sets and evaluates the ion-ion energy at
+    ``ewald_data.structure_data``.
 
     Args:
         coulomb_potential_data: Provides ``_effective_charges``.
@@ -4335,15 +4402,16 @@ def _compute_ewald_potential_ii_debug(
 ) -> float:
     r"""Self-contained reference for :py:func:`compute_ewald_potential_ii`.
 
-    Recomputes the ion-ion Ewald energy from scratch using only
-    ``ewald_data`` table values (``eta``, ``real_image_list``,
-    ``g_vectors``, ``g_factors``) plus the system charges and positions.
+    Recomputes the ion-ion Ewald energy from scratch using only ``eta`` and
+    the host Cartesian tables of ``ewald_data`` at its current cell
+    (:py:func:`_ewald_cartesian_tables`: real images, G-vectors, per-G
+    factors) plus the system charges and positions.
     Does NOT call :py:func:`build_ewald_data`, :py:func:`_enumerate_real_images`,
     :py:func:`_enumerate_g_vectors`, :py:func:`_eta_iteration_heuristic`,
     or :py:func:`_compute_ewald_ii_energy` --- the helper chain is
     re-implemented inline with explicit Python loops so a single
-    bit-identical agreement against ``ewald_data.ii_energy`` validates
-    the entire production helper chain.
+    bit-identical agreement against :py:func:`_ewald_ii_energy_np`
+    validates the entire production helper chain.
 
     fp64 numpy; setup-time / test-time only.
     """
@@ -4353,9 +4421,7 @@ def _compute_ewald_potential_ii_debug(
         dtype=np.float64,
     )
     eta = float(ewald_data.eta)
-    real_images = np.asarray(ewald_data.real_image_list, dtype=np.float64)
-    g_vectors = np.asarray(ewald_data.g_vectors, dtype=np.float64)
-    g_factors = np.asarray(ewald_data.g_factors, dtype=np.float64)
+    real_images, g_vectors, g_factors = _ewald_cartesian_tables(ewald_data)
     sqrt_pi = float(np.sqrt(np.pi))
     N_atom = positions.shape[0]
 
@@ -4425,8 +4491,7 @@ def compute_ewald_potential_ee(
 
     fp64 throughout (``ewald`` zone). Cartesian tables are rebuilt in-trace
     from the integer index sets chosen by :py:func:`build_ewald_data` and
-    ``ewald_data.structure_data.cell``; cached ``real_image_list`` /
-    ``g_vectors`` / ``g_factors`` are not read.
+    ``ewald_data.structure_data.cell``.
 
     Args:
         r_up_carts: Up-spin electron positions, shape ``(N_up, 3)``, fp64.
@@ -4439,10 +4504,7 @@ def compute_ewald_potential_ee(
     dtype_jnp = get_dtype_jnp("ewald")
     eta = jnp.asarray(ewald_data.eta, dtype=dtype_jnp)
     # Rebuild tables in-trace from integer indices +
-    # cell so the energy is differentiable through cell. The cached
-    # ``real_image_list`` / ``g_vectors`` / ``g_factors`` on ewald_data are
-    # retained for the HDF5 round-trip / non-AD debug oracle but are no
-    # longer consumed on the runtime path.
+    # cell so the energy is differentiable through cell.
     cell = ewald_data.structure_data._cell_jnp.astype(dtype_jnp)
     real_images, g_vectors, g_factors, _ = _ewald_tables_from_cell(
         eta,
@@ -4741,9 +4803,9 @@ def _compute_ewald_potential_ee_debug(
 ) -> float:
     r"""Self-contained reference for :py:func:`compute_ewald_potential_ee`.
 
-    Re-implements the Ewald e-e formula from scratch using only the
-    ``ewald_data`` table values (``eta``, ``real_image_list``,
-    ``g_vectors``, ``g_factors``) and the input electron coordinates.
+    Re-implements the Ewald e-e formula from scratch using only ``eta``,
+    the host Cartesian tables of ``ewald_data`` at its current cell
+    (:py:func:`_ewald_cartesian_tables`) and the input electron coordinates.
     Does NOT call :py:func:`build_ewald_data`,
     :py:func:`_enumerate_real_images`, :py:func:`_enumerate_g_vectors`,
     or :py:func:`_compute_ewald_ii_energy` --- a single bit-identical
@@ -4756,9 +4818,7 @@ def _compute_ewald_potential_ee_debug(
     explicit-loop for readability.
     """
     eta = float(ewald_data.eta)
-    real_images = np.asarray(ewald_data.real_image_list, dtype=np.float64)
-    g_vectors = np.asarray(ewald_data.g_vectors, dtype=np.float64)
-    g_factors = np.asarray(ewald_data.g_factors, dtype=np.float64)
+    real_images, g_vectors, g_factors = _ewald_cartesian_tables(ewald_data)
     r_all = np.concatenate(
         [
             np.asarray(r_up_carts, dtype=np.float64),
@@ -4944,9 +5004,7 @@ def _compute_ewald_potential_ei_debug(
         dtype=np.float64,
     )
     eta = float(ewald_data.eta)
-    real_images = np.asarray(ewald_data.real_image_list, dtype=np.float64)
-    g_vectors = np.asarray(ewald_data.g_vectors, dtype=np.float64)
-    g_factors = np.asarray(ewald_data.g_factors, dtype=np.float64)
+    real_images, g_vectors, g_factors = _ewald_cartesian_tables(ewald_data)
     N_atom = R_I.shape[0]
     cell = np.asarray(ewald_data.structure_data.cell, dtype=np.float64)
     inv_cell = np.linalg.inv(cell)
@@ -5060,22 +5118,23 @@ def compute_ewald_potential_ei_discretized(
         # LRDMC regulariser; identical structure to the molecular
         # `_discretized` variant, just applied inside the image sum.
         #
-        # AD safety (matching the unregularised `compute_ewald_potential_ei`
-        # pattern): build the distance from ``sqrt(sum v^2 + EPS_safe_distance)``
-        # so the VJP through the square-root never sees the ``0/0`` divergence
-        # ``jnp.linalg.norm(v)`` produces at ``v == 0``. The ``EPS_safe_distance``
-        # offset perturbs the forward value by ``< 1e-6`` Bohr at distances
-        # ``> 1`` Bohr, negligible against the ``alat`` floor (and dominated by
-        # the LRDMC discretisation error anyway). The outer ``jnp.maximum``
-        # then provides the LRDMC regularisation on top of the AD-clean
-        # ``d_iIn``.
+        # AD safety: the where-mask pattern of the unregularised
+        # `compute_ewald_potential_ei`, at the SQUARED-distance level (sum v^2 has the
+        # finite gradient 2v at v = 0, while jnp.linalg.norm(v) has the 0/0 VJP that
+        # leaks through an outer jnp.where). For every v != 0 the distance is exactly
+        # sqrt(sum v^2), so at alat = 0 the real-space sum is the unregularised one; a
+        # pair at v = 0 contributes erfc(eta alat) / alat for alat > 0 and nothing at
+        # alat = 0, as there.
         r_iI = r_carts[:, None, :] - R_I[None, :, :]  # (N_e, N_atom, 3)
         r_iI = jax.vmap(jax.vmap(lambda d: _minimum_image_displacement(d, cell, inv_cell, n_max)))(r_iI)
         v_iIn = r_iI[:, :, None, :] + real_images[None, None, :, :]  # (N_e, N_atom, N_n, 3)
         v_sq_iIn = jnp.sum(v_iIn**2, axis=-1)  # (N_e, N_atom, N_n)
-        d_iIn = jnp.sqrt(v_sq_iIn + EPS_safe_distance)
+        nonzero = v_sq_iIn > 0.0
+        d_iIn = jnp.where(nonzero, jnp.sqrt(jnp.where(nonzero, v_sq_iIn, 1.0)), 0.0)
         safe_d = jnp.maximum(d_iIn, alat_j)
-        contrib_real = jnp_erfc(eta * safe_d) / safe_d
+        live = safe_d > 0.0
+        safe_d_nz = jnp.where(live, safe_d, 1.0)
+        contrib_real = jnp.where(live, jnp_erfc(eta * safe_d_nz) / safe_d_nz, 0.0)
         E_real_per_e = -jnp.sum(Z_I[None, :, None] * contrib_real, axis=(-2, -1))  # (N_e,)
 
         # Reciprocal-space: unchanged from the unregularised variant.
@@ -5116,9 +5175,7 @@ def _compute_ewald_potential_ei_discretized_debug(
         dtype=np.float64,
     )
     eta = float(ewald_data.eta)
-    real_images = np.asarray(ewald_data.real_image_list, dtype=np.float64)
-    g_vectors = np.asarray(ewald_data.g_vectors, dtype=np.float64)
-    g_factors = np.asarray(ewald_data.g_factors, dtype=np.float64)
+    real_images, g_vectors, g_factors = _ewald_cartesian_tables(ewald_data)
     alat_f = float(alat)
     N_atom = R_I.shape[0]
     cell = np.asarray(ewald_data.structure_data.cell, dtype=np.float64)
@@ -5149,7 +5206,8 @@ def _compute_ewald_potential_ei_discretized_debug(
                 for T in real_images:
                     d = float(np.linalg.norm(displacement - T))
                     safe_d = max(d, alat_f)
-                    out[i] += -Z_I[I_idx] * float(np_erfc(eta * safe_d)) / safe_d
+                    if safe_d > 0.0:
+                        out[i] += -Z_I[I_idx] * float(np_erfc(eta * safe_d)) / safe_d
         # Reciprocal-space (unchanged).
         Gr_e = g_vectors @ r_carts.T  # (N_g, N_e)
         cos_Gr = np.cos(Gr_e)
@@ -5245,8 +5303,7 @@ def compute_coulomb_potential_ii_dispatch(
 
     Periodic: forward to :py:func:`compute_ewald_potential_ii`, which
     evaluates the ion-ion energy in-trace from the integer index sets and
-    the current ``ewald_data.structure_data`` (not the cached
-    ``ewald_data.ii_energy``).
+    the current ``ewald_data.structure_data``.
 
     Molecular: forward to :py:func:`compute_bare_coulomb_potential_ion_ion`.
     """
@@ -5482,17 +5539,23 @@ def _compute_coulomb_potential_fast_debug(
 ) -> jax.Array:
     """Debug oracle for :func:`compute_coulomb_potential_fast`.
 
-    Discards ``A_old_inv`` / ``det_ratio_state`` and delegates to the non-fast
-    sibling :func:`compute_coulomb_potential` (fresh LU per ECP non-local
-    evaluation). Covers both the bare-only and ECP branches; the guardrail test
-    asserts the fast path reproduces it when ``A_old_inv`` is exact.
+    Discards ``A_old_inv`` / ``det_ratio_state``: the bare part is the bare
+    Coulomb energy and the ECP part is
+    :func:`_compute_ecp_coulomb_potential_fast_debug` (full recompute of every
+    quadrature-point wavefunction). Covers both the bare-only and ECP branches.
     """
-    return compute_coulomb_potential(
+    bare_coulomb_potential = compute_bare_coulomb_potential(
+        coulomb_potential_data=coulomb_potential_data, r_up_carts=r_up_carts, r_dn_carts=r_dn_carts
+    )
+    if not coulomb_potential_data.ecp_flag:
+        return bare_coulomb_potential
+    return bare_coulomb_potential + _compute_ecp_coulomb_potential_fast_debug(
         coulomb_potential_data=coulomb_potential_data,
+        wavefunction_data=wavefunction_data,
         r_up_carts=r_up_carts,
         r_dn_carts=r_dn_carts,
         RT=RT,
+        A_old_inv=A_old_inv,
         NN=NN,
         Nv=Nv,
-        wavefunction_data=wavefunction_data,
     )

@@ -1,0 +1,47 @@
+id: MATH-DET-SMALL-N-EXACT-REFERENCE-001
+kind: mathematical
+name: Small geminal determinants and ratios agree with the exact determinant of the same fp64 matrix
+plain_language: >-
+  The determinant and the whole-determinant ratio of an n x n geminal with n <= 3 are LU determinants (an unrolled LU
+  with partial pivoting, _det_small_lu), like those of every larger n, so their error is of order eps * cond(G).
+  Evidence: compute_det_geminal_all_elements and compute_det_ratio_geminal_all_elements on the 2x2 geminals of
+  H4_pbc_ae_cart (real), H4_pbc_ae_k025_cart (complex) and Li_ae_ccpvdz_cart (real, one unpaired orbital) and the 3x3
+  geminals of Li_pbc_ae_ccpvdz_sphe and Li_pbc_ae_ccpvdz_cart (real, cond(G) up to 5.3e5), at the PCG64(5)
+  configurations of the MO-route tests, equal the exact rational determinant and ratio of the same fp64 G to a relative
+  1e-10. _det_small_lu on fixed real and complex 1x1, 2x2 and 3x3 matrices (singular values 0.7 (1, 1e-4, 1e-4), or
+  (1, 0.8, 0.6) with and without an exactly singular zero first column, or a repeated row for real entries) returns the exact rational
+  value to a relative 1e-10, an exact zero at the singular matrices, and a forward and reverse derivative equal to the
+  exact rational central difference to a relative 1e-13. Full and mixed are judged separately.
+verdict_methods: [VM-MATH-REFERENCE-001]
+required_evidence:
+- verdict_method: VM-MATH-REFERENCE-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_small_geminal_determinant.py::test_small_geminal_determinant_and_ratio_match_the_exact_determinant
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {name: H4_pbc_ae_cart.h5}
+    - {name: H4_pbc_ae_k025_cart.h5}
+    - {name: Li_ae_ccpvdz_cart.h5}
+    - {name: Li_pbc_ae_ccpvdz_sphe.h5}
+    - {name: Li_pbc_ae_ccpvdz_cart.h5}
+  - pytest_node: tests/test_jqmc_kernel/test_small_geminal_determinant.py::test_small_lu_determinant_value_and_derivative_match_exact_arithmetic
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {n: 2, kind: ill_conditioned, dtype: float64}
+    - {n: 3, kind: ill_conditioned, dtype: float64}
+    - {n: 1, kind: well_conditioned, dtype: float64}
+    - {n: 2, kind: well_conditioned, dtype: float64}
+    - {n: 3, kind: well_conditioned, dtype: float64}
+    - {n: 1, kind: zero_column, dtype: float64}
+    - {n: 2, kind: zero_column, dtype: float64}
+    - {n: 3, kind: zero_column, dtype: float64}
+    - {n: 2, kind: repeated_row, dtype: float64}
+    - {n: 3, kind: repeated_row, dtype: float64}
+    - {n: 2, kind: ill_conditioned, dtype: complex128}
+    - {n: 3, kind: ill_conditioned, dtype: complex128}
+    - {n: 1, kind: well_conditioned, dtype: complex128}
+    - {n: 2, kind: well_conditioned, dtype: complex128}
+    - {n: 3, kind: well_conditioned, dtype: complex128}
+    - {n: 1, kind: zero_column, dtype: complex128}
+    - {n: 2, kind: zero_column, dtype: complex128}
+    - {n: 3, kind: zero_column, dtype: complex128}

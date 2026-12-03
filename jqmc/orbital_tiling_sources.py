@@ -93,24 +93,22 @@ def expand_supercell_gto_basis(primitive_aos, physical):
         nucleus_index=tuple(a + t * primitive_atoms for t in range(count) for a in home.nucleus_index),
         orbital_indices=tuple(a + t * home.num_ao for t in range(count) for a in home.orbital_indices),
         exponents=np.tile(home.exponents, count),
-        coefficients=np.tile(home.coefficients, count),
+        coefficients=np.tile(home._stored_coefficients, count),
         angular_momentums=tuple(home.angular_momentums) * count,
     )
-    if home.ao_coefficient_scales:
-        radial = home.radial
-        common.update(
-            radial=radial.replace(
-                exponents=np.tile(radial.exponents, count),
-                coefficients=np.tile(radial.coefficients, count),
-                shell_prim_to_shell=tuple(s + t * radial.num_shell for t in range(count) for s in radial.shell_prim_to_shell),
-                nucleus_index=tuple(a + t * primitive_atoms for t in range(count) for a in radial.nucleus_index),
-                angular_momentum=radial.angular_momentum * count,
-            ),
-            ao_prim_to_shell_prim=tuple(
-                p + t * radial.num_shell_prim for t in range(count) for p in home.ao_prim_to_shell_prim
-            ),
-            ao_coefficient_scales=home.ao_coefficient_scales * count,
-        )
+    # Replicate the home radial per primitive cell: each copy keeps the
+    # home shell identity, never a rediscovery from coincident values.
+    radial = home.radial
+    common.update(
+        radial=radial.replace(
+            exponents=np.tile(radial.exponents, count),
+            coefficients=np.tile(radial.coefficients, count),
+            shell_prim_to_shell=tuple(s + t * radial.num_shell for t in range(count) for s in radial.shell_prim_to_shell),
+            nucleus_index=tuple(a + t * primitive_atoms for t in range(count) for a in radial.nucleus_index),
+            angular_momentum=tuple(radial.angular_momentum) * count,
+        ),
+        ao_prim_to_shell_prim=tuple(p + t * radial.num_shell_prim for t in range(count) for p in home.ao_prim_to_shell_prim),
+    )
     if isinstance(home, AOs_cart_gto_data):
         common.update(
             {
@@ -172,24 +170,61 @@ def _trexio_occupied_source_rows(path, index, source_sd):
     return up, down
 
 
-def read_tiled_trexio_sector(path, matrix, sector, *, expand_j3_basis=True):
+def tiled_trexio_twist_label(sector) -> str:
+    """Label of a supercell twist in orbital-selection messages."""
+    return "supertwist (" + ", ".join(f"{float(x):.6g}" for x in sector[0]) + ")"
+
+
+def _coset_selected_rows(path, index, selection):
+    """Positions (in the k point's up / dn MO lists) and global file rows of a coset selection."""
+    import trexio
+
+    from .trexio_wrapper import _determinant_rows
+
+    with trexio.File(str(path), mode="r", back_end=trexio.TREXIO_HDF5) as source:
+        spins = np.asarray(trexio.read_mo_spin(source))
+        rows = np.arange(len(spins))
+        if trexio.has_mo_k_point(source):
+            rows = rows[np.asarray(trexio.read_mo_k_point(source)) == index]
+    block = selection.source_k_indices.index(index)
+    restricted = not np.any(spins != 0)
+    positions = _determinant_rows(selection.up_band_indices[block], selection.dn_band_indices[block], restricted=restricted)
+    up_rows = rows[spins[rows] == 0]
+    dn_rows = up_rows if restricted else rows[spins[rows] == 1]
+    return positions, ([int(up_rows[i]) for i in positions[0]], [int(dn_rows[i]) for i in positions[1]])
+
+
+def read_tiled_trexio_sector(path, matrix, sector, *, expand_j3_basis=True, orbital_selection="integer"):
     """Read one complete GTO source coset and assemble a (+k_s,-k_s) frozen SD.
 
     The TREXIO reader already stores conjugated down MOs (restricted and
     independent alike); undo that convention so both positive-sector sources
     are the +k rows before SD.build_tiled applies whole-orbital conjugation
-    once.
+    once. With ``orbital_selection="occupation"`` the rule runs once over the
+    complete coset (:func:`jqmc.trexio_wrapper.trexio_orbital_selection`), so
+    the k blocks may hold different numbers of orbitals.
     """
     from .coulomb_potential import build_ewald_data
     from .determinant import SD_data
-    from .trexio_wrapper import read_trexio_file
+    from .orbital_selection import check_orbital_selection
+    from .trexio_wrapper import read_trexio_file, trexio_orbital_selection
 
+    check_orbital_selection(orbital_selection)
     twist, indices, _ = sector
+    coset_selection = None
+    if orbital_selection == "occupation":
+        coset_selection = trexio_orbital_selection(
+            str(path), indices, orbital_selection=orbital_selection, twist=tiled_trexio_twist_label(sector)
+        )
     blocks_up, blocks_dn = [], []
     first = None
     restricted = True
     for index in indices:
-        loaded = read_trexio_file(str(path), store_tuple=True, twist_ik=index)
+        if coset_selection is None:
+            loaded = read_trexio_file(str(path), store_tuple=True, twist_ik=index)
+        else:
+            positions, selected_ids = _coset_selected_rows(path, index, coset_selection)
+            loaded = read_trexio_file(str(path), store_tuple=True, twist_ik=index, _selected_rows=positions)
         primitive, aos, up, dn, source_sd, cp = loaded
         if first is None:
             first = loaded
@@ -199,7 +234,10 @@ def read_tiled_trexio_sector(path, matrix, sector, *, expand_j3_basis=True):
         if backend.k_point is None:
             backend = _promote_pgto_to_complex(backend, (0.0, 0.0, 0.0))
         backend = _prepare_tiled_pgto_backend(backend)
-        up_ids, down_ids = _trexio_occupied_source_rows(path, index, source_sd)
+        if coset_selection is None:
+            up_ids, down_ids = _trexio_occupied_source_rows(path, index, source_sd)
+        else:
+            up_ids, down_ids = selected_ids
         up_order, down_order = np.argsort(up_ids), np.argsort(down_ids)
         blocks_up.append(
             OrbitalKBlock_data.build(
@@ -254,14 +292,17 @@ def convert_qe_tiled_twist_average(qe_params, jastrow_params, output_path, group
     from ._twist_average import TwistAverageWriter
     from .hamiltonians import Hamiltonian_data
     from .jqmc_qe import run_qe2jqmc
+    from .orbital_selection import OrbitalSelectionRecord, load_orbital_selection, write_orbital_selection
 
     writer = None
+    selections = []
     try:
         with TemporaryDirectory(prefix="jqmc-tiled-twists-") as directory:
             for index, (twist, _, weight) in enumerate(groups):
                 path = str(Path(directory) / "sector.h5")
                 run_qe2jqmc(dict(qe_params, twist_average=False, supertwist=twist), jastrow_params, path)
                 ham = Hamiltonian_data.load_from_hdf5(path)
+                selections.append(load_orbital_selection(path))
                 if writer is None:
                     writer = TwistAverageWriter(output_path, ham, len(groups))
                 writer.write_tiled_twist(index, weight, ham.wavefunction_data.geminal_data)
@@ -270,3 +311,12 @@ def convert_qe_tiled_twist_average(qe_params, jastrow_params, output_path, group
         if writer is not None:
             writer._f.close()
         raise
+    write_orbital_selection(
+        output_path,
+        OrbitalSelectionRecord(
+            selection=selections[0].selection,
+            num_electron_up=selections[0].num_electron_up,
+            num_electron_dn=selections[0].num_electron_dn,
+            twists=tuple(record.twists[0] for record in selections),
+        ),
+    )

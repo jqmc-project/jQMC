@@ -1,4 +1,4 @@
-"""Additional same-backend incremental interval fixtures."""
+"""Native GFMC drivers versus the debug drivers on additional periodic fixtures."""
 
 # Copyright (C) 2024- Kosuke Nakano
 # All rights reserved.
@@ -32,62 +32,31 @@
 # ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
-import jax
-import numpy as np
 import pytest
 
-from jqmc._setting import ATOL_GFMC_INCREMENTAL_TWIN, RTOL_GFMC_INCREMENTAL_TWIN
+from jqmc._precision import get_tolerance_xla_rust_consistency
 from tests.test_jqmc_kernel.test_gfmc_incremental_twin_xla import _build_h4_pbc_ae_ham
 from tests.test_rs_kernel._rs_fixtures import rs_ham
-from tests.test_rs_kernel.test_gfmc_projection import _MESH_GP, _MESH_W, _cfg, _ctx
+from tests.test_rs_kernel.test_gfmc_incremental_twin import _assert_native_debug_parity, _native_pair
+from tests.test_rs_kernel.test_gfmc_projection import _EL_ZONES_PBC, _cfg
 
-pytestmark = [pytest.mark.light, pytest.mark.without_chdir]
+pytestmark = [pytest.mark.light, pytest.mark.with_chdir]
 
 
 @pytest.mark.parametrize("pattern", ["h4_ae", "pbc_composite_jnone", "twist_sphepgto_j12"])
 @pytest.mark.parametrize("driver", ["t", "n"])
 @pytest.mark.parametrize("random_mesh", [False, True])
-def test_extended_incremental_twin(pattern, driver, random_mesh):
-    """AE, composite and twist native intervals retain their same-backend twin.
+def test_extended_incremental_twin(pattern, driver, random_mesh, monkeypatch):
+    """AE, composite and twist native production drivers match the debug drivers.
 
-    Seeded positions and the same RNG key feed both routes. Walks and RNG are
-    exact, all complex energy components use the existing tight twin budget,
-    and actual carried-potential updates are nonzero only in production.
+    Seeded positions, the same seed, walkers and steps feed both drivers; the
+    contract and the policy are those of ``test_gfmc_incremental_twin.py``
+    (exact PRNG keys, walkers at the loose fp64 pair, complex stored energies
+    and weights in real and imaginary parts at the Rust-vs-XLA medium policy,
+    native route and positive carried-update counts on the production run).
     """
     ham = _build_h4_pbc_ae_ham() if pattern == "h4_ae" else rs_ham(pattern)
-    r_up, r_dn = _cfg(ham, seed=2)
-    complex_ = pattern == "twist_sphepgto_j12"
-    context = _ctx(ham, complex_=complex_)
-    method = getattr(context, f"run_gfmc_projection_{driver}{'_complex' if complex_ else ''}")
-    key = np.asarray(jax.random.PRNGKey(7))
-    if driver == "t":
-        args = (r_up, r_dn, 0.30, 0.20, int(key[0]), int(key[1]), _MESH_W, _MESH_GP)
-    else:
-        args = (r_up, r_dn, 0.30, -1.0, 3, int(key[0]), int(key[1]), np.empty((0, 3, 3)), _MESH_W, _MESH_GP)
-    production = method(*args, random_mesh=random_mesh, nn=1)
-    reference = method(*args, random_mesh=random_mesh, nn=1, debug_full_recompute=True)
-    assert production["n_substeps"] == reference["n_substeps"]
-    for name in ("r_up", "r_dn", "final_key"):
-        np.testing.assert_array_equal(production[name], reference[name])
-    for name in ("e_L", "w_L"):
-        assert np.all(np.isfinite(production[name])) and np.all(np.isfinite(reference[name]))
-        np.testing.assert_allclose(
-            production[name],
-            reference[name],
-            atol=ATOL_GFMC_INCREMENTAL_TWIN,
-            rtol=RTOL_GFMC_INCREMENTAL_TWIN,
-            equal_nan=False,
-        )
-    if driver == "n":
-        assert np.all(np.isfinite(production["V_diag"])) and np.all(np.isfinite(reference["V_diag"]))
-        np.testing.assert_allclose(
-            production["V_diag"],
-            reference["V_diag"],
-            atol=ATOL_GFMC_INCREMENTAL_TWIN,
-            rtol=RTOL_GFMC_INCREMENTAL_TWIN,
-            equal_nan=False,
-        )
-    expected_updates = int(production["n_substeps"]) - (driver == "t")
-    assert expected_updates > 0
-    assert int(production["n_pot_updates"]) == expected_updates
-    assert int(reference["n_pot_updates"]) == 0
+    start = _cfg(ham, seed=2)
+    production, debug = _native_pair(driver, ham, start, monkeypatch, random_mesh=random_mesh)
+    atol, rtol = get_tolerance_xla_rust_consistency(_EL_ZONES_PBC, "medium")
+    _assert_native_debug_parity(production, debug, atol, rtol, pattern)

@@ -1,0 +1,21 @@
+id: IMPL-OPT-AGPN-GEMINAL-REFUSED-001
+kind: implementation
+name: Geminal optimization of an AGPn geminal is refused before sampling
+plain_language: >-
+  opt_geminal on an AGPn_data geminal optimizes its MO coefficients together with lambda_diag and lambda_unpaired; it
+  has no lambda-only form. For an AGPn_data geminal, and for an AGP_data geminal that a positive fix_geminal_rank would
+  convert to AGPn_data, run_optimize with opt_geminal raises a ValueError before any step is sampled and leaves the
+  sampler's Hamiltonian unchanged. An SD_data or AGP_data geminal without fix_geminal_rank still takes geminal steps, and
+  the Jastrow of an AGPn_data wave function is still optimized with opt_geminal false.
+verdict_methods: [VM-ERROR-DISPOSITION-001]
+required_evidence:
+- verdict_method: VM-ERROR-DISPOSITION-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_mo_geminal_basis_step.py::test_geminal_optimization_of_an_agpn_geminal_is_rejected_before_sampling
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {case: AGPn_data}
+    - {case: AGP_data-fix_geminal_rank}
+    - {case: SD_data}
+    - {case: AGP_data}
+    - {case: AGPn_data-jastrow-only}

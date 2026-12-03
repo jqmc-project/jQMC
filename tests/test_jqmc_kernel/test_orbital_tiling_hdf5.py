@@ -42,6 +42,7 @@ from jqmc.determinant import SD_data, compute_det_geminal_all_elements
 from jqmc.hamiltonians import Hamiltonian_data, compute_local_energy
 from jqmc.orbital_tiling import TiledOrbitalSet_data, compute_tiled_orbitals_value_grad_lap
 from jqmc.qe_to_jqmc import build_hamiltonian_from_wavefunction
+from tests._orthonormal_fixture_mos import orthonormal_tiled_blocks
 from tests.test_jqmc_kernel.test_orbital_tiling import _backend_set
 
 pytestmark = [pytest.mark.without_chdir]
@@ -52,6 +53,8 @@ def _hamiltonian(backend, restricted):
     if backend == "pw":
         # Two He atoms / four electrons; retain ragged local basis sizes.
         up = up.replace(blocks=tuple(b.replace(coefficients=b.coefficients[:1], source_band_indices=(0,)) for b in up.blocks))
+    # Every k block constructed orthonormal in its primitive-cell overlap (NumPy Loewdin).
+    up = orthonormal_tiled_blocks(up)
     down = None
     if not restricted:
         # Equal populations do not imply shared LSDA payloads. Copy the basis
@@ -65,11 +68,15 @@ def _hamiltonian(backend, restricted):
                 for b in up.blocks
             )
         )
+        # The copied rows, orthonormal again (the 0.7 + 0.2j factor becomes its unit phase).
+        down = orthonormal_tiled_blocks(down)
     sd = SD_data.build_tiled(up_source=up, down_source=down)
     return build_hamiltonian_from_wavefunction(up.structure_data, up, sd, j2_param=None)
 
 
-@pytest.mark.parametrize("backend", ["pw", "bspline", "pgto_cart", "pgto_sphe", "composite_cart", "composite_sphe"])
+@pytest.mark.parametrize(
+    "backend", ["pw", "bspline", "pgto_cart", "pgto_sphe", "composite_cart", "composite_sphe", "composite_bspline"]
+)
 @pytest.mark.parametrize("restricted", [True, False])
 @pytest.mark.heavy
 def test_hamiltonian_roundtrip_retains_primitive_storage_spin_sharing_and_energy(backend, restricted, tmp_path):

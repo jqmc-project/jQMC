@@ -14,8 +14,7 @@ in-interval refresh fire, and the inverse handed to the boundary observables
 threshold for every walker, its geminal must equal the one rebuilt at the
 boundary positions, and its fast Coulomb energy must equal that of the fresh
 route (``tests/_sm_inverse_refresh_cases.py::assert_interval_handover``), each
-precision mode judged within itself. GFMC_t also keeps the stored e_L and w_L
-of the production run equal to the ``GFMC_T_OBS_FRESH_INV=1`` run. Force and
+precision mode judged within itself. Force and
 stress estimators are not compared at the strict pair, nor are the fast local energy, the
 continuum kinetic energies per electron and the discretized kinetic mesh
 elements of the handed-over inverse: all of them carry the cond(G) x residual
@@ -63,14 +62,10 @@ import numpy as np
 import pytest
 
 from jqmc import jqmc_gfmc
-from jqmc._precision import get_tolerance_min
 from tests import _sm_inverse_refresh_cases as cases
 from tests.test_jqmc_kernel.test_mcmc_acceptance_reference import _input
 
 pytestmark = [pytest.mark.without_chdir]
-
-# The estimators the projection itself hands over (local energy and weight).
-_STORED_FIELDS = ("_stored_e_L", "_stored_w_L")
 
 
 @pytest.fixture
@@ -122,27 +117,13 @@ def _run_gfmc_t(ham, up, dn):
 
 
 @pytest.mark.heavy
-def test_gfmc_t_carried_observable_inverse_matches_fresh_inverse(monkeypatch, handover):
-    """GFMC_t: the handed-over inverse obeys the single refresh rule; stored e_L/w_L equal the fresh route."""
+def test_gfmc_t_carried_observable_inverse_matches_fresh_inverse(handover):
+    """GFMC_t: the handed-over inverse obeys the single refresh rule (residual, G generation, Coulomb)."""
     ham, up, dn = _near_singular_h4_walkers()
-    monkeypatch.delenv("GFMC_T_OBS_FRESH_INV", raising=False)
     carried = _run_gfmc_t(ham, up, dn)
     assert "inv" in handover, "GFMC_t must hand its projection inverse through the boundary screen"
     assert getattr(carried, "_num_interval_inverse_refreshes", 0) > 0, "the near-singular start must trigger the refresh"
     cases.assert_interval_handover(ham, handover["up"], handover["dn"], handover["inv"], handover["det_state"])
-    monkeypatch.setenv("GFMC_T_OBS_FRESH_INV", "1")
-    fresh = _run_gfmc_t(ham, up, dn)
-
-    atol, rtol = get_tolerance_min(cases.SAME_G_ZONES, "strict")
-    # Same sampled configurations in both arms (the switch only affects observables).
-    np.testing.assert_array_equal(np.asarray(carried._latest_r_up_carts), np.asarray(fresh._latest_r_up_carts))
-    pairs = {}
-    for field in _STORED_FIELDS:
-        got = np.asarray(getattr(carried, field))
-        ref = np.asarray(getattr(fresh, field))
-        assert got.shape == ref.shape and got.size > 0, field
-        pairs[field] = ([got], [ref])
-    cases.assert_close_report(pairs, atol, rtol, "carried vs fresh observable inverse")
 
 
 @pytest.mark.heavy

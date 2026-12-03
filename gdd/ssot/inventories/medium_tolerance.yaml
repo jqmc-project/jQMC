@@ -24,6 +24,11 @@
       "reason": "Checks that omitting the Gamma AGPn ECP term exceeds the native parity band; does not relax the strict-full analytical-versus-AD comparison"
     },
     {
+      "site": "tests/test_jqmc_kernel/test_batch_mesh_per_walker_xla.py::test_xla_batch_param_grads_with_rotated_meshes_keep_mixed_fidelity",
+      "class": "end-to-end",
+      "reason": "Mixed XLA dE_L/dc over each walker's rotated ECP mesh against the same route rebuilt in full precision, at the budget of the native-vs-XLA dE_L/dc comparison of the native per-step batch test"
+    },
+    {
       "site": "tests/test_jqmc_kernel/test_orbital_tiling_source_routes.py::test_six_source_routes_energy_force_stress",
       "class": "force-stress",
       "reason": "XLA-Rust parity of energy, force and stress through the six orbital-tiling source routes, accumulated over tiling grad/lap, AO, Jastrow, kinetic and Coulomb zones; the fp64 medium pair equals strict (1e-8, 1e-6), so only the mixed-precision fp32 zones use the medium envelope"
@@ -85,11 +90,6 @@
     },
     {
       "site": "tests/test_rs_kernel/test_complex_core.py::test_grad_T_withJ_J3_complex",
-      "class": "force-stress",
-      "reason": "nuclear force or strain-derivative aggregate (amplified by conditioning)"
-    },
-    {
-      "site": "tests/test_rs_kernel/test_complex_core.py::test_grad_T_withJ_J3_composite_complex",
       "class": "force-stress",
       "reason": "nuclear force or strain-derivative aggregate (amplified by conditioning)"
     },
@@ -244,12 +244,12 @@
       "reason": "nuclear force or strain-derivative aggregate (amplified by conditioning)"
     },
     {
-      "site": "tests/test_rs_kernel/test_forces_pbc.py::test_grad_T_pbc_R_composite_j3",
-      "class": "force-stress",
-      "reason": "nuclear force or strain-derivative aggregate (amplified by conditioning)"
+      "site": "tests/test_rs_kernel/test_gfmc.py::test_gfmc_discretized_kinetic_matches_jqmc",
+      "class": "end-to-end",
+      "reason": "cancelling aggregate"
     },
     {
-      "site": "tests/test_rs_kernel/test_gfmc.py::test_gfmc_discretized_kinetic_matches_jqmc",
+      "site": "tests/test_rs_kernel/test_gfmc.py::test_gfmc_projection_lsda_periodic",
       "class": "end-to-end",
       "reason": "cancelling aggregate"
     },
@@ -287,11 +287,6 @@
       "site": "tests/test_rs_kernel/test_gfmc.py::test_gfmc_run_ecp_smoke",
       "class": "end-to-end",
       "reason": "deterministic MCMC/GFMC/VMC driver, sweep, transition or projection-interval state/observable parity"
-    },
-    {
-      "site": "tests/test_rs_kernel/test_gfmc.py::test_gfmc_projection_lsda_periodic",
-      "class": "end-to-end",
-      "reason": "cancelling aggregate"
     },
     {
       "site": "tests/test_rs_kernel/test_gfmc_analytic_matrix.py::_install_force_stress_parity_tolerance",
@@ -334,6 +329,11 @@
       "reason": "deterministic MCMC/GFMC/VMC driver, sweep, transition or projection-interval state/observable parity"
     },
     {
+      "site": "tests/test_rs_kernel/test_gfmc_extended_incremental_twin.py::test_extended_incremental_twin",
+      "class": "end-to-end",
+      "reason": "deterministic MCMC/GFMC/VMC driver, sweep, transition or projection-interval state/observable parity"
+    },
+    {
       "site": "tests/test_rs_kernel/test_gfmc_forces.py::<module>",
       "class": "force-stress",
       "reason": "nuclear force or strain-derivative aggregate (amplified by conditioning)"
@@ -342,6 +342,21 @@
       "site": "tests/test_rs_kernel/test_gfmc_grid_j3_derivatives.py::test_native_gfmc_grid_j3_derivatives_match_xla",
       "class": "force-stress",
       "reason": "GFMC measurement-energy position and strain derivative aggregates, as in test_gfmc_forces.py"
+    },
+    {
+      "site": "tests/test_rs_kernel/test_gfmc_incremental_twin.py::test_gfmc_n_incremental_twin",
+      "class": "end-to-end",
+      "reason": "deterministic MCMC/GFMC/VMC driver, sweep, transition or projection-interval state/observable parity"
+    },
+    {
+      "site": "tests/test_rs_kernel/test_gfmc_incremental_twin.py::test_gfmc_t_incremental_twin",
+      "class": "end-to-end",
+      "reason": "deterministic MCMC/GFMC/VMC driver, sweep, transition or projection-interval state/observable parity"
+    },
+    {
+      "site": "tests/test_rs_kernel/test_gfmc_incremental_twin_ae_pbc.py::_assert_interval_matches_reference",
+      "class": "end-to-end",
+      "reason": "deterministic MCMC/GFMC/VMC driver, sweep, transition or projection-interval state/observable parity"
     },
     {
       "site": "tests/test_rs_kernel/test_gfmc_observables.py::test_gfmc_complex_nonlocal_mesh_re_projection",
@@ -389,16 +404,6 @@
       "reason": "deterministic MCMC/GFMC/VMC driver, sweep, transition or projection-interval state/observable parity"
     },
     {
-      "site": "tests/test_rs_kernel/test_gfmc_pure_leaf_j3_force_stress.py::test_pure_leaf_j3_gfmc_driver_force_stress",
-      "class": "force-stress",
-      "reason": "XLA-Rust parity of GFMC driver force/stress aggregate with a pure-leaf J3; the fp64 medium pair equals strict (1e-8, 1e-6), so only the mixed-precision fp32 zones use the medium envelope"
-    },
-    {
-      "site": "tests/test_rs_kernel/test_gfmc_pure_leaf_j3_force_stress.py::test_pure_leaf_j3_native_measurement_force_stress",
-      "class": "force-stress",
-      "reason": "XLA-Rust parity of native GFMC measurement force/stress with a pure-leaf J3; the fp64 medium pair equals strict (1e-8, 1e-6), so only the mixed-precision fp32 zones use the medium envelope"
-    },
-    {
       "site": "tests/test_rs_kernel/test_gfmc_stress_ecp_pbc_jnone_nn1_min_image.py::test_gfmc_stress_ecp_pbc_jnone_nn1_selects_min_image_nearest_nucleus",
       "class": "force-stress",
       "reason": "XLA-Rust parity of periodic GFMC ECP stress (no Jastrow) with minimum-image nearest-nucleus selection; the fp64 medium pair equals strict (1e-8, 1e-6), so only the mixed-precision fp32 zones use the medium envelope"
@@ -419,9 +424,9 @@
       "reason": "cancelling aggregate"
     },
     {
-      "site": "tests/test_rs_kernel/test_inactive_complex_j3_free_wrappers.py::test_free_real_j3_jmatrix_derivative_inactive_representable_j3_matches_xla",
+      "site": "tests/test_rs_kernel/test_grid_det_periodic_j3_wrap.py::test_bspline_periodic_j3_e_L_parameter_gradients_match_xla_outside_home_cell",
       "class": "param-derivative",
-      "reason": "XLA-Rust parity of real J3 j-matrix parameter derivative through the free wrappers; the fp64 medium pair equals strict (1e-8, 1e-6), so only the mixed-precision fp32 zones use the medium envelope"
+      "reason": "XLA-Rust parity of the native J3 e_L parameter derivatives for a B-spline determinant with a periodic GTO J3 outside the home cell; the fp64 medium pair equals strict (1e-8, 1e-6), so only the mixed-precision fp32 zones use the medium envelope"
     },
     {
       "site": "tests/test_rs_kernel/test_jastrow_skew_law.py::test_native_skew_j12_force_stress_matches_xla",
@@ -509,6 +514,11 @@
       "reason": "deterministic MCMC/GFMC/VMC driver, sweep, transition or projection-interval state/observable parity"
     },
     {
+      "site": "tests/test_rs_kernel/test_mcmc_sweep_pbc.py::test_mcmc_sweep_pbc_one_image_plane_wave_ignores_profiling",
+      "class": "end-to-end",
+      "reason": "deterministic MCMC/GFMC/VMC driver, sweep, transition or projection-interval state/observable parity"
+    },
+    {
       "site": "tests/test_rs_kernel/test_mcmc_transition.py::_assert_transition_parity",
       "class": "end-to-end",
       "reason": "deterministic MCMC/GFMC/VMC driver, sweep, transition or projection-interval state/observable parity"
@@ -539,6 +549,11 @@
       "reason": "XLA-Rust parity of parameter derivative on a mixed ECP/all-electron system restricted to ECP centres; the fp64 medium pair equals strict (1e-8, 1e-6), so only the mixed-precision fp32 zones use the medium envelope"
     },
     {
+      "site": "tests/test_rs_kernel/test_normalized_contraction_derivatives.py::test_radial_derivatives_of_unnormalized_contractions_match_autodiff",
+      "class": "param-derivative",
+      "reason": "Analytic JAX and native Rust radial-parameter derivatives of ln|Psi| and e_L versus automatic differentiation, reduced through the wavefunction or local-energy calculation; the fp64 medium pair equals strict (1e-8, 1e-6), so only the mixed-precision fp32 zones use the medium envelope"
+    },
+    {
       "site": "tests/test_rs_kernel/test_open_shell_ecp_dtn_parity.py::test_ecp_dtn_hf_force_open_shell",
       "class": "force-stress",
       "reason": "XLA-Rust parity of open-shell ECP DTN Hellmann-Feynman force; the fp64 medium pair equals strict (1e-8, 1e-6), so only the mixed-precision fp32 zones use the medium envelope"
@@ -547,6 +562,11 @@
       "site": "tests/test_rs_kernel/test_open_shell_ecp_dtn_parity.py::test_ecp_dtn_hf_stress_open_shell_pbc",
       "class": "force-stress",
       "reason": "XLA-Rust parity of periodic open-shell ECP DTN Hellmann-Feynman stress; the fp64 medium pair equals strict (1e-8, 1e-6), so only the mixed-precision fp32 zones use the medium envelope"
+    },
+    {
+      "site": "tests/test_rs_kernel/test_orbital_selection_native.py::test_native_metallic_tiled_conversion_energy_matches_xla",
+      "class": "end-to-end",
+      "reason": "XLA-Rust parity of the kinetic, potential and local energy of a smeared tiled QE conversion with an empty k block, accumulated over tiling, AO, Jastrow, kinetic and Coulomb zones; the fp64 medium pair equals strict (1e-8, 1e-6), so only the mixed-precision fp32 zones use the medium envelope"
     },
     {
       "site": "tests/test_rs_kernel/test_orbital_tiling.py::test_native_tiled_full_force_stress_with_supercell_j3",
@@ -779,11 +799,6 @@
       "reason": "force/stress and MO derivative blocks of the LSDA/complex open-shell observables"
     },
     {
-      "site": "tests/test_rs_kernel/test_precision_policy_contract.py::test_force_medium_tolerance_only_widens_mixed",
-      "class": "policy-contract",
-      "reason": "pins the medium table itself"
-    },
-    {
       "site": "tests/test_rs_kernel/test_raw_bspline_force_stress.py::_assert_driver_parity",
       "class": "force-stress",
       "reason": "XLA-Rust parity of raw B-spline composite force/stress through the drivers; the fp64 medium pair equals strict (1e-8, 1e-6), so only the mixed-precision fp32 zones use the medium envelope"
@@ -880,11 +895,6 @@
     },
     {
       "site": "tests/test_rs_kernel/test_stress_pbc.py::test_grad_T_pbc_strain_withJ",
-      "class": "force-stress",
-      "reason": "nuclear force or strain-derivative aggregate (amplified by conditioning)"
-    },
-    {
-      "site": "tests/test_rs_kernel/test_stress_pbc.py::test_grad_T_pbc_strain_withJ_composite_j3",
       "class": "force-stress",
       "reason": "nuclear force or strain-derivative aggregate (amplified by conditioning)"
     },

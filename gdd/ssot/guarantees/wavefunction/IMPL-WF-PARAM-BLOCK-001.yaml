@@ -10,7 +10,7 @@ required_evidence:
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_wave_function.py::TestVariationalParameterBlock::test_real_coordinate_decode_supplies_a_real_storage_update
     executable_checks:
-      d8-n-468:
+      pair-n-468:
         site: tests/test_jqmc_kernel/test_wave_function.py::TestVariationalParameterBlock.test_real_coordinate_decode_supplies_a_real_storage_update#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -22,9 +22,9 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-TIGHT-R-BIT-EXACT-001
+            pair: TOL-PAIR-PYTHON-FP64-TIGHT-R-BIT-EXACT-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-TIGHT-R-BIT-EXACT-001
+            pair: TOL-PAIR-PYTHON-FP64-TIGHT-R-BIT-EXACT-001
   - pytest_node: tests/test_jqmc_kernel/test_wave_function.py::TestVariationalParameterBlock::test_apply_update_complex_param_keeps_complex_delta
   - pytest_node: tests/test_jqmc_kernel/test_wave_function.py::TestVariationalParameterBlock::test_apply_update_real_param_real_delta_bit_identical

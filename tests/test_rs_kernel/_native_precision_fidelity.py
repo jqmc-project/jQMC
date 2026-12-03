@@ -37,7 +37,6 @@ from __future__ import annotations
 import tempfile
 from pathlib import Path
 
-import numpy as np
 
 from jqmc._precision import is_mixed_precision_enabled
 from jqmc.hamiltonians import Hamiltonian_data
@@ -66,8 +65,3 @@ def full_source_hamiltonian_factory(build):
         return Hamiltonian_data.load_from_hdf5(source)
 
     return factory
-
-
-def assert_parameter_derivative_mixed_fidelity(mixed, full, atol, rtol):
-    """Apply the unchanged parameter-derivative budget to one homogeneous block."""
-    assert np.abs(mixed - full).max() <= atol + rtol * np.abs(full).max()

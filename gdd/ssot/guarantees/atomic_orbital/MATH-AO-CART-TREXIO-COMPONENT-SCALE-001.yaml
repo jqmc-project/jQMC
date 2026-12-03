@@ -1,12 +1,12 @@
 id: MATH-AO-CART-TREXIO-COMPONENT-SCALE-001
 kind: mathematical
-name: Cartesian TREXIO AO evaluation preserves each component's contraction scale
+name: Cartesian TREXIO AO evaluation normalizes every component
 plain_language: >-
-  For molecular Cartesian TREXIO leaves with nonunit component scales, each radial contraction
-  coefficient is multiplied by the corresponding component scale. XLA AO values, gradients and
-  Laplacians, whether evaluated separately or together, agree with the independently differentiated
-  normalized Gaussian monomial sum for N all-electron cc-pVDZ and N2 ccECP cc-pVTZ. Full and mixed
-  are checked separately with the strict ao_eval and ao_grad_lap tolerances.
+  For molecular Cartesian TREXIO leaves with d and higher shells, every Cartesian monomial is normalized on its own
+  and every contraction by (c^T S_l c)^{-1/2}. XLA AO values, gradients and Laplacians, whether evaluated separately
+  or together, agree with the independently differentiated sum of normalized Gaussian monomials for N all-electron
+  cc-pVDZ and N2 ccECP cc-pVTZ. Full and mixed are checked separately with the strict ao_eval and ao_grad_lap
+  tolerances.
 verdict_methods: [VM-MATH-REFERENCE-001]
 required_evidence:
 - verdict_method: VM-MATH-REFERENCE-001

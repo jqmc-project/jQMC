@@ -61,20 +61,6 @@ pub struct JastrowDtnData {
     pub species_index: Vec<usize>,
     pub positions: Array2<f64>,
     pub cell: Option<Array2<f64>>,
-    pub(crate) precision_policy: crate::PrecisionPolicy,
-    /// The same DTN with its coefficient tensors inflated in the other precision, present
-    /// only when the `jastrow_eval` or the `jastrow_ratio` dtype differs from the
-    /// `jastrow_grad_lap` dtype of the tensors above. The tensors above are read by the
-    /// gradient / Laplacian, drift, carried grad/lap, Pulay and strain kernels, so only
-    /// `jastrow_grad_lap` selects their precision (issue #774). The value kernel reads the
-    /// `jastrow_eval`-zone tensors via [`Self::eval_zone`] and the single-move ratio kernels
-    /// (streaming, grouped, candidate-table, mesh and direct `compute_dtn_ratio`) read the
-    /// `jastrow_ratio`-zone tensors via [`Self::ratio_zone`] (issue #766), like the XLA
-    /// value and ratio kernels, which inflate in their own zone dtype. Two dtypes exist, so
-    /// one copy serves both zones whenever both differ from `jastrow_grad_lap`.
-    pub zone_coefficients: Option<Box<JastrowDtnData>>,
-    /// Whether the coefficient tensors of this struct are float32-inflated.
-    pub coefficients_f32: bool,
 }
 
 #[inline]
@@ -100,7 +86,6 @@ fn poly(r: f64, coeffs: &[f64]) -> f64 {
 impl JastrowDtnData {
     pub fn from_py(obj: &Bound<'_, PyAny>) -> PyResult<Self> {
         let py = obj.py();
-        let precision_policy = crate::construction_precision_policy();
         let use_u: bool = obj.getattr("use_u")?.extract()?;
         let use_chi: bool = obj.getattr("use_chi")?.extract()?;
         let use_f: bool = obj.getattr("use_f")?.extract()?;
@@ -112,19 +97,7 @@ impl JastrowDtnData {
         let jnp = py.import("jax.numpy")?;
         let jf = py.import("jqmc.jastrow_factor")?;
         let np_f64ty = np.getattr("float64")?;
-        // Coefficient inflation is arithmetic owned by the DTN Jastrow zones.
-        // XLA performs M @ independent-parameter in the selected component
-        // precision; inflating in fp64 and only casting the finished tensor is
-        // observably different near constrained cancellations.
-        // The shared tensors follow only the zone of their consumers (`jastrow_grad_lap`);
-        // `jastrow_eval`, `jastrow_ratio` and the carried grad/lap
-        // (`jastrow_grad_lap_carry`) read `zone_coefficients` when they differ.
-        let coefficients_f32 = precision_policy.is_f32(DTN_SHARED_COEFFICIENT_ZONE);
-        let other_zone_needed = ["jastrow_eval", "jastrow_ratio", DTN_GRAD_LAP_CARRY_ZONE]
-            .iter()
-            .any(|zone| precision_policy.is_f32(zone) != coefficients_f32);
-        let dtype_of = |f32_zone: bool| jnp.getattr(if f32_zone { "float32" } else { "float64" });
-        let coefficient_dtype = dtype_of(coefficients_f32)?;
+        let coefficient_dtype = jnp.getattr("float64")?;
         let as2 = |o: Bound<'_, PyAny>| -> PyResult<Array2<f64>> {
             Ok(np
                 .call_method1("asarray", (o, &np_f64ty))?
@@ -157,11 +130,6 @@ impl JastrowDtnData {
             })
         };
         let coefficients = inflate(&coefficient_dtype)?;
-        let other_set = if other_zone_needed {
-            Some(inflate(&dtype_of(!coefficients_f32)?)?)
-        } else {
-            None
-        };
 
         // Comoving cutoff scale (pytree leaf, 1.0 unless the Hamiltonian was strained through
         // ``_apply_strain``); the kernels use ``L * cutoff_scale`` exactly like ``_dtn_effective_cutoffs``.
@@ -211,68 +179,28 @@ impl JastrowDtnData {
             None
         };
 
-        let build =
-            |set: DtnCoefficientSet,
-             f32_set: bool,
-             zone_coefficients: Option<Box<JastrowDtnData>>| JastrowDtnData {
-                use_u,
-                use_chi,
-                use_f,
-                c,
-                n_en,
-                n_ee,
-                l_u,
-                l_chi: l_chi.clone(),
-                l_f: l_f.clone(),
-                alpha: set.alpha,
-                beta: set.beta,
-                gamma: set.gamma,
-                alpha_policy: set.alpha_policy,
-                beta_policy: set.beta_policy,
-                gamma_policy: set.gamma_policy,
-                species_index: species_index.clone(),
-                positions: positions.clone(),
-                cell: cell.clone(),
-                precision_policy,
-                zone_coefficients,
-                coefficients_f32: f32_set,
-            };
-        let zone_coefficients = other_set.map(|set| Box::new(build(set, !coefficients_f32, None)));
-        Ok(build(coefficients, coefficients_f32, zone_coefficients))
-    }
-
-    /// This DTN as read by `zone`: `self` when its tensors have that zone's precision,
-    /// else the copy inflated in the other precision (see `zone_coefficients`), which
-    /// `from_py` builds whenever a zone that reads it differs. Idempotent.
-    #[inline]
-    fn zone(&self, zone: &str) -> &JastrowDtnData {
-        if self.precision_policy.is_f32(zone) == self.coefficients_f32 {
-            return self;
-        }
-        debug_assert!(
-            self.zone_coefficients.is_some(),
-            "DTN coefficient tensors of the {zone} precision were not inflated"
-        );
-        self.zone_coefficients.as_deref().unwrap_or(self)
-    }
-
-    /// This DTN as read by the `jastrow_ratio` zone (issue #766). Idempotent.
-    #[inline]
-    pub fn ratio_zone(&self) -> &JastrowDtnData {
-        self.zone("jastrow_ratio")
-    }
-
-    /// This DTN as read by the `jastrow_eval` zone (issue #774). Idempotent.
-    #[inline]
-    pub fn eval_zone(&self) -> &JastrowDtnData {
-        self.zone("jastrow_eval")
+        Ok(JastrowDtnData {
+            use_u,
+            use_chi,
+            use_f,
+            c,
+            n_en,
+            n_ee,
+            l_u,
+            l_chi,
+            l_f,
+            alpha: coefficients.alpha,
+            beta: coefficients.beta,
+            gamma: coefficients.gamma,
+            alpha_policy: coefficients.alpha_policy,
+            beta_policy: coefficients.beta_policy,
+            gamma_policy: coefficients.gamma_policy,
+            species_index,
+            positions,
+            cell,
+        })
     }
 }
-
-/// The zone whose precision selects the shared coefficient tensors of [`JastrowDtnData`]:
-/// the one their consumers (gradient / Laplacian, drift, carried grad/lap, Pulay, strain)
-/// belong to. Python mirrors it in `jastrow_factor._DTN_RUST_COEFFICIENT_ZONES`.
-pub(crate) const DTN_SHARED_COEFFICIENT_ZONE: &str = "jastrow_grad_lap";
 
 /// One full DTN coefficient set (`_dtn_inflate_alpha|beta|gamma` and their cutoff-policy
 /// derivatives) inflated in one dtype.
@@ -285,40 +213,6 @@ struct DtnCoefficientSet {
     gamma_policy: Vec<f64>,
 }
 
-/// DTN distance geometry in the mixed jastrow_grad_lap zone. Periodic
-/// subtraction and minimum-image reconstruction use fp64; the displacement
-/// enters fp32 for the radial derivatives. The molecular path retains fp32
-/// coordinate subtraction, matching XLA.
-#[inline]
-fn dtn_dist_grad_lap_f32(
-    a: [f64; 3],
-    b: [f64; 3],
-    ci: &Option<CellInfo>,
-) -> (f64, [f64; 3], f64, f64) {
-    let u = if let Some(ci) = ci {
-        crate::jastrow_factor::min_image_disp([a[0] - b[0], a[1] - b[1], a[2] - b[2]], ci)
-    } else {
-        [
-            ((a[0] as f32) - (b[0] as f32)) as f64,
-            ((a[1] as f32) - (b[1] as f32)) as f64,
-            ((a[2] as f32) - (b[2] as f32)) as f64,
-        ]
-    };
-    let (x, y, z) = (u[0] as f32, u[1] as f32, u[2] as f32);
-    let r = (x * x + y * y + z * z)
-        .sqrt()
-        .max(crate::jastrow_factor::EPS_SAFE_DISTANCE as f32);
-    let gx = x / r;
-    let gy = y / r;
-    let gz = z / r;
-    (
-        r as f64,
-        [gx as f64, gy as f64, gz as f64],
-        1.0,
-        (2.0_f32 / r) as f64,
-    )
-}
-
 #[inline]
 fn dtn_dist(a: [f64; 3], b: [f64; 3], ci: &Option<CellInfo>) -> f64 {
     match ci {
@@ -327,59 +221,6 @@ fn dtn_dist(a: [f64; 3], b: [f64; 3], ci: &Option<CellInfo>) -> f64 {
             let (dx, dy, dz) = (a[0] - b[0], a[1] - b[1], a[2] - b[2]);
             (dx * dx + dy * dy + dz * dz).sqrt()
         }
-    }
-}
-
-/// DTN ratio-zone distance.  XLA casts both point arrays to the selected dtype
-/// before forming their difference; for PBC the image selection is then done
-/// in fp64 and the selected displacement returns to the ratio dtype.
-#[inline]
-fn dtn_dist_ratio(a: [f64; 3], b: [f64; 3], ci: &Option<CellInfo>, mixed: bool) -> f64 {
-    if !mixed {
-        return dtn_dist(a, b, ci);
-    }
-    let diff = [
-        ((a[0] as f32) - (b[0] as f32)) as f64,
-        ((a[1] as f32) - (b[1] as f32)) as f64,
-        ((a[2] as f32) - (b[2] as f32)) as f64,
-    ];
-    let disp = match ci {
-        Some(ci) => crate::jastrow_factor::min_image_disp(diff, ci),
-        None => diff,
-    };
-    let (x, y, z) = (disp[0] as f32, disp[1] as f32, disp[2] as f32);
-    (x * x + y * y + z * z).sqrt() as f64
-}
-
-#[inline]
-fn cutoff_ratio(r: f64, l: f64, c: i32, mixed: bool) -> f64 {
-    if mixed {
-        let t = (l as f32) - (r as f32);
-        if t > 0.0 {
-            t.powi(c) as f64
-        } else {
-            0.0
-        }
-    } else {
-        cutoff(r, l, c)
-    }
-}
-
-#[inline]
-fn ratio_add(acc: &mut f64, value: f64, mixed: bool) {
-    if mixed {
-        *acc = ((*acc as f32) + (value as f32)) as f64;
-    } else {
-        *acc += value;
-    }
-}
-
-#[inline]
-fn ratio_sub(a: f64, b: f64, mixed: bool) -> f64 {
-    if mixed {
-        ((a as f32) - (b as f32)) as f64
-    } else {
-        a - b
     }
 }
 
@@ -410,20 +251,6 @@ fn fill_powers(dst: &mut [f64], r: f64) {
     }
 }
 
-#[inline]
-fn fill_powers_ratio(dst: &mut [f64], r: f64, mixed: bool) {
-    if !mixed {
-        fill_powers(dst, r);
-        return;
-    }
-    let rr = r as f32;
-    // XLA constructs the exponent vector in the zone dtype and evaluates
-    // `r ** arange(...)`, i.e. general f32 power rather than a recurrence.
-    for (k, value) in dst.iter_mut().enumerate() {
-        *value = rr.powf(k as f32) as f64;
-    }
-}
-
 fn atom_pos(d: &JastrowDtnData, ia: usize) -> [f64; 3] {
     [
         d.positions[[ia, 0]],
@@ -438,7 +265,6 @@ pub fn init_dtn_ratio_state(
     r_dn: &ArrayView2<f64>,
 ) -> DtnRatioState {
     let ci = d.cell.as_ref().map(|c| CellInfo::new(&c.view()));
-    let mixed = d.precision_policy.is_f32("jastrow_ratio");
     let n_up = r_up.nrows();
     let n_dn = r_dn.nrows();
     let n_e = n_up + n_dn;
@@ -462,12 +288,12 @@ pub fn init_dtn_ratio_state(
         let re = rget(e);
         for ia in 0..n_atom {
             let sp = d.species_index[ia];
-            let r = dtn_dist_ratio(re, atom_pos(d, ia), &ci, mixed);
+            let r = dtn_dist(re, atom_pos(d, ia), &ci);
             let leg = e * n_atom + ia;
             r_ei[leg] = r;
-            cut_ei[leg] = cutoff_ratio(r, d.l_f[sp], d.c, mixed);
+            cut_ei[leg] = cutoff(r, d.l_f[sp], d.c);
             let power_offset = leg * n_pow_ei;
-            fill_powers_ratio(&mut pow_ei[power_offset..power_offset + n_pow_ei], r, mixed);
+            fill_powers(&mut pow_ei[power_offset..power_offset + n_pow_ei], r);
         }
     }
     let mut r_ee = vec![0.0_f64; n_e * n_e];
@@ -475,11 +301,11 @@ pub fn init_dtn_ratio_state(
     for e in 0..n_e {
         let re = rget(e);
         for k in 0..n_e {
-            let r = dtn_dist_ratio(re, rget(k), &ci, mixed);
+            let r = dtn_dist(re, rget(k), &ci);
             let pair = e * n_e + k;
             r_ee[pair] = r;
             let power_offset = pair * n_pow_ee;
-            fill_powers_ratio(&mut pow_ee[power_offset..power_offset + n_pow_ee], r, mixed);
+            fill_powers(&mut pow_ee[power_offset..power_offset + n_pow_ee], r);
         }
     }
     DtnRatioState {
@@ -505,7 +331,6 @@ pub fn advance_dtn_ratio_state(
     idx: usize,
 ) {
     let ci = d.cell.as_ref().map(|c| CellInfo::new(&c.view()));
-    let mixed = d.precision_policy.is_f32("jastrow_ratio");
     let n_up = r_up.nrows();
     let g = if is_up { idx } else { n_up + idx };
     let rget = |i: usize| -> [f64; 3] {
@@ -521,29 +346,25 @@ pub fn advance_dtn_ratio_state(
     let n_pow_ee = st.max_ee_order + 1;
     for ia in 0..st.n_atom {
         let sp = d.species_index[ia];
-        let r = dtn_dist_ratio(new_pos, atom_pos(d, ia), &ci, mixed);
+        let r = dtn_dist(new_pos, atom_pos(d, ia), &ci);
         let leg = g * st.n_atom + ia;
         st.r_ei[leg] = r;
-        st.cut_ei[leg] = cutoff_ratio(r, d.l_f[sp], d.c, mixed);
+        st.cut_ei[leg] = cutoff(r, d.l_f[sp], d.c);
         let power_offset = leg * n_pow_ei;
-        fill_powers_ratio(
-            &mut st.pow_ei[power_offset..power_offset + n_pow_ei],
-            r,
-            mixed,
-        );
+        fill_powers(&mut st.pow_ei[power_offset..power_offset + n_pow_ei], r);
     }
     for k in 0..st.n_e {
-        let r = dtn_dist_ratio(new_pos, rget(k), &ci, mixed);
+        let r = dtn_dist(new_pos, rget(k), &ci);
         let row_pair = g * st.n_e + k;
         let col_pair = k * st.n_e + g;
         st.r_ee[row_pair] = r;
         st.r_ee[col_pair] = r;
 
         let row_offset = row_pair * n_pow_ee;
-        fill_powers_ratio(&mut st.pow_ee[row_offset..row_offset + n_pow_ee], r, mixed);
+        fill_powers(&mut st.pow_ee[row_offset..row_offset + n_pow_ee], r);
         if col_pair != row_pair {
             let col_offset = col_pair * n_pow_ee;
-            fill_powers_ratio(&mut st.pow_ee[col_offset..col_offset + n_pow_ee], r, mixed);
+            fill_powers(&mut st.pow_ee[col_offset..col_offset + n_pow_ee], r);
         }
     }
 }
@@ -582,39 +403,6 @@ fn f_value_from_powers(
     clippy::too_many_arguments,
     reason = "per-leg power tables and cutoffs of the DTN f term"
 )]
-fn f_value_from_powers_ratio(
-    d: &JastrowDtnData,
-    sp: usize,
-    pow_a: &[f64],
-    cut_a: f64,
-    pow_b: &[f64],
-    cut_b: f64,
-    pow_ab: &[f64],
-    mixed: bool,
-) -> f64 {
-    if !mixed {
-        return f_value_from_powers(d, sp, pow_a, cut_a, pow_b, cut_b, pow_ab);
-    }
-    if cut_a == 0.0 || cut_b == 0.0 {
-        return 0.0;
-    }
-    let stride_n = d.n_ee + 1;
-    let stride_m = (d.n_en + 1) * stride_n;
-    let stride_l = (d.n_en + 1) * stride_m;
-    let base = sp * stride_l;
-    let mut inner = 0.0_f32;
-    for (l, pow_a_l) in pow_a[..d.n_en + 1].iter().enumerate() {
-        for (m, pow_b_m) in pow_b[..d.n_en + 1].iter().enumerate() {
-            let off = base + l * stride_m + m * stride_n;
-            let coef = (*pow_a_l as f32) * (*pow_b_m as f32);
-            for (n, &pair_power) in pow_ab.iter().take(d.n_ee + 1).enumerate() {
-                inner += (d.gamma[off + n] as f32) * coef * (pair_power as f32);
-            }
-        }
-    }
-    ((cut_a as f32) * (cut_b as f32) * inner) as f64
-}
-
 #[inline]
 fn poly_from_powers(coeffs: &[f64], powers: &[f64]) -> f64 {
     coeffs
@@ -622,18 +410,6 @@ fn poly_from_powers(coeffs: &[f64], powers: &[f64]) -> f64 {
         .zip(powers.iter())
         .map(|(&coefficient, &power)| coefficient * power)
         .sum()
-}
-
-#[inline]
-fn poly_from_powers_ratio(coeffs: &[f64], powers: &[f64], mixed: bool) -> f64 {
-    if !mixed {
-        return poly_from_powers(coeffs, powers);
-    }
-    let mut sum = 0.0_f32;
-    for (&coefficient, &power) in coeffs.iter().zip(powers.iter()) {
-        sum += (coefficient as f32) * (power as f32);
-    }
-    sum as f64
 }
 
 /// Streaming DTN move log-ratio `DeltaJ` using the precomputed leg state.
@@ -650,9 +426,7 @@ pub(crate) fn compute_dtn_log_ratio_streaming(
     idx: usize,
     new_pos: [f64; 3],
 ) -> f64 {
-    let d = d.ratio_zone(); // `jastrow_ratio`-zone coefficients (issue #766)
     let ci = d.cell.as_ref().map(|c| CellInfo::new(&c.view()));
-    let mixed = d.precision_policy.is_f32("jastrow_ratio");
     let n_up = r_up.nrows();
     let n_dn = r_dn.nrows();
     let n_e = n_up + n_dn;
@@ -678,27 +452,19 @@ pub(crate) fn compute_dtn_log_ratio_streaming(
     let mut pow_ei_new = vec![0.0_f64; n_atom * n_pow_ei];
     for ia in 0..n_atom {
         let sp = d.species_index[ia];
-        let r = dtn_dist_ratio(new_pos, atom_pos(d, ia), &ci, mixed);
+        let r = dtn_dist(new_pos, atom_pos(d, ia), &ci);
         r_new[ia] = r;
-        cf_new[ia] = cutoff_ratio(r, d.l_f[sp], d.c, mixed);
+        cf_new[ia] = cutoff(r, d.l_f[sp], d.c);
         let power_offset = ia * n_pow_ei;
-        fill_powers_ratio(
-            &mut pow_ei_new[power_offset..power_offset + n_pow_ei],
-            r,
-            mixed,
-        );
+        fill_powers(&mut pow_ei_new[power_offset..power_offset + n_pow_ei], r);
     }
     let mut r_ee_new = vec![0.0_f64; n_e];
     let mut pow_ee_new = vec![0.0_f64; n_e * n_pow_ee];
     for (k, r_ee_new_k) in r_ee_new[..n_e].iter_mut().enumerate() {
-        let r = dtn_dist_ratio(new_pos, rget(k), &ci, mixed);
+        let r = dtn_dist(new_pos, rget(k), &ci);
         *r_ee_new_k = r;
         let power_offset = k * n_pow_ee;
-        fill_powers_ratio(
-            &mut pow_ee_new[power_offset..power_offset + n_pow_ee],
-            r,
-            mixed,
-        );
+        fill_powers(&mut pow_ee_new[power_offset..power_offset + n_pow_ee], r);
     }
 
     // u: proposed powers versus the cached old e--e row.
@@ -715,21 +481,19 @@ pub(crate) fn compute_dtn_log_ratio_streaming(
             let new_power_offset = k * n_pow_ee;
             let old_pair = g_idx * n_e + k;
             let old_power_offset = old_pair * n_pow_ee;
-            let u_new = cutoff_ratio(*r_ee_new_k, d.l_u, d.c, mixed)
-                * poly_from_powers_ratio(
+            let u_new = cutoff(*r_ee_new_k, d.l_u, d.c)
+                * poly_from_powers(
                     coefficients,
                     &pow_ee_new[new_power_offset..new_power_offset + n_pow_ee],
-                    mixed,
                 );
-            let u_old = cutoff_ratio(st.r_ee[old_pair], d.l_u, d.c, mixed)
-                * poly_from_powers_ratio(
+            let u_old = cutoff(st.r_ee[old_pair], d.l_u, d.c)
+                * poly_from_powers(
                     coefficients,
                     &st.pow_ee[old_power_offset..old_power_offset + n_pow_ee],
-                    mixed,
                 );
-            ratio_add(&mut channel_delta, ratio_sub(u_new, u_old, mixed), mixed);
+            channel_delta += u_new - u_old;
         }
-        ratio_add(&mut dj, channel_delta, mixed);
+        dj += channel_delta;
     }
 
     // chi: proposed powers versus the cached old e--I row.
@@ -742,21 +506,19 @@ pub(crate) fn compute_dtn_log_ratio_streaming(
             let new_power_offset = ia * n_pow_ei;
             let old_leg = g_idx * n_atom + ia;
             let old_power_offset = old_leg * n_pow_ei;
-            let chi_n = cutoff_ratio(*r_new_ia, d.l_chi[sp], d.c, mixed)
-                * poly_from_powers_ratio(
+            let chi_n = cutoff(*r_new_ia, d.l_chi[sp], d.c)
+                * poly_from_powers(
                     beta,
                     &pow_ei_new[new_power_offset..new_power_offset + n_pow_ei],
-                    mixed,
                 );
-            let chi_o = cutoff_ratio(st.r_ei[old_leg], d.l_chi[sp], d.c, mixed)
-                * poly_from_powers_ratio(
+            let chi_o = cutoff(st.r_ei[old_leg], d.l_chi[sp], d.c)
+                * poly_from_powers(
                     beta,
                     &st.pow_ei[old_power_offset..old_power_offset + n_pow_ei],
-                    mixed,
                 );
-            ratio_add(&mut channel_delta, ratio_sub(chi_n, chi_o, mixed), mixed);
+            channel_delta += chi_n - chi_o;
         }
-        ratio_add(&mut dj, channel_delta, mixed);
+        dj += channel_delta;
     }
 
     // f: only atoms where idx is near (new or old) contribute; for those, only
@@ -795,55 +557,19 @@ pub(crate) fn compute_dtn_log_ratio_streaming(
                     &st.pow_ee[old_pair_power_offset..old_pair_power_offset + n_pow_ee];
                 let (fnew, fold) = if g_idx < k {
                     (
-                        f_value_from_powers_ratio(
-                            d,
-                            sp,
-                            pow_i_new,
-                            *cf_new_ia,
-                            pow_k,
-                            ck,
-                            pow_pair_new,
-                            mixed,
-                        ),
-                        f_value_from_powers_ratio(
-                            d,
-                            sp,
-                            pow_i_old,
-                            cf_o,
-                            pow_k,
-                            ck,
-                            pow_pair_old,
-                            mixed,
-                        ),
+                        f_value_from_powers(d, sp, pow_i_new, *cf_new_ia, pow_k, ck, pow_pair_new),
+                        f_value_from_powers(d, sp, pow_i_old, cf_o, pow_k, ck, pow_pair_old),
                     )
                 } else {
                     (
-                        f_value_from_powers_ratio(
-                            d,
-                            sp,
-                            pow_k,
-                            ck,
-                            pow_i_new,
-                            *cf_new_ia,
-                            pow_pair_new,
-                            mixed,
-                        ),
-                        f_value_from_powers_ratio(
-                            d,
-                            sp,
-                            pow_k,
-                            ck,
-                            pow_i_old,
-                            cf_o,
-                            pow_pair_old,
-                            mixed,
-                        ),
+                        f_value_from_powers(d, sp, pow_k, ck, pow_i_new, *cf_new_ia, pow_pair_new),
+                        f_value_from_powers(d, sp, pow_k, ck, pow_i_old, cf_o, pow_pair_old),
                     )
                 };
-                ratio_add(&mut channel_delta, ratio_sub(fnew, fold, mixed), mixed);
+                channel_delta += fnew - fold;
             }
         }
-        ratio_add(&mut dj, channel_delta, mixed);
+        dj += channel_delta;
     }
     dj
 }
@@ -859,19 +585,14 @@ pub fn compute_dtn_ratio_streaming(
     idx: usize,
     new_pos: [f64; 3],
 ) -> f64 {
-    let d = d.ratio_zone(); // `jastrow_ratio`-zone coefficients (issue #766)
     let dj = compute_dtn_log_ratio_streaming(d, st, r_up, r_dn, is_up, idx, new_pos);
-    if d.precision_policy.is_f32("jastrow_ratio") {
-        (dj as f32).exp() as f64
-    } else {
-        dj.exp()
-    }
+    dj.exp()
 }
 
 /// Group twin of [`compute_dtn_log_ratio_streaming`] for many candidate positions
 /// of ONE moved electron: `out_log[c]` is bitwise the single-candidate log ratio
 /// at `candidates[c]`, and `out_r_ei[c * n_atom + ia]` the candidate--atom
-/// distance `dtn_dist_ratio(candidates[c], atom ia)` the candidate tables store.
+/// distance `dtn_dist(candidates[c])` the candidate tables store.
 /// Every candidate-independent term of the single-candidate kernel (the old u
 /// pair rows, the old chi legs and the old f triples of the moved electron) is
 /// evaluated once per group with the identical call and reused, the cell metric
@@ -891,9 +612,7 @@ pub(crate) fn compute_dtn_log_ratio_streaming_group(
     out_log: &mut [f64],
     out_r_ei: &mut [f64],
 ) {
-    let d = d.ratio_zone(); // `jastrow_ratio`-zone coefficients (issue #766)
     let ci = d.cell.as_ref().map(|c| CellInfo::new(&c.view()));
-    let mixed = d.precision_policy.is_f32("jastrow_ratio");
     let n_up = r_up.nrows();
     let n_dn = r_dn.nrows();
     let n_e = n_up + n_dn;
@@ -928,11 +647,10 @@ pub(crate) fn compute_dtn_log_ratio_streaming_group(
                 let coefficients = coefficients.as_slice().unwrap();
                 let old_pair = g_idx * n_e + k;
                 let old_power_offset = old_pair * n_pow_ee;
-                cutoff_ratio(st.r_ee[old_pair], d.l_u, d.c, mixed)
-                    * poly_from_powers_ratio(
+                cutoff(st.r_ee[old_pair], d.l_u, d.c)
+                    * poly_from_powers(
                         coefficients,
                         &st.pow_ee[old_power_offset..old_power_offset + n_pow_ee],
-                        mixed,
                     )
             })
             .collect()
@@ -947,11 +665,10 @@ pub(crate) fn compute_dtn_log_ratio_streaming_group(
                 let beta = beta.as_slice().unwrap();
                 let old_leg = g_idx * n_atom + ia;
                 let old_power_offset = old_leg * n_pow_ei;
-                cutoff_ratio(st.r_ei[old_leg], d.l_chi[sp], d.c, mixed)
-                    * poly_from_powers_ratio(
+                cutoff(st.r_ei[old_leg], d.l_chi[sp], d.c)
+                    * poly_from_powers(
                         beta,
                         &st.pow_ei[old_power_offset..old_power_offset + n_pow_ei],
-                        mixed,
                     )
             })
             .collect()
@@ -981,27 +698,9 @@ pub(crate) fn compute_dtn_log_ratio_streaming_group(
                 let old_pair = g_idx * n_e + k;
                 let pow_pair_old = &st.pow_ee[old_pair * n_pow_ee..(old_pair + 1) * n_pow_ee];
                 f_old[ia * n_e + k] = if g_idx < k {
-                    f_value_from_powers_ratio(
-                        d,
-                        sp,
-                        pow_i_old,
-                        cf_o,
-                        pow_k,
-                        ck,
-                        pow_pair_old,
-                        mixed,
-                    )
+                    f_value_from_powers(d, sp, pow_i_old, cf_o, pow_k, ck, pow_pair_old)
                 } else {
-                    f_value_from_powers_ratio(
-                        d,
-                        sp,
-                        pow_k,
-                        ck,
-                        pow_i_old,
-                        cf_o,
-                        pow_pair_old,
-                        mixed,
-                    )
+                    f_value_from_powers(d, sp, pow_k, ck, pow_i_old, cf_o, pow_pair_old)
                 };
             }
         }
@@ -1016,25 +715,17 @@ pub(crate) fn compute_dtn_log_ratio_streaming_group(
         let r_new = &mut out_r_ei[c * n_atom..(c + 1) * n_atom];
         for ia in 0..n_atom {
             let sp = d.species_index[ia];
-            let r = dtn_dist_ratio(new_pos, atoms[ia], &ci, mixed);
+            let r = dtn_dist(new_pos, atoms[ia], &ci);
             r_new[ia] = r;
-            cf_new[ia] = cutoff_ratio(r, d.l_f[sp], d.c, mixed);
+            cf_new[ia] = cutoff(r, d.l_f[sp], d.c);
             let power_offset = ia * n_pow_ei;
-            fill_powers_ratio(
-                &mut pow_ei_new[power_offset..power_offset + n_pow_ei],
-                r,
-                mixed,
-            );
+            fill_powers(&mut pow_ei_new[power_offset..power_offset + n_pow_ei], r);
         }
         for k in 0..n_e {
-            let r = dtn_dist_ratio(new_pos, rk[k], &ci, mixed);
+            let r = dtn_dist(new_pos, rk[k], &ci);
             r_ee_new[k] = r;
             let power_offset = k * n_pow_ee;
-            fill_powers_ratio(
-                &mut pow_ee_new[power_offset..power_offset + n_pow_ee],
-                r,
-                mixed,
-            );
+            fill_powers(&mut pow_ee_new[power_offset..power_offset + n_pow_ee], r);
         }
         let mut dj = 0.0_f64;
         if d.use_u {
@@ -1047,15 +738,14 @@ pub(crate) fn compute_dtn_log_ratio_streaming_group(
                 let coefficients = d.alpha.row(if same { 0 } else { 1 });
                 let coefficients = coefficients.as_slice().unwrap();
                 let new_power_offset = k * n_pow_ee;
-                let u_new = cutoff_ratio(r_ee_new[k], d.l_u, d.c, mixed)
-                    * poly_from_powers_ratio(
+                let u_new = cutoff(r_ee_new[k], d.l_u, d.c)
+                    * poly_from_powers(
                         coefficients,
                         &pow_ee_new[new_power_offset..new_power_offset + n_pow_ee],
-                        mixed,
                     );
-                ratio_add(&mut channel_delta, ratio_sub(u_new, u_old[k], mixed), mixed);
+                channel_delta += u_new - u_old[k];
             }
-            ratio_add(&mut dj, channel_delta, mixed);
+            dj += channel_delta;
         }
         if d.use_chi {
             let mut channel_delta = 0.0_f64;
@@ -1064,19 +754,14 @@ pub(crate) fn compute_dtn_log_ratio_streaming_group(
                 let beta = d.beta.row(sp);
                 let beta = beta.as_slice().unwrap();
                 let new_power_offset = ia * n_pow_ei;
-                let chi_n = cutoff_ratio(r_new[ia], d.l_chi[sp], d.c, mixed)
-                    * poly_from_powers_ratio(
+                let chi_n = cutoff(r_new[ia], d.l_chi[sp], d.c)
+                    * poly_from_powers(
                         beta,
                         &pow_ei_new[new_power_offset..new_power_offset + n_pow_ei],
-                        mixed,
                     );
-                ratio_add(
-                    &mut channel_delta,
-                    ratio_sub(chi_n, chi_old[ia], mixed),
-                    mixed,
-                );
+                channel_delta += chi_n - chi_old[ia];
             }
-            ratio_add(&mut dj, channel_delta, mixed);
+            dj += channel_delta;
         }
         if d.use_f {
             let mut channel_delta = 0.0_f64;
@@ -1100,36 +785,14 @@ pub(crate) fn compute_dtn_log_ratio_streaming_group(
                     let pow_k = &st.pow_ei[k_leg * n_pow_ei..(k_leg + 1) * n_pow_ei];
                     let pow_pair_new = &pow_ee_new[k * n_pow_ee..(k + 1) * n_pow_ee];
                     let fnew = if g_idx < k {
-                        f_value_from_powers_ratio(
-                            d,
-                            sp,
-                            pow_i_new,
-                            cf_new[ia],
-                            pow_k,
-                            ck,
-                            pow_pair_new,
-                            mixed,
-                        )
+                        f_value_from_powers(d, sp, pow_i_new, cf_new[ia], pow_k, ck, pow_pair_new)
                     } else {
-                        f_value_from_powers_ratio(
-                            d,
-                            sp,
-                            pow_k,
-                            ck,
-                            pow_i_new,
-                            cf_new[ia],
-                            pow_pair_new,
-                            mixed,
-                        )
+                        f_value_from_powers(d, sp, pow_k, ck, pow_i_new, cf_new[ia], pow_pair_new)
                     };
-                    ratio_add(
-                        &mut channel_delta,
-                        ratio_sub(fnew, f_old[ia * n_e + k], mixed),
-                        mixed,
-                    );
+                    channel_delta += fnew - f_old[ia * n_e + k];
                 }
             }
-            ratio_add(&mut dj, channel_delta, mixed);
+            dj += channel_delta;
         }
         out_log[c] = dj;
     }
@@ -1168,12 +831,10 @@ impl DtnCandidateTable {
 
     pub(crate) fn ratios_for_group(
         &self,
-        d: &JastrowDtnData,
         is_up: bool,
         electron: usize,
         positions: &[[f64; 3]],
     ) -> Option<Vec<f64>> {
-        let d = d.ratio_zone(); // `jastrow_ratio`-zone coefficients (issue #766)
         let global = if is_up {
             electron
         } else {
@@ -1195,17 +856,10 @@ impl DtnCandidateTable {
                 .all(|(a, b)| a.iter().zip(b).all(|(&x, &y)| x.to_bits() == y.to_bits()))
         })?;
         let offset = row_offset + start;
-        let mixed = d.precision_policy.is_f32("jastrow_ratio");
         Some(
             self.log_delta[offset..offset + positions.len()]
                 .iter()
-                .map(|&x| {
-                    if mixed {
-                        (x as f32).exp() as f64
-                    } else {
-                        x.exp()
-                    }
-                })
+                .map(|&x| x.exp())
                 .collect(),
         )
     }
@@ -1259,7 +913,6 @@ pub(crate) fn init_dtn_candidate_table(
     r_dn: &ArrayView2<f64>,
     shifts: &[[f64; 3]],
 ) -> DtnCandidateTable {
-    let d = d.ratio_zone(); // `jastrow_ratio`-zone coefficients (issue #766)
     let n_up = r_up.nrows();
     let n_dn = r_dn.nrows();
     let n_e = n_up + n_dn;
@@ -1328,7 +981,6 @@ pub(crate) fn init_dtn_candidate_table_from_positions(
     positions_dn: &[[f64; 3]],
     n_k: usize,
 ) -> DtnCandidateTable {
-    let d = d.ratio_zone(); // `jastrow_ratio`-zone coefficients (issue #766)
     let n_up = r_up.nrows();
     let n_dn = r_dn.nrows();
     assert_eq!(positions_up.len(), n_up * n_k);
@@ -1392,10 +1044,8 @@ impl DtnCorrectionScratch {
 
 #[inline]
 fn dtn_u_from_pair_powers(d: &JastrowDtnData, r: f64, powers: &[f64], same_spin: bool) -> f64 {
-    let mixed = d.precision_policy.is_f32("jastrow_ratio");
     let channel = if same_spin { 0 } else { 1 };
-    cutoff_ratio(r, d.l_u, d.c, mixed)
-        * poly_from_powers_ratio(d.alpha.row(channel).as_slice().unwrap(), powers, mixed)
+    cutoff(r, d.l_u, d.c) * poly_from_powers(d.alpha.row(channel).as_slice().unwrap(), powers)
 }
 
 /// Contract the mover's e--atom polynomial leg into gamma once per hop.
@@ -1408,7 +1058,6 @@ fn fill_dtn_mover_gamma(
     mover_is_first: bool,
     out: &mut [f64],
 ) {
-    let mixed = d.precision_policy.is_f32("jastrow_ratio");
     let n_en = d.n_en + 1;
     let n_ee = d.n_ee + 1;
     let stride_m = n_en * n_ee;
@@ -1416,29 +1065,16 @@ fn fill_dtn_mover_gamma(
     let base = sp * stride_l;
     for row_order in 0..n_en {
         for n in 0..n_ee {
-            let value = if mixed {
-                let mut sum = 0.0_f32;
-                for (mover_order, mover_pow_mover_order) in mover_pow[..n_en].iter().enumerate() {
-                    let gamma_idx = if mover_is_first {
-                        base + mover_order * stride_m + row_order * n_ee + n
-                    } else {
-                        base + row_order * stride_m + mover_order * n_ee + n
-                    };
-                    sum += (d.gamma[gamma_idx] as f32) * (*mover_pow_mover_order as f32);
-                }
-                ((mover_cut as f32) * sum) as f64
-            } else {
-                let mut sum = 0.0_f64;
-                for (mover_order, mover_pow_mover_order) in mover_pow[..n_en].iter().enumerate() {
-                    let gamma_idx = if mover_is_first {
-                        base + mover_order * stride_m + row_order * n_ee + n
-                    } else {
-                        base + row_order * stride_m + mover_order * n_ee + n
-                    };
-                    sum += d.gamma[gamma_idx] * *mover_pow_mover_order;
-                }
-                mover_cut * sum
-            };
+            let mut sum = 0.0_f64;
+            for (mover_order, mover_pow_mover_order) in mover_pow[..n_en].iter().enumerate() {
+                let gamma_idx = if mover_is_first {
+                    base + mover_order * stride_m + row_order * n_ee + n
+                } else {
+                    base + row_order * stride_m + mover_order * n_ee + n
+                };
+                sum += d.gamma[gamma_idx] * *mover_pow_mover_order;
+            }
+            let value = mover_cut * sum;
             out[row_order * n_ee + n] = value;
         }
     }
@@ -1446,11 +1082,8 @@ fn fill_dtn_mover_gamma(
 
 /// Safety margins (bohr) of the far-row skip bound in
 /// [`advance_dtn_candidate_table_impl`]: they absorb the rounding of the
-/// distances the bound compares (fp64 ~1e-15 relative; the mixed route forms
-/// distances from f32 coordinates, ~1e-6 relative on |r| < 1e2 bohr).
+/// distances the bound compares (fp64 ~1e-15 relative).
 const DTN_FAR_ROW_MARGIN_F64: f64 = 1.0e-9;
-const DTN_FAR_ROW_MARGIN_F32: f64 = 1.0e-3;
-
 fn dtn_f_from_mover_gamma(
     row_pow: &[f64],
     row_cut: f64,
@@ -1458,30 +1091,18 @@ fn dtn_f_from_mover_gamma(
     mover_gamma: &[f64],
     n_en: usize,
     n_ee: usize,
-    mixed: bool,
 ) -> f64 {
     if row_cut == 0.0 {
         return 0.0;
     }
-    if mixed {
-        let mut sum = 0.0_f32;
-        for l in 0..n_en {
-            let leg = (row_cut as f32) * (row_pow[l] as f32);
-            for n in 0..n_ee {
-                sum += leg * (mover_gamma[l * n_ee + n] as f32) * (pair_pow[n] as f32);
-            }
+    let mut sum = 0.0_f64;
+    for l in 0..n_en {
+        let leg = row_cut * row_pow[l];
+        for n in 0..n_ee {
+            sum += leg * mover_gamma[l * n_ee + n] * pair_pow[n];
         }
-        sum as f64
-    } else {
-        let mut sum = 0.0_f64;
-        for l in 0..n_en {
-            let leg = row_cut * row_pow[l];
-            for n in 0..n_ee {
-                sum += leg * mover_gamma[l * n_ee + n] * pair_pow[n];
-            }
-        }
-        sum
     }
+    sum
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1541,10 +1162,8 @@ fn advance_dtn_candidate_table_impl(
     old_pos: [f64; 3],
     moved_candidates: Option<&[[f64; 3]]>,
 ) {
-    let d = d.ratio_zone(); // `jastrow_ratio`-zone coefficients (issue #766)
     debug_assert_eq!(table.n_up, r_up.nrows());
     debug_assert_eq!(table.n_dn, r_dn.nrows());
-    let mixed = d.precision_policy.is_f32("jastrow_ratio");
     let n_e = table.n_up + table.n_dn;
     let mover = if is_up {
         electron
@@ -1567,13 +1186,9 @@ fn advance_dtn_candidate_table_impl(
     let mut mover_old_pow = vec![0.0_f64; n_atom * n_pow_ei];
     for ia in 0..n_atom {
         let sp = d.species_index[ia];
-        let r = dtn_dist_ratio(old_pos, atom_pos(d, ia), &ci, mixed);
-        mover_old_cut[ia] = cutoff_ratio(r, d.l_f[sp], d.c, mixed);
-        fill_powers_ratio(
-            &mut mover_old_pow[ia * n_pow_ei..(ia + 1) * n_pow_ei],
-            r,
-            mixed,
-        );
+        let r = dtn_dist(old_pos, atom_pos(d, ia), &ci);
+        mover_old_cut[ia] = cutoff(r, d.l_f[sp], d.c);
+        fill_powers(&mut mover_old_pow[ia * n_pow_ei..(ia + 1) * n_pow_ei], r);
     }
     let n_en = d.n_en + 1;
     let n_ee = d.n_ee + 1;
@@ -1662,11 +1277,7 @@ fn advance_dtn_candidate_table_impl(
             }
         }
     };
-    let far_margin = if mixed {
-        DTN_FAR_ROW_MARGIN_F32
-    } else {
-        DTN_FAR_ROW_MARGIN_F64
-    };
+    let far_margin = DTN_FAR_ROW_MARGIN_F64;
     let mut far_rows_skipped = 0u64;
 
     // Every unmoved candidate row changes only through its pair with the
@@ -1685,8 +1296,8 @@ fn advance_dtn_candidate_table_impl(
         }
         let base = position(row);
         let same_spin = (row < table.n_up) == is_up;
-        let d_bn = dtn_dist_ratio(base, new_pos, &ci, mixed);
-        let d_bo = dtn_dist_ratio(base, old_pos, &ci, mixed);
+        let d_bn = dtn_dist(base, new_pos, &ci);
+        let d_bo = dtn_dist(base, old_pos, &ci);
         if far_skip {
             let mut delta2 = 0.0_f64;
             for k in 0..table.n_k {
@@ -1708,13 +1319,13 @@ fn advance_dtn_candidate_table_impl(
         }
         {
             let [_, _, pb_n, pb_o] = &mut scratch.pair_powers;
-            fill_powers_ratio(pb_n, d_bn, mixed);
-            fill_powers_ratio(pb_o, d_bo, mixed);
+            fill_powers(pb_n, d_bn);
+            fill_powers(pb_o, d_bo);
         }
         let base_delta_u = if d.use_u {
             let u_bn = dtn_u_from_pair_powers(d, d_bn, &scratch.pair_powers[2], same_spin);
             let u_bo = dtn_u_from_pair_powers(d, d_bo, &scratch.pair_powers[3], same_spin);
-            ratio_sub(u_bn, u_bo, mixed)
+            u_bn - u_bo
         } else {
             0.0
         };
@@ -1734,57 +1345,43 @@ fn advance_dtn_candidate_table_impl(
                 } else {
                     (&g_new_first[g_range.clone()], &g_old_first[g_range])
                 };
-                ratio_add(
-                    &mut f_bn,
-                    dtn_f_from_mover_gamma(
-                        base_pow,
-                        base_cut,
-                        &scratch.pair_powers[2],
-                        g_new,
-                        n_en,
-                        n_ee,
-                        mixed,
-                    ),
-                    mixed,
+                f_bn += dtn_f_from_mover_gamma(
+                    base_pow,
+                    base_cut,
+                    &scratch.pair_powers[2],
+                    g_new,
+                    n_en,
+                    n_ee,
                 );
-                ratio_add(
-                    &mut f_bo,
-                    dtn_f_from_mover_gamma(
-                        base_pow,
-                        base_cut,
-                        &scratch.pair_powers[3],
-                        g_old,
-                        n_en,
-                        n_ee,
-                        mixed,
-                    ),
-                    mixed,
+                f_bo += dtn_f_from_mover_gamma(
+                    base_pow,
+                    base_cut,
+                    &scratch.pair_powers[3],
+                    g_old,
+                    n_en,
+                    n_ee,
                 );
             }
-            ratio_sub(f_bn, f_bo, mixed)
+            f_bn - f_bo
         } else {
             0.0
         };
         for k in 0..table.n_k {
             let offset = row * table.n_k + k;
             let candidate = table.candidate_pos[offset];
-            let d_cn = dtn_dist_ratio(candidate, new_pos, &ci, mixed);
-            let d_co = dtn_dist_ratio(candidate, old_pos, &ci, mixed);
+            let d_cn = dtn_dist(candidate, new_pos, &ci);
+            let d_co = dtn_dist(candidate, old_pos, &ci);
             {
                 let [pc_n, pc_o, _, _] = &mut scratch.pair_powers;
-                fill_powers_ratio(pc_n, d_cn, mixed);
-                fill_powers_ratio(pc_o, d_co, mixed);
+                fill_powers(pc_n, d_cn);
+                fill_powers(pc_o, d_co);
             }
             let mut correction = 0.0_f64;
             if d.use_u {
                 let u_cn = dtn_u_from_pair_powers(d, d_cn, &scratch.pair_powers[0], same_spin);
                 let u_co = dtn_u_from_pair_powers(d, d_co, &scratch.pair_powers[1], same_spin);
-                let candidate_delta = ratio_sub(u_cn, u_co, mixed);
-                ratio_add(
-                    &mut correction,
-                    ratio_sub(candidate_delta, base_delta_u, mixed),
-                    mixed,
-                );
+                let candidate_delta = u_cn - u_co;
+                correction += candidate_delta - base_delta_u;
             }
             if d.use_f {
                 let mut f_cn = 0.0_f64;
@@ -1793,52 +1390,38 @@ fn advance_dtn_candidate_table_impl(
                     let sp = d.species_index[ia];
                     let cand_leg = (offset * n_atom) + ia;
                     let cand_r = table.cand_r_ei[cand_leg];
-                    let cand_cut = cutoff_ratio(cand_r, d.l_f[sp], d.c, mixed);
+                    let cand_cut = cutoff(cand_r, d.l_f[sp], d.c);
                     if cand_cut == 0.0 {
                         continue;
                     }
-                    fill_powers_ratio(&mut scratch.cand_pow_ei, cand_r, mixed);
+                    fill_powers(&mut scratch.cand_pow_ei, cand_r);
                     let g_range = ia * gamma_leg..(ia + 1) * gamma_leg;
                     let (g_new, g_old) = if row < mover {
                         (&g_new_second[g_range.clone()], &g_old_second[g_range])
                     } else {
                         (&g_new_first[g_range.clone()], &g_old_first[g_range])
                     };
-                    ratio_add(
-                        &mut f_cn,
-                        dtn_f_from_mover_gamma(
-                            &scratch.cand_pow_ei,
-                            cand_cut,
-                            &scratch.pair_powers[0],
-                            g_new,
-                            n_en,
-                            n_ee,
-                            mixed,
-                        ),
-                        mixed,
+                    f_cn += dtn_f_from_mover_gamma(
+                        &scratch.cand_pow_ei,
+                        cand_cut,
+                        &scratch.pair_powers[0],
+                        g_new,
+                        n_en,
+                        n_ee,
                     );
-                    ratio_add(
-                        &mut f_co,
-                        dtn_f_from_mover_gamma(
-                            &scratch.cand_pow_ei,
-                            cand_cut,
-                            &scratch.pair_powers[1],
-                            g_old,
-                            n_en,
-                            n_ee,
-                            mixed,
-                        ),
-                        mixed,
+                    f_co += dtn_f_from_mover_gamma(
+                        &scratch.cand_pow_ei,
+                        cand_cut,
+                        &scratch.pair_powers[1],
+                        g_old,
+                        n_en,
+                        n_ee,
                     );
                 }
-                let candidate_delta = ratio_sub(f_cn, f_co, mixed);
-                ratio_add(
-                    &mut correction,
-                    ratio_sub(candidate_delta, base_delta_f, mixed),
-                    mixed,
-                );
+                let candidate_delta = f_cn - f_co;
+                correction += candidate_delta - base_delta_f;
             }
-            ratio_add(&mut table.log_delta[offset], correction, mixed);
+            table.log_delta[offset] += correction;
         }
     }
 
@@ -1926,15 +1509,6 @@ pub fn compute_dtn_ratio(
     idx: usize,
     new_pos: [f64; 3],
 ) -> f64 {
-    let d = d.ratio_zone(); // `jastrow_ratio`-zone coefficients (issue #766)
-                            // XLA evaluates the mixed DTN move through the cached-leg formulation.  Use
-                            // the same formulation here so both the leaf arithmetic and its reduction
-                            // order are governed by the `jastrow_ratio` f32 zone.  Keep the established
-                            // direct f64 implementation below byte-for-byte for full precision.
-    if d.precision_policy.is_f32("jastrow_ratio") {
-        let state = init_dtn_ratio_state(d, r_up, r_dn);
-        return compute_dtn_ratio_streaming(d, &state, r_up, r_dn, is_up, idx, new_pos);
-    }
     let ci = d.cell.as_ref().map(|c| CellInfo::new(&c.view()));
     let dist = |a: [f64; 3], b: [f64; 3]| -> f64 {
         match &ci {
@@ -2049,34 +1623,12 @@ pub fn compute_dtn_ratio_mesh(
     mesh: &ArrayView2<f64>,
     out: &mut [f64],
 ) {
-    compute_dtn_ratio_mesh_impl(d, None, r_up, r_dn, is_up, idx, mesh, out);
-}
-
-/// State-borrowing twin of [`compute_dtn_ratio_mesh`] for callers that already
-/// hold a `DtnRatioState` for this walker (the GFMC candidate loops and the
-/// force mesh). Identical results; it only avoids rebuilding the geometry cache
-/// that the mixed-precision rank-1 reduction needs.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "streaming ratio state, move and mesh inputs"
-)]
-pub(crate) fn compute_dtn_ratio_mesh_cached(
-    d: &JastrowDtnData,
-    state: &DtnRatioState,
-    r_up: &ArrayView2<f64>,
-    r_dn: &ArrayView2<f64>,
-    is_up: bool,
-    idx: usize,
-    mesh: &ArrayView2<f64>,
-    out: &mut [f64],
-) {
-    compute_dtn_ratio_mesh_impl(d, Some(state), r_up, r_dn, is_up, idx, mesh, out);
+    compute_dtn_ratio_mesh_impl(d, r_up, r_dn, is_up, idx, mesh, out);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn compute_dtn_ratio_mesh_impl(
     d: &JastrowDtnData,
-    cached_state: Option<&DtnRatioState>,
     r_up: &ArrayView2<f64>,
     r_dn: &ArrayView2<f64>,
     is_up: bool,
@@ -2084,28 +1636,6 @@ fn compute_dtn_ratio_mesh_impl(
     mesh: &ArrayView2<f64>,
     out: &mut [f64],
 ) {
-    let d = d.ratio_zone(); // `jastrow_ratio`-zone coefficients (issue #766)
-                            // Preserve the rank-1 mixed reduction order for every ECP mesh point.  The
-                            // geometry cache is built only once; the full-precision optimized mesh
-                            // implementation remains below.
-    if d.precision_policy.is_f32("jastrow_ratio") {
-        let owned = cached_state
-            .is_none()
-            .then(|| init_dtn_ratio_state(d, r_up, r_dn));
-        let state = cached_state.or(owned.as_ref()).expect("mixed DTN geometry");
-        for v in 0..mesh.nrows() {
-            out[v] = compute_dtn_ratio_streaming(
-                d,
-                state,
-                r_up,
-                r_dn,
-                is_up,
-                idx,
-                [mesh[[v, 0]], mesh[[v, 1]], mesh[[v, 2]]],
-            );
-        }
-        return;
-    }
     let ci = d.cell.as_ref().map(|c| CellInfo::new(&c.view()));
     let dist = |a: [f64; 3], b: [f64; 3]| -> f64 {
         match &ci {
@@ -2536,129 +2066,11 @@ pub(crate) fn f_atom_policy_value_grad_hess(
     )
 }
 
-#[inline]
-fn cutoff_derivs_f32(r: f32, l: f32, c: i32) -> (f32, f32, f32) {
-    let t = l - r;
-    if t > 0.0 {
-        let cc = c as f32;
-        (
-            t.powi(c),
-            -cc * t.powi(c - 1),
-            cc * (cc - 1.0) * t.powi(c - 2),
-        )
-    } else {
-        (0.0, 0.0, 0.0)
-    }
-}
-
-#[inline]
-fn radial_kernel_derivs_f32(r: f32, coeffs: &[f64], l: f32, c: i32) -> (f32, f32, f32) {
-    let (cf, cp, cpp) = cutoff_derivs_f32(r, l, c);
-    let (mut p, mut pp, mut ppp) = (0.0_f32, 0.0_f32, 0.0_f32);
-    let (mut rk, mut rkm1, mut rkm2) = (1.0_f32, 0.0_f32, 0.0_f32);
-    for (k, &coefficient) in coeffs.iter().enumerate() {
-        let a = coefficient as f32;
-        let kf = k as f32;
-        p += a * rk;
-        pp += a * kf * rkm1;
-        ppp += a * kf * (kf - 1.0) * rkm2;
-        rkm2 = rkm1;
-        rkm1 = rk;
-        rk *= r;
-    }
-    (cf * p, cp * p + cf * pp, cpp * p + 2.0 * cp * pp + cf * ppp)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn f_atom_grad_hess_f32(
-    d: &JastrowDtnData,
-    sp: usize,
-    r_ii: f32,
-    r_ji: f32,
-    r_ij: f32,
-    l_i: f32,
-) -> (f32, f32, f32, f32, f32, f32, f32, f32) {
-    let (gx, gpx, gppx) = cutoff_derivs_f32(r_ii, l_i, d.c);
-    let (gy, gpy, gppy) = cutoff_derivs_f32(r_ji, l_i, d.c);
-    let ptab = |r: f32, kmax: usize| -> (Vec<f32>, Vec<f32>, Vec<f32>) {
-        let (mut p0, mut p1, mut p2) = (
-            vec![0.0_f32; kmax + 1],
-            vec![0.0_f32; kmax + 1],
-            vec![0.0_f32; kmax + 1],
-        );
-        let (mut rk, mut rkm1, mut rkm2) = (1.0_f32, 0.0_f32, 0.0_f32);
-        for k in 0..=kmax {
-            let kf = k as f32;
-            p0[k] = rk;
-            p1[k] = kf * rkm1;
-            p2[k] = kf * (kf - 1.0) * rkm2;
-            rkm2 = rkm1;
-            rkm1 = rk;
-            rk *= r;
-        }
-        (p0, p1, p2)
-    };
-    let (x0, x1, x2) = ptab(r_ii, d.n_en);
-    let (y0, y1, y2) = ptab(r_ji, d.n_en);
-    let (z0, z1, z2) = ptab(r_ij, d.n_ee);
-    let stride_n = d.n_ee + 1;
-    let stride_m = (d.n_en + 1) * stride_n;
-    let stride_l = (d.n_en + 1) * stride_m;
-    let base = sp * stride_l;
-    let (mut t000, mut t100, mut t200, mut t010, mut t020, mut t001, mut t002, mut t101, mut t011) = (
-        0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32,
-    );
-    for l in 0..=d.n_en {
-        for m in 0..=d.n_en {
-            let off = base + l * stride_m + m * stride_n;
-            for n in 0..=d.n_ee {
-                let gamma = d.gamma[off + n] as f32;
-                if gamma == 0.0 {
-                    continue;
-                }
-                t000 += gamma * x0[l] * y0[m] * z0[n];
-                t100 += gamma * x1[l] * y0[m] * z0[n];
-                t200 += gamma * x2[l] * y0[m] * z0[n];
-                t010 += gamma * x0[l] * y1[m] * z0[n];
-                t020 += gamma * x0[l] * y2[m] * z0[n];
-                t001 += gamma * x0[l] * y0[m] * z1[n];
-                t002 += gamma * x0[l] * y0[m] * z2[n];
-                t101 += gamma * x1[l] * y0[m] * z1[n];
-                t011 += gamma * x0[l] * y1[m] * z1[n];
-            }
-        }
-    }
-    let gh = gx * gy;
-    (
-        gpx * gy * t000 + gh * t100,
-        gx * gpy * t000 + gh * t010,
-        gh * t001,
-        gppx * gy * t000 + 2.0 * gpx * gy * t100 + gh * t200,
-        gx * gppy * t000 + 2.0 * gx * gpy * t010 + gh * t020,
-        gh * t002,
-        gpx * gy * t001 + gh * t101,
-        gx * gpy * t001 + gh * t011,
-    )
-}
-
 /// DTN grad/lap of `J` w.r.t. electron positions (analytic, 1:1 with
-/// `compute_grads_and_laplacian_Jastrow_DTN`), in the `jastrow_grad_lap` zone.
+/// `compute_grads_and_laplacian_Jastrow_DTN`); also the seed of the
+/// carried grad/lap cache ([`init_dtn_grad_lap_cache`]).
 /// Returns (grad_up (N_up,3), grad_dn (N_dn,3), lap_up (N_up,), lap_dn (N_dn,)).
 pub fn compute_grads_and_laplacian_dtn(
-    d: &JastrowDtnData,
-    r_up: &ArrayView2<f64>,
-    r_dn: &ArrayView2<f64>,
-) -> (Array2<f64>, Array2<f64>, Vec<f64>, Vec<f64>) {
-    if d.precision_policy.is_f32("jastrow_grad_lap") {
-        return compute_grads_and_laplacian_dtn_f32(d, r_up, r_dn);
-    }
-    compute_grads_and_laplacian_dtn_f64(d, r_up, r_dn)
-}
-
-/// fp64 body of [`compute_grads_and_laplacian_dtn`]: the full-precision
-/// `jastrow_grad_lap` kernel and the seed of the `jastrow_grad_lap_carry` zone
-/// ([`init_dtn_grad_lap_cache`]).
-fn compute_grads_and_laplacian_dtn_f64(
     d: &JastrowDtnData,
     r_up: &ArrayView2<f64>,
     r_dn: &ArrayView2<f64>,
@@ -2810,562 +2222,6 @@ fn compute_grads_and_laplacian_dtn_f64(
     (grad_up, grad_dn, lap_up, lap_dn)
 }
 
-/// Analytic DTN electron gradient/Laplacian evaluated entirely in the
-/// `jastrow_grad_lap` f32 zone.  No finite differences are used.
-fn compute_grads_and_laplacian_dtn_f32(
-    d: &JastrowDtnData,
-    r_up: &ArrayView2<f64>,
-    r_dn: &ArrayView2<f64>,
-) -> (Array2<f64>, Array2<f64>, Vec<f64>, Vec<f64>) {
-    let ci = d.cell.as_ref().map(|c| CellInfo::new(&c.view()));
-    let dgl = |a: [f64; 3], b: [f64; 3]| -> (f32, [f32; 3], f32, f32) {
-        let (r, g, gn2, lap) = dtn_dist_grad_lap_f32(a, b, &ci);
-        (
-            r as f32,
-            [g[0] as f32, g[1] as f32, g[2] as f32],
-            gn2 as f32,
-            lap as f32,
-        )
-    };
-    let n_up = r_up.nrows();
-    let n_dn = r_dn.nrows();
-    let n_tot = n_up + n_dn;
-    let rget = |i: usize| -> [f64; 3] {
-        if i < n_up {
-            [r_up[[i, 0]], r_up[[i, 1]], r_up[[i, 2]]]
-        } else {
-            let j = i - n_up;
-            [r_dn[[j, 0]], r_dn[[j, 1]], r_dn[[j, 2]]]
-        }
-    };
-    let n_atom = d.positions.nrows();
-    let mut grad = vec![[0.0_f32; 3]; n_tot];
-    let mut lap = vec![0.0_f32; n_tot];
-
-    if d.use_u {
-        for i in 0..n_tot {
-            let i_up = i < n_up;
-            for k in 0..n_tot {
-                if k == i {
-                    continue;
-                }
-                let coefficients = d.alpha.row(if (k < n_up) == i_up { 0 } else { 1 });
-                let coefficients = coefficients.as_slice().unwrap();
-                let (r, gv, gn2, ld) = dgl(rget(i), rget(k));
-                let (_, fp, fpp) = radial_kernel_derivs_f32(r, coefficients, d.l_u as f32, d.c);
-                for c in 0..3 {
-                    grad[i][c] += fp * gv[c];
-                }
-                lap[i] += fpp * gn2 + fp * ld;
-            }
-        }
-    }
-
-    if d.use_chi {
-        for i in 0..n_tot {
-            for ia in 0..n_atom {
-                let sp = d.species_index[ia];
-                let (r, gv, gn2, ld) = dgl(rget(i), atom_pos(d, ia));
-                let (cf, _, _) = cutoff_derivs_f32(r, d.l_chi[sp] as f32, d.c);
-                if cf == 0.0 {
-                    continue;
-                }
-                let (_, fp, fpp) = radial_kernel_derivs_f32(
-                    r,
-                    d.beta.row(sp).as_slice().unwrap(),
-                    d.l_chi[sp] as f32,
-                    d.c,
-                );
-                for c in 0..3 {
-                    grad[i][c] += fp * gv[c];
-                }
-                lap[i] += fpp * gn2 + fp * ld;
-            }
-        }
-    }
-
-    if d.use_f {
-        for i in 0..n_tot {
-            for j in (i + 1)..n_tot {
-                let (r_ij, g_ij_i, gn2_ij, lap_ij) = dgl(rget(i), rget(j));
-                let g_ij_j = [-g_ij_i[0], -g_ij_i[1], -g_ij_i[2]];
-                for ia in 0..n_atom {
-                    let sp = d.species_index[ia];
-                    let l_i = d.l_f[sp] as f32;
-                    let (r_ii, g_ii, gn2_ii, lap_ii) = dgl(rget(i), atom_pos(d, ia));
-                    if l_i - r_ii <= 0.0 {
-                        continue;
-                    }
-                    let (r_ji, g_ji, gn2_ji, lap_ji) = dgl(rget(j), atom_pos(d, ia));
-                    if l_i - r_ji <= 0.0 {
-                        continue;
-                    }
-                    let (f_x, f_y, f_z, h_xx, h_yy, h_zz, h_xz, h_yz) =
-                        f_atom_grad_hess_f32(d, sp, r_ii, r_ji, r_ij, l_i);
-                    let dot_ii_ij = g_ii[0] * g_ij_i[0] + g_ii[1] * g_ij_i[1] + g_ii[2] * g_ij_i[2];
-                    for c in 0..3 {
-                        grad[i][c] += f_x * g_ii[c] + f_z * g_ij_i[c];
-                    }
-                    lap[i] += h_xx * gn2_ii
-                        + 2.0 * h_xz * dot_ii_ij
-                        + h_zz * gn2_ij
-                        + f_x * lap_ii
-                        + f_z * lap_ij;
-
-                    let dot_ji_ijj =
-                        g_ji[0] * g_ij_j[0] + g_ji[1] * g_ij_j[1] + g_ji[2] * g_ij_j[2];
-                    for c in 0..3 {
-                        grad[j][c] += f_y * g_ji[c] + f_z * g_ij_j[c];
-                    }
-                    lap[j] += h_yy * gn2_ji
-                        + 2.0 * h_yz * dot_ji_ijj
-                        + h_zz * gn2_ij
-                        + f_y * lap_ji
-                        + f_z * lap_ij;
-                }
-            }
-        }
-    }
-
-    let mut grad_up = Array2::<f64>::zeros((n_up, 3));
-    let mut grad_dn = Array2::<f64>::zeros((n_dn, 3));
-    let mut lap_up = vec![0.0_f64; n_up];
-    let mut lap_dn = vec![0.0_f64; n_dn];
-    for i in 0..n_up {
-        for c in 0..3 {
-            grad_up[[i, c]] = grad[i][c] as f64;
-        }
-        lap_up[i] = lap[i] as f64;
-    }
-    for j in 0..n_dn {
-        for c in 0..3 {
-            grad_dn[[j, c]] = grad[n_up + j][c] as f64;
-        }
-        lap_dn[j] = lap[n_up + j] as f64;
-    }
-    (grad_up, grad_dn, lap_up, lap_dn)
-}
-
-/// Every gradient term of [`compute_grads_and_laplacian_dtn_f32`] at one base configuration,
-/// cached per row in the full kernel's accumulation order, so that a one-electron move can be
-/// re-summed bit-identically without re-evaluating the terms it does not touch.
-///
-/// Row `i` (all-electron index, up electrons first) of the full kernel accumulates, in this
-/// order: the u terms of its partners `k != i` ascending, the chi terms of the atoms ascending
-/// (only where the chi cutoff is non-zero), then the f terms of its partners `p != i` ascending,
-/// atoms ascending within each partner (only where both e-I distances are inside the f cutoff).
-/// The partner order of the f terms is that of the full kernel's `(i < j)` pair loop: pairs
-/// `(p, i)` with `p < i` come before pairs `(i, p)` with `p > i`. Each term is evaluated exactly
-/// as the full kernel evaluates it (same operand order inside each pair), and a row is the
-/// sequential fp32 sum of its present terms, so every row equals the full kernel's row bitwise.
-///
-/// A move of electron `g` changes only the terms with partner `g` in every other row, and every
-/// term of row `g`. [`Self::move_delta`] re-evaluates those `O(Ne * Natom)` terms and re-sums
-/// each row in order, giving `grad(moved) - grad(base)` bit-identical to the full-kernel
-/// difference of [`dtn_drift_move_delta`] under an fp32 `jastrow_grad_lap` zone, at
-/// `O(Ne * Natom)` term evaluations instead of two `O(Ne^2 * Natom)` kernels per move.
-pub(crate) struct DtnGradTermsF32 {
-    n_up: usize,
-    n_tot: usize,
-    n_atom: usize,
-    /// Base electron positions (all-electron index).
-    pos: Vec<[f64; 3]>,
-    /// `n_tot` rows of `n_tot` u slots, `n_atom` chi slots and `n_tot * n_atom` f slots.
-    terms: Vec<Option<[f32; 3]>>,
-    /// Base gradient rows (the ordered sums of `terms`).
-    base: Vec<[f32; 3]>,
-}
-
-impl DtnGradTermsF32 {
-    fn slots(&self) -> usize {
-        self.n_tot + self.n_atom + self.n_tot * self.n_atom
-    }
-
-    fn u_slot(&self, i: usize, k: usize) -> usize {
-        i * self.slots() + k
-    }
-
-    fn chi_slot(&self, i: usize, ia: usize) -> usize {
-        i * self.slots() + self.n_tot + ia
-    }
-
-    fn f_slot(&self, i: usize, p: usize, ia: usize) -> usize {
-        i * self.slots() + self.n_tot + self.n_atom + p * self.n_atom + ia
-    }
-
-    /// u term of row `i` with partner `k` (the full kernel's `dgl(r_i, r_k)` operand order).
-    fn u_term(
-        d: &JastrowDtnData,
-        ci: &Option<CellInfo>,
-        ri: [f64; 3],
-        rk: [f64; 3],
-        same_spin: bool,
-    ) -> [f32; 3] {
-        let coefficients = d.alpha.row(if same_spin { 0 } else { 1 });
-        let (r, gv, _, _) = dtn_dist_grad_lap_f32(ri, rk, ci);
-        let (r, gv) = (r as f32, [gv[0] as f32, gv[1] as f32, gv[2] as f32]);
-        let (_, fp, _) =
-            radial_kernel_derivs_f32(r, coefficients.as_slice().unwrap(), d.l_u as f32, d.c);
-        [fp * gv[0], fp * gv[1], fp * gv[2]]
-    }
-
-    /// chi term of row `i` with atom `ia`; `None` where the chi cutoff vanishes.
-    fn chi_term(
-        d: &JastrowDtnData,
-        ci: &Option<CellInfo>,
-        ri: [f64; 3],
-        ia: usize,
-    ) -> Option<[f32; 3]> {
-        let sp = d.species_index[ia];
-        let (r, gv, _, _) = dtn_dist_grad_lap_f32(ri, atom_pos(d, ia), ci);
-        let (r, gv) = (r as f32, [gv[0] as f32, gv[1] as f32, gv[2] as f32]);
-        let (cf, _, _) = cutoff_derivs_f32(r, d.l_chi[sp] as f32, d.c);
-        if cf == 0.0 {
-            return None;
-        }
-        let (_, fp, _) = radial_kernel_derivs_f32(
-            r,
-            d.beta.row(sp).as_slice().unwrap(),
-            d.l_chi[sp] as f32,
-            d.c,
-        );
-        Some([fp * gv[0], fp * gv[1], fp * gv[2]])
-    }
-
-    /// f terms of the pair `(a, b)`, `a < b` in the full kernel's loop, with atom `ia`:
-    /// `(term of row a, term of row b)`, `None` where either e-I distance leaves the f cutoff.
-    fn f_terms(
-        d: &JastrowDtnData,
-        ci: &Option<CellInfo>,
-        ra: [f64; 3],
-        rb: [f64; 3],
-        r_ab: f32,
-        g_ab_a: [f32; 3],
-        ia: usize,
-    ) -> Option<([f32; 3], [f32; 3])> {
-        let dgl = |x: [f64; 3], y: [f64; 3]| -> (f32, [f32; 3]) {
-            let (r, g, _, _) = dtn_dist_grad_lap_f32(x, y, ci);
-            (r as f32, [g[0] as f32, g[1] as f32, g[2] as f32])
-        };
-        let g_ab_b = [-g_ab_a[0], -g_ab_a[1], -g_ab_a[2]];
-        let sp = d.species_index[ia];
-        let l_i = d.l_f[sp] as f32;
-        let (r_ai, g_ai) = dgl(ra, atom_pos(d, ia));
-        if l_i - r_ai <= 0.0 {
-            return None;
-        }
-        let (r_bi, g_bi) = dgl(rb, atom_pos(d, ia));
-        if l_i - r_bi <= 0.0 {
-            return None;
-        }
-        let (f_x, f_y, f_z, _, _, _, _, _) = f_atom_grad_hess_f32(d, sp, r_ai, r_bi, r_ab, l_i);
-        let ta = [
-            f_x * g_ai[0] + f_z * g_ab_a[0],
-            f_x * g_ai[1] + f_z * g_ab_a[1],
-            f_x * g_ai[2] + f_z * g_ab_a[2],
-        ];
-        let tb = [
-            f_y * g_bi[0] + f_z * g_ab_b[0],
-            f_y * g_bi[1] + f_z * g_ab_b[1],
-            f_y * g_bi[2] + f_z * g_ab_b[2],
-        ];
-        Some((ta, tb))
-    }
-
-    /// The pair `(a, b)` operands `dgl(r_a, r_b)` of the full kernel's f loop.
-    fn pair_geom(ci: &Option<CellInfo>, ra: [f64; 3], rb: [f64; 3]) -> (f32, [f32; 3]) {
-        let (r, g, _, _) = dtn_dist_grad_lap_f32(ra, rb, ci);
-        (r as f32, [g[0] as f32, g[1] as f32, g[2] as f32])
-    }
-
-    pub(crate) fn new(d: &JastrowDtnData, r_up: &ArrayView2<f64>, r_dn: &ArrayView2<f64>) -> Self {
-        let ci = d.cell.as_ref().map(|c| CellInfo::new(&c.view()));
-        let n_up = r_up.nrows();
-        let n_tot = n_up + r_dn.nrows();
-        let n_atom = d.positions.nrows();
-        let pos: Vec<[f64; 3]> = (0..n_tot)
-            .map(|i| {
-                if i < n_up {
-                    [r_up[[i, 0]], r_up[[i, 1]], r_up[[i, 2]]]
-                } else {
-                    let j = i - n_up;
-                    [r_dn[[j, 0]], r_dn[[j, 1]], r_dn[[j, 2]]]
-                }
-            })
-            .collect();
-        let mut t = DtnGradTermsF32 {
-            n_up,
-            n_tot,
-            n_atom,
-            pos,
-            terms: Vec::new(),
-            base: Vec::new(),
-        };
-        t.terms = vec![None; n_tot * t.slots()];
-        for i in 0..n_tot {
-            if d.use_u {
-                for k in 0..n_tot {
-                    if k != i {
-                        let s = t.u_slot(i, k);
-                        t.terms[s] = Some(Self::u_term(
-                            d,
-                            &ci,
-                            t.pos[i],
-                            t.pos[k],
-                            (k < n_up) == (i < n_up),
-                        ));
-                    }
-                }
-            }
-            if d.use_chi {
-                for ia in 0..n_atom {
-                    let s = t.chi_slot(i, ia);
-                    t.terms[s] = Self::chi_term(d, &ci, t.pos[i], ia);
-                }
-            }
-        }
-        if d.use_f {
-            for a in 0..n_tot {
-                for b in (a + 1)..n_tot {
-                    let (r_ab, g_ab_a) = Self::pair_geom(&ci, t.pos[a], t.pos[b]);
-                    for ia in 0..n_atom {
-                        if let Some((ta, tb)) =
-                            Self::f_terms(d, &ci, t.pos[a], t.pos[b], r_ab, g_ab_a, ia)
-                        {
-                            let (sa, sb) = (t.f_slot(a, b, ia), t.f_slot(b, a, ia));
-                            t.terms[sa] = Some(ta);
-                            t.terms[sb] = Some(tb);
-                        }
-                    }
-                }
-            }
-        }
-        t.base = (0..n_tot)
-            .map(|i| {
-                let row = &t.terms[i * t.slots()..(i + 1) * t.slots()];
-                let mut acc = [0.0_f32; 3];
-                for term in row.iter().flatten() {
-                    for c in 0..3 {
-                        acc[c] += term[c];
-                    }
-                }
-                acc
-            })
-            .collect();
-        t
-    }
-
-    /// `grad(moved) - grad(base)` of the full fp32 kernel for the move of electron `li`
-    /// (spin `is_up`) to `new_pos`, as `(up rows, dn rows)`; bit-identical to the fp32 branch
-    /// of [`dtn_drift_move_delta`]. `r_up` / `r_dn` must be the cache's base configuration.
-    pub(crate) fn move_delta(
-        &self,
-        d: &JastrowDtnData,
-        r_up: &ArrayView2<f64>,
-        r_dn: &ArrayView2<f64>,
-        is_up: bool,
-        li: usize,
-        new_pos: [f64; 3],
-    ) -> (Array2<f64>, Array2<f64>) {
-        let ci = d.cell.as_ref().map(|c| CellInfo::new(&c.view()));
-        let (n_tot, n_atom, n_up) = (self.n_tot, self.n_atom, self.n_up);
-        debug_assert!(
-            r_up.nrows() == n_up
-                && r_dn.nrows() == n_tot - n_up
-                && (0..n_tot).all(|i| {
-                    let r = if i < n_up {
-                        r_up.row(i)
-                    } else {
-                        r_dn.row(i - n_up)
-                    };
-                    [r[0], r[1], r[2]] == self.pos[i]
-                }),
-            "DtnGradTermsF32: move off a configuration other than the cached base"
-        );
-        let g = if is_up { li } else { n_up + li };
-        let rpos = |i: usize| if i == g { new_pos } else { self.pos[i] };
-        // Re-evaluated terms with partner g: per other row i its u slot and n_atom f slots;
-        // row g in full (its own u, chi and f slots).
-        let mut u_new = vec![[0.0_f32; 3]; n_tot]; // u term of row i (!= g) with partner g
-        let mut f_new = vec![None; n_tot * n_atom]; // f term of row i (!= g) with partner g
-        let mut row_g = vec![None; self.slots()];
-        for i in 0..n_tot {
-            if i == g {
-                continue;
-            }
-            if d.use_u {
-                let same = (i < n_up) == (g < n_up);
-                u_new[i] = Self::u_term(d, &ci, rpos(i), new_pos, same);
-                row_g[i] = Some(Self::u_term(d, &ci, new_pos, rpos(i), same));
-            }
-            if d.use_f {
-                let (a, b) = if i < g { (i, g) } else { (g, i) };
-                let (r_ab, g_ab_a) = Self::pair_geom(&ci, rpos(a), rpos(b));
-                for ia in 0..n_atom {
-                    if let Some((ta, tb)) =
-                        Self::f_terms(d, &ci, rpos(a), rpos(b), r_ab, g_ab_a, ia)
-                    {
-                        let (t_i, t_g) = if i < g { (ta, tb) } else { (tb, ta) };
-                        f_new[i * n_atom + ia] = Some(t_i);
-                        row_g[n_tot + n_atom + i * n_atom + ia] = Some(t_g);
-                    }
-                }
-            }
-        }
-        if d.use_chi {
-            for ia in 0..n_atom {
-                row_g[n_tot + ia] = Self::chi_term(d, &ci, new_pos, ia);
-            }
-        }
-        let mut du = Array2::<f64>::zeros((n_up, 3));
-        let mut ddn = Array2::<f64>::zeros((n_tot - n_up, 3));
-        for i in 0..n_tot {
-            let mut acc = [0.0_f32; 3];
-            if i == g {
-                for term in row_g.iter().flatten() {
-                    for c in 0..3 {
-                        acc[c] += term[c];
-                    }
-                }
-            } else {
-                let row = &self.terms[i * self.slots()..(i + 1) * self.slots()];
-                for (s, slot) in row.iter().enumerate() {
-                    let term = if d.use_u && s == g {
-                        Some(u_new[i])
-                    } else if s >= n_tot + n_atom && (s - n_tot - n_atom) / n_atom == g {
-                        f_new[i * n_atom + (s - n_tot - n_atom) % n_atom]
-                    } else {
-                        *slot
-                    };
-                    if let Some(term) = term {
-                        for c in 0..3 {
-                            acc[c] += term[c];
-                        }
-                    }
-                }
-            }
-            let (dst, r) = if i < n_up {
-                (&mut du, i)
-            } else {
-                (&mut ddn, i - n_up)
-            };
-            for c in 0..3 {
-                dst[[r, c]] = acc[c] as f64 - self.base[i][c] as f64;
-            }
-        }
-        (du, ddn)
-    }
-}
-
-/// Row `g` (all-electron index, up electrons first) of the gradient of
-/// [`compute_grads_and_laplacian_dtn_f32`], with electron `g` at `pos_g` and every other
-/// electron at its `r_up` / `r_dn` row. It evaluates exactly the terms that the full fp32
-/// kernel accumulates into `grad[g]`, with the same operands and in the same order (u partners
-/// `k` ascending, chi atoms ascending, then the f pairs `(i, g)` for `i < g` followed by `(g, j)`
-/// for `j > g`, atoms ascending within each pair), so the value is bit-identical to that row of
-/// the full kernel at `O(Ne * Natom)` instead of `O(Ne^2 * Natom)`. No Laplacian.
-pub(crate) fn dtn_grad_row_f32(
-    d: &JastrowDtnData,
-    r_up: &ArrayView2<f64>,
-    r_dn: &ArrayView2<f64>,
-    g: usize,
-    pos_g: [f64; 3],
-) -> [f64; 3] {
-    let ci = d.cell.as_ref().map(|c| CellInfo::new(&c.view()));
-    let dgl = |a: [f64; 3], b: [f64; 3]| -> (f32, [f32; 3]) {
-        let (r, gv, _, _) = dtn_dist_grad_lap_f32(a, b, &ci);
-        (r as f32, [gv[0] as f32, gv[1] as f32, gv[2] as f32])
-    };
-    let n_up = r_up.nrows();
-    let n_tot = n_up + r_dn.nrows();
-    let rget = |i: usize| -> [f64; 3] {
-        if i == g {
-            pos_g
-        } else if i < n_up {
-            [r_up[[i, 0]], r_up[[i, 1]], r_up[[i, 2]]]
-        } else {
-            let j = i - n_up;
-            [r_dn[[j, 0]], r_dn[[j, 1]], r_dn[[j, 2]]]
-        }
-    };
-    let n_atom = d.positions.nrows();
-    let mut acc = [0.0_f32; 3];
-
-    if d.use_u {
-        let g_up = g < n_up;
-        for k in 0..n_tot {
-            if k == g {
-                continue;
-            }
-            let coefficients = d.alpha.row(if (k < n_up) == g_up { 0 } else { 1 });
-            let coefficients = coefficients.as_slice().unwrap();
-            let (r, gv) = dgl(rget(g), rget(k));
-            let (_, fp, _) = radial_kernel_derivs_f32(r, coefficients, d.l_u as f32, d.c);
-            for c in 0..3 {
-                acc[c] += fp * gv[c];
-            }
-        }
-    }
-
-    if d.use_chi {
-        for ia in 0..n_atom {
-            let sp = d.species_index[ia];
-            let (r, gv) = dgl(rget(g), atom_pos(d, ia));
-            let (cf, _, _) = cutoff_derivs_f32(r, d.l_chi[sp] as f32, d.c);
-            if cf == 0.0 {
-                continue;
-            }
-            let (_, fp, _) = radial_kernel_derivs_f32(
-                r,
-                d.beta.row(sp).as_slice().unwrap(),
-                d.l_chi[sp] as f32,
-                d.c,
-            );
-            for c in 0..3 {
-                acc[c] += fp * gv[c];
-            }
-        }
-    }
-
-    if d.use_f {
-        // One f pair (i < j) touching g, as the full kernel's (i, j) iteration evaluates it.
-        let pair = |i: usize, j: usize, acc: &mut [f32; 3]| {
-            let (r_ij, g_ij_i) = dgl(rget(i), rget(j));
-            let g_ij_j = [-g_ij_i[0], -g_ij_i[1], -g_ij_i[2]];
-            for ia in 0..n_atom {
-                let sp = d.species_index[ia];
-                let l_i = d.l_f[sp] as f32;
-                let (r_ii, g_ii) = dgl(rget(i), atom_pos(d, ia));
-                if l_i - r_ii <= 0.0 {
-                    continue;
-                }
-                let (r_ji, g_ji) = dgl(rget(j), atom_pos(d, ia));
-                if l_i - r_ji <= 0.0 {
-                    continue;
-                }
-                let (f_x, f_y, f_z, _, _, _, _, _) =
-                    f_atom_grad_hess_f32(d, sp, r_ii, r_ji, r_ij, l_i);
-                if i == g {
-                    for c in 0..3 {
-                        acc[c] += f_x * g_ii[c] + f_z * g_ij_i[c];
-                    }
-                } else {
-                    for c in 0..3 {
-                        acc[c] += f_y * g_ji[c] + f_z * g_ij_j[c];
-                    }
-                }
-            }
-        };
-        for i in 0..g {
-            pair(i, g, &mut acc);
-        }
-        for j in (g + 1)..n_tot {
-            pair(g, j, &mut acc);
-        }
-    }
-    [acc[0] as f64, acc[1] as f64, acc[2] as f64]
-}
-
 /// DTN drift (`grad_r J`) DELTA for a single-electron hop of electron `li` (spin
 /// `is_up`) to `new_pos`: `grad(moved) - grad(base)`, restricted to the terms that
 /// touch the moved electron `g` (every other pair/leg is invariant and cancels). The
@@ -3380,27 +2236,6 @@ pub fn dtn_drift_move_delta(
     li: usize,
     new_pos: [f64; 3],
 ) -> (Array2<f64>, Array2<f64>) {
-    if d.precision_policy.is_f32("jastrow_grad_lap") {
-        // The analytic full-gradient leaf is the mixed-zone authority. Taking
-        // the difference of two analytic gradients keeps all DTN drift
-        // arithmetic in fp32 without duplicating the sizeable delta algebra.
-        // This is not a finite-difference derivative.
-        let (base_up, base_dn, _, _) = compute_grads_and_laplacian_dtn_f32(d, r_up, r_dn);
-        let mut moved_up = r_up.to_owned();
-        let mut moved_dn = r_dn.to_owned();
-        if is_up {
-            for c in 0..3 {
-                moved_up[[li, c]] = new_pos[c];
-            }
-        } else {
-            for c in 0..3 {
-                moved_dn[[li, c]] = new_pos[c];
-            }
-        }
-        let (new_up, new_dn, _, _) =
-            compute_grads_and_laplacian_dtn_f32(d, &moved_up.view(), &moved_dn.view());
-        return (new_up - base_up, new_dn - base_dn);
-    }
     let ci = d.cell.as_ref().map(|c| CellInfo::new(&c.view()));
     let dgl = |a: [f64; 3], b: [f64; 3]| -> (f64, [f64; 3]) {
         match &ci {
@@ -3527,23 +2362,13 @@ pub fn dtn_drift_move_delta(
     (du, dd)
 }
 
-/// Precision zone of [`DtnGradLapCache`]: its seed, per-hop delta and
-/// accumulator. fp64 in both modes (Python `_precision.py`); its native
-/// capability is fp64 only (`native_precision_support_policy` does not list it).
-const DTN_GRAD_LAP_CARRY_ZONE: &str = "jastrow_grad_lap_carry";
-
 /// Projection-scoped DTN electron grad/Laplacian cache (real-valued -- DTN is a
 /// pure-distance Jastrow, identical on the real and complex-twist chains). The
 /// full O(Ne^2 x Natom) rebuild runs once per interval; each GFMC hop then
 /// applies the O(Ne x Natom) moved-electron delta of
-/// [`update_dtn_grad_lap_cache`]. Seed, delta and accumulator are in the
-/// `jastrow_grad_lap_carry` zone, fp64 in both precision modes, so a fresh
+/// [`update_dtn_grad_lap_cache`]. Seed, delta and accumulator are fp64, so a fresh
 /// state built at the same configuration agrees with the carried one to the
-/// fp64 delta-chain floor. An f32 seed would carry its rounding unchanged over
-/// the whole interval (#679). The coefficients are inflated in the carry zone too
-/// (`JastrowDtnData::zone`), not in the `jastrow_grad_lap` dtype of the shared set,
-/// which the carry does not consume (issue #781); the XLA carry
-/// (`jastrow_factor._dtn_carry_coefficient_dtype`) inflates in the same precision.
+/// fp64 delta-chain floor.
 pub struct DtnGradLapCache {
     pub(crate) gu: Array2<f64>,
     pub(crate) gd: Array2<f64>,
@@ -3556,15 +2381,7 @@ pub fn init_dtn_grad_lap_cache(
     r_up: &ArrayView2<f64>,
     r_dn: &ArrayView2<f64>,
 ) -> DtnGradLapCache {
-    // Seed in the carry zone. It has fp64-only native capability, so an f32
-    // carry policy would be a desynchronised Python/Rust schema; checked once
-    // per interval.
-    assert!(
-        !d.precision_policy.is_f32(DTN_GRAD_LAP_CARRY_ZONE),
-        "the DTN grad/lap carry zone is fp64 only"
-    );
-    let d = d.zone(DTN_GRAD_LAP_CARRY_ZONE); // carry-zone coefficients (issue #781)
-    let (gu, gd, lu, ld) = compute_grads_and_laplacian_dtn_f64(d, r_up, r_dn);
+    let (gu, gd, lu, ld) = compute_grads_and_laplacian_dtn(d, r_up, r_dn);
     DtnGradLapCache { gu, gd, lu, ld }
 }
 
@@ -3602,10 +2419,6 @@ pub fn update_dtn_grad_lap_cache(
     li: usize,
     old_pos: [f64; 3],
 ) {
-    // The deltas and the accumulation are in the fp64 carry zone in both
-    // precision modes (see [`DtnGradLapCache`]), with carry-zone coefficients.
-    debug_assert!(!d.precision_policy.is_f32(DTN_GRAD_LAP_CARRY_ZONE));
-    let d = d.zone(DTN_GRAD_LAP_CARRY_ZONE);
     debug_assert!(
         cache.gu.nrows() == r_up.nrows()
             && cache.lu.len() == r_up.nrows()
@@ -3776,29 +2589,12 @@ pub fn update_dtn_grad_lap_cache(
     }
 }
 
-/// DTN log-Jastrow value `J = J_u + J_chi + J_f` (before exp), in the `jastrow_eval` zone.
+/// DTN log-Jastrow value `J = J_u + J_chi + J_f` (before exp).
 pub fn compute_dtn_value(
     d: &JastrowDtnData,
     r_up: &ArrayView2<f64>,
     r_dn: &ArrayView2<f64>,
 ) -> f64 {
-    compute_dtn_value_in_zone(d, "jastrow_eval", r_up, r_dn)
-}
-
-/// DTN log-Jastrow value evaluated in `zone`: that zone's coefficient tensors and
-/// arithmetic precision. The reference / fallback ratio routes that difference two
-/// whole values pass `"jastrow_ratio"`, so `J(R') - J(R)` never consumes the
-/// `jastrow_eval` rounding (issue #781).
-pub(crate) fn compute_dtn_value_in_zone(
-    d: &JastrowDtnData,
-    zone: &str,
-    r_up: &ArrayView2<f64>,
-    r_dn: &ArrayView2<f64>,
-) -> f64 {
-    let d = d.zone(zone); // the zone's coefficients (issues #774, #781)
-    if d.precision_policy.is_f32(zone) {
-        return compute_dtn_value_f32(d, r_up, r_dn);
-    }
     let ci = d.cell.as_ref().map(|c| CellInfo::new(&c.view()));
     let dist = |a: [f64; 3], b: [f64; 3]| -> f64 {
         match &ci {
@@ -3925,138 +2721,6 @@ pub(crate) fn compute_dtn_value_in_zone(
     j
 }
 
-/// Mixed-precision DTN value.  Storage remains f64 at the Python/Rust ABI, but
-/// every coordinate, coefficient, polynomial operation and channel reduction
-/// is rounded in f32, matching `compute_Jastrow_DTN`'s `jastrow_eval` zone.
-fn compute_dtn_value_f32(
-    d: &JastrowDtnData,
-    r_up: &ArrayView2<f64>,
-    r_dn: &ArrayView2<f64>,
-) -> f64 {
-    let ci = d.cell.as_ref().map(|c| CellInfo::new(&c.view()));
-    let n_up = r_up.nrows();
-    let n_dn = r_dn.nrows();
-    let n_tot = n_up + n_dn;
-    let n_atom = d.positions.nrows();
-    let rget = |i: usize| -> [f64; 3] {
-        if i < n_up {
-            [r_up[[i, 0]], r_up[[i, 1]], r_up[[i, 2]]]
-        } else {
-            let j = i - n_up;
-            [r_dn[[j, 0]], r_dn[[j, 1]], r_dn[[j, 2]]]
-        }
-    };
-
-    let mut total = 0.0_f32;
-
-    if d.use_u {
-        let mut u_total = 0.0_f32;
-        let pair_value = |i: usize, k: usize, coefficient_row: usize| -> f32 {
-            let coefficients = d.alpha.row(coefficient_row);
-            let coefficients = coefficients.as_slice().unwrap();
-            let r = dtn_dist_ratio(rget(i), rget(k), &ci, true);
-            let mut powers = vec![0.0_f64; coefficients.len()];
-            fill_powers_ratio(&mut powers, r, true);
-            (cutoff_ratio(r, d.l_u, d.c, true) as f32)
-                * (poly_from_powers_ratio(coefficients, &powers, true) as f32)
-        };
-        // Keep the same block boundaries as XLA: uu, dd and ud are three
-        // separate reductions, each rounded before it is added to J.
-        if n_up >= 2 {
-            let mut block = 0.0_f32;
-            for i in 0..n_up {
-                for k in (i + 1)..n_up {
-                    block += pair_value(i, k, 0);
-                }
-            }
-            u_total += block;
-        }
-        if n_dn >= 2 {
-            let mut block = 0.0_f32;
-            for i in 0..n_dn {
-                for k in (i + 1)..n_dn {
-                    block += pair_value(n_up + i, n_up + k, 0);
-                }
-            }
-            u_total += block;
-        }
-        if n_up >= 1 && n_dn >= 1 {
-            let mut block = 0.0_f32;
-            for i in 0..n_up {
-                for k in 0..n_dn {
-                    block += pair_value(i, n_up + k, 1);
-                }
-            }
-            u_total += block;
-        }
-        total += u_total;
-    }
-
-    if d.use_chi {
-        let mut chi_total = 0.0_f32;
-        let spin_block = |start: usize, end: usize| -> f32 {
-            let mut block = 0.0_f32;
-            for e in start..end {
-                let mut electron = 0.0_f32;
-                for ia in 0..n_atom {
-                    let sp = d.species_index[ia];
-                    let coefficients = d.beta.row(sp);
-                    let coefficients = coefficients.as_slice().unwrap();
-                    let r = dtn_dist_ratio(rget(e), atom_pos(d, ia), &ci, true);
-                    let mut powers = vec![0.0_f64; coefficients.len()];
-                    fill_powers_ratio(&mut powers, r, true);
-                    electron += (cutoff_ratio(r, d.l_chi[sp], d.c, true) as f32)
-                        * (poly_from_powers_ratio(coefficients, &powers, true) as f32);
-                }
-                block += electron;
-            }
-            block
-        };
-        if n_up > 0 {
-            chi_total += spin_block(0, n_up);
-        }
-        if n_dn > 0 {
-            chi_total += spin_block(n_up, n_tot);
-        }
-        total += chi_total;
-    }
-
-    if d.use_f {
-        let n_pow_ei = d.n_en + 1;
-        let n_pow_ee = d.n_ee + 1;
-        let mut pair_block = 0.0_f32;
-        for i in 0..n_tot {
-            for k in (i + 1)..n_tot {
-                let r_ij = dtn_dist_ratio(rget(i), rget(k), &ci, true);
-                let mut pow_ij = vec![0.0_f64; n_pow_ee];
-                fill_powers_ratio(&mut pow_ij, r_ij, true);
-                let mut atom_block = 0.0_f32;
-                for ia in 0..n_atom {
-                    let sp = d.species_index[ia];
-                    let r_ii = dtn_dist_ratio(rget(i), atom_pos(d, ia), &ci, true);
-                    let r_ji = dtn_dist_ratio(rget(k), atom_pos(d, ia), &ci, true);
-                    let cut_i = cutoff_ratio(r_ii, d.l_f[sp], d.c, true);
-                    let cut_j = cutoff_ratio(r_ji, d.l_f[sp], d.c, true);
-                    if cut_i == 0.0 || cut_j == 0.0 {
-                        continue;
-                    }
-                    let mut pow_i = vec![0.0_f64; n_pow_ei];
-                    let mut pow_j = vec![0.0_f64; n_pow_ei];
-                    fill_powers_ratio(&mut pow_i, r_ii, true);
-                    fill_powers_ratio(&mut pow_j, r_ji, true);
-                    atom_block += f_value_from_powers_ratio(
-                        d, sp, &pow_i, cut_i, &pow_j, cut_j, &pow_ij, true,
-                    ) as f32;
-                }
-                pair_block += atom_block;
-            }
-        }
-        total += pair_block;
-    }
-
-    total as f64
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4091,51 +2755,7 @@ mod tests {
             species_index: vec![0, 1],
             positions: array![[0.1, -0.2, 0.3], [1.4, 0.7, -0.5]],
             cell: None,
-            precision_policy: crate::PrecisionPolicy::full(),
-            zone_coefficients: None,
-            coefficients_f32: false,
         }
-    }
-
-    /// Round every coefficient tensor of `d` to float32, as `from_py` inflates a float32 set.
-    fn round_coefficients_to_f32(d: &mut JastrowDtnData) {
-        let r = |x: f64| x as f32 as f64;
-        d.alpha.mapv_inplace(r);
-        d.beta.mapv_inplace(r);
-        d.alpha_policy.mapv_inplace(r);
-        d.beta_policy.mapv_inplace(r);
-        d.gamma.iter_mut().for_each(|x| *x = r(*x));
-        d.gamma_policy.iter_mut().for_each(|x| *x = r(*x));
-    }
-
-    /// `fixture()` under `policy` with coherent coefficient metadata (issue #779),
-    /// as `from_py` builds it: the shared set has the precision of
-    /// `DTN_SHARED_COEFFICIENT_ZONE`, and a second set in the other precision is attached
-    /// whenever `jastrow_eval`, `jastrow_ratio` or `jastrow_grad_lap_carry` differs from it.
-    fn fixture_with_policy(
-        policy: crate::PrecisionPolicy,
-        cell: Option<Array2<f64>>,
-    ) -> JastrowDtnData {
-        let shared_f32 = policy.is_f32(DTN_SHARED_COEFFICIENT_ZONE);
-        // The same zones as `from_py`, the carry included (issue #781).
-        let needs_other = ["jastrow_eval", "jastrow_ratio", DTN_GRAD_LAP_CARRY_ZONE]
-            .iter()
-            .any(|z| policy.is_f32(z) != shared_f32);
-        let make = |f32_set: bool| {
-            let mut d = fixture();
-            d.precision_policy = policy;
-            d.cell = cell.clone();
-            d.coefficients_f32 = f32_set;
-            if f32_set {
-                round_coefficients_to_f32(&mut d);
-            }
-            d
-        };
-        let mut d = make(shared_f32);
-        if needs_other {
-            d.zone_coefficients = Some(Box::new(make(!shared_f32)));
-        }
-        d
     }
 
     fn assert_close_slice(left: &[f64], right: &[f64]) {
@@ -4149,133 +2769,15 @@ mod tests {
     }
 
     #[test]
-    fn grad_terms_f32_move_delta_matches_full_kernel_bitwise() {
-        // The fp32 DTN term cache must reproduce the full fp32 kernel bit for bit: its base rows
-        // equal the kernel's gradient, and every one-electron move delta equals the fp32 branch
-        // of `dtn_drift_move_delta` (two full-kernel evaluations), for every electron of both
-        // spins, molecular and periodic, with all channels and with the chi channel off.
-        for (pbc, use_chi) in [(false, true), (true, true), (true, false)] {
-            let mut d = fixture();
-            d.precision_policy = crate::native_precision_support_policy();
-            d.use_chi = use_chi;
-            if pbc {
-                d.cell = Some(array![[4.2, 0.0, 0.0], [0.3, 3.9, 0.0], [0.0, 0.2, 4.4]]);
-            }
-            assert!(
-                d.precision_policy.is_f32("jastrow_grad_lap"),
-                "mixed policy must take the fp32 lane"
-            );
-            let r_up = array![[0.3, 0.4, -0.1], [1.1, -0.6, 0.8], [2.9, 1.7, 0.4]];
-            let r_dn = array![[-0.7, 0.2, 1.0], [1.3, 0.5, -0.2]];
-            let n_up = r_up.nrows();
-            let t = DtnGradTermsF32::new(&d, &r_up.view(), &r_dn.view());
-            let (gu, gd, _, _) =
-                compute_grads_and_laplacian_dtn_f32(&d, &r_up.view(), &r_dn.view());
-            for i in 0..(n_up + r_dn.nrows()) {
-                let want = if i < n_up {
-                    gu.row(i).to_vec()
-                } else {
-                    gd.row(i - n_up).to_vec()
-                };
-                for (c, want_c) in want[..3].iter().enumerate() {
-                    assert_eq!(
-                        (t.base[i][c] as f64).to_bits(),
-                        want_c.to_bits(),
-                        "pbc={pbc} chi={use_chi} base row {i}"
-                    );
-                }
-            }
-            let mut n_nonzero = 0usize;
-            for (is_up, li) in [(true, 0), (true, 1), (true, 2), (false, 0), (false, 1)] {
-                let r = if is_up { &r_up } else { &r_dn };
-                let base = [r[[li, 0]], r[[li, 1]], r[[li, 2]]];
-                for shift in [[0.37, -0.21, 0.15], [-0.9, 0.6, 1.3], [2.5, -1.8, 0.4]] {
-                    let pos = [base[0] + shift[0], base[1] + shift[1], base[2] + shift[2]];
-                    let (gu_t, gd_t) = t.move_delta(&d, &r_up.view(), &r_dn.view(), is_up, li, pos);
-                    let (gu_w, gd_w) =
-                        dtn_drift_move_delta(&d, &r_up.view(), &r_dn.view(), is_up, li, pos);
-                    for (got, want) in [(&gu_t, &gu_w), (&gd_t, &gd_w)] {
-                        assert_eq!(got.dim(), want.dim());
-                        for (a, b) in got.iter().zip(want.iter()) {
-                            assert_eq!(
-                                a.to_bits(),
-                                b.to_bits(),
-                                "pbc={pbc} chi={use_chi} up={is_up} li={li} shift={shift:?}"
-                            );
-                            n_nonzero += usize::from(*b != 0.0);
-                        }
-                    }
-                }
-            }
-            assert!(n_nonzero > 0, "pbc={pbc} chi={use_chi}: vacuous comparison");
-        }
-    }
-
-    #[test]
-    fn grad_row_f32_matches_full_kernel_row_bitwise() {
-        // The single-row fp32 DTN gradient must reproduce the corresponding row of the full
-        // fp32 kernel bit for bit, at the base configuration and with the electron moved,
-        // molecular and periodic, for every electron of both spins.
-        for pbc in [false, true] {
-            let cell = pbc.then(|| array![[4.2, 0.0, 0.0], [0.3, 3.9, 0.0], [0.0, 0.2, 4.4]]);
-            let d = fixture_with_policy(crate::native_precision_support_policy(), cell);
-            let r_up = array![[0.3, 0.4, -0.1], [1.1, -0.6, 0.8], [2.9, 1.7, 0.4]];
-            let r_dn = array![[-0.7, 0.2, 1.0], [1.3, 0.5, -0.2]];
-            let n_up = r_up.nrows();
-            let mut n_nonzero = 0usize;
-            for g in 0..(n_up + r_dn.nrows()) {
-                let base = if g < n_up {
-                    r_up.row(g).to_vec()
-                } else {
-                    r_dn.row(g - n_up).to_vec()
-                };
-                for shift in [[0.0, 0.0, 0.0], [0.37, -0.21, 0.15], [-0.9, 0.6, 1.3]] {
-                    let pos = [base[0] + shift[0], base[1] + shift[1], base[2] + shift[2]];
-                    let (mut mu, mut md) = (r_up.clone(), r_dn.clone());
-                    let row = if g < n_up {
-                        mu.row_mut(g)
-                    } else {
-                        md.row_mut(g - n_up)
-                    };
-                    for (dst, &v) in row.into_iter().zip(pos.iter()) {
-                        *dst = v;
-                    }
-                    let (gu, gd, _, _) =
-                        compute_grads_and_laplacian_dtn_f32(&d, &mu.view(), &md.view());
-                    let want = if g < n_up {
-                        gu.row(g).to_vec()
-                    } else {
-                        gd.row(g - n_up).to_vec()
-                    };
-                    let got = dtn_grad_row_f32(&d, &r_up.view(), &r_dn.view(), g, pos);
-                    for c in 0..3 {
-                        assert_eq!(
-                            got[c].to_bits(),
-                            want[c].to_bits(),
-                            "pbc={pbc} g={g} shift={shift:?} c={c}"
-                        );
-                        n_nonzero += usize::from(want[c] != 0.0);
-                    }
-                }
-            }
-            assert!(n_nonzero > 0, "pbc={pbc}: vacuous comparison");
-        }
-    }
-
-    #[test]
     fn group_log_ratio_matches_single_candidate_bitwise() {
         // Route twin: the per-electron group kernel that seeds the kinetic / ECP
         // candidate tables must reproduce the single-candidate streaming kernel
-        // (log ratio) and the stored candidate--atom distances bit for bit, in
-        // both precision lanes, molecular and periodic.
-        for (mixed, pbc) in [(false, false), (true, false), (false, true), (true, true)] {
+        // (log ratio) and the stored candidate--atom distances bit for bit,
+        // molecular and periodic.
+        for pbc in [false, true] {
             let cell = pbc.then(|| array![[4.2, 0.0, 0.0], [0.3, 3.9, 0.0], [0.0, 0.2, 4.4]]);
-            let policy = if mixed {
-                crate::native_precision_support_policy()
-            } else {
-                crate::PrecisionPolicy::full()
-            };
-            let d = fixture_with_policy(policy, cell);
+            let mut d = fixture();
+            d.cell = cell;
             let r_up = array![[0.3, 0.4, -0.1], [1.1, -0.6, 0.8], [2.9, 1.7, 0.4]];
             let r_dn = array![[-0.7, 0.2, 1.0], [1.3, 0.5, -0.2]];
             let st = init_dtn_ratio_state(&d, &r_up.view(), &r_dn.view());
@@ -4322,15 +2824,14 @@ mod tests {
                     assert_eq!(
                         want.to_bits(),
                         log[c].to_bits(),
-                        "mixed={mixed} pbc={pbc} up={is_up} e={idx} c={c}"
+                        "pbc={pbc} up={is_up} e={idx} c={c}"
                     );
                     n_nonzero += usize::from(want != 0.0);
                     for ia in 0..n_atom {
-                        let r_ia = dtn_dist_ratio(cands[c], atom_pos(&d, ia), &ci, mixed);
+                        let r_ia = dtn_dist(cands[c], atom_pos(&d, ia), &ci);
                         assert_eq!(r_ia.to_bits(), rei[c * n_atom + ia].to_bits());
-                        n_f_live += usize::from(
-                            cutoff_ratio(r_ia, d.l_f[d.species_index[ia]], d.c, mixed) != 0.0,
-                        );
+                        n_f_live +=
+                            usize::from(cutoff(r_ia, d.l_f[d.species_index[ia]], d.c) != 0.0);
                     }
                 }
             }

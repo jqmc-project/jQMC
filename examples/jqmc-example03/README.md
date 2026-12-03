@@ -76,7 +76,8 @@ converged SCF energy = -16.9437549661298
 Convert the TREXIO file into a jQMC wave function with a two-body Jastrow
 (`-j2 1.0`, initial parameter) and a three-body Jastrow on a compact AO
 basis (`-j3 ao-small`, e.g. `3s` for H, `3s1p` for O; see the command-line
-reference for `ao`, `ao-medium`, `ao-large`, `ao-full`, `mo`).
+reference for `ao-medium`, `ao-large`, and the full-basis aliases `ao` and
+`ao-full`).
 
 ```bash
 cd 02vmc_jastrow
@@ -133,7 +134,7 @@ opt_lambda_basis_coeff = false
 
 ```bash
 mpirun -np 128 jqmc vmc.toml > out_vmc 2> out_vmc.e
-jqmc-tool vmc analyze-output out_vmc
+jqmc-tool vmc analyze-output jqmc_output.jsonl
 ```
 
 ```text
@@ -155,8 +156,8 @@ Iter     E (Ha)     Max generalized force (Ha/a.u.)  Max force S/N
 The log reports `Number of variational parameters = 157.` (1 J2 + 156 J3).
 The energy is flat within the error bar over the last steps and
 `Max force S/N` is around 2-3 (< 4-5), so the Jastrow-only optimization is
-converged. `jqmc-tool vmc analyze-output out_vmc -s vmc.jpg` saves a plot of
-the curve.
+converged. `jqmc-tool vmc analyze-output jqmc_output.jsonl -s vmc.jpg` saves a
+plot of the curve.
 
 ## Step 2: optimize the orbitals and the Jastrow factors (VMC, `opt_geminal`)
 
@@ -180,9 +181,7 @@ and `num_opt_steps = 200`:
   with J2 and J3. The TREXIO conversion produces a single Slater determinant;
   with `fix_geminal_rank = 0` the number of occupied orbitals stays fixed and
   only their coefficients change. This moves the nodal surface of the trial
-  wave function, which a Jastrow-only optimization cannot do. (Older inputs
-  that used `opt_with_projected_MOs` or `opt_lambda_param` must be migrated
-  to `opt_geminal`.)
+  wave function, which a Jastrow-only optimization cannot do.
 
 <!-- include: 03vmc_geminal/vmc.toml -->
 ```toml
@@ -219,7 +218,7 @@ opt_lambda_basis_coeff = false
 
 ```bash
 mpirun -np 128 jqmc vmc.toml > out_vmc 2> out_vmc.e
-jqmc-tool vmc analyze-output out_vmc
+jqmc-tool vmc analyze-output jqmc_output.jsonl
 ```
 
 ```text
@@ -257,8 +256,9 @@ end of the run.
 
 If an optimization has not converged, restart it with `restart = true` in
 `[control]`; `num_opt_steps` then counts **additional** steps (see
-"Restarting a run" in the examples index), and both outputs are analyzed
-together with `jqmc-tool vmc analyze-output out_vmc out_vmc_cont`.
+"Restarting a run" in the examples index). The restart appends its run to
+`jqmc_output.jsonl`, so `jqmc-tool vmc analyze-output jqmc_output.jsonl`
+analyzes both runs together.
 
 ## Step 3: compare the energies (MCMC)
 

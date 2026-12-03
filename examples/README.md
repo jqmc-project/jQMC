@@ -53,13 +53,24 @@ block. Two places report the energy:
   which re-analyze the saved `restart.h5` checkpoint with the settings you
   pass on the command line.
 
-The `jqmc-tool` commands do **not** read the TOML, and their default
-options are below the minimums, so always pass them explicitly: `-w`
-(warmup measurements to discard), `-b` (number of bins) and, for LRDMC,
+The `jqmc-tool` commands do **not** read the TOML, so pass the analysis
+settings explicitly to reproduce the result of a run: `-w` (warmup
+measurements to discard), `-b` (number of bins) and, for LRDMC,
 `-c` (the correcting-factor history `num_gfmc_collect_steps`: the number of
 past measurements whose walker weights are multiplied together to correct
-the bias introduced by population control). The minimums are 30 warmup /
-10 bins for MCMC and 25 warmup / 10 bins / 5 history for LRDMC. Each
+the bias introduced by population control). The `mcmc` commands default to
+`-w 0 -b 1`, which is below the recommended MCMC minimums, so always pass both. The `lrdmc`
+commands (`compute-energy`, `compute-force`, `extrapolate-energy`) default to
+`-w 25 -b 10 -c 5`, which equal the LRDMC minimums and are the smallest values
+they accept. They therefore run without options, but a result that matches the
+TOML or the run log needs the TOML values passed explicitly. For a long MCMC
+run whose history is stored in blocks (the log then prints `History block
+length = L measurement steps`), `-w` must be a multiple of `L` and `-b` cannot
+exceed the number of blocks after the warmup; choosing the warmup as a
+multiple of 100 or 1000 keeps it valid when a run is continued. The
+recommended MCMC minimums are 30 warmup / 10 bins; they are not enforced
+and produce no warning. The LRDMC minimums are 25 warmup / 10 bins / 5
+history; they are enforced, and smaller values are refused. Each
 tutorial shows the values that match its TOML. `jqmc-tool` prints the
 number of jackknife samples as `Total number of binned samples = M`; for
 MCMC $M$ = bins x walkers x MPI ranks, for LRDMC $M$ = bins. A finite error
@@ -104,7 +115,7 @@ energy and its error bar stay stable when you change `-w` and `-b`.
 | `atomic_force`, `use_swct` | Compute atomic forces; the space-warp coordinate transformation (SWCT) reduces the variance of the force estimator. |
 
 The `-j3` option of `jqmc-tool trexio convert-to` selects the basis of the
-three-body Jastrow factor: `mo` uses the molecular orbitals; `ao-small`,
+three-body Jastrow factor, always an atomic-orbital basis: `ao-small`,
 `ao-medium` and `ao-large` use increasingly large subsets of the atomic
 orbitals; `ao` and `ao-full` use all of them; `none` disables the three-body term.
 
@@ -148,9 +159,11 @@ TREXIO is converted with `jqmc-tool trexio convert-to --twist-average` or
 tutorials.
 
 All periodic tutorials use insulating or fixed-occupation mean-field states.
-jQMC has no grand-canonical twist averaging, and `jqmc-tool qe` rejects
-smeared occupations, so metals are not a supported production target; see
-"Fixed electron numbers and metals" in the wave-function technical note.
+jQMC has no grand-canonical twist averaging. By default the converters reject
+smeared occupations; `--orbital-selection occupation` converts a smeared
+(metallic) state into a canonical fixed-N trial state, which does not reproduce
+the finite-temperature density matrix of the mean-field run; see "Fixed
+electron numbers and metals" in the wave-function technical note.
 
 ## Command-line tutorials
 
@@ -166,10 +179,10 @@ or in the source archive of your installed version).
 | `jqmc-example04` | S22 water-dimer binding energy (aug-cc-pVDZ) with JSD and JAGP: VMC, MCMC and LRDMC for two monomers and the dimer. |
 | `jqmc-example05` | All-electron H2: energies and analytic atomic forces with JSD and JAGP, MCMC and LRDMC. |
 | `jqmc-example06` | Periodic ice Ih from PySCF pGTOs at a non-Gamma complex twist: VMC, MCMC, and LRDMC at three lattice spacings with continuum extrapolation. |
-| `jqmc-example07` | Periodic silicon from QE with a B-spline determinant and DTN Jastrow: VMC, MCMC, LRDMC, and mixed-precision MCMC with MPC. |
+| `jqmc-example07` | Periodic silicon from QE with a B-spline determinant and DTN Jastrow: VMC, MCMC, LRDMC, and MCMC with MPC. |
 | `jqmc-example08` | Periodic all-electron hydrogen from QE (pGTO+PW, DTN cusp): VMC optimization, MCMC and LRDMC energies and forces. |
-| `jqmc-example09` | Eight-twist silicon (QE, B-spline): twist-averaged MCMC and `lrdmc-tau` with stress, pressure and BZ-averaged MPC in mixed precision, extrapolation, and restart of a twist checkpoint directory. |
-| `jqmc-example10` | Unrestricted open shells: nitrogen atom with ccECP (PySCF UHF) optimization and sampling, and a silicon atom from QE LSDA (B-spline) in mixed precision. |
+| `jqmc-example09` | Eight-twist silicon (QE, B-spline): twist-averaged MCMC and `lrdmc-tau` with stress, pressure and BZ-averaged MPC, extrapolation, and restart of a twist checkpoint directory. |
+| `jqmc-example10` | Unrestricted open shells: nitrogen atom with ccECP (PySCF UHF) optimization and sampling, and a silicon atom from QE LSDA (B-spline). |
 | `jqmc-example14` | QE/PySCF orbital tiling with frozen Slater coefficients, Gamma/general supertwists and ensembles; independent supercell AO J3 or DTN. |
 
 Size of the shipped inputs and wall time of the reference runs (one 128-core
@@ -197,10 +210,10 @@ node, 128 MPI ranks, per job):
 | Non-Gamma complex Bloch orbitals | `jqmc-example06` or `jqmc-example08` |
 | Twist averaging | `jqmc-example09` (CLI) or `jqmc-workflow-example06` (workflow) |
 | Supercell orbital tiling with Gamma/general supertwists or twist averaging | `jqmc-example14` |
-| Mixed precision | `jqmc-example07/05mcmc_JSD_mixed_mpc`, `jqmc-example09`, or `jqmc-example10` |
+| Mixed precision (GPU only) | no example; see `doc/notes/mixed_precision.md` |
 | Atomic forces | `jqmc-example02`, `jqmc-example05` (molecules), `jqmc-example08` (periodic), `jqmc-workflow-example01`, `03`, `05` |
 | Stress and pressure | `jqmc-example09` |
-| MPC finite-size energy correction | `jqmc-example07/05mcmc_JSD_mixed_mpc` (single twist) or `jqmc-example09` (twist average) |
+| MPC finite-size energy correction | `jqmc-example07/05mcmc_JSD_mpc` (single twist) or `jqmc-example09` (twist average) |
 | Open-shell / unrestricted determinant (UHF and LSDA) | `jqmc-example10` |
 | Jastrow optimization | `jqmc-example01`, `jqmc-example02`, `jqmc-example07` |
 | Determinant (geminal/MO, JAGP) optimization | `jqmc-example03`, `jqmc-example04`, `jqmc-example05`, `jqmc-example08` |
@@ -228,7 +241,7 @@ node, 128 MPI ranks, per job):
 | `jqmc-workflow-example03` | Molecular water VMC, MCMC, and LRDMC energy/force pipeline. |
 | `jqmc-workflow-example04` | Silicon equation of state: QE, B-spline conversion, VMC, MCMC and LRDMC over five lattice constants with a Birch-Murnaghan fit, plus an LRDMC lattice-spacing extrapolation. |
 | `jqmc-workflow-example05` | Periodic all-electron hydrogen QE-to-jQMC workflow with DTN and forces (workflow counterpart of `jqmc-example08`). |
-| `jqmc-workflow-example06` | Eight-twist QE conversion, mixed-precision VMC optimization, publication of the complete optimized Hamiltonian, and downstream MCMC handoff. |
+| `jqmc-workflow-example06` | Eight-twist QE conversion, VMC optimization, publication of the complete optimized Hamiltonian, and downstream MCMC handoff. |
 
 The workflow engine submits ready jobs until the number of the driver's jobs
 in a scheduler queue reaches `max_job_submit`; further submissions wait and

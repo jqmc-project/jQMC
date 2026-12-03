@@ -52,6 +52,13 @@ from tests.test_jqmc_kernel.test_gfmc_weight_scaling import BINS as OVERFLOW_BIN
 from tests.test_jqmc_kernel.test_gfmc_weight_scaling import WARMUP as OVERFLOW_WARMUP
 from tests.test_jqmc_kernel.test_gfmc_weight_scaling import jackknife_reference, log_space_weights, overflow_history
 from tests.test_jqmc_kernel.test_gfmc_weight_scaling import stored_driver as overflow_stored_driver
+from tests.test_jqmc_kernel.test_mcmc_lm_matrices_fixed_ensemble import CALL_FORMS, INDEX_CASES, WALKERS
+from tests.test_jqmc_kernel.test_mcmc_lm_matrices_fixed_ensemble import (
+    assert_lm_matrices,
+    lm_ensemble,
+    lm_matrices,
+    lm_reference,
+)
 
 pytestmark = [pytest.mark.light, pytest.mark.without_chdir, pytest.mark.mpi_only]
 
@@ -457,3 +464,29 @@ def test_mcmc_mpi_energy_oracle_rejects_local_jackknife_deletion(monkeypatch, co
     actual = distributed.get_E(1, 3)
     with collective_check(comm), pytest.raises(AssertionError, match="energy-mean|energy-error|variance"):
         _assert_energy_quartet(actual, expected)
+
+
+@pytest.mark.parametrize("index_case", list(INDEX_CASES))
+@pytest.mark.parametrize("complex_values", [False, True])
+def test_mcmc_mpi_lm_matrices_match_weighted_ensemble_definitions(complex_values, index_case):
+    """Two-rank get_aH linear-method matrices equal their definitions on the global fixed ensemble.
+
+    The fixed weighted ensemble of the one-rank linear-method matrix test (four walkers with
+    unequal weights, real or complex values) is split by walker, two walkers per rank, so the
+    ranks hold different samples. Every rank calls get_aH(return_matrices=True) without g, with
+    g and with g plus its rank-local collective_obs rows, for chosen_param_index None, the
+    explicit identity, a full-length permutation and an unsorted proper subset. H_0, f, S, K,
+    B and the bra row on every rank must equal the plain numpy definitions evaluated on the
+    global raw ensemble, at same-mode local_energy strict tolerances.
+    """
+    comm = MPI.COMM_WORLD
+    assert comm.Get_size() == 2
+    ensemble = lm_ensemble(complex_values)
+    index = INDEX_CASES[index_case]
+    per_rank = WALKERS // comm.Get_size()
+    walkers = list(range(comm.Get_rank() * per_rank, (comm.Get_rank() + 1) * per_rank))
+    for call_form in CALL_FORMS:
+        actual = lm_matrices(ensemble, comm, walkers, complex_values, index, call_form)
+        expected = lm_reference(ensemble, index, call_form)
+        with collective_check(comm):
+            assert_lm_matrices(actual, expected, f"{index_case}/{call_form}")

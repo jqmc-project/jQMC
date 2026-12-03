@@ -1,4 +1,4 @@
-"""MO orthonormality warning in ``Hamiltonian_data.sanity_check``."""
+"""MO orthonormality refusal in ``Hamiltonian_data.sanity_check`` and on every HDF5 load route."""
 
 # Copyright (C) 2024- Kosuke Nakano
 # All rights reserved.
@@ -32,15 +32,15 @@
 # ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
-import logging
 from pathlib import Path
 
+import h5py
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
 from jqmc._precision import get_tolerance_min
-from jqmc._setting import AO_IMAGE_TRUNCATION_ATOL, MO_ORTHONORMALITY_WARNING_THRESHOLD
+from jqmc._setting import AO_IMAGE_TRUNCATION_ATOL
 from jqmc.atomic_orbital import (
     AOs_bspline_complex_data,
     AOs_cart_gto_data,
@@ -50,12 +50,13 @@ from jqmc.atomic_orbital import (
     _promote_pgto_to_complex,
     compute_overlap_matrix,
 )
-from jqmc.determinant import AGP_data, SD_data
+from jqmc.determinant import AGP_data, SD_data, mo_orthonormality_atol
 from jqmc.hamiltonians import (
     Hamiltonian_data,
     _compute_mo_gram_matrix,
     _compute_mo_orthonormality_metrics,
-    _warn_mo_orthonormality,
+    _require_mo_orthonormality,
+    _save_dataclass_to_hdf5,
 )
 from jqmc.jastrow_factor import Jastrow_data
 from jqmc.molecular_orbital import MOs_data, compute_MOs
@@ -66,7 +67,7 @@ from tests.conftest import CELL_FIXTURES, make_pbc_structure
 pytestmark = [pytest.mark.light, pytest.mark.without_chdir]
 
 _TREXIO_DIR = Path(__file__).resolve().parents[1] / "trexio_example_files"
-_WARNING_PREFIX = "MOs are not orthonormal"
+_REFUSAL = "MOs are not orthonormal in the AO overlap"
 
 # Molecular (cart, sphe), periodic Gamma and periodic twist fixtures; the
 # H4 / N2 fixtures carry more than one occupied MO per spin, so the
@@ -96,6 +97,15 @@ def _hamiltonian(structure, geminal, coulomb):
     )
 
 
+def _unchecked_hamiltonian(structure, geminal, coulomb):
+    """The same Hamiltonian through the plain constructor, which runs no check (to write an invalid file)."""
+    return Hamiltonian_data(
+        structure_data=structure,
+        coulomb_potential_data=coulomb,
+        wavefunction_data=Wavefunction_data(geminal_data=geminal, jastrow_data=Jastrow_data()),
+    )
+
+
 def _with_up_coefficients(geminal, coefficients, *, time_reversal=None):
     """Same SD with replaced up-spin rows.
 
@@ -114,10 +124,6 @@ def _with_up_coefficients(geminal, coefficients, *, time_reversal=None):
     )
 
 
-def _orthonormality_warnings(caplog):
-    return [rec for rec in caplog.records if rec.levelno == logging.WARNING and rec.getMessage().startswith(_WARNING_PREFIX)]
-
-
 def _channel_metrics(geminal):
     out = []
     for orb_data in (geminal.orb_data_up_spin, geminal.orb_data_dn_spin):
@@ -125,153 +131,194 @@ def _channel_metrics(geminal):
     return out
 
 
+def _channel_residuals(geminal):
+    """``max|M - I|`` per channel with the dense production overlap (independent of the structured check)."""
+    out = []
+    for orb_data in (geminal.orb_data_up_spin, geminal.orb_data_dn_spin):
+        gram = _compute_mo_gram_matrix(orb_data, np.asarray(compute_overlap_matrix(orb_data.aos_data)))
+        out.append(float(np.max(np.abs(gram - np.eye(gram.shape[0])))))
+    return out
+
+
 @pytest.mark.parametrize("trexio_file", _ORTHONORMAL_FIXTURES)
-def test_orthonormal_fixture_mos_do_not_warn(trexio_file, caplog):
-    """Orthonormal MOs build a Hamiltonian without the MO orthonormality warning.
+def test_orthonormal_fixture_mos_are_accepted(trexio_file):
+    """Orthonormal MOs build a Hamiltonian.
 
     The committed PySCF-derived TREXIO fixtures (molecular Cartesian and
-    spherical, periodic Gamma, periodic twist) are orthonormal in the AO metric
-    M = conj(C) S C^T to round-off, so ``Hamiltonian_data.build`` (which runs
-    ``sanity_check``) must not emit the warning, and both metrics must be at or
-    below the production threshold in each channel.
+    spherical, periodic Gamma, periodic twist), read with their occupied rows
+    orthonormalized, satisfy ``max|M - I| <= mo_orthonormality_atol()`` for
+    ``M = conj(C) S C^T`` with the dense production overlap, so
+    ``Hamiltonian_data.build`` (which runs ``sanity_check``) accepts them.
     """
     structure, geminal, coulomb = _load(trexio_file)
-    with caplog.at_level(logging.WARNING, logger="jqmc"):
-        _hamiltonian(structure, geminal, coulomb)
-    assert _orthonormality_warnings(caplog) == []
-    for normalization_deviation, non_orthogonality in _channel_metrics(geminal):
-        assert normalization_deviation <= MO_ORTHONORMALITY_WARNING_THRESHOLD
-        assert non_orthogonality <= MO_ORTHONORMALITY_WARNING_THRESHOLD
+    _hamiltonian(structure, geminal, coulomb)
+    for residual in _channel_residuals(geminal):
+        assert residual <= mo_orthonormality_atol()
 
 
 @pytest.mark.parametrize("trexio_file", _ORTHONORMAL_FIXTURES)
-def test_uniformly_scaled_mos_warn_on_normalization(trexio_file, caplog):
-    """A common MO scale (the old sqrt(Omega) QE convention) warns on normalization only.
+def test_uniformly_scaled_mos_are_refused(trexio_file):
+    """A common MO scale (the old sqrt(Omega) QE convention) is refused; its metrics obey the scaling identity.
 
     Every up-spin row is multiplied by 2 (molecular) or sqrt(Omega) (periodic)
     and the down channel is re-derived by time reversal. The normalization
-    deviation must exceed the threshold while the scale-invariant
-    non-orthogonality stays within it, and one warning per spin channel must
-    name the channel, report both numbers and carry the unit-cell normalization hint. The
-    build must not raise.
+    deviation equals s^2 - 1 and the scale-invariant non-orthogonality stays
+    within the bound, and ``Hamiltonian_data.build`` raises, naming the
+    up-spin channel and both numbers.
     """
     structure, geminal, coulomb = _load(trexio_file)
     scale = np.sqrt(abs(np.linalg.det(np.asarray(structure.cell)))) if structure.pbc_flag else 2.0
     scaled = _with_up_coefficients(geminal, scale * np.asarray(geminal.orb_data_up_spin.mo_coefficients))
-    with caplog.at_level(logging.WARNING, logger="jqmc"):
+    with pytest.raises(ValueError, match=_REFUSAL) as raised:
         _hamiltonian(structure, scaled, coulomb)
-    warnings = _orthonormality_warnings(caplog)
-    assert len(warnings) == 2
-    assert "spin-up" in warnings[0].getMessage() and "spin-dn" in warnings[1].getMessage()
-    for record in warnings:
-        message = record.getMessage()
-        assert "max|M_ii - 1|" in message and "max_(i!=j) |M_ij|/sqrt(M_ii M_jj)" in message
-        assert "unit-cell normalization convention" in message and "sqrt(Omega)" in message
+    message = str(raised.value)
+    assert "spin-up" in message
+    assert "max|M_ii - 1|" in message and "max_(i!=j) |M_ij|/sqrt(M_ii M_jj)" in message
     atol, rtol = get_tolerance_min(("det_eval",), "strict")
     for normalization_deviation, non_orthogonality in _channel_metrics(scaled):
-        assert normalization_deviation > MO_ORTHONORMALITY_WARNING_THRESHOLD
-        assert non_orthogonality <= MO_ORTHONORMALITY_WARNING_THRESHOLD
+        assert non_orthogonality <= mo_orthonormality_atol()
         np.testing.assert_allclose(normalization_deviation, scale**2 - 1.0, atol=atol, rtol=rtol)
 
 
 @pytest.mark.parametrize("trexio_file", _MULTI_MO_FIXTURES)
-def test_mixed_mos_warn_on_orthogonality(trexio_file, caplog):
-    """A unit-norm but non-orthogonal MO set warns on orthogonality only.
+def test_mixed_mos_are_refused(trexio_file):
+    """A unit-norm but non-orthogonal MO set is refused; its normalized non-orthogonality is exactly 1/sqrt(2).
 
     The first occupied up-spin MO is replaced by (phi_0 + w phi_1)/sqrt(2)
     with w = 1 (real) or w = i (complex twist). Its norm stays one, but its
-    normalized overlap with phi_1 is exactly 1/sqrt(2): the non-orthogonality
-    must exceed the threshold and equal 1/sqrt(2) in the strict det_eval
-    policy, the normalization deviation must stay within the threshold, and
-    the build must warn for both spin channels without raising. Rescaling the
-    mixed set by 2 (molecular) or sqrt(Omega) (periodic) must leave the
-    non-orthogonality at 1/sqrt(2) (it is normalized by sqrt(M_ii M_jj)).
+    normalized overlap with phi_1 is exactly 1/sqrt(2) in the strict det_eval
+    policy, also after rescaling the set by 2 (molecular) or sqrt(Omega)
+    (periodic), and ``Hamiltonian_data.build`` raises.
     """
     structure, geminal, coulomb = _load(trexio_file)
     coefficients = np.array(geminal.orb_data_up_spin.mo_coefficients)
     weight = 1j if np.iscomplexobj(coefficients) else 1.0
     coefficients[0] = (coefficients[0] + weight * coefficients[1]) / np.sqrt(2.0)
     mixed = _with_up_coefficients(geminal, coefficients)
-    with caplog.at_level(logging.WARNING, logger="jqmc"):
+    with pytest.raises(ValueError, match=_REFUSAL):
         _hamiltonian(structure, mixed, coulomb)
-    assert len(_orthonormality_warnings(caplog)) == 2
     scale = np.sqrt(abs(np.linalg.det(np.asarray(structure.cell)))) if structure.pbc_flag else 2.0
     mixed_scaled = _with_up_coefficients(geminal, scale * coefficients)
     atol, rtol = get_tolerance_min(("det_eval",), "strict")
     for normalization_deviation, non_orthogonality in _channel_metrics(mixed):
-        assert normalization_deviation <= MO_ORTHONORMALITY_WARNING_THRESHOLD
-        assert non_orthogonality > MO_ORTHONORMALITY_WARNING_THRESHOLD
+        assert normalization_deviation <= mo_orthonormality_atol()
         np.testing.assert_allclose(non_orthogonality, 1.0 / np.sqrt(2.0), atol=atol, rtol=rtol)
     for _normalization_deviation, non_orthogonality in _channel_metrics(mixed_scaled):
         np.testing.assert_allclose(non_orthogonality, 1.0 / np.sqrt(2.0), atol=atol, rtol=rtol)
 
 
-def test_scaled_mos_warn_again_when_loaded_from_hdf5(tmp_path, caplog):
-    """The warning is re-emitted by ``load_from_hdf5`` (which runs ``sanity_check``).
+def test_norm_error_at_the_bound_is_refused():
+    """The bound applies to the diagonal with no relative slack: a norm error of twice the atol is refused.
 
-    A periodic Gamma Hamiltonian with sqrt(Omega)-scaled MOs (an old-convention
-    file) is saved and loaded back; loading must succeed and warn once per
-    spin channel.
+    The single occupied MO of H2 is scaled by sqrt(1 + 2 atol), so
+    ``M_00 - 1 = 2 atol`` while a relative tolerance on the identity would
+    still accept it; a scale of sqrt(1 + atol / 2) is accepted.
     """
-    structure, geminal, coulomb = _load("H4_pbc_ae_cart.h5")
-    scale = np.sqrt(abs(np.linalg.det(np.asarray(structure.cell))))
-    scaled = _with_up_coefficients(geminal, scale * np.asarray(geminal.orb_data_up_spin.mo_coefficients))
-    hamiltonian = _hamiltonian(structure, scaled, coulomb)
-    path = tmp_path / "hamiltonian_data.h5"
-    hamiltonian.save_to_hdf5(str(path))
-    caplog.clear()
-    with caplog.at_level(logging.WARNING, logger="jqmc"):
-        Hamiltonian_data.load_from_hdf5(str(path))
-    assert len(_orthonormality_warnings(caplog)) == 2
+    structure, geminal, coulomb = _load("H2_ae_ccpvdz_sphe.h5")
+    coefficients = np.asarray(geminal.orb_data_up_spin.mo_coefficients)
+    atol = mo_orthonormality_atol()
+    _hamiltonian(structure, _with_up_coefficients(geminal, np.sqrt(1.0 + 0.5 * atol) * coefficients), coulomb)
+    with pytest.raises(ValueError, match=_REFUSAL):
+        _hamiltonian(structure, _with_up_coefficients(geminal, np.sqrt(1.0 + 2.0 * atol) * coefficients), coulomb)
 
 
-def test_degenerate_and_unsupported_orbitals_never_raise(caplog):
-    """The diagnostic never raises and skips what it cannot measure.
+def _write_combined_file(path, structure, geminal, coulomb, scale):
+    """Two-twist combined file of the H4 k=1/4 fixture with every stored up/dn MO block multiplied by ``scale``."""
+    from jqmc._twist_average import save_twist_average_input
 
-    A null MO row (M_ii = 0) and a non-finite MO row warn without raising.
-    AO-basis AGP orbital data (no MOs) and a molecular AO composite (no overlap
-    defined) are skipped with a debug record and no warning. A standalone
-    complex B-spline leaf is measured, not skipped: its MO scaled by 5 warns on
-    normalization in both channels (the judgment against the independent cell
-    quadrature is in ``test_bspline_complex_overlap.py``).
+    k_point = tuple(float(v) for v in geminal.orb_data_up_spin.aos_data.k_point)
+    up = scale * np.asarray(geminal.orb_data_up_spin.mo_coefficients)
+    dn = scale * np.asarray(geminal.orb_data_dn_spin.mo_coefficients)
+    template = _unchecked_hamiltonian(structure, geminal, coulomb)
+    save_twist_average_input(
+        filepath=str(path),
+        template_hamiltonian=template,
+        k_points=[k_point, tuple(-v for v in k_point)],
+        weights=[0.5, 0.5],
+        mo_coefficients_up_per_twist=[up, np.conj(up)],
+        mo_coefficients_dn_per_twist=[dn, np.conj(dn)],
+    )
+
+
+@pytest.mark.parametrize("route", ["load_from_hdf5", "load_twist", "checkpoint"])
+def test_non_orthonormal_files_are_refused_on_every_load_route(tmp_path, route):
+    """Every HDF5 load route refuses sqrt(Omega)-scaled MOs, and loads the same file with orthonormal MOs.
+
+    The periodic H4 k = 1/4 fixture is written with its MOs multiplied by
+    sqrt(Omega) (an old-convention file) and with unit scale, as a single
+    Hamiltonian file (``Hamiltonian_data.load_from_hdf5``), as a two-twist
+    combined file (``_twist_average.load_twist``) and as the
+    ``hamiltonian_data`` group of a driver checkpoint
+    (``_checkpoint.load_hamiltonian_from_checkpoint``, the restart route).
+    """
+    from jqmc._checkpoint import load_hamiltonian_from_checkpoint
+    from jqmc._twist_average import load_twist
+
+    structure, geminal, coulomb = _load("H4_pbc_ae_k025_cart.h5")
+    sqrt_volume = np.sqrt(abs(np.linalg.det(np.asarray(structure.cell))))
+    for scale in (1.0, sqrt_volume):
+        path = tmp_path / f"{route}_{scale:.3f}.h5"
+        if route == "load_twist":
+            _write_combined_file(path, structure, geminal, coulomb, scale)
+            load = lambda p: load_twist(str(p), 1)  # noqa: E731
+        else:
+            scaled = _with_up_coefficients(geminal, scale * np.asarray(geminal.orb_data_up_spin.mo_coefficients))
+            hamiltonian = _unchecked_hamiltonian(structure, scaled, coulomb)
+            if route == "load_from_hdf5":
+                hamiltonian.save_to_hdf5(str(path))
+                load = Hamiltonian_data.load_from_hdf5
+            else:
+                with h5py.File(path, "w") as f:
+                    _save_dataclass_to_hdf5(f.create_group("hamiltonian_data"), hamiltonian)
+                load = load_hamiltonian_from_checkpoint
+        if scale == 1.0:
+            load(path)
+        else:
+            with pytest.raises(ValueError, match=_REFUSAL):
+                load(path)
+
+
+def test_degenerate_rows_and_every_orbital_kind_are_evaluated():
+    """No skip branch: degenerate rows are refused and every MO-carrying orbital kind is measured.
+
+    A null MO row (M_ii = 0) and a non-finite MO row are refused. An AO-basis
+    AGP carries no MO set and is accepted. A molecular AO composite (two copies
+    of the N2 basis, MOs on the first) is measured with its analytic molecular
+    overlap: the zero-padded orthonormal MOs are accepted and the same MOs
+    scaled by 2 are refused. A standalone complex B-spline leaf is measured
+    with its exact cell overlap: one band scaled by 5 has
+    ``max|M - I| = |25 S_00 - 1|`` and is refused.
     """
     structure, geminal, coulomb = _load("N2_ecp_ccpvtz_cart.h5")
     for bad_value in (0.0, np.nan):
         coefficients = np.array(geminal.orb_data_up_spin.mo_coefficients)
         coefficients[0] = bad_value
-        caplog.clear()
-        with caplog.at_level(logging.WARNING, logger="jqmc"):
+        with pytest.raises(ValueError, match=_REFUSAL):
             _hamiltonian(structure, _with_up_coefficients(geminal, coefficients, time_reversal=False), coulomb)
-        assert len(_orthonormality_warnings(caplog)) == 2
 
     ao_geminal = AGP_data.convert_from_MOs_to_AOs(_load("H2_ae_ccpvdz_sphe.h5")[1])
     assert not isinstance(ao_geminal.orb_data_up_spin, MOs_data)
-    caplog.clear()
-    with caplog.at_level(logging.DEBUG, logger="jqmc"):
-        _warn_mo_orthonormality(Wavefunction_data(geminal_data=ao_geminal, jastrow_data=Jastrow_data()))
-    assert _orthonormality_warnings(caplog) == []
-    assert any("not MOs" in rec.getMessage() for rec in caplog.records if rec.levelno == logging.DEBUG)
+    _require_mo_orthonormality(Wavefunction_data(geminal_data=ao_geminal, jastrow_data=Jastrow_data()))
 
     mos = geminal.orb_data_up_spin
     composite = AOs_composite_data.build([mos.aos_data, mos.aos_data])
-    composite_mos = MOs_data(
-        num_mo=mos.num_mo,
-        aos_data=composite,
-        mo_coefficients=np.concatenate([np.asarray(mos.mo_coefficients), np.asarray(mos.mo_coefficients)], axis=1),
-    )
-    composite_sd = SD_data.build(
-        num_electron_up=geminal.num_electron_up, num_electron_dn=geminal.num_electron_dn, mos_up=composite_mos
-    )
-    caplog.clear()
-    with caplog.at_level(logging.DEBUG, logger="jqmc"):
-        _warn_mo_orthonormality(Wavefunction_data(geminal_data=composite_sd, jastrow_data=Jastrow_data()))
-    assert _orthonormality_warnings(caplog) == []
-    assert any("molecular AO composite" in rec.getMessage() for rec in caplog.records if rec.levelno == logging.DEBUG)
+    for scale, accepted in ((1.0, True), (2.0, False)):
+        coefficients = scale * np.asarray(mos.mo_coefficients)
+        composite_mos = MOs_data(
+            num_mo=mos.num_mo,
+            aos_data=composite,
+            mo_coefficients=np.concatenate([coefficients, np.zeros_like(coefficients)], axis=1),
+        )
+        composite_sd = SD_data.build(
+            num_electron_up=geminal.num_electron_up, num_electron_dn=geminal.num_electron_dn, mos_up=composite_mos
+        )
+        wavefunction = Wavefunction_data(geminal_data=composite_sd, jastrow_data=Jastrow_data())
+        if accepted:
+            _require_mo_orthonormality(wavefunction)
+        else:
+            with pytest.raises(ValueError, match=_REFUSAL):
+                _require_mo_orthonormality(wavefunction)
 
-    # A standalone complex B-spline leaf is not skipped:
-    # its overlap is the exact cell Gram matrix, so a single random band with
-    # MO coefficient 5 is measured with M_00 = 25 S_00 and warns on
-    # normalization in both spin channels (S_00 is far from 1/25 here).
     bspline_structure = make_pbc_structure(CELL_FIXTURES["cubic_10bohr"])
     rng = np.random.default_rng(3)
     spline_shape = (8, 8, 8)
@@ -283,16 +330,12 @@ def test_degenerate_and_unsupported_orbitals_never_raise(caplog):
     )
     bspline_mos = MOs_data(num_mo=1, aos_data=bspline_leaf, mo_coefficients=5.0 * np.eye(1, dtype=np.complex128))
     bspline_sd = SD_data.build(num_electron_up=1, num_electron_dn=1, mos_up=bspline_mos)
-    caplog.clear()
-    with caplog.at_level(logging.DEBUG, logger="jqmc"):
-        _warn_mo_orthonormality(Wavefunction_data(geminal_data=bspline_sd, jastrow_data=Jastrow_data()))
-    assert len(_orthonormality_warnings(caplog)) == 2
-    assert not any("skipped" in rec.getMessage() for rec in caplog.records if rec.levelno == logging.DEBUG)
+    with pytest.raises(ValueError, match=_REFUSAL):
+        _require_mo_orthonormality(Wavefunction_data(geminal_data=bspline_sd, jastrow_data=Jastrow_data()))
     overlap_00 = float(np.real(np.asarray(compute_overlap_matrix(bspline_leaf))[0, 0]))
-    for normalization, non_orthogonality in _channel_metrics(bspline_sd):
-        atol, rtol = get_tolerance_min(("det_eval",), "strict")
-        np.testing.assert_allclose(normalization, abs(25.0 * overlap_00 - 1.0), atol=atol, rtol=rtol)
-        assert non_orthogonality == 0.0
+    atol, rtol = get_tolerance_min(("det_eval",), "strict")
+    for residual in _channel_residuals(bspline_sd):
+        np.testing.assert_allclose(residual, abs(25.0 * overlap_00 - 1.0), atol=atol, rtol=rtol)
 
 
 def _two_atom_triclinic_leaf(ao_kind):

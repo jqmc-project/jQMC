@@ -1,0 +1,20 @@
+id: IMPL-MCMC-CHECKPOINT-SAVE-POOL-WIDTH-001
+kind: implementation
+name: An MCMC checkpoint save before the first run builds the native pool at the requested width
+plain_language: >-
+  The Rayon global pool is built once per process. When MCMC.save_to_hdf5 on
+  the Rust route is the first native parallel call of a process, it applies the
+  JQMC_RS_NUM_THREADS width before its fresh determinant validation, as run()
+  does. A fresh interpreter with Rayon's own default fixed at two threads
+  (RAYON_NUM_THREADS) and a requested width of one saves a never-run H2
+  all-electron MCMC without Jastrow, runs one step and must report a live pool
+  width of one. A save that left the default pool makes run() refuse to resize
+  it. Full and mixed are checked separately. This fixes the pool width only; it
+  makes no claim about the numerical results of the run.
+verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001]
+required_evidence:
+- verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_integration_checkpoint_mcmc.py::test_checkpoint_save_before_run_uses_requested_native_pool_width
+    required_precision_modes: [full]
+    required_parameter_cases: [{}]

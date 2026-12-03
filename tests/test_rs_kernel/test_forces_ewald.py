@@ -64,6 +64,7 @@ from jqmc.derivatives import ewald as jqmc_ewald  # noqa: E402
 import jqmc_rs  # noqa: E402
 
 from tests.test_rs_kernel._rs_fixtures import rs_ham
+from jqmc.coulomb_potential import _ewald_cartesian_tables
 
 pytestmark = pytest.mark.with_chdir
 
@@ -82,9 +83,7 @@ def _tabs(ham):
         cd,
         ed,
         float(ed.eta),
-        np.asarray(ed.real_image_list, float),
-        np.asarray(ed.g_vectors, float),
-        np.asarray(ed.g_factors, float),
+        *_ewald_cartesian_tables(ed),
         np.asarray(ham.structure_data.cell, float),
         int(ham.structure_data._n_max),
         np.asarray(cd._effective_charges, float),

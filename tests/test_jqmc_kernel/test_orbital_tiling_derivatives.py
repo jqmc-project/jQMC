@@ -41,6 +41,7 @@ from jqmc.derivatives import assemble, _auto
 from jqmc.determinant import SD_data
 from jqmc.hamiltonians import compute_local_energy
 from jqmc.qe_to_jqmc import build_hamiltonian_from_wavefunction
+from tests._orthonormal_fixture_mos import orthonormal_tiled_blocks
 from tests.test_jqmc_kernel.test_orbital_tiling_j3 import _supercell_j3, _positions
 from tests.test_jqmc_kernel.test_orbital_tiling_supercell import _source, _expanded_mos
 
@@ -60,6 +61,9 @@ def test_tiled_full_energy_force_stress_with_nonzero_jastrow(backend, restricted
         if restricted
         else (complete_pgto_source(backend, independent=True) if pgto else _source(backend, "general", independent_down=True))
     )
+    # Every k block constructed orthonormal in its primitive-cell overlap (NumPy Loewdin).
+    source = orthonormal_tiled_blocks(source)
+    down = None if down is None else orthonormal_tiled_blocks(down)
     reference = explicit_supercell_pgto if pgto else lambda orb: _expanded_mos(orb, backend)
     sd = SD_data.build_tiled(up_source=source, down_source=down)
     ham = build_hamiltonian_from_wavefunction(

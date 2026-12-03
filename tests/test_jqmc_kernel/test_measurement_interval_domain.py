@@ -55,6 +55,12 @@ from jqmc.jastrow_factor import Jastrow_data, Jastrow_two_body_data
 from jqmc.trexio_wrapper import read_trexio_file
 from jqmc.wavefunction import Wavefunction_data
 
+
+_RUST_FP64_ONLY = pytest.mark.skip_mixed_precision(
+    reason="the Rust route computes in fp64 only; mixed precision on it is refused",
+    alternative_guarantee_ref="IMPL-DRVH-RUST-ROUTE-MIXED-REFUSAL-001",
+)
+
 pytestmark = [pytest.mark.with_chdir]
 
 _H2_TREXIO = Path(__file__).resolve().parents[1] / "trexio_example_files" / "H2_ae_ccpvdz_cart.h5"
@@ -145,11 +151,7 @@ _JOB_SECTIONS = {
 }
 
 
-@pytest.mark.light
-@pytest.mark.parametrize("backend", ["rust", "xla"])
-@pytest.mark.parametrize("job_type", ["mcmc", "vmc", "lrdmc-bra"])
-@pytest.mark.parametrize("value", [pytest.param(0, id="zero"), pytest.param(-4, id="negative")])
-def test_cli_rejects_nonpositive_num_mcmc_per_measurement(tmp_path, backend, job_type, value):
+def _cli_rejects_nonpositive_num_mcmc_per_measurement(tmp_path, backend, job_type, value):
     """The console entry exits non-zero naming the key and writes no checkpoint or wavefunction."""
     _h2_hamiltonian().save_to_hdf5(str(tmp_path / "hamiltonian.h5"))
     precision = "mixed" if is_mixed_precision_enabled() else "full"
@@ -190,3 +192,20 @@ num_mcmc_per_measurement = {value}
     assert f"{_MESSAGE} (got {value})" in completed.stderr, completed.stderr[-4000:]
     assert not (tmp_path / "restart.h5").exists()
     assert not list(tmp_path.glob("hamiltonian_data_opt_step_*.h5"))
+
+
+@pytest.mark.light
+@pytest.mark.parametrize("job_type", ["mcmc", "vmc", "lrdmc-bra"])
+@pytest.mark.parametrize("value", [pytest.param(0, id="zero"), pytest.param(-4, id="negative")])
+def test_cli_rejects_nonpositive_num_mcmc_per_measurement(tmp_path, job_type, value):
+    """XLA route of ``_cli_rejects_nonpositive_num_mcmc_per_measurement``."""
+    _cli_rejects_nonpositive_num_mcmc_per_measurement(tmp_path=tmp_path, backend="xla", job_type=job_type, value=value)
+
+
+@_RUST_FP64_ONLY
+@pytest.mark.light
+@pytest.mark.parametrize("job_type", ["mcmc", "vmc", "lrdmc-bra"])
+@pytest.mark.parametrize("value", [pytest.param(0, id="zero"), pytest.param(-4, id="negative")])
+def test_cli_rejects_nonpositive_num_mcmc_per_measurement_rust(tmp_path, job_type, value):
+    """Rust route of ``_cli_rejects_nonpositive_num_mcmc_per_measurement``; the Rust route computes in fp64 only."""
+    _cli_rejects_nonpositive_num_mcmc_per_measurement(tmp_path=tmp_path, backend="rust", job_type=job_type, value=value)

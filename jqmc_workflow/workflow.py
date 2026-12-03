@@ -37,14 +37,22 @@ Dependencies between workflows are declared with FileFrom / ValueFrom.
 # POSSIBILITY OF SUCH DAMAGE.
 
 import asyncio
+import glob
 import hashlib
 import os
 import shutil
+import subprocess
+import time
 import uuid
+from dataclasses import dataclass
 from logging import getLogger
 
-from ._job import JobSubmission
+import toml
+
+from ._error_estimator import read_accumulated_measurement_steps
+from ._job import JobSubmission, get_num_mpi, load_queue_data
 from ._phase import ScientificPhase, require_action
+from .output_parser import OUTPUT_FILENAME, PER_RANK_VERBOSITIES, finished_runs, job_run, new_tool_record, tool_record_count
 from .state import (
     CompletionStatus,
     WorkflowStatus,
@@ -65,6 +73,96 @@ from .state import (
 )
 
 logger = getLogger("jqmc-workflow").getChild(__name__)
+
+
+# Ordered optional Jastrow arguments shared by TREXIO and QE conversion.
+_JASTROW_OPTION_FLAGS = (
+    ("j1_parameter", "-j1"),
+    ("j1_type", "--jastrow-1b-type"),
+    ("j2_parameter", "-j2"),
+    ("j2_type", "--jastrow-2b-type"),
+    ("j3_basis_type", "-j3"),
+    ("jastrow_dtn", "--jastrow-dtn"),
+    ("dtn_c", "--dtn-C"),
+    ("dtn_n_u", "--dtn-Nu"),
+    ("dtn_n_chi", "--dtn-Nchi"),
+    ("dtn_n_eN", "--dtn-NeN"),
+    ("dtn_n_ee", "--dtn-Nee"),
+)
+
+
+def reject_per_rank_verbosity(verbosity) -> None:
+    """Refuse a per-rank ``verbosity`` for a jqmc workflow.
+
+    With ``mpi-low``, ``mpi-high`` or ``mpi-devel`` jqmc prints nothing to
+    standard output and writes only per-rank files
+    (``log_jqmc_mpirank_N.log``, ``jqmc_output_mpirank_N.jsonl``) instead
+    of ``jqmc_output.jsonl``, from which the workflows read the results.
+
+    Raises:
+        ValueError: *verbosity* is a per-rank verbosity.
+    """
+    if verbosity in PER_RANK_VERBOSITIES:
+        raise ValueError(
+            f"verbosity={verbosity!r} is not supported by the jqmc workflows: the per-rank verbosities "
+            f"({', '.join(PER_RANK_VERBOSITIES)}) print only per-rank log files, which the workflows do not "
+            f"fetch; they are meant for running jqmc by hand. Use 'low', 'high' or 'devel'."
+        )
+
+
+@dataclass(frozen=True)
+class _PilotRun:
+    """The pilot job of an automatic workflow and the values it ran with.
+
+    The pilot estimate combines the error bar of this pilot only with these
+    values, so the error, the sample count and the walker population all come
+    from the same run.
+
+    Attributes:
+        input_file (str):
+            Basename of its input TOML.
+        output_file (str):
+            Basename of its stdout capture.
+        parameters (dict):
+            Its input TOML, as written when it was submitted.
+        num_steps (int):
+            ``num_mcmc_steps`` of its input (MCMC steps per optimization step for VMC).
+        measurement_steps (int):
+            Measurement steps its error bar is computed from: for MCMC and
+            LRDMC the steps its checkpoint holds after the discarded ones,
+            which are fewer than *num_steps* minus the warm-up when the run
+            stopped at ``max_time``.
+        num_walkers (int):
+            ``[control] number_of_walkers`` of its input (walkers per MPI process).
+        num_mpi (int):
+            MPI process count of the queue it was submitted to.
+        wall_sec (float):
+            Wall time this launch spent on it (about 0 when it had finished before).
+    """
+
+    input_file: str
+    output_file: str
+    parameters: dict
+    num_steps: int
+    measurement_steps: int
+    num_walkers: int
+    num_mpi: int
+    wall_sec: float
+
+
+def _pilot_values(input_path: str, section: str) -> tuple[dict, int, int] | None:
+    """``(parameters, num_steps, num_walkers)`` of the pilot input *input_path*, or *None* when they are not recorded there."""
+    if not os.path.isfile(input_path):
+        return None
+    try:
+        parameters = toml.load(input_path)
+    except (OSError, ValueError):
+        return None
+    num_steps = parameters.get(section, {}).get("num_mcmc_steps")
+    num_walkers = parameters.get("control", {}).get("number_of_walkers")
+    if not isinstance(num_steps, int) or not isinstance(num_walkers, int):
+        return None
+    return parameters, num_steps, num_walkers
 
 
 # ===================================================================
@@ -152,10 +250,10 @@ class ValueFrom:
               ``extrapolated_energy_error``, ``per_alat_results``, ...
 
     Examples:
-        Feed the MCMC energy into an LRDMC workflow as ``trial_energy``::
+        Feed the MCMC energy into an LRDMC workflow as ``E_scf``::
 
             LRDMC_Workflow(
-                trial_energy=ValueFrom("mcmc-run", "energy"),
+                E_scf=ValueFrom("mcmc-run", "energy"),
                 ...
             )
 
@@ -201,7 +299,7 @@ class Workflow:
             inner workflow.
         cleanup_patterns (list[str], optional):
             Glob patterns for files to delete after the workflow completes
-            successfully (e.g. ``["restart.h5", "hamiltonian_opt*.h5"]``).
+            successfully (e.g. ``["restart.h5", "hamiltonian_data_opt_step_*.h5"]``).
             Local files matching the patterns are always removed.  Remote
             files are removed only when the workflow targets a remote
             machine.  Default is *None* (empty list -- no cleanup).
@@ -396,6 +494,24 @@ class Workflow:
         """
         return False
 
+    #: Glob patterns, in priority order, of the checkpoint a continuation job
+    #: restarts from (:meth:`_find_restart_chk`).  Set by the workflows whose
+    #: jobs are ``jqmc`` driver runs (VMC, MCMC, LRDMC); empty otherwise.
+    _restart_chk_patterns: tuple[str, ...] = ()
+
+    def _find_restart_chk(self, work_dir: str) -> str | None:
+        """Basename of the restart checkpoint in *work_dir*, or *None* when there is none.
+
+        The first pattern of :attr:`_restart_chk_patterns` with a match
+        wins, and of its matches the lexicographically last one.  A matching
+        directory (a twist checkpoint ``restart.h5/``) is returned as well.
+        """
+        for pattern in self._restart_chk_patterns:
+            matches = sorted(glob.glob(os.path.join(work_dir, pattern)))
+            if matches:
+                return os.path.basename(matches[-1])
+        return None
+
     # -- Full lifecycle (backward-compatible) ----------------------
 
     async def async_launch(self):
@@ -412,9 +528,9 @@ class Workflow:
         """
         return asyncio.run(self.async_launch())
 
-    # -- Phased execution (MCP interactive mode) -------------------
+    # -- Phased execution (for an external driver) -----------------
     #
-    # Used by MCP tools: submit(action) -> poll() -> collect().
+    # Used by an external driver: submit(action) -> poll() -> collect().
     # submit() starts run() as a background asyncio.Task.
     #
     # Usage pattern::
@@ -429,7 +545,7 @@ class Workflow:
 
         Args:
             action (str):
-                MCP tool name (e.g. ``"run_vmc"``).  Checked against
+                Action name (e.g. ``"run_vmc"``).  Checked against
                 :func:`allowed_actions` for the current phase and status.
 
         Returns:
@@ -566,7 +682,7 @@ class Workflow:
                 Additional files to upload with the job (e.g. checkpoint).
             fetch_from_objects (list, optional):
                 Glob patterns for files to fetch.  Defaults to
-                ``["*.h5", output_file]``.
+                ``["*.h5", output_file, "jqmc_output.jsonl"]``.
             queue_label (str, optional):
                 Override for the queue label.
             step (int, optional):
@@ -577,11 +693,14 @@ class Workflow:
                 naming.
         """
         if fetch_from_objects is None:
-            fetch_from_objects = ["*.h5", output_file]
+            fetch_from_objects = ["*.h5", output_file, OUTPUT_FILENAME]
 
+        # ``jqmc_output.jsonl`` is optional in the transfer: a jqmc run that
+        # died before writing it is reported by the completion check
+        # (validate_completion), which judges every job by its run there.
         # Include scheduler stdout/stderr in fetch list when queuing.
         # These are non-essential: warn (not error) if missing on server.
-        optional_fetch = []
+        optional_fetch = [OUTPUT_FILENAME]
         job_tmp = self._make_job(input_file, output_file, queue_label=queue_label, run_id=run_id)
         try:
             if job_tmp.server_machine.queuing:
@@ -689,6 +808,7 @@ class Workflow:
                 job_stdout=job.job_stdout if job.server_machine.queuing else "",
                 job_stderr=job.job_stderr if job.server_machine.queuing else "",
                 queue_label=queue_label or self.queue_label,
+                num_mpi=get_num_mpi(job.queue_data),
             )
 
             while job.jobcheck():
@@ -726,6 +846,387 @@ class Workflow:
             command=self._get_command(input_file),
         )
 
+    async def _run_pilot(self, pilot_dir: str, section: str, write_input, count_measurements) -> _PilotRun:
+        """Run the pilot job (step 0) of *pilot_dir*, or reuse the one an earlier launch submitted.
+
+        A pilot recorded as submitted, completed or fetched by an earlier launch
+        is not submitted again; it is waited for or fetched as needed, and the
+        values it ran with are read from its own records: the step count
+        (``[section] num_mcmc_steps``) and the walkers per process
+        (``[control] number_of_walkers``) from its input file, the MPI process
+        count from its job record (``num_mpi``, written at submission), and the
+        measurement steps its error bar is computed from from
+        *count_measurements*.  The current ``pilot_steps``, walkers and
+        ``pilot_queue_label`` do not apply to it.  A pilot whose records lack
+        any of these values (an input file that is gone or is of another mode,
+        a job submitted by a version that did not record ``num_mpi``, or a
+        checkpoint whose measurement count cannot be read) is not reused: once
+        it has finished, its job record is set to ``cancelled`` and a new pilot
+        is submitted with the current settings.
+
+        Args:
+            pilot_dir (str):
+                Directory of the pilot job.
+            section (str):
+                TOML section holding ``num_mcmc_steps`` (``"mcmc"``, ``"vmc"``,
+                ``"lrdmc-tau"`` or ``"lrdmc-bra"``).
+            write_input (callable):
+                ``write_input(path)`` writes the input of a new pilot with the
+                current settings.
+            count_measurements (callable):
+                ``count_measurements(parameters)`` returns the measurement steps
+                the error bar of the finished pilot with input *parameters* is
+                computed from, or *None* when they cannot be established.
+
+        Returns:
+            _PilotRun: The pilot and the values it ran with.
+
+        Raises:
+            RuntimeError: A new pilot left no input values or no measurement count.
+        """
+        recorded = get_job_by_step(pilot_dir, 0)
+        status = recorded.get("status")
+        if status in ("fetched", "submitted", "completed"):
+            input_file = recorded["input_file"]
+            output_file = recorded["output_file"]
+            if status == "fetched":
+                logger.info(f"  {input_file}: pilot already fetched. Not submitted again.")
+            else:
+                logger.info(f"  {input_file}: pilot already {status}. Resuming...")
+            pilot_t0 = time.monotonic()
+            await self._submit_and_wait(
+                input_file,
+                output_file,
+                work_dir=pilot_dir,
+                queue_label=self.pilot_queue_label,
+                step=0,
+                run_id=recorded.get("run_id", ""),
+            )
+            wall_sec = time.monotonic() - pilot_t0
+            num_mpi = get_job(pilot_dir, input_file).get("num_mpi")
+            values = _pilot_values(os.path.join(pilot_dir, input_file), section)
+            measurement_steps = count_measurements(values[0]) if values is not None else None
+            if values is not None and isinstance(num_mpi, int) and measurement_steps is not None:
+                parameters, num_steps, num_walkers = values
+                logger.info(
+                    f"  {input_file}: reused with the values it ran with: {num_steps} steps "
+                    f"({measurement_steps} measurement steps), {num_walkers} walkers x {num_mpi} MPI processes."
+                )
+                return _PilotRun(
+                    input_file, output_file, parameters, num_steps, measurement_steps, num_walkers, num_mpi, wall_sec
+                )
+            logger.warning(
+                f"  {input_file}: the pilot job does not record the steps, walkers per process, MPI processes "
+                f"and measurement steps it ran with; it is not reused. Submitting a new pilot."
+            )
+            update_job(pilot_dir, input_file, status="cancelled")
+
+        run_id = self._new_run_id()
+        input_file = self._input_filename(0, run_id)
+        output_file = self._output_filename(0, run_id)
+        input_path = os.path.join(pilot_dir, input_file)
+        write_input(input_path)
+        num_mpi = get_num_mpi(load_queue_data(self.server_machine_name, self.pilot_queue_label))
+        logger.info(f"  {input_file}: new pilot (queue: {self.pilot_queue_label}, {num_mpi} MPI processes)")
+        pilot_t0 = time.monotonic()
+        await self._submit_and_wait(
+            input_file, output_file, work_dir=pilot_dir, queue_label=self.pilot_queue_label, step=0, run_id=run_id
+        )
+        wall_sec = time.monotonic() - pilot_t0
+        values = _pilot_values(input_path, section)
+        if values is None:
+            raise RuntimeError(
+                f"The pilot input {input_path} has no [{section}] num_mcmc_steps or [control] number_of_walkers."
+            )
+        parameters, num_steps, num_walkers = values
+        measurement_steps = count_measurements(parameters)
+        if measurement_steps is None:
+            raise RuntimeError(
+                f"The pilot {input_file} in {pilot_dir} left no readable count of measurement steps: "
+                f"no checkpoint, a checkpoint without its step counter, or no step after the discarded "
+                f"warm-up (and collection) steps. Cannot estimate the production steps."
+            )
+        return _PilotRun(input_file, output_file, parameters, num_steps, measurement_steps, num_walkers, num_mpi, wall_sec)
+
+
+class _EstimatorWorkflow(Workflow):
+    """Base of the workflows whose energy and forces ``jqmc-tool`` estimates from the checkpoint.
+
+    :class:`~jqmc_workflow.mcmc_workflow.MCMC_Workflow` and
+    :class:`~jqmc_workflow.lrdmc_workflow.LRDMC_Workflow` post-process their
+    runs identically, apart from the ``jqmc-tool`` subcommand and the binning
+    options:
+
+    * the energy (and the passive MPC correction) is
+      ``jqmc-tool <subcommand> compute-energy <restart_chk> <options>``, and
+      the forces, when the run did not report them, are
+      ``jqmc-tool <subcommand> compute-force <restart_chk> <options>``; each
+      result is the one record the invocation appends to
+      ``jqmc_tool_output.jsonl`` in the job directory;
+    * the energy is computed from the checkpoint each time it is needed;
+      it is not cached in ``workflow_state.toml``;
+    * the forces, the stress tensor and the pressure of a run are read from
+      ``jqmc_output.jsonl``.
+
+    A subclass sets :attr:`_tool_subcommand` and implements
+    :meth:`_estimator_options`.
+    """
+
+    #: ``jqmc-tool`` subcommand of the driver (``"mcmc"`` or ``"lrdmc"``).
+    _tool_subcommand: str
+
+    def _checkpoint_measurement_steps(self, work_dir: str) -> int | None:
+        """Measurement steps of the restart checkpoint in *work_dir* that ``compute-energy`` bins.
+
+        The checkpoint's step counter minus the steps ``compute-energy``
+        discards with the current options: the warm-up steps (``-w``) and, for
+        LRDMC, the weight-collection steps (``-c``)
+        (:func:`~jqmc_workflow._error_estimator.read_accumulated_measurement_steps`).
+        This is the count behind the error bar of the checkpoint, also for a
+        run that stopped at ``max_time`` before its planned steps.
+
+        Returns:
+            int | None: The count, or *None* when there is no checkpoint, its
+            counter cannot be read, or no step is left after the discarded ones.
+        """
+        restart_chk = self._find_restart_chk(work_dir)
+        if restart_chk is None:
+            return None
+        options = dict(self._estimator_options())
+        measured = read_accumulated_measurement_steps(
+            os.path.join(work_dir, restart_chk),
+            warmup=options["-w"],
+            collect_steps=options.get("-c", 0),
+        )
+        if measured is None or measured <= 0:
+            return None
+        return measured
+
+    def _estimator_options(self) -> tuple[tuple[str, int], ...]:
+        """The binning options of ``compute-energy`` and ``compute-force``, in command-line order.
+
+        Returns:
+            One ``(flag, value)`` per option: the ``jqmc-tool`` flag (``-b``
+            bin blocks, ``-w`` warmup steps and, for LRDMC, ``-c`` collect
+            steps) and the workflow's current value.
+        """
+        raise NotImplementedError
+
+    def _record_mpc_correction(self, dE_mpc: float | None, dE_mpc_error: float | None):
+        """Publish the MPC correction into ``output_values`` when present.
+
+        MPC is a passive, energy-only finite-size correction: ``energy``
+        stays the pure-Ewald value and the consumer forms
+        ``energy + dE_mpc`` itself, so the two error bars stay
+        separable.  The keys are left absent for a run without MPC.
+
+        Args:
+            dE_mpc (float or None):
+                ``dE_MPC`` from ``jqmc-tool <subcommand> compute-energy``.
+            dE_mpc_error (float or None):
+                Statistical error on the above.
+        """
+        if dE_mpc is None:
+            return
+        self.output_values["dE_mpc"] = dE_mpc
+        self.output_values["dE_mpc_error"] = dE_mpc_error
+
+    def _run_tool(self, command: str, restart_chk: str, work_dir: str) -> dict | None:
+        """Run ``jqmc-tool <subcommand> <command> <restart_chk> <options>`` in *work_dir*.
+
+        Args:
+            command (str):
+                ``"compute-energy"`` or ``"compute-force"``.
+            restart_chk (str):
+                Checkpoint filename (basename).
+            work_dir (str):
+                Directory in which to run the command.
+
+        Returns:
+            dict or None:
+                The result record this invocation appended to
+                ``jqmc_tool_output.jsonl``; *None* (logged) when
+                ``jqmc-tool`` is not found or fails.
+
+        Raises:
+            RuntimeError:
+                ``jqmc-tool`` succeeded but did not append exactly one
+                ``<subcommand> <command>`` result record
+                (:func:`~jqmc_workflow.output_parser.new_tool_record`).
+        """
+        cmd = ["jqmc-tool", self._tool_subcommand, command, restart_chk]
+        for flag, value in self._estimator_options():
+            cmd += [flag, str(value)]
+        logger.info(f"  Running: {' '.join(cmd)}")
+        count = tool_record_count(work_dir)
+        try:
+            subprocess.run(
+                cmd,
+                shell=False,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                check=True,
+                cwd=work_dir,
+            )
+        except FileNotFoundError as e:
+            logger.error(f"{command}: '{cmd[0]}' not found on PATH ({e})")
+            return None
+        except subprocess.CalledProcessError as e:
+            logger.error(f"{command} failed: {e.stderr}")
+            return None
+        return new_tool_record(work_dir, count, f"{self._tool_subcommand} {command}")
+
+    def _compute_energy(self, restart_chk: str, work_dir: str, with_mpc: bool = False):
+        """Run ``jqmc-tool <subcommand> compute-energy`` against *restart_chk*.
+
+        Always invokes ``jqmc-tool`` so that the returned (energy, error)
+        are those of the current checkpoint and post-processing settings.
+        The values are read at full precision from the record that this
+        invocation appends to ``jqmc_tool_output.jsonl`` in *work_dir*.
+        MPC is a passive, energy-only finite-size correction, so ``energy``
+        is the pure-Ewald value and the consumer forms ``energy + dE_mpc``
+        itself -- keeping the two error bars separable.
+
+        Args:
+            restart_chk (str):
+                Checkpoint filename (basename).
+            work_dir (str):
+                Directory in which to run the command.
+            with_mpc (bool, optional):
+                Also return the MPC finite-size correction (*None* when
+                the run had ``mpc = false``).  Default *False* keeps the
+                ``(energy, error)`` return shape.
+
+        Returns:
+            tuple:
+                ``(energy, error)``, or ``(energy, error, dE_mpc,
+                dE_mpc_error)`` when *with_mpc*.  All-*None* when the
+                command is not found or fails.
+
+        Raises:
+            RuntimeError:
+                The command succeeded but did not append exactly one
+                ``<subcommand> compute-energy`` result record
+                (:func:`~jqmc_workflow.output_parser.new_tool_record`).
+        """
+        record = self._run_tool("compute-energy", restart_chk, work_dir)
+        if record is None:
+            return (None, None, None, None) if with_mpc else (None, None)
+        energy, error = record["energy"], record["energy_error"]
+        if not with_mpc:
+            return energy, error
+        return energy, error, record["dE_mpc"], record["dE_mpc_error"]
+
+    def _compute_force(self, restart_chk: str, work_dir: str, input_file: str | None = None):
+        """Read the forces of the job *input_file* or run ``jqmc-tool <subcommand> compute-force``.
+
+        When *input_file* is given, the forces are those of the job's run in
+        ``jqmc_output.jsonl`` (``atomic_forces``).  Otherwise, or when that
+        run has no forces, ``jqmc-tool`` computes them from *restart_chk* and
+        they are read from the record it appends to ``jqmc_tool_output.jsonl``.
+
+        Args:
+            restart_chk (str):
+                Checkpoint filename (basename).
+            work_dir (str):
+                Directory in which to run the command.
+            input_file (str, optional):
+                Input TOML (basename) of the ``jqmc`` job.
+
+        Returns:
+            list of dict or None:
+                Each dict has keys ``label``, ``Fx``, ``Fx_err``,
+                ``Fy``, ``Fy_err``, ``Fz``, ``Fz_err``.
+                Returns *None* on failure.
+
+        Raises:
+            RuntimeError:
+                ``jqmc-tool`` succeeded but did not append exactly one
+                ``<subcommand> compute-force`` result record.
+        """
+        forces = None
+        if input_file is not None:
+            run = job_run(work_dir, input_file)
+            forces = run["atomic_forces"] if run is not None else None
+            if forces:
+                logger.info(f"  Forces of the run of {input_file} (jqmc-tool skipped):")
+        if not forces:
+            record = self._run_tool("compute-force", restart_chk, work_dir)
+            if record is None:
+                return None
+            forces = record["atomic_forces"]
+        for f in forces or []:
+            logger.info(
+                f"  {f['label']:8s}"
+                f" Fx={f['Fx']:+.6f}+-{f['Fx_err']:.6f}"
+                f" Fy={f['Fy']:+.6f}+-{f['Fy_err']:.6f}"
+                f" Fz={f['Fz']:+.6f}+-{f['Fz_err']:.6f}"
+                f" Ha/bohr"
+            )
+        return forces
+
+    def _compute_stress(self, work_dir: str, input_file: str | None = None):
+        """Read the stress tensor and the pressure of the job *input_file*.
+
+        Stress-only mirror of the fast path of :meth:`_compute_force`:
+        ``jqmc-tool`` has no ``compute-stress`` subcommand, so the tables
+        are those of the jqmc run in ``jqmc_output.jsonl``
+        (``stress_tensor``, ``pressure``), present when the run was
+        launched with ``compute_stress=True``.  For LRDMC both drivers,
+        lrdmc-bra (GFMC_n) and lrdmc-tau (GFMC_t), write the same tables.
+
+        Args:
+            work_dir: Directory of the job.
+            input_file: Input TOML (basename) of the ``jqmc`` job.  If
+                *None*, the last run of *work_dir* that ended normally is
+                used (covers re-estimation paths that don't track the
+                per-step filename).
+
+        Returns:
+            ``(stress_dict, pressure_dict)`` -- either entry may be
+            *None* if the corresponding table is absent, both when there
+            is no such run.
+        """
+        if input_file is None:
+            runs = finished_runs(work_dir)
+            run = runs[-1] if runs else None
+        else:
+            run = job_run(work_dir, input_file)
+        if run is None:
+            return None, None
+        stress, pressure = run["stress_tensor"], run["pressure"]
+        name = run["input_parameters"]["input_file"]
+        if stress is not None:
+            logger.info(
+                f"  Stress of the run of {name}: "
+                f"sigma_xx={stress['sigma_xx']:+.6f}+-{stress['sigma_xx_err']:.6f} Ha/bohr^3, "
+                f"sigma_yy={stress['sigma_yy']:+.6f}+-{stress['sigma_yy_err']:.6f} Ha/bohr^3, "
+                f"sigma_zz={stress['sigma_zz']:+.6f}+-{stress['sigma_zz_err']:.6f} Ha/bohr^3"
+            )
+        if pressure is not None:
+            logger.info(
+                f"  Pressure of the run of {name}: P_hydro={pressure['P_hydro']:+.6f}+-{pressure['P_hydro_err']:.6f} Ha/bohr^3"
+            )
+        return stress, pressure
+
+    def _update_force_and_stress(self, restart_chk: str, work_dir: str, input_file: str | None) -> None:
+        """Compute requested observables for one input and record the available results.
+
+        The caller owns the energy/checkpoint gate and the input selection.
+        Forces are computed and recorded before stress and pressure.
+        """
+        if self.atomic_force:
+            forces = self._compute_force(restart_chk, work_dir=work_dir, input_file=input_file)
+            if forces is not None:
+                self.output_values["forces"] = forces
+        if self.compute_stress:
+            stress, pressure = self._compute_stress(work_dir=work_dir, input_file=input_file)
+            if stress is not None:
+                self.output_values["stress"] = stress
+            if pressure is not None:
+                self.output_values["pressure"] = pressure
+
 
 # ===================================================================
 #  Container
@@ -757,9 +1258,9 @@ class Container:
         input_files (list[str | FileFrom]):
             Files to copy into the project directory before launch.
             Items may be plain paths or :class:`FileFrom` objects.
-        rename_input_files (list[str], optional):
-            If provided (same length as *input_files*), each copied file
-            is renamed to the corresponding entry.
+        rename_input_files (list[str | None], optional):
+            Entry *i* renames input *i*; a ``None`` entry or a missing
+            trailing entry keeps the source basename.
         workflow (Workflow):
             The inner :class:`Workflow` instance to execute.
 
@@ -1158,7 +1659,8 @@ class Container:
 
         Args:
             action (str):
-                MCP tool name for action validation.
+                Action name (e.g. ``"run_vmc"``).  Currently not
+                validated by :class:`Container`.
 
         Returns:
             dict:

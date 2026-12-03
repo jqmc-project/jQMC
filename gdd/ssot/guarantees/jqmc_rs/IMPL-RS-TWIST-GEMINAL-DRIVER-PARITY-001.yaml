@@ -20,7 +20,7 @@ required_evidence:
   nodes:
   - pytest_node: tests/test_rs_kernel/test_twist_geminal_driver_rust_xla.py::test_twist_geminal_gfmc_rust_matches_xla
     executable_checks:
-      d8-n-434:
+      pair-n-434:
         site: tests/test_rs_kernel/test_twist_geminal_driver_rust_xla.py::test_twist_geminal_gfmc_rust_matches_xla#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -33,10 +33,7 @@ required_evidence:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-          mixed:
-            policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-      d8-n-435:
+      pair-n-435:
         site: tests/test_rs_kernel/test_twist_geminal_driver_rust_xla.py::test_twist_geminal_gfmc_rust_matches_xla#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -49,10 +46,7 @@ required_evidence:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-          mixed:
-            policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {case: agp, driver: n}
     - {case: agp, driver: t}
@@ -61,7 +55,7 @@ required_evidence:
     - {case: sd_untied, driver: n}
     - {case: sd_untied, driver: t}
   - pytest_node: tests/test_rs_kernel/test_twist_geminal_driver_rust_xla.py::test_twist_geminal_mcmc_as_guide_tracks_accepted_state
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases: [{}]
     executable_checks:
       initial-guide-matrix-anchor:
@@ -71,7 +65,6 @@ required_evidence:
         reference: {role: independent-geminal-svd-as-factors, expression: reference_factors}
         precision:
           full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [det_eval, det_ratio]}
-          mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [det_eval, det_ratio]}
       native-sweep-guide-anchor:
         site: tests/test_rs_kernel/test_twist_geminal_driver_rust_xla.py::test_twist_geminal_mcmc_as_guide_tracks_accepted_state#comparison-2
         comparator: numpy.testing.assert_allclose
@@ -79,18 +72,18 @@ required_evidence:
         reference: {role: independently-anchored-initial-as-factors, expression: initial_factors}
         precision:
           full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [det_eval, det_ratio]}
-          mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [det_eval, det_ratio]}
   - pytest_node: tests/test_rs_kernel/test_twist_geminal_driver_rust_xla.py::test_twist_geminal_mcmc_rust_matches_xla
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {case: agp}
     - {case: agpn}
     - {case: sd_untied}
     - {case: sd_tr}
+    - {case: sd_tr-geminal-basis}
 - verdict_method: VM-ERROR-DISPOSITION-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_twist_geminal_driver_rust_xla.py::test_twist_geminal_mcmc_energy_chunk_refuses_injected_inputs
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {case: agp}
     - {case: agpn}

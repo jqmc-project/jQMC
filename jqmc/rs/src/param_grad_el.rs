@@ -105,7 +105,7 @@ pub(crate) fn gem_forward(
 /// `Some(g_inv)` skips the fresh LU; the MCMC
 /// observable HF-force / drift path threads the Sherman-Morrison running inverse
 /// the sweep emits, matching the e_L port's
-/// `compute_grads_and_laplacian_ln_det_with_inv`. The fresh LU can NaN at a
+/// `compute_grads_and_laplacian_ratio_det_with_inv`. The fresh LU can NaN at a
 /// near-singular geminal whereas the AS-regularized SM inverse is stable
 /// (jqmc `compute_local_energy_fast` docstring). `None` = fresh LU (every existing
 /// caller: value/param-grad/stress/LRDMC re-eval paths stay bit-identical). This
@@ -166,8 +166,10 @@ pub(crate) fn gem_forward_gi_cut_tables(
         None => orb_value_grad_lap_cut(orb, r, fast_cut),
         Some([x, y, z, l]) => {
             // the value table of `orb_value_grad_lap_cut` (fused value kernel, MO projection)
-            debug_assert!(orb.pw.is_none() && orb.bspline.is_none());
-            let av = crate::atomic_orbital::compute_aos_fused_value(&orb.aos, r);
+            let aos = orb
+                .sole_gto()
+                .expect("carried tables require one GTO child");
+            let av = crate::atomic_orbital::compute_aos_fused_value(aos, r);
             let c = orb
                 .mo_coefficients
                 .as_ref()
@@ -189,8 +191,8 @@ pub(crate) fn gem_forward_gi_cut_tables(
     let (od_fused, gxd, gyd, gzd, lap_dn) = fields(&gem.orb_dn, &r_dn, t_dn);
     // A running MCMC/GFMC inverse is maintained from the standalone value-only
     // determinant-ratio tables. The kinetic forward, however, uses the values
-    // emitted by the fused value/grad/lap kernel. Mixed precision makes these
-    // two value tables numerically distinct, so retain both instead of silently
+    // emitted by the fused value/grad/lap kernel. The two value tables can
+    // differ by accumulation order, so retain both instead of silently
     // treating them as one primal. The fresh route owns only the fused primal
     // and therefore needs no separate value-only AO evaluation.
     let (ou, od) = if g_inv.is_some() {
@@ -539,86 +541,6 @@ pub(crate) fn jastrow_grads_cut(
     (gu, gd)
 }
 
-/// Jastrow drift from the channels that must be RECOMPUTED per configuration.
-///
-/// The split is by CAPABILITY, not by channel identity: a channel appears here
-/// when it has no rank-one move delta, and in
-/// [`jastrow_drift_move_delta`] when it has one. A mesh caller therefore states
-/// the move and never names a channel; this function decides which channels
-/// contribute to each side.
-///
-/// Callers that want the whole Jastrow drift at one configuration want
-/// [`jastrow_grads`] instead.
-pub(crate) fn jastrow_grads_recomputed_channels(
-    jastrow: Option<&JastrowData>,
-    j3_orb: Option<&OrbData>,
-    j3_jm: Option<&ArrayView2<f64>>,
-    r_up: &ArrayView2<f64>,
-    r_dn: &ArrayView2<f64>,
-) -> (Array2<f64>, Array2<f64>) {
-    let mut gu = Array2::<f64>::zeros((r_up.nrows(), 3));
-    let mut gd = Array2::<f64>::zeros((r_dn.nrows(), 3));
-    if let Some(jd) = jastrow {
-        if let Some(ob) = &jd.one_body {
-            let (g_up, _) = crate::jastrow_factor::j1_grad_lap_one_spin(ob, r_up);
-            let (g_dn, _) = crate::jastrow_factor::j1_grad_lap_one_spin(ob, r_dn);
-            gu += &g_up;
-            gd += &g_dn;
-        }
-        if let Some(tb) = &jd.two_body {
-            let (g_up, g_dn, _, _) = crate::jastrow_factor::j2_grad_lap(tb, r_up, r_dn);
-            gu += &g_up;
-            gd += &g_dn;
-        }
-    }
-    if let (Some(orb), Some(jm)) = (j3_orb, j3_jm) {
-        let (j3u, j3d, _, _) = compute_grads_and_laplacian_jastrow_three_body(orb, jm, r_up, r_dn);
-        gu += &j3u;
-        gd += &j3d;
-    }
-    (gu, gd)
-}
-
-/// Jastrow drift CHANGE from the channels that expose a rank-one move delta,
-/// for the one-electron move `(is_up, li) -> new_pos` off the base configuration.
-///
-/// Twin of [`jastrow_grads_recomputed_channels`]: between them the two cover
-/// every channel exactly once, so `recomputed(moved) - recomputed(base) +
-/// move_delta(base -> moved)` is the whole Jastrow drift change. `None` means no
-/// active channel offers a delta, i.e. the recompute difference is already
-/// complete.
-#[allow(dead_code)]
-pub(crate) fn jastrow_drift_move_delta(
-    jastrow: Option<&JastrowData>,
-    r_up: &ArrayView2<f64>,
-    r_dn: &ArrayView2<f64>,
-    is_up: bool,
-    li: usize,
-    new_pos: [f64; 3],
-) -> Option<(Array2<f64>, Array2<f64>)> {
-    let dtn = jastrow?.dtn.as_ref()?;
-    Some(crate::dtn::dtn_drift_move_delta(
-        dtn, r_up, r_dn, is_up, li, new_pos,
-    ))
-}
-
-/// Nuclear-Pulay counterpart of [`jastrow_drift_move_delta`]: the `d/dR` change
-/// contributed by the rank-one channels for the same one-electron move.
-#[allow(dead_code)]
-pub(crate) fn jastrow_pulay_move_delta(
-    jastrow: Option<&JastrowData>,
-    r_up: &ArrayView2<f64>,
-    r_dn: &ArrayView2<f64>,
-    is_up: bool,
-    li: usize,
-    new_pos: [f64; 3],
-) -> Option<Array2<f64>> {
-    let dtn = jastrow?.dtn.as_ref()?;
-    Some(crate::forces_dtn::grad_j_dtn_wrt_r_atom_move_delta(
-        dtn, r_up, r_dn, is_up, li, new_pos,
-    ))
-}
-
 /// Home-cell wrap of both spin coordinate blocks for the AO-evaluation half of a
 /// `dT/dp` observable -- the same "periodicity guarantor" contract as
 /// [`crate::determinant::compute_grads_and_laplacian_ln_det`] and
@@ -646,8 +568,12 @@ pub(crate) fn wrap_both(
     r_dn: &ArrayView2<f64>,
 ) -> (Array2<f64>, Array2<f64>) {
     (
-        crate::atomic_orbital::wrap_r(&gem.orb_up.aos, r_up),
-        crate::atomic_orbital::wrap_r(&gem.orb_dn.aos, r_dn),
+        gem.orb_up
+            .wrap_electrons(r_up)
+            .unwrap_or_else(|| r_up.to_owned()),
+        gem.orb_dn
+            .wrap_electrons(r_dn)
+            .unwrap_or_else(|| r_dn.to_owned()),
     )
 }
 
@@ -807,13 +733,31 @@ pub fn grad_t_mo_gi(
         // the `mo_coefficients` column order, so `dT/dC` covers every AO -- not just
         // the GTO block (the composite/plane-wave gap).
         let (av, gx, gy, gz, lap) = crate::determinant::aos_stack_value_grad_lap(orb, r);
-        let mut gc = bar_orb_fused.dot(&av.t()) + bar_lap.dot(&lap.t());
-        gc = if g_inv.is_some() {
-            gc + bar_orb_inverse.dot(&orb.eval_aos(r).t())
+        let value_inverse = if g_inv.is_some() {
+            bar_orb_inverse.dot(&orb.eval_aos(r).t())
         } else {
-            gc + bar_orb_inverse.dot(&av.t())
+            bar_orb_inverse.dot(&av.t())
         };
-        gc = gc + bar_g[0].dot(&gx.t()) + bar_g[1].dot(&gy.t()) + bar_g[2].dot(&gz.t());
+        // Every term is one (n_mo, n_ao) block of dT/dC. Sum them shape-checked: an
+        // AO stack that misses a composite child is refused here, never broadcast.
+        let terms = [
+            bar_orb_fused.dot(&av.t()),
+            bar_lap.dot(&lap.t()),
+            value_inverse,
+            bar_g[0].dot(&gx.t()),
+            bar_g[1].dot(&gy.t()),
+            bar_g[2].dot(&gz.t()),
+        ];
+        let shape = (bar_orb_fused.nrows(), orb.ao_count());
+        let mut gc = Array2::<f64>::zeros(shape);
+        for term in &terms {
+            assert_eq!(
+                term.dim(),
+                shape,
+                "dT/dC term must be (n_mo, n_ao) over every composite child"
+            );
+            gc += term;
+        }
         gc
     };
     let mut gc_up = to_c(
@@ -1061,7 +1005,17 @@ pub fn grad_t_j3(
         rw_up,
         rw_dn,
     );
-    let (r_up, r_dn) = (rw_up, rw_dn);
+    // The J3 orbital field is evaluated at the J3 leaf's own home-cell wrap, not
+    // the determinant's (a periodic pGTO J3 beside a B-spline / PW determinant, #1282).
+    let (j3w_up, j3w_dn) = (
+        j3_orb
+            .wrap_electrons(r_up)
+            .unwrap_or_else(|| r_up.to_owned()),
+        j3_orb
+            .wrap_electrons(r_dn)
+            .unwrap_or_else(|| r_dn.to_owned()),
+    );
+    let (r_up, r_dn) = (&j3w_up.view(), &j3w_dn.view());
     let (a_up, gxu, gyu, gzu, la_up) = orb_value_grad_lap(j3_orb, r_up);
     let (a_dn, gxd, gyd, gzd, la_dn) = orb_value_grad_lap(j3_orb, r_dn);
     let ga_up = [gxu, gyu, gzu];

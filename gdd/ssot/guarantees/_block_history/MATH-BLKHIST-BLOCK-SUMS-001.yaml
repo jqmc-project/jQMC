@@ -1,0 +1,28 @@
+id: MATH-BLKHIST-BLOCK-SUMS-001
+kind: mathematical
+name: Block rows reproduce the weighted sums of their steps
+plain_language: >-
+  A history row holds the sum of the weights of its block and, for every other quantity, the weighted mean over the
+  block, so the weight times the mean is the weighted sum of the steps. This holds for steps written in slabs whose
+  boundaries fall inside blocks, for a list-backed store written one step at a time, for a trailing partial block,
+  and after merging consecutive rows by an integer factor with a short last group; a group of zero weight keeps its
+  first row. With block length 1 the stored bytes are the input bytes. Real and complex values; weights chosen so
+  that every block mean is an exact binary fraction, hence exact comparison in both precision modes.
+verdict_methods: [VM-MATH-REVIEWED-IDENTITY-001]
+required_evidence:
+- verdict_method: VM-MATH-REVIEWED-IDENTITY-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_block_history.py::test_writer_rows_hold_block_weight_sums_and_weighted_means
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {block_length: 1, complex_values: false}
+    - {block_length: 2, complex_values: false}
+    - {block_length: 10, complex_values: false}
+    - {block_length: 1, complex_values: true}
+    - {block_length: 2, complex_values: true}
+    - {block_length: 10, complex_values: true}
+  - pytest_node: tests/test_jqmc_kernel/test_block_history.py::test_merging_rows_keeps_every_weighted_sum
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {as_list: false}
+    - {as_list: true}

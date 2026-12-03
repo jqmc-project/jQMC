@@ -57,11 +57,11 @@ _SAVE = qe_example_files_root() / "O-lsda_k025" / "out" / "o_k025.save"
 
 
 def convert(kind: str, directory: Path) -> Hamiltonian_data:
-    """Standalone QE conversion with J2 and an active, deterministic real J3."""
+    """Standalone QE conversion with J2 and an active, deterministic real pGTO J3."""
     from jqmc.jqmc_qe import run_qe2jqmc
 
     out = directory / f"ham_{kind.replace('+', '_')}.h5"
-    j3 = "ao-small" if kind.startswith("pgto") else "mo"
+    j3 = "ao-small"
     qe = {"qe_save_dir": str(_SAVE), "kind": kind, "upf_paths": [], "ecutwfc": None, "alpha_min": None}
     run_qe2jqmc(qe, {"j1_parameter": None, "j2_parameter": 1.0, "j3_basis_type": j3}, str(out))
     ham = Hamiltonian_data.load_from_hdf5(str(out))

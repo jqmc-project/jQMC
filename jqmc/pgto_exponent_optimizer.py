@@ -1383,3 +1383,43 @@ def optimize_pgto_exponents(
         alpha_report=alpha_report,
         n_clipped=n_clipped,
     )
+
+
+def _optimize_auto_trial_exponents(
+    references: Sequence[QEReference],
+    shells_per_atom: list[list[PrimitiveShell]],
+    *,
+    svd_rcond: float,
+    g_cut: float,
+    exponent_floor: float,
+    floor_is_user_fixed: bool,
+    exp_tail_eps: float | None,
+) -> PGTOExponentOptimizationResult | None:
+    r"""Exponent search of one ``ecutwfc='auto'`` trial cutoff.
+
+    Shared by the single-k (:func:`jqmc.jqmc_qe.run_qe2jqmc`) and the
+    twist-average (:func:`jqmc.qe_to_jqmc.convert_qe_to_twist_average_input`)
+    automatic pgto+pw routes so that both dispose of an infeasible exponent
+    box identically.  ``None`` means that this trial's derived
+    ``exponent_floor`` leaves no feasible exponent ladder
+    (:class:`PGTOExponentBoundsError`): the caller skips the candidate and
+    keeps the seed sweep and every other trial, so an unmet residual target
+    still ends in the normal auto-cutoff error.  A user-fixed floor
+    (``floor_is_user_fixed``) propagates the error, as does every other
+    optimiser error.
+    """
+    try:
+        return optimize_pgto_exponents(
+            references,
+            shells_per_atom,
+            occ_only=True,
+            svd_rcond=svd_rcond,
+            g_cut=g_cut,
+            exponent_floor=exponent_floor,
+            exp_tail_eps=exp_tail_eps,
+        )
+    except PGTOExponentBoundsError as exc:
+        if floor_is_user_fixed:
+            raise
+        logger.info("Auto pgto+pw: exponent search infeasible at %.3f Ry: %s", g_cut**2, exc)
+        return None

@@ -2,7 +2,7 @@ id: IMPL-TILING-NATIVE-RESTART-001
 kind: implementation
 name: Native tiled supercell J3 optimization and force stress restart
 plain_language: >-
-  PW+pGTO composite blocks are also required, with both Cartesian and spherical
+  PW+pGTO and B-spline+pGTO composite blocks are also required, with both Cartesian and spherical
   GTO children where parameterized; independent supercell J3 remains separate.
   The actual native MCMC context executes tiled sweeps, physical forces and
   stress for all four primitive backends and both spin layouts. A finite
@@ -18,7 +18,7 @@ required_evidence:
 - verdict_method: VM-IMPL-BACKEND-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_orbital_tiling_restart.py::test_native_tiled_j3_optimization_force_stress_restart
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {backend: pw, restricted: true}
     - {backend: pw, restricted: false}
@@ -32,3 +32,5 @@ required_evidence:
     - {backend: composite_cart, restricted: false}
     - {backend: composite_sphe, restricted: true}
     - {backend: composite_sphe, restricted: false}
+    - {backend: composite_bspline, restricted: true}
+    - {backend: composite_bspline, restricted: false}

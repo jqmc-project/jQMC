@@ -4,9 +4,9 @@ name: Ion-ion Ewald energy, force and stress are invariant when a nucleus is giv
 plain_language: >-
   The ion-ion Ewald energy, force and stress are invariant under translating any nucleus by a lattice vector,
   including nuclei given several cells outside the home cell. On the 8-ion simple-cubic NaCl cell (a = 2 Bohr,
-  Z = +-1, Ewald tol 1e-12) with one ion moved by 3a(1,1,1) or by 6a(1,0,0), the XLA ion-ion energy, the cached
-  numpy ii_energy that build_ewald_data stores for the structure it is given (no runtime path consumes it; the Rust
-  production path evaluates the Rust ii energy from the current structure), the _debug oracle and the Rust ii energy
+  Z = +-1, Ewald tol 1e-12) with one ion moved by 3a(1,1,1) or by 6a(1,0,0), the XLA ion-ion energy, the
+  numpy ion-ion energy at the current structure (_ewald_ii_energy_np; the Rust production path likewise evaluates the
+  Rust ii energy from the current structure), the _debug oracle and the Rust ii energy
   all equal the NaCl Madelung value -4 alpha_M. On the same cell with an asymmetric perturbation of every ion and the same far
   shift, the XLA analytic and AD ion-ion force and stress and the Rust ion-ion force and stress kernels equal
   fourth-order central finite differences of the ion-ion energy of the same crystal written with every nucleus
@@ -31,7 +31,7 @@ required_evidence:
       cached-energy:
         site: tests/test_jqmc_kernel/test_ewald_ii_far_nucleus.py::test_ewald_ii_far_nucleus_energy_force_stress_are_translation_invariant#comparison-2
         comparator: numpy.testing.assert_allclose
-        actual: {role: numpy-cached-ii-energy-far-shifted, expression: e_cached}
+        actual: {role: numpy-ii-energy-far-shifted, expression: e_numpy}
         reference: {role: nacl-madelung-energy-of-untranslated-cell, expression: e_madelung}
         precision:
           full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ewald]}
@@ -77,7 +77,7 @@ required_evidence:
           full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ewald]}
           mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ewald]}
   - pytest_node: tests/test_rs_kernel/test_ewald_ii_far_nucleus_rs.py::test_rust_ewald_ii_far_nucleus_energy_force_stress_are_translation_invariant
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases: [{shift_name: 3a_111}, {shift_name: 6a_100}]
     executable_checks:
       rust-energy:
@@ -87,7 +87,6 @@ required_evidence:
         reference: {role: nacl-madelung-energy-of-untranslated-cell, expression: -4.0 * ALPHA_M_NACL}
         precision:
           full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ewald]}
-          mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ewald]}
       rust-force:
         site: tests/test_rs_kernel/test_ewald_ii_far_nucleus_rs.py::test_rust_ewald_ii_far_nucleus_energy_force_stress_are_translation_invariant#comparison-2
         comparator: numpy.testing.assert_allclose
@@ -95,7 +94,6 @@ required_evidence:
         reference: {role: fd4-of-in-cell-rust-ii-energy, expression: fd_force}
         precision:
           full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ewald]}
-          mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ewald]}
       rust-stress:
         site: tests/test_rs_kernel/test_ewald_ii_far_nucleus_rs.py::test_rust_ewald_ii_far_nucleus_energy_force_stress_are_translation_invariant#comparison-3
         comparator: numpy.testing.assert_allclose
@@ -103,4 +101,3 @@ required_evidence:
         reference: {role: fd4-strain-of-in-cell-rust-ii-energy, expression: fd_stress}
         precision:
           full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ewald]}
-          mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ewald]}

@@ -1,0 +1,31 @@
+id: IMPL-OUTPUT-JSON-002
+kind: implementation
+name: An MCMC or LRDMC run writes its printed results to jqmc_output.jsonl at full precision
+plain_language: >-
+  A single-twist job_type = "mcmc", "lrdmc-bra" or "lrdmc-tau" run of the jqmc CLI writes jqmc_output.jsonl in the
+  working directory from MPI rank 0 only, with the same session as a VMC run. Its run record is written before
+  sampling starts and holds everything printed before it; its end record holds the fields set or changed afterwards,
+  and there are no step records. Merged, they hold the fields of its log at verbosity "high" and "low": every line the
+  run prints through a recorded line, formatted by its template from the values the file stores for it, gives exactly
+  the printed text (the value(error) tokens of the force, stress and pressure tables included), so every number is
+  stored at full precision, and every other printed line with a number is a known non-result (the header, the basis
+  tables, the initial walker coordinates, compilation times, timing-table headers, device lists and the unit line of
+  the stress and pressure tables), and the final energy, variance and force values are the unrounded estimator values.
+  A run stopped by max_time ends with an end record that says so, restart = true appends a run, and an exception
+  raised after the run is identified as a single-twist MCMC or LRDMC run (in the restart validation before sampling,
+  or during sampling) leaves a run and an error record and no end record.
+verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001, VM-ERROR-DISPOSITION-001]
+required_evidence:
+- verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_integration_cli.py::TestCLI::test_jqmc_cli_run_mcmc
+  - pytest_node: tests/test_jqmc_kernel/test_integration_cli.py::TestCLI::test_jqmc_cli_run_lrdmc
+  - pytest_node: tests/test_jqmc_kernel/test_integration_cli.py::TestCLIFinalOutputMapping::test_mcmc_final_output_fields_match_the_estimator_values
+  - pytest_node: tests/test_jqmc_kernel/test_integration_cli.py::TestCLIFinalOutputMapping::test_lrdmc_final_output_fields_match_the_checkpoint_recomputation
+  - pytest_node: tests/test_jqmc_kernel/test_output_json.py::test_stress_and_pressure_tables_are_recorded_at_full_precision_and_read_back_as_printed
+  - pytest_node: tests/test_jqmc_kernel/test_integration_cli.py::TestCLI::test_jqmc_output_jsonl_of_a_high_verbosity_run_matches_its_log
+  - pytest_node: tests/test_jqmc_kernel/test_cli_time_budget.py::test_cli_budget_stop_before_enough_samples_keeps_continuation
+- verdict_method: VM-ERROR-DISPOSITION-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_output_json.py::test_an_mcmc_or_lrdmc_run_writes_its_run_record_before_sampling
+  - pytest_node: tests/test_jqmc_kernel/test_output_json.py::test_a_recognized_mcmc_or_lrdmc_restart_that_fails_validation_appends_run_and_error

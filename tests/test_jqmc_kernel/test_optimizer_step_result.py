@@ -142,7 +142,11 @@ def test_optimizer_diagnostic_computation_is_logger_level_independent(monkeypatc
         cg=True,
     )
 
-    coordinate_labels = [args[0] for message, args, _kwargs in debug_calls if message.startswith("    %s: force=")]
+    coordinate_labels = [
+        message.values["coordinate"]
+        for message, _args, _kwargs in debug_calls
+        if isinstance(message, optimizer_module.jsonl.Printed) and message.line is optimizer_module.jsonl.TOP_COORDINATE
+    ]
     assert coordinate_labels == ["z[q1]", "z[q0]", "j1_param[q0]"]
 
 

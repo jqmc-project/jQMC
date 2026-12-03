@@ -1,0 +1,23 @@
+id: IMPL-OPT-AGPN-BASIS-REJECTED-001
+kind: implementation
+name: Basis optimization of an AGPn geminal is rejected before sampling
+plain_language: >-
+  opt_lambda_basis_exp and opt_lambda_basis_coeff optimize the Gaussian basis of an SD or AGP geminal. For an AGPn_data
+  geminal, and for an AGP_data geminal that a positive fix_geminal_rank would convert to AGPn_data, run_optimize raises a
+  ValueError naming the flags and AGPn_data before any step is sampled, and leaves the sampler's Hamiltonian unchanged.
+  A lambda_basis block applied directly to an AGPn_data geminal raises NotImplementedError instead of being dropped.
+verdict_methods: [VM-ERROR-DISPOSITION-001]
+required_evidence:
+- verdict_method: VM-ERROR-DISPOSITION-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_mo_geminal_basis_step.py::test_basis_optimization_of_an_agpn_geminal_is_rejected_before_sampling
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {case: AGPn_data-opt_lambda_basis_exp}
+    - {case: AGPn_data-opt_lambda_basis_coeff}
+    - {case: AGP_data-fix_geminal_rank-opt_lambda_basis_exp}
+  - pytest_node: tests/test_jqmc_kernel/test_mo_geminal_basis_step.py::test_agpn_block_update_refuses_a_basis_block
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {flag: opt_lambda_basis_exp}
+    - {flag: opt_lambda_basis_coeff}

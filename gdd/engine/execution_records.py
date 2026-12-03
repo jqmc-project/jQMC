@@ -89,9 +89,7 @@ def _case_key(nodeid: str, document: dict[str, Any], rank: int) -> tuple[str, st
 
 def declared_case_required(node, case, execution, *, precision, profile) -> bool:
     """Preserve declared per-case lanes, rather than inventing Cartesian coverage."""
-    modes = case.get("precision_modes", execution["precision_modes"])
-    # Precision-independent checks have one canonical full-lane obligation.
-    supported_modes = {"full"} if modes == ["not-applicable"] else set(modes)
+    supported_modes = set(case.get("precision_modes", execution["precision_modes"]))
     if "required_parameter_cases" not in node or case.get("selector") in node["required_parameter_cases"]:
         supported_modes.update(node.get("required_precision_modes", ()))
     profiles = {(value["name"], value["world_size"]) for value in execution["profiles"]}

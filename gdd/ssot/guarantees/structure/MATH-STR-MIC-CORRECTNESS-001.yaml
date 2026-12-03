@@ -1,10 +1,9 @@
 id: MATH-STR-MIC-CORRECTNESS-001
 kind: mathematical
 name: Minimum-image convention correctness
-plain_language: 'The shared MIC equals brute-force enumeration (mathematical), the orthorhombic general path
-  equals the parallelepiped wrap, the parallelepiped helper is provably distinct from Wigner-Seitz on oblique cells, distance
-  derivatives away from seams are the Euclidean closed form, and the face probe resolves the expected one-sided gradient
-  jump as the reviewed negative control.'
+plain_language: 'The shared MIC equals brute-force enumeration (mathematical), distance derivatives away from
+  seams are the Euclidean closed form, and the face probe resolves the expected one-sided gradient jump as the reviewed
+  negative control.'
 verdict_methods:
 - VM-MATH-REFERENCE-001
 - VM-MATH-REVIEWED-IDENTITY-001
@@ -211,93 +210,6 @@ required_evidence:
         reference:
           role: explicit-vector-or-numpy-route
           expression: rel_atom1
-        precision:
-          full:
-            policy: CMP-ZONE-ALLCLOSE-STRICT-001
-            zones:
-            - local_energy
-          mixed:
-            policy: CMP-ZONE-ALLCLOSE-STRICT-001
-            zones:
-            - local_energy
-  - pytest_node: tests/test_jqmc_kernel/test_structure.py::TestStructureMIC::test_orthorhombic_general_equals_parallelepiped_wrap
-    executable_checks:
-      comparison-1:
-        site: tests/test_jqmc_kernel/test_structure.py::TestStructureMIC.test_orthorhombic_general_equals_parallelepiped_wrap#comparison-1
-        comparator: numpy.testing.assert_allclose
-        actual:
-          role: wigner-seitz-minimum-image
-          expression: general
-        reference:
-          role: orthorhombic-fractional-wrap
-          expression: para_cart
-        precision:
-          full:
-            policy: CMP-ZONE-ALLCLOSE-STRICT-001
-            zones:
-            - local_energy
-          mixed:
-            policy: CMP-ZONE-ALLCLOSE-STRICT-001
-            zones:
-            - local_energy
-        iterations:
-          variable: probe_label
-          required_values:
-          - '0'
-          - '1'
-          - '2'
-          - '3'
-          - '4'
-          - '5'
-          - '6'
-          - '7'
-          - '8'
-          - '9'
-          - '10'
-          - '11'
-          - '12'
-          - '13'
-          - '14'
-          - '15'
-          - '16'
-          - '17'
-          - '18'
-          - '19'
-  - pytest_node: tests/test_jqmc_kernel/test_structure.py::TestStructureMIC::test_parallelepiped_helper_distinct_from_ws_on_oblique
-    required_precision_modes:
-    - full
-    - mixed
-    required_parameter_cases:
-    - cell_name: primitive_fcc_si
-    - cell_name: triclinic_skewed
-    executable_checks:
-      wigner-seitz-minimum:
-        site: tests/test_jqmc_kernel/test_structure.py::TestStructureMIC.test_parallelepiped_helper_distinct_from_ws_on_oblique#comparison-3
-        comparator: numpy.testing.assert_allclose
-        actual:
-          role: general-minimum-image
-          expression: general
-        reference:
-          role: independent-lattice-enumeration
-          expression: brute_force_mic(diff, cell)
-        precision:
-          full:
-            policy: CMP-ZONE-ALLCLOSE-STRICT-001
-            zones:
-            - local_energy
-          mixed:
-            policy: CMP-ZONE-ALLCLOSE-STRICT-001
-            zones:
-            - local_energy
-      parallelepiped-wrap:
-        site: tests/test_jqmc_kernel/test_structure.py::TestStructureMIC.test_parallelepiped_helper_distinct_from_ws_on_oblique#comparison-4
-        comparator: numpy.testing.assert_allclose
-        actual:
-          role: parallelepiped-image
-          expression: para_cart
-        reference:
-          role: independent-fractional-floor-wrap
-          expression: expected_para
         precision:
           full:
             policy: CMP-ZONE-ALLCLOSE-STRICT-001

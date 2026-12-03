@@ -41,18 +41,7 @@ required_evidence:
             - ewald
             - jastrow_eval
             - jastrow_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - ao_grad_lap
-            - det_eval
-            - wf_kinetic
-            - coulomb
-            - ewald
-            - jastrow_eval
-            - jastrow_grad_lap
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {system: cl2_mol, non_local_move: tmove, kind: generic}
     - {system: cl2_mol, non_local_move: tmove, kind: on_mesh}
@@ -89,18 +78,7 @@ required_evidence:
             - ewald
             - jastrow_eval
             - jastrow_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - ao_grad_lap
-            - det_eval
-            - wf_kinetic
-            - coulomb
-            - ewald
-            - jastrow_eval
-            - jastrow_grad_lap
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {system: cl2_mol, non_local_move: tmove, kind: generic}
     - {system: cl2_mol, non_local_move: tmove, kind: on_mesh}
@@ -137,18 +115,7 @@ required_evidence:
             - ewald
             - jastrow_eval
             - jastrow_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - ao_grad_lap
-            - det_eval
-            - wf_kinetic
-            - coulomb
-            - ewald
-            - jastrow_eval
-            - jastrow_grad_lap
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {kind: generic}
     - {kind: on_mesh}

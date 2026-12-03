@@ -2,7 +2,7 @@ id: IMPL-TILING-XLA-RESTART-001
 kind: implementation
 name: Frozen tiled SDs retain complex energies and primitive aliases across XLA restart
 plain_language: >-
-  PW+pGTO composite blocks are also required, with both Cartesian and spherical
+  PW+pGTO and B-spline+pGTO composite blocks are also required, with both Cartesian and spherical
   GTO children where parameterized; independent supercell J3 remains separate.
   Energy-only XLA sampling reads final occupied primitive-block orbitals. Complex
   storage is selected by the determinant dtype rather than AO-leaf classification.
@@ -28,3 +28,4 @@ required_evidence:
     - {driver_name: GFMC_t, backend: pw}
     - {driver_name: MCMC, backend: composite_cart}
     - {driver_name: MCMC, backend: composite_sphe}
+    - {driver_name: MCMC, backend: composite_bspline}

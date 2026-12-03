@@ -782,7 +782,7 @@ values of `alat` in an extrapolation.
 
 1. No time-step error: unlike standard DMC, LRDMC does not rely on a Suzuki-Trotter decomposition. Instead, a systematic bias comes from the finite lattice spacing $a$[^1]. To obtain an unbiased fixed-node (FN) energy, extrapolate results to $a \to 0$ using several lattice spacings; the $a \to 0$ extrapolation is typically smooth and well captured by low-order polynomial fits.
 2. Consistency with DMC: after removing the controllable $a \to 0$ extrapolation, FN energies from LRDMC agree with standard DMC calculations[^5].
-3. Multiple mesh sizes: the LRDMC literature describes using two mesh sizes ($a$ and $a'$) so that regions near nuclei and valence regions are diffused appropriately[^1][^6]. jQMC v0.3.0a1 uses a single mesh size.
+3. Multiple mesh sizes: the LRDMC literature describes using two mesh sizes ($a$ and $a'$) so that regions near nuclei and valence regions are diffused appropriately[^1][^6]. jQMC uses a single mesh size `alat` per run; repeat the run for several values and extrapolate (see {ref}`subsec:lrdmc_parameters`).
 4. Variational principle with ECPs: LRDMC retains the variational principle even in the presence of effective core potentials, analogous to the T-move treatment in standard DMC[^1][^7][^8]. The choice is made with `non_local_move` (see {ref}`subsec:lrdmc_parameters`).
 
 `jQMC` implements an LRDMC algorithm that maintains parallel efficiency for many walkers and many nodes via load-balancing across walkers[^9].

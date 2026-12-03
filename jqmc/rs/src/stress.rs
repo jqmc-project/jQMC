@@ -133,8 +133,9 @@ pub(crate) fn tdet_grad_wrt_r(
      -> Array2<f64> {
         let cm_orb = pull_to_ao(orb, bar_orb);
         let cm_lap = pull_to_ao(orb, bar_lap);
-        let ga = ao_grad(&orb.aos, r);
-        let gl = ao_gradlap(&orb.aos, r);
+        let aos = orb.sole_gto().expect("molecular GTO stress path");
+        let ga = ao_grad(aos, r);
+        let gl = ao_gradlap(aos, r);
         let num_ao = cm_orb.nrows();
         let n = cm_orb.ncols();
         let mut out = Array2::<f64>::zeros((n, 3));
@@ -397,7 +398,10 @@ pub(crate) fn orb_grad_wrt_r(
         pull_to_ao(orb, &bar_gou[2]),
     ];
     let owned = if precomp.is_none() {
-        Some(ao_deriv_bundle(&orb.aos, r))
+        Some(ao_deriv_bundle(
+            orb.sole_gto().expect("molecular GTO stress path"),
+            r,
+        ))
     } else {
         None
     };
@@ -689,7 +693,7 @@ fn j3_grad_wrt_r(
     dt: &mut Array2<f64>,
     precomp: Option<&KinSharedJ3>,
 ) {
-    let aos = &j3_orb.aos;
+    let aos = j3_orb.sole_gto().expect("molecular GTO J3 stress path");
     let owned: Option<(Array2<f64>, Array2<f64>, AoDerivBundle, AoDerivBundle)> =
         if precomp.is_none() {
             Some((
@@ -716,6 +720,35 @@ fn j3_grad_wrt_r(
     let hd = &bd.hessian;
     let glu = &bu.gradlap;
     let gld = &bd.gradlap;
+    accumulate_j3_kinetic_egrad(
+        j_matrix, a_up, a_dn, go_u, go_d, lo_u, lo_d, hu, hd, glu, gld, cot, w, dt,
+    );
+}
+
+/// Add the J3 orbital contribution to the kinetic electron gradient `dt (Ne, 3)`.
+/// Both spins supply borrowed real-f64 value/Laplacian tables `(norb, Nspin)`,
+/// gradients/grad-Laplacians `[axis]`, and Hessians `[axis][axis]` of that shape.
+/// `j_matrix` is `(norb, norb + 1)`; its last column is the linear J3 term.
+/// `cot = gJ + gD` is `(Ne, 3)` and `w` optionally weights each kinetic element
+/// (`None` means one). Electrons in `cot`, `w`, and `dt` are ordered up then down.
+/// Callers own basis evaluation and precision; this only accumulates into `dt`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn accumulate_j3_kinetic_egrad(
+    j_matrix: &ArrayView2<f64>,
+    a_up: &Array2<f64>,
+    a_dn: &Array2<f64>,
+    go_u: &[Array2<f64>; 3],
+    go_d: &[Array2<f64>; 3],
+    lo_u: &Array2<f64>,
+    lo_d: &Array2<f64>,
+    hu: &[[Array2<f64>; 3]; 3],
+    hd: &[[Array2<f64>; 3]; 3],
+    glu: &[Array2<f64>; 3],
+    gld: &[Array2<f64>; 3],
+    cot: &Array2<f64>,
+    w: Option<&[f64]>,
+    dt: &mut Array2<f64>,
+) {
     let orb_n = a_up.nrows();
     let n_up = a_up.ncols();
     let n_dn = a_dn.ncols();

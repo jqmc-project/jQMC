@@ -8,4 +8,4 @@ required_evidence:
   nodes:
   - pytest_node: tests/test_rs_kernel/test_complex_sr_two_steps.py::test_complex_native_sr_two_steps_equal_xla
     required_parameter_cases: [{}]
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]

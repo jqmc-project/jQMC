@@ -55,7 +55,7 @@ from jqmc._setting import PGTO_EXP_TAIL_EPS_USER_DEFAULT
 from jqmc.jastrow_factor import DTN_DEFAULT_CUTOFF_RATIO
 
 from .state import WorkflowStatus
-from .workflow import Workflow
+from .workflow import _JASTROW_OPTION_FLAGS, Workflow
 
 logger = getLogger("jqmc-workflow").getChild(__name__)
 
@@ -104,12 +104,17 @@ class QE_Workflow(Workflow):
             single-k conversion remains real at Gamma. Default ``False``.
         tiling (list[int], optional):
             Three diagonal factors or nine row-major entries of an integer
-            tiling matrix for PW/B-spline/pGTO. Complete primitive k cosets
+            tiling matrix for every kind. Complete primitive k cosets
             become physical-supercell twists; compatible with twist_average.
             Emitted as one quoted CLI matrix argument.
         supertwist (list[float], optional):
             Select one fractional supercell twist from the source mesh.
             Requires tiling and is exclusive with twist_average.
+        orbital_selection (str):
+            Rule choosing the determinant bands from the QE occupations
+            (``--orbital-selection``): ``"integer"`` (default; fractional
+            occupations are refused) or ``"occupation"`` (smeared
+            occupations, see :ref:`sec:orbital_selection`).
         hamiltonian_file (str):
             Output filename (default ``"hamiltonian_data.h5"``).
         ecutwfc (float | str, optional):
@@ -170,11 +175,13 @@ class QE_Workflow(Workflow):
         ecp_z_cores (list[float], optional):
             Per-atom core-electron counts (``--ecp-z-core``, one per atom).
         j3_basis_type (str, optional):
-            Pade-family AO/MO J3 basis selector (not supported with DTN).
-            With tiling, ao-small/medium/large/full selects an independent
-            UPF-seeded periodic GTO basis on the physical supercell; mo is rejected.
+            Pade-family AO J3 basis selector (``-j3``): ``"none"``, ``"ao"``,
+            ``"ao-full"``, ``"ao-small"``, ``"ao-medium"`` or ``"ao-large"``
+            (not supported with DTN). It selects an independent UPF-seeded
+            periodic GTO basis on the physical cell (the supercell when tiled).
         jastrow_dtn (str, optional):
-            DTN preset: ``"u"``, ``"u_chi"``, or ``"u_chi_f"``.
+            DTN preset (``--jastrow-dtn``): ``"none"``, ``"u"``,
+            ``"u_chi"``, ``"u_f"`` or ``"u_chi_f"``.
             Mutually exclusive with the Pade J1/J2/J3 family.
         dtn_c (int, optional):
             DTN cutoff smoothness; CLI default 4.
@@ -247,6 +254,7 @@ class QE_Workflow(Workflow):
         twist_average: bool = False,
         tiling: list[int] | None = None,
         supertwist: list[float] | None = None,
+        orbital_selection: str = "integer",
     ):
         super().__init__(cleanup_patterns=cleanup_patterns)
 
@@ -270,8 +278,9 @@ class QE_Workflow(Workflow):
                 raise ValueError("supertwist must contain three finite fractional coordinates.")
             if not self.tiling or self.twist_average:
                 raise ValueError("supertwist requires tiling and cannot be combined with twist_average.")
-        if self.tiling and kind not in ("pw", "bspline", "pgto", "pgto+pw"):
-            raise ValueError("tiling supports pw, bspline, pgto and pgto+pw.")
+        from jqmc.orbital_selection import check_orbital_selection
+
+        self.orbital_selection = check_orbital_selection(orbital_selection)
         self.hamiltonian_file = hamiltonian_file
         self.ecutwfc = ecutwfc
         self.alpha_min = alpha_min
@@ -372,6 +381,7 @@ class QE_Workflow(Workflow):
             "twist_average": self.twist_average,
             "tiling": self.tiling,
             "supertwist": self.supertwist,
+            "orbital_selection": self.orbital_selection,
             "hamiltonian_file": self.hamiltonian_file,
             "ecutwfc": self.ecutwfc,
             "alpha_min": self.alpha_min,
@@ -402,6 +412,9 @@ class QE_Workflow(Workflow):
             cmd += ["--tiling", " ".join(str(value) for value in self.tiling)]
         if self.supertwist is not None:
             cmd += ["--supertwist", " ".join(str(value) for value in self.supertwist)]
+        if self.orbital_selection != "integer":
+            # The tool's own default is omitted.
+            cmd += ["--orbital-selection", self.orbital_selection]
         for spec in self.upf_paths:
             cmd += ["-u", str(spec)]
         if self.ecutwfc is not None:
@@ -417,28 +430,9 @@ class QE_Workflow(Workflow):
             cmd += ["--mesh-factor", str(self.mesh_factor)]
         if self.spline_order is not None:
             cmd += ["--spline-order", str(self.spline_order)]
-        if self.j1_parameter is not None:
-            cmd += ["-j1", str(self.j1_parameter)]
-        if self.j1_type is not None:
-            cmd += ["--jastrow-1b-type", str(self.j1_type)]
-        if self.j2_parameter is not None:
-            cmd += ["-j2", str(self.j2_parameter)]
-        if self.j2_type is not None:
-            cmd += ["--jastrow-2b-type", str(self.j2_type)]
-        if self.j3_basis_type is not None:
-            cmd += ["-j3", str(self.j3_basis_type)]
-        if self.jastrow_dtn is not None:
-            cmd += ["--jastrow-dtn", str(self.jastrow_dtn)]
-        if self.dtn_c is not None:
-            cmd += ["--dtn-C", str(self.dtn_c)]
-        if self.dtn_n_u is not None:
-            cmd += ["--dtn-Nu", str(self.dtn_n_u)]
-        if self.dtn_n_chi is not None:
-            cmd += ["--dtn-Nchi", str(self.dtn_n_chi)]
-        if self.dtn_n_eN is not None:
-            cmd += ["--dtn-NeN", str(self.dtn_n_eN)]
-        if self.dtn_n_ee is not None:
-            cmd += ["--dtn-Nee", str(self.dtn_n_ee)]
+        for name, flag in _JASTROW_OPTION_FLAGS:
+            if getattr(self, name) is not None:
+                cmd += [flag, str(getattr(self, name))]
         cmd += ["--dtn-cutoff-ratio-u", str(self.dtn_cutoff_ratio_u)]
         cmd += ["--dtn-cutoff-ratio-chi", str(self.dtn_cutoff_ratio_chi)]
         cmd += ["--dtn-cutoff-ratio-f", str(self.dtn_cutoff_ratio_f)]

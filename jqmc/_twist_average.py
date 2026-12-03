@@ -81,10 +81,12 @@ from typing import TYPE_CHECKING, Literal, TypeAlias
 import numpy as np
 import numpy.typing as npt
 
+from . import _output_json as jsonl
 from ._setting import MPC_CUTOFF_HA, RTOL_BIT_EXACT
+from ._block_history import has_enough_history_rows
 from ._twist_checkpoint import shared_state_path, twist_checkpoint_path
 from .atomic_orbital import AOs_composite_data
-from .hamiltonians import Hamiltonian_data
+from .hamiltonians import Hamiltonian_data, _twist_group_name
 from .jastrow_factor import Jastrow_data
 
 if TYPE_CHECKING:
@@ -228,6 +230,130 @@ def _check_twist_resume(checkpoint_dir: str, twist_index: int, target_steps: int
     return complete
 
 
+def _job_restart_size_terms(world, local_terms, *, shared_jastrow=None):
+    """Sum the restart-checkpoint size terms over every rank of a twist-averaged job.
+
+    The size limit applies to the whole checkpoint directory, so every sampler
+    of the job decides with the same totals. Every rank of ``world`` calls this
+    exactly once per run: a rank that samples passes its sampler's terms, a
+    rank of a twist that is not sampled again passes
+    :func:`_skipped_twist_size_terms`. With a checkpoint directory every rank
+    passes the Jastrow of its twist as ``shared_jastrow``, and the world root
+    adds the shared-state file as the bytes a save of that Jastrow writes. No
+    file is read for it, so the count does not depend on whether a kept
+    directory already holds the file.
+    """
+    from ._block_history import RestartSizeTerms, sum_restart_size_terms
+
+    local = RestartSizeTerms(*(int(value) for value in local_terms))
+    if shared_jastrow is not None and world.Get_rank() == 0:
+        from ._checkpoint import dataclass_array_nbytes
+
+        local = local._replace(fixed_nbytes=local.fixed_nbytes + dataclass_array_nbytes(shared_jastrow))
+    return sum_restart_size_terms(RestartSizeTerms(*terms) for terms in world.allgather(tuple(local)))
+
+
+def _twist_stop_row(twist_index: int, steps_done: int, stop_reason) -> tuple[int, int]:
+    """The ``per_twist_stopped`` row of a twist whose sampler left its loop early.
+
+    ``(steps done + 1, index of the stop reason in jsonl.TWIST_STOP_REASONS)``;
+    ``stop_reason`` is what the sampler's ``run`` returned, identical on every
+    rank of the twist group. A sampler that stopped early always names its
+    reason, so an incomplete twist without one is an error.
+    """
+    if stop_reason not in jsonl.TWIST_STOP_REASONS:
+        raise RuntimeError(
+            f"Twist {twist_index} sampled {steps_done} steps, fewer than requested, but its sampler returned "
+            f"no stop reason ({stop_reason!r})."
+        )
+    return int(steps_done) + 1, jsonl.TWIST_STOP_REASONS.index(stop_reason)
+
+
+def _log_twist_stops(lines, stopped, *, num_steps: int, step_unit: str, stop_file: str) -> None:
+    """Log the stop report line of each ``(twist, steps done, reason index)`` in ``stopped`` (world rank 0).
+
+    ``lines`` is ``jsonl.TWIST_STOPPED_NO_AVERAGE`` or ``jsonl.TWIST_STOPPED_IN_AVERAGE``;
+    the line of each twist names its own reason, ``max_time`` or ``stop = true`` in ``stop_file``.
+    """
+    for twist_index, steps_done, reason_index in stopped:
+        reason = jsonl.TWIST_STOP_REASONS[int(reason_index)]
+        file_value = {"_file": stop_file} if reason == "stop_flag" else {}
+        logger.warning(
+            lines[reason](
+                twist=int(twist_index), steps=int(steps_done), requested_steps=num_steps, _unit=step_unit, **file_value
+            )
+        )
+
+
+def _twists_without_enough_samples(
+    world,
+    local_shortfall,
+    *,
+    per_twist_stopped,
+    num_steps,
+    step_unit,
+    stop_file,
+    num_warmup_steps,
+    num_bin_blocks,
+    checkpoints_written,
+):
+    """Agree, on every rank, on the twists that stopped before they held enough samples for the final output.
+
+    Every rank of ``world`` calls this exactly once per run, after its twist
+    is sampled (or skipped) and saved and before the per-twist values are
+    combined. ``local_shortfall`` is ``None``, or ``(twist index, measurements)``
+    on the ranks of a twist whose stored history cannot form the requested
+    bins after the warmup (:func:`jqmc._block_history.has_enough_history_rows`,
+    the rule of the single-twist jobs). The estimators of such a twist are not
+    called. ``per_twist_stopped`` holds, at the index of this rank's twist,
+    the row of :func:`_twist_stop_row` if its sampler stopped early (zeros
+    otherwise): the steps done plus one and the stop reason. If any twist has
+    too few samples, world rank 0 logs every stopped twist with the stop line
+    of a run that forms no average (``Twist k stopped on max_time after N of M
+    <step_unit>``, or ``on stop = true in <stop_file>``), then each twist
+    without enough samples; the return value, identical on every rank, says
+    whether there is any, in which case the driver returns without a result.
+    """
+    local_stopped = tuple(
+        (int(k), int(done) - 1, int(reason)) for k, (done, reason) in enumerate(np.asarray(per_twist_stopped)) if done
+    )
+    gathered = world.allgather((local_shortfall, local_stopped))
+    shortfalls = sorted({(int(item[0]), int(item[1])) for item, _ in gathered if item is not None})
+    if shortfalls and world.Get_rank() == 0:
+        _log_twist_stops(
+            jsonl.TWIST_STOPPED_NO_AVERAGE,
+            sorted({tuple(entry) for _, stopped in gathered for entry in stopped}),
+            num_steps=num_steps,
+            step_unit=step_unit,
+            stop_file=stop_file,
+        )
+        for twist_index, num_measurements in shortfalls:
+            logger.warning(
+                f"Twist {twist_index}: not enough samples for the final output yet: {max(num_measurements, 0)} measurements, "
+                f"warmup steps = {num_warmup_steps}, bin blocks = {num_bin_blocks}."
+            )
+        logger.warning(
+            "No BZ average is formed."
+            + (
+                " Every sampled twist is saved in the checkpoint directory; a restart reruns these twists."
+                if checkpoints_written
+                else ""
+            )
+        )
+        logger.info("")
+    return bool(shortfalls)
+
+
+def _skipped_twist_size_terms(checkpoint_dir: str, twist_index: int, intra_comm):
+    """Size terms of a twist whose complete checkpoint is kept: its array bytes are fixed bytes of the job."""
+    from ._block_history import RestartSizeTerms
+    from ._checkpoint import checkpoint_array_nbytes
+
+    if intra_comm.Get_rank() != 0:
+        return RestartSizeTerms(0, 0, 0)
+    return RestartSizeTerms(checkpoint_array_nbytes(twist_checkpoint_path(checkpoint_dir, twist_index)), 0, 0)
+
+
 def _decide_on_world_root(world, check, *args):
     """Run a directory check on world rank 0 before sampling and share its outcome with every rank.
 
@@ -270,6 +396,46 @@ def _invalidate_twist_checkpoints(checkpoint_dir: str, world) -> None:
     names = _decide_on_world_root(world, invalidate_twist_checkpoints, checkpoint_dir)
     if world.Get_rank() == 0 and names:
         logger.info(f"Fresh twist run: marked {', '.join(names)} in {checkpoint_dir} unconverged before sampling.")
+
+
+def _create_twist_stop_file(toml_filename: str, world) -> None:
+    """Create the sampler stop file that a multi-twist job owns.
+
+    Each twist group reads ``toml_filename`` in its own sampling loop, on its
+    own root and at its own steps; the groups are not in step with each other.
+    So when a twist-averaged job has more than one twist and its samplers read
+    a stop file, the file belongs to the job, not to a sampler (the samplers
+    run with ``_manage_external_control=False``). The drivers call this once,
+    after every resume decision has been taken collectively (a refused restart
+    takes no file) and before the first world collective that precedes any
+    sampling, whether or not a twist is sampled: world rank 0 writes it with
+    ``stop = false``, so a restart that skips completed twists still has the
+    file for the twists that run. :func:`_remove_twist_stop_file` removes it
+    only after every twist has finished, so ``stop = true`` ends every twist
+    that is still sampling, each at its own next poll. With one twist
+    ``intra == world`` and the sampler keeps creating and removing its own
+    file; the reference GFMC drivers read no stop file and take none.
+    """
+    # Lazy: ``_driver_helpers`` imports mpi4py.MPI at module level (#778).
+    from ._driver_helpers import _init_external_control_file
+
+    _init_external_control_file(toml_filename, world)
+
+
+def _remove_twist_stop_file(toml_filename: str, world) -> None:
+    """Remove the stop file of :func:`_create_twist_stop_file` once every twist has finished.
+
+    Every rank calls this exactly once, after its twist loop; the world
+    barrier lets world rank 0 remove the file only when no twist group reads
+    it any more. No collective is added inside a sampling loop, so twist
+    groups that run a different number of steps cannot deadlock on it. A
+    twist loop that raises does not get here and leaves the file in place, as
+    a sampler that raises does.
+    """
+    from ._driver_helpers import _remove_external_control_file
+
+    world.Barrier()
+    _remove_external_control_file(toml_filename, world)
 
 
 @dataclass(frozen=True)
@@ -694,7 +860,7 @@ def run_twist_average_from_hamiltonians(
     mcmc_kwargs: dict | None = None,
     checkpoint_dir: str | None = None,
     resume: bool = False,
-) -> TwistAverageResult:
+) -> TwistAverageResult | None:
     """Run an MCMC chain per (Hamiltonian, twist) and BZ-average the results.
 
     This is the Hamiltonian-list-driven orchestrator. The file-path wrapper
@@ -769,7 +935,11 @@ def run_twist_average_from_hamiltonians(
     Returns:
         :class:`TwistAverageResult` -- ``energy`` (always present),
         optional ``force``, plus per-twist arrays + k_points for logging /
-        downstream summary writes.
+        downstream summary writes. ``None`` if a twist stopped on
+        ``max_time`` before its history held enough rows for the requested
+        warmup and bins: every sampled twist is then saved (with a
+        checkpoint directory), a warning names the twists, and no BZ
+        average is formed.
     """
     if mcmc_kwargs is None:
         mcmc_kwargs = {}
@@ -797,7 +967,7 @@ def run_twist_average_from_hamiltonians(
     # and would-be circular through MCMC's many transitive imports).
     from mpi4py import MPI
 
-    from .jqmc_mcmc import MCMC
+    from .jqmc_mcmc import _MCMC_CONTROL_FILE, MCMC
 
     world = world_comm if world_comm is not None else MPI.COMM_WORLD
 
@@ -824,8 +994,11 @@ def run_twist_average_from_hamiltonians(
     # ------------------------------------------------------------------
     per_twist_E = np.zeros(n_twist, dtype=np.float64)
     per_twist_E_std = np.zeros(n_twist, dtype=np.float64)
-    # Steps done + 1 for each twist that max_time stopped (0: not stopped), reported once reduced.
-    per_twist_stopped = np.zeros(n_twist, dtype=np.int64)
+    # Per twist whose sampler stopped early (max_time or the stop file): steps done + 1 and the index
+    # of the reason in jsonl.TWIST_STOP_REASONS (_twist_stop_row); zeros otherwise. Reported once reduced.
+    per_twist_stopped = np.zeros((n_twist, 2), dtype=np.int64)
+    # (twist index, measurements) if this rank's twist stopped before it held enough samples.
+    local_shortfall = None
     per_twist_dE_mpc = np.zeros(n_twist, dtype=np.float64) if mpc_enabled else None
     per_twist_dE_mpc_std = np.zeros(n_twist, dtype=np.float64) if mpc_enabled else None
     per_twist_E_mpc = np.zeros(n_twist, dtype=np.float64) if mpc_enabled else None
@@ -893,6 +1066,7 @@ def run_twist_average_from_hamiltonians(
         from ._twist_checkpoint import (
             twist_identity_digest,
             load_twist_checkpoint_summary,
+            record_twist_summary,
             save_twist_checkpoint,
         )
     sampler_options = _twist_sampler_options(MCMC, "mcmc", mcmc_kwargs) if checkpoint_dir is not None and resume else {}
@@ -901,9 +1075,13 @@ def run_twist_average_from_hamiltonians(
     if checkpoint_dir is not None and resume:
         _reject_twist_checkpoints_beyond(checkpoint_dir, n_twist, world)
 
+    job_owns_stop_file = n_twist > 1
+    # Every resume decision, and its refusal, is taken collectively before the job
+    # takes the stop file, so a refused restart leaves no stop file behind.
+    resume_decisions = []
     for k_idx in twist_indices:
         ham_k = hamiltonian_list[k_idx]
-        if (
+        reuse = (
             checkpoint_dir is not None
             and resume
             and _check_twist_resume(
@@ -922,7 +1100,12 @@ def run_twist_average_from_hamiltonians(
                 num_twists=n_twist,
                 analysis_config=analysis_config,
             )
-        ):
+        )
+        resume_decisions.append((k_idx, ham_k, reuse))
+    if job_owns_stop_file:
+        _create_twist_stop_file(_MCMC_CONTROL_FILE, world)
+    for k_idx, ham_k, reuse in resume_decisions:
+        if reuse:
             # Skip-completed path. The intra root reads the cached
             # (E_k, sigma_k) from the checkpoint and broadcasts so every
             # rank holds the same view before the BZ combine.
@@ -966,6 +1149,12 @@ def run_twist_average_from_hamiltonians(
                 per_twist_E_mpc[k_idx] = float(summary["E_mpc_k"])
                 per_twist_E_mpc_std[k_idx] = float(summary["sigma_E_mpc_k"])
             if summary_has_requested_observables:
+                # The kept checkpoint of this twist is part of the size of the job.
+                _job_restart_size_terms(
+                    world,
+                    _skipped_twist_size_terms(checkpoint_dir, k_idx, intra_comm),
+                    shared_jastrow=ham_k.wavefunction_data.jastrow_data,
+                )
                 continue
 
         # Atomic force and periodic stress are independent observables.
@@ -985,12 +1174,54 @@ def run_twist_average_from_hamiltonians(
             **_init_kwargs,
         )
         # Every rank samples exactly one twist, so this runs once per rank.
+        # The size limit covers the whole checkpoint directory: all twists decide
+        # their history block length from the same job totals.
+        mcmc._set_job_restart_size_terms(
+            _job_restart_size_terms(
+                world,
+                mcmc._restart_size_terms(),
+                shared_jastrow=ham_k.wavefunction_data.jastrow_data if checkpoint_dir is not None else None,
+            )
+        )
         if checkpoint_dir is not None and not resume:
             _invalidate_twist_checkpoints(checkpoint_dir, world)
-        mcmc.run(num_mcmc_steps=num_mcmc_steps, max_time=max_time)
+        stop_reason = mcmc.run(
+            num_mcmc_steps=num_mcmc_steps,
+            max_time=max_time,
+            num_mcmc_warmup_steps=num_mcmc_warmup_steps,
+            num_mcmc_bin_blocks=num_mcmc_bin_blocks,
+            _manage_external_control=not job_owns_stop_file,
+        )
         mcmc_complete = mcmc.mcmc_counter >= num_mcmc_steps
         if not mcmc_complete:
-            per_twist_stopped[k_idx] = mcmc.mcmc_counter + 1
+            per_twist_stopped[k_idx] = _twist_stop_row(k_idx, mcmc.mcmc_counter, stop_reason)
+        # The sampled chain is written before any statistic is formed: an estimator
+        # that refuses must not cost the chain. The checkpoint is not certified
+        # here; its statistics and ``converged`` follow below.
+        if checkpoint_dir is not None:
+            save_twist_checkpoint(
+                checkpoint_dir,
+                twist_idx=k_idx,
+                mcmc_or_gfmc=mcmc,
+                intra_comm=intra_comm,
+                inter_comm=inter_comm,
+                driver_type="MCMC",
+                target_steps=int(num_mcmc_steps),
+                converged=False,
+                k_point=k_points[k_idx],
+                ham_digest=twist_identity_digest(ham_k),
+                mpc_cutoff=mpc_cutoff,
+                normalized_twist_weight=float(W[k_idx]),
+                num_twists=n_twist,
+            )
+        # A twist stopped on max_time may hold fewer history rows than the bins need
+        # (the run was planned for all its steps). Same rule as the single-twist job:
+        # no statistic is formed; every rank learns it in the collective after the loop.
+        if not mcmc_complete and not has_enough_history_rows(
+            mcmc.mcmc_counter, mcmc.history_block_length, num_mcmc_warmup_steps, num_mcmc_bin_blocks
+        ):
+            local_shortfall = (int(k_idx), int(mcmc.mcmc_counter))
+            continue
         E_mean, E_std, _, _ = mcmc.get_E(
             num_mcmc_warmup_steps=num_mcmc_warmup_steps,
             num_mcmc_bin_blocks=num_mcmc_bin_blocks,
@@ -1067,35 +1298,44 @@ def run_twist_average_from_hamiltonians(
             per_twist_gF_std[k_idx] = gF_std
 
         if checkpoint_dir is not None:
-            save_twist_checkpoint(
+            record_twist_summary(
                 checkpoint_dir,
-                twist_idx=k_idx,
-                mcmc_or_gfmc=mcmc,
+                k_idx,
                 intra_comm=intra_comm,
-                inter_comm=inter_comm,
-                driver_type="MCMC",
-                target_steps=int(num_mcmc_steps),
                 # A twist stopped on max_time is not complete: a resume reruns it.
                 converged=mcmc_complete,
-                k_point=k_points[k_idx],
-                ham_digest=twist_identity_digest(ham_k),
                 E_k=float(E_mean),
                 sigma_k=float(E_std),
                 dE_mpc_k=dE_mpc_mean_k,
                 sigma_dE_mpc_k=dE_mpc_std_k,
                 E_mpc_k=E_mpc_mean_k,
                 sigma_E_mpc_k=E_mpc_std_k,
-                mpc_cutoff=mpc_cutoff,
                 F_k=F_mean_k,
                 sigma_F_k=F_std_k,
                 T_k=T_mean_k,
                 sigma_T_k=T_std_k,
                 P_hydro_k=P_hydro_mean_k,
                 sigma_P_hydro_k=P_hydro_std_k,
-                normalized_twist_weight=float(W[k_idx]),
-                num_twists=n_twist,
                 **analysis_config,
             )
+
+    if job_owns_stop_file:
+        _remove_twist_stop_file(_MCMC_CONTROL_FILE, world)
+
+    # A twist that stopped before it held enough samples has no statistics: every
+    # rank takes the same decision here, before the per-twist values are combined.
+    if _twists_without_enough_samples(
+        world,
+        local_shortfall,
+        per_twist_stopped=per_twist_stopped,
+        num_steps=num_mcmc_steps,
+        step_unit="measurements",
+        stop_file=_MCMC_CONTROL_FILE,
+        num_warmup_steps=num_mcmc_warmup_steps,
+        num_bin_blocks=num_mcmc_bin_blocks,
+        checkpoints_written=checkpoint_dir is not None,
+    ):
+        return None
 
     # ------------------------------------------------------------------
     # Level-2 BZ-mean combine. At N_twist==1 the combine is trivial and
@@ -1150,11 +1390,13 @@ def run_twist_average_from_hamiltonians(
             per_twist_gF_std = intra_comm.bcast(per_twist_gF_std, root=0)
 
     if world.Get_rank() == 0:
-        for k_idx in np.flatnonzero(per_twist_stopped):
-            logger.warning(
-                f"Twist {k_idx} stopped on max_time after {per_twist_stopped[k_idx] - 1} of {num_mcmc_steps} measurements: "
-                "it is not complete, the BZ average below uses it as is, and a restart reruns it."
-            )
+        _log_twist_stops(
+            jsonl.TWIST_STOPPED_IN_AVERAGE,
+            [(k_idx, done - 1, reason) for k_idx, (done, reason) in enumerate(per_twist_stopped) if done],
+            num_steps=num_mcmc_steps,
+            step_unit="measurements",
+            stop_file=_MCMC_CONTROL_FILE,
+        )
     energy = bz_mean_energy(per_twist_E, per_twist_E_std, weights)
     force = None
     if compute_force:
@@ -1219,7 +1461,7 @@ def run_twist_average_gfmc(
     gfmc_kwargs: dict | None = None,
     checkpoint_dir: str | None = None,
     resume: bool = False,
-) -> TwistAverageResult:
+) -> TwistAverageResult | None:
     """GFMC mirror of :func:`run_twist_average_from_hamiltonians`.
 
     Drives one GFMC chain per (Hamiltonian, twist) and combines the
@@ -1269,7 +1511,7 @@ def run_twist_average_gfmc(
             ``compute_force`` and does NOT enable ``comput_position_deriv``.
         gfmc_kwargs: Extra kwargs forwarded to the GFMC constructor
             (e.g. ``tau`` / ``alat`` / ``non_local_move`` /
-            ``epsilon_PW`` / ``mpc``). For ``gfmc_kind="n"`` / ``"n_debug"``
+            ``epsilon_PW`` / ``mpc``). For ``gfmc_kind="n"``
             it must carry ``num_mcmc_per_measurement`` (required, no
             default); without it a ``ValueError`` is raised before any
             sampling. When ``mpc=True``, the result carries
@@ -1291,7 +1533,9 @@ def run_twist_average_gfmc(
     Returns:
         :class:`TwistAverageResult` -- same shape as the VMC twist
         driver, so downstream summary / aggregator code can stay
-        single-codepath.
+        single-codepath. ``None`` if a twist stopped on ``max_time`` before
+        it held enough measurements for the requested warmup and bins, as
+        in the VMC twist driver.
     """
     if gfmc_kwargs is None:
         gfmc_kwargs = {}
@@ -1312,20 +1556,14 @@ def run_twist_average_gfmc(
     # Lazy: ``_driver_helpers`` imports mpi4py.MPI at module level, which would
     # initialize MPI on a plain ``import jqmc._twist_average`` (#778).
     from ._driver_helpers import _require_lrdmc_bra_num_mcmc_per_measurement
-    from .jqmc_gfmc import GFMC_n, GFMC_t, _GFMC_n_debug, _GFMC_t_debug
+    from .jqmc_gfmc import _GFMC_CONTROL_FILE, GFMC_n, GFMC_t
 
-    # GFMC class dispatch table. The two ``_debug`` variants share
-    # comm-injection and observable APIs with the production classes, so
-    # the twist orchestrator routes to them via the same factory; the
-    # surrounding ``run`` / ``get_E`` loop stays single-codepath. The
-    # ``driver_type`` label fed into the checkpoint metadata is the
-    # production-class name (the on-disk format is shared; the variant
-    # used to produce the chain is recorded in ``_meta`` separately).
+    # GFMC class dispatch table; the ``driver_type`` label is fed into the
+    # checkpoint metadata. The debug drivers run through
+    # ``_run_twist_average_gfmc_debug``.
     _GFMC_CLS = {
         "tau": (GFMC_t, "GFMC_t"),
         "n": (GFMC_n, "GFMC_n"),
-        "tau_debug": (_GFMC_t_debug, "GFMC_t"),
-        "n_debug": (_GFMC_n_debug, "GFMC_n"),
     }
     if gfmc_kind not in _GFMC_CLS:
         raise ValueError(f"run_twist_average_gfmc: gfmc_kind={gfmc_kind!r} not in {sorted(_GFMC_CLS)}.")
@@ -1353,8 +1591,11 @@ def run_twist_average_gfmc(
 
     per_twist_E = np.zeros(n_twist, dtype=np.float64)
     per_twist_E_std = np.zeros(n_twist, dtype=np.float64)
-    # Steps done + 1 for each twist that max_time stopped (0: not stopped), reported once reduced.
-    per_twist_stopped = np.zeros(n_twist, dtype=np.int64)
+    # Per twist whose sampler stopped early (max_time or the stop file): steps done + 1 and the index
+    # of the reason in jsonl.TWIST_STOP_REASONS (_twist_stop_row); zeros otherwise. Reported once reduced.
+    per_twist_stopped = np.zeros((n_twist, 2), dtype=np.int64)
+    # (twist index, measurements) if this rank's twist stopped before it held enough samples.
+    local_shortfall = None
     per_twist_dE_mpc = np.zeros(n_twist, dtype=np.float64) if mpc_enabled else None
     per_twist_dE_mpc_std = np.zeros(n_twist, dtype=np.float64) if mpc_enabled else None
     per_twist_E_mpc = np.zeros(n_twist, dtype=np.float64) if mpc_enabled else None
@@ -1382,6 +1623,7 @@ def run_twist_average_gfmc(
     if checkpoint_dir is not None:
         from ._twist_checkpoint import (
             load_twist_checkpoint_summary,
+            record_twist_summary,
             save_twist_checkpoint,
             twist_identity_digest,
         )
@@ -1396,9 +1638,13 @@ def run_twist_average_gfmc(
     if checkpoint_dir is not None and resume:
         _reject_twist_checkpoints_beyond(checkpoint_dir, n_twist, world)
 
+    job_owns_stop_file = n_twist > 1
+    # Every resume decision, and its refusal, is taken collectively before the job
+    # takes the stop file, so a refused restart leaves no stop file behind.
+    resume_decisions = []
     for k_idx in twist_indices:
         ham_k = hamiltonian_list[k_idx]
-        if (
+        reuse = (
             checkpoint_dir is not None
             and resume
             and _check_twist_resume(
@@ -1417,7 +1663,12 @@ def run_twist_average_gfmc(
                 num_twists=n_twist,
                 analysis_config=analysis_config,
             )
-        ):
+        )
+        resume_decisions.append((k_idx, ham_k, reuse))
+    if job_owns_stop_file:
+        _create_twist_stop_file(_GFMC_CONTROL_FILE, world)
+    for k_idx, ham_k, reuse in resume_decisions:
+        if reuse:
             if intra_comm.Get_rank() == 0:
                 summary = load_twist_checkpoint_summary(checkpoint_dir, k_idx)
             else:
@@ -1458,6 +1709,12 @@ def run_twist_average_gfmc(
                 per_twist_E_mpc[k_idx] = float(summary["E_mpc_k"])
                 per_twist_E_mpc_std[k_idx] = float(summary["sigma_E_mpc_k"])
             if summary_has_requested_observables:
+                # The kept checkpoint of this twist is part of the size of the job.
+                _job_restart_size_terms(
+                    world,
+                    _skipped_twist_size_terms(checkpoint_dir, k_idx, intra_comm),
+                    shared_jastrow=ham_k.wavefunction_data.jastrow_data,
+                )
                 continue
 
         _gfmc_init_kwargs = dict(gfmc_kwargs)
@@ -1473,21 +1730,50 @@ def run_twist_average_gfmc(
             world_comm_in=world,
             **_gfmc_init_kwargs,
         )
-        # The ``_debug`` variants of GFMC_t / GFMC_n omit the wall-clock
-        # ``max_time`` kwarg (they are reference implementations meant for
-        # bit-identity comparison against the production classes). Pass
-        # ``max_time`` only when the run signature accepts it.
-        _run_kwargs = {"num_mcmc_steps": num_mcmc_steps}
-        if "max_time" in inspect.signature(gfmc.run).parameters:
-            _run_kwargs["max_time"] = max_time
         # Every rank samples exactly one twist, so this runs once per rank.
+        # The drivers predict the size of the whole checkpoint directory.
+        gfmc._set_job_restart_size_terms(
+            _job_restart_size_terms(
+                world,
+                gfmc._restart_size_terms(),
+                shared_jastrow=ham_k.wavefunction_data.jastrow_data if checkpoint_dir is not None else None,
+            )
+        )
         if checkpoint_dir is not None and not resume:
             _invalidate_twist_checkpoints(checkpoint_dir, world)
-        gfmc.run(**_run_kwargs)
+        stop_reason = gfmc.run(
+            num_mcmc_steps=num_mcmc_steps, max_time=max_time, _manage_external_control=not job_owns_stop_file
+        )
         # ``GFMC.mcmc_counter`` leaves out the collect steps; this is the raw step count.
         gfmc_complete = gfmc._mcmc_counter >= num_mcmc_steps
         if not gfmc_complete:
-            per_twist_stopped[k_idx] = gfmc._mcmc_counter + 1
+            per_twist_stopped[k_idx] = _twist_stop_row(k_idx, gfmc._mcmc_counter, stop_reason)
+        # The sampled chain is written before any statistic is formed: an estimator
+        # that refuses must not cost the chain. The checkpoint is not certified
+        # here; its statistics and ``converged`` follow below.
+        if checkpoint_dir is not None:
+            save_twist_checkpoint(
+                checkpoint_dir,
+                twist_idx=k_idx,
+                mcmc_or_gfmc=gfmc,
+                intra_comm=intra_comm,
+                inter_comm=inter_comm,
+                driver_type=gfmc_driver_type,
+                target_steps=int(num_mcmc_steps),
+                converged=False,
+                initial_E_scf=sampler_options.get("E_scf"),
+                k_point=k_points[k_idx],
+                ham_digest=twist_identity_digest(ham_k),
+                mpc_cutoff=mpc_cutoff,
+                normalized_twist_weight=float(W[k_idx]),
+                num_twists=n_twist,
+            )
+        # A twist stopped on max_time may hold too few measurements for the bins.
+        # Same rule as the single-twist job (one history row per measurement): no
+        # statistic is formed; every rank learns it in the collective after the loop.
+        if not gfmc_complete and not has_enough_history_rows(gfmc.mcmc_counter, 1, num_mcmc_warmup_steps, num_mcmc_bin_blocks):
+            local_shortfall = (int(k_idx), int(gfmc.mcmc_counter))
+            continue
         E_mean, E_std, _, _ = gfmc.get_E(
             num_mcmc_warmup_steps=num_mcmc_warmup_steps,
             num_mcmc_bin_blocks=num_mcmc_bin_blocks,
@@ -1543,36 +1829,44 @@ def run_twist_average_gfmc(
             per_twist_P_std[k_idx, 0] = float(P_hydro_std_k)
 
         if checkpoint_dir is not None:
-            save_twist_checkpoint(
+            record_twist_summary(
                 checkpoint_dir,
-                twist_idx=k_idx,
-                mcmc_or_gfmc=gfmc,
+                k_idx,
                 intra_comm=intra_comm,
-                inter_comm=inter_comm,
-                driver_type=gfmc_driver_type,
-                target_steps=int(num_mcmc_steps),
                 # A twist stopped on max_time is not complete: a resume reruns it.
                 converged=gfmc_complete,
-                initial_E_scf=sampler_options.get("E_scf"),
-                k_point=k_points[k_idx],
-                ham_digest=twist_identity_digest(ham_k),
                 E_k=float(E_mean),
                 sigma_k=float(E_std),
                 dE_mpc_k=dE_mpc_mean_k,
                 sigma_dE_mpc_k=dE_mpc_std_k,
                 E_mpc_k=E_mpc_mean_k,
                 sigma_E_mpc_k=E_mpc_std_k,
-                mpc_cutoff=mpc_cutoff,
                 F_k=F_mean_k,
                 sigma_F_k=F_std_k,
                 T_k=T_mean_k,
                 sigma_T_k=T_std_k,
                 P_hydro_k=P_hydro_mean_k,
                 sigma_P_hydro_k=P_hydro_std_k,
-                normalized_twist_weight=float(W[k_idx]),
-                num_twists=n_twist,
                 **analysis_config,
             )
+
+    if job_owns_stop_file:
+        _remove_twist_stop_file(_GFMC_CONTROL_FILE, world)
+
+    # A twist that stopped before it held enough samples has no statistics: every
+    # rank takes the same decision here, before the per-twist values are combined.
+    if _twists_without_enough_samples(
+        world,
+        local_shortfall,
+        per_twist_stopped=per_twist_stopped,
+        num_steps=num_mcmc_steps,
+        step_unit="branching steps",
+        stop_file=_GFMC_CONTROL_FILE,
+        num_warmup_steps=num_mcmc_warmup_steps,
+        num_bin_blocks=num_mcmc_bin_blocks,
+        checkpoints_written=checkpoint_dir is not None,
+    ):
+        return None
 
     # Level-2 BZ-mean combine (same as the VMC driver). Inter-comm
     # gather + intra-comm broadcast for ``N_twist > 1``; trivial at
@@ -1612,11 +1906,13 @@ def run_twist_average_gfmc(
             per_twist_P_std = intra_comm.bcast(per_twist_P_std, root=0)
 
     if world.Get_rank() == 0:
-        for k_idx in np.flatnonzero(per_twist_stopped):
-            logger.warning(
-                f"Twist {k_idx} stopped on max_time after {per_twist_stopped[k_idx] - 1} of {num_mcmc_steps} branching steps: "
-                "it is not complete, the BZ average below uses it as is, and a restart reruns it."
-            )
+        _log_twist_stops(
+            jsonl.TWIST_STOPPED_IN_AVERAGE,
+            [(k_idx, done - 1, reason) for k_idx, (done, reason) in enumerate(per_twist_stopped) if done],
+            num_steps=num_mcmc_steps,
+            step_unit="branching steps",
+            stop_file=_GFMC_CONTROL_FILE,
+        )
     energy = bz_mean_energy(per_twist_E, per_twist_E_std, weights)
     force = None
     if compute_force:
@@ -1655,6 +1951,97 @@ def run_twist_average_gfmc(
         per_twist_P_hydro=per_twist_P,
         per_twist_P_hydro_std=per_twist_P_std,
         mpc=mpc,
+    )
+
+
+def _run_twist_average_gfmc_debug(
+    hamiltonian_list: Sequence[Hamiltonian_data],
+    weights: npt.ArrayLike,
+    *,
+    gfmc_kind: str = "tau",
+    mcmc_seed: int = 34467,
+    num_mcmc_steps: int,
+    num_walkers: int = 40,
+    num_mcmc_warmup_steps: int = 50,
+    num_mcmc_bin_blocks: int = 10,
+    world_comm: MPI.Comm | None = None,
+    gfmc_kwargs: dict | None = None,
+) -> TwistAverageResult:
+    """Debug of :func:`run_twist_average_gfmc` on the GFMC debug drivers (energy only).
+
+    ``gfmc_kind="tau"`` runs :class:`jqmc.jqmc_gfmc._GFMC_t_debug` and ``"n"``
+    runs :class:`jqmc.jqmc_gfmc._GFMC_n_debug`; other values raise. Each twist
+    gets one chain on the same communicator split and the same twist seed as in
+    :func:`run_twist_average_gfmc`, and the per-twist energies are combined by
+    :func:`bz_mean_energy`. The debug drivers read no stop file and have no
+    wall-clock limit; no checkpoint is written.
+    """
+    if gfmc_kwargs is None:
+        gfmc_kwargs = {}
+    if not hamiltonian_list:
+        raise ValueError("_run_twist_average_gfmc_debug: hamiltonian_list is empty.")
+    n_twist = len(hamiltonian_list)
+    W = normalize_twist_weights(weights)
+    if W.size != n_twist:
+        raise ValueError(f"_run_twist_average_gfmc_debug: weights size {W.size} != n_twist {n_twist}.")
+
+    from mpi4py import MPI
+
+    from ._driver_helpers import _require_lrdmc_bra_num_mcmc_per_measurement
+    from .jqmc_gfmc import _GFMC_n_debug, _GFMC_t_debug
+
+    gfmc_classes = {"tau": _GFMC_t_debug, "n": _GFMC_n_debug}
+    if gfmc_kind not in gfmc_classes:
+        raise ValueError(f"_run_twist_average_gfmc_debug: gfmc_kind={gfmc_kind!r} not in {sorted(gfmc_classes)}.")
+    if gfmc_kind == "n":
+        # Required, no default: refuse before any twist is split or sampled.
+        _require_lrdmc_bra_num_mcmc_per_measurement(gfmc_kwargs.get("num_mcmc_per_measurement"))
+
+    world = world_comm if world_comm is not None else MPI.COMM_WORLD
+    if n_twist == 1:
+        intra_comm = world
+        inter_comm = world
+        twist_indices = [0]
+    else:
+        split = split_world_for_twists(world, n_twist=n_twist)
+        intra_comm = split.intra_comm
+        inter_comm = split.inter_comm
+        twist_indices = [split.twist_index]
+
+    per_twist_E = np.zeros(n_twist, dtype=np.float64)
+    per_twist_E_std = np.zeros(n_twist, dtype=np.float64)
+    for k_idx in twist_indices:
+        gfmc = gfmc_classes[gfmc_kind](
+            hamiltonian_data=hamiltonian_list[k_idx],
+            mcmc_seed=_twist_sampler_seed(mcmc_seed, k_idx, n_twist),
+            num_walkers=num_walkers,
+            mpi_comm_in=intra_comm,
+            world_comm_in=world,
+            **gfmc_kwargs,
+        )
+        gfmc.run(num_mcmc_steps=num_mcmc_steps)
+        E_mean, E_std, _, _ = gfmc.get_E(
+            num_mcmc_warmup_steps=num_mcmc_warmup_steps,
+            num_mcmc_bin_blocks=num_mcmc_bin_blocks,
+        )
+        per_twist_E[k_idx] = float(E_mean)
+        per_twist_E_std[k_idx] = float(E_std)
+
+    if n_twist > 1:
+        if inter_comm is not None:
+            per_twist_E = inter_comm.allreduce(per_twist_E, op=MPI.SUM)
+            per_twist_E_std = inter_comm.allreduce(per_twist_E_std, op=MPI.SUM)
+        per_twist_E = intra_comm.bcast(per_twist_E, root=0)
+        per_twist_E_std = intra_comm.bcast(per_twist_E_std, root=0)
+
+    return TwistAverageResult(
+        energy=bz_mean_energy(per_twist_E, per_twist_E_std, weights),
+        force=None,
+        per_twist_E=per_twist_E,
+        per_twist_E_std=per_twist_E_std,
+        per_twist_F=None,
+        per_twist_F_std=None,
+        k_points=_twist_k_points_from_list(hamiltonian_list),
     )
 
 
@@ -1876,6 +2263,7 @@ def run_twist_average_optimize(
                 rank=intra_comm.Get_rank(),
                 mpi_comm_in=intra_comm,
                 world_comm_in=world,
+                **{key: init_kwargs[key] for key in ("max_restart_chk_size_gb",) if key in init_kwargs},
             )
             ham_resumed = mcmc.hamiltonian_data
             wf_resumed = ham_resumed.wavefunction_data
@@ -1894,6 +2282,17 @@ def run_twist_average_optimize(
             world_comm_in=world,
             **init_kwargs,
         )
+
+    # The size limit covers the whole checkpoint directory. Every rank holds a
+    # sampler here, so the job totals are formed once; optimizer sampling counts
+    # the observable history of one optimization step.
+    mcmc._set_job_restart_size_terms(
+        _job_restart_size_terms(
+            world,
+            mcmc._restart_size_terms(for_optimization=True),
+            shared_jastrow=mcmc.hamiltonian_data.wavefunction_data.jastrow_data if checkpoint_dir is not None else None,
+        )
+    )
 
     if checkpoint_dir is not None:
         from ._twist_checkpoint import save_twist_checkpoint
@@ -2019,7 +2418,7 @@ def run_twist_average_optimize(
                         checkpoint_dir,
                         os.path.join(dump_directory, dump_name),
                     )
-                    logger.info(f"Twist-averaged Hamiltonian data ({n_twist} twists) is dumped as an HDF5 file: {dump_name}.")
+                    logger.info(jsonl.TWIST_DUMPED_HAMILTONIAN(_num_twists=n_twist, dumped_hamiltonian=dump_name))
                 world.Barrier()
             if stop_reason is not None and completed < total_opt_steps:
                 logger.info(
@@ -2080,18 +2479,21 @@ class TwistInputMeta:
     bz_weight_sum: float
 
 
-def _twist_group_name(idx: int) -> str:
-    """Stable on-disk name: ``twist_000``, ``twist_001``, ..."""
-    return f"twist_{int(idx):03d}"
-
-
 def is_twist_average_input(filepath: str) -> bool:
-    """Cheap predicate: does ``filepath`` contain a combined twist payload?
+    """Whether ``filepath`` is a twist-averaged (combined) Hamiltonian file.
 
-    Used by :py:mod:`jqmc.jqmc_cli` to auto-detect a twist-averaged
-    input and route to the twist driver. Partial combined containers stay on
-    that route so the reader can report missing content rather than silently
-    selecting a single-Hamiltonian interpretation. HDF5/open errors propagate.
+    ``jqmc`` runs such an input with the twist-average driver. A combined file
+    with missing content is still reported as twist-averaged, so that reading it
+    names what is missing instead of treating it as a single Hamiltonian.
+
+    Args:
+        filepath: A ``hamiltonian_data.h5``.
+
+    Returns:
+        bool: ``True`` for a combined twist-averaged input.
+
+    Raises:
+        OSError: When the file cannot be opened as HDF5.
     """
     import h5py
 
@@ -2447,10 +2849,15 @@ def save_twist_average_input(
 
 
 def load_twist_average_input(filepath: str) -> TwistInputMeta:
-    """Read the ``/_meta`` + per-twist ``k_point`` / ``weight`` header.
+    """Read the header of a twist-averaged input: the twists, their k-points and raw weights.
 
-    Cheap O(N_twist) entry-point used by the driver to enumerate twists +
-    plan the comm split before any heavy ``Hamiltonian_data`` deserialise.
+    Only the header is read, not the per-twist Hamiltonians (see :func:`load_twist`).
+
+    Args:
+        filepath: A twist-averaged ``hamiltonian_data.h5`` (combined layout).
+
+    Returns:
+        TwistInputMeta: The number of twists, their k-points and raw weights.
     """
     import h5py
 
@@ -2625,7 +3032,24 @@ def _swap_composite_child(
 
 
 def load_twist(filepath: str, twist_index: int) -> Hamiltonian_data:
-    """Build a :class:`jqmc.hamiltonians.Hamiltonian_data` for one twist.
+    """Build a :class:`jqmc.hamiltonians.Hamiltonian_data` for one twist, refusing non-orthonormal MOs, non-canonical open shells and un-normalized lambda.
+
+    See :func:`_load_twist_for_canonicalization` for the construction.
+    """
+    from .hamiltonians import _require_lambda_normalization, _require_mo_orthonormality, _require_open_shell_canonical_form
+
+    obj = _load_twist_for_canonicalization(filepath, twist_index)
+    _require_mo_orthonormality(obj.wavefunction_data)
+    _require_open_shell_canonical_form(obj.wavefunction_data)
+    _require_lambda_normalization(obj.wavefunction_data)
+    return obj
+
+
+def _load_twist_for_canonicalization(filepath: str, twist_index: int) -> Hamiltonian_data:
+    """Build a :class:`jqmc.hamiltonians.Hamiltonian_data` for one twist, without the MO, open-shell and lambda refusals.
+
+    Only ``jqmc-tool vmc average-wf`` calls it directly (the mean MO rows and
+    pairing matrices are put into canonical form before the file is loaded with :func:`load_twist`).
 
     Reads the shared template from ``/shared`` and overrides the
     structure ``k_point`` plus the geminal's ``mo_coefficients`` /
@@ -2699,7 +3123,7 @@ def load_twist(filepath: str, twist_index: int) -> Hamiltonian_data:
                 raise ValueError("tiled twist spin populations disagree with the shared template")
             obj = ham.replace(wavefunction_data=ham.wavefunction_data.replace(geminal_data=sd))
             obj = _apply_image_expansion_post_load(obj)
-            obj = _apply_ewald_rebuild_post_load(obj)
+            obj = _apply_ewald_rebuild_post_load(obj, from_hdf5=True)
             obj = _apply_jastrow_structure_backfill_post_load(obj)
             obj = _apply_ao_basis_dtype_alignment_post_load(obj)
             obj = _apply_geminal_dtype_alignment_post_load(obj)
@@ -2926,7 +3350,7 @@ def load_twist(filepath: str, twist_index: int) -> Hamiltonian_data:
     obj = obj.replace(wavefunction_data=new_wf)
 
     # Remaining post-load fixups (image expansion already ran above).
-    obj = _apply_ewald_rebuild_post_load(obj)
+    obj = _apply_ewald_rebuild_post_load(obj, from_hdf5=True)
     obj = _apply_jastrow_structure_backfill_post_load(obj)
     obj = _apply_ao_basis_dtype_alignment_post_load(obj)
     obj = _apply_geminal_dtype_alignment_post_load(obj)
@@ -3025,7 +3449,7 @@ def run_twist_average(
     world_comm: MPI.Comm | None = None,
     compute_force: bool = False,
     mcmc_kwargs: dict | None = None,
-) -> TwistAverageResult:
+) -> TwistAverageResult | None:
     """File-path driver for a twist-averaged VMC run.
 
     Thin wrapper around :func:`run_twist_average_from_hamiltonians`. Reads

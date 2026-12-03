@@ -77,7 +77,7 @@ FAMILY_LANES = {
     "xla": {"full": "xla-full", "mixed": "mixed"},
     "fd": {"full": "xla-full"},
     "mixed-route": {"mixed": "mixed"},
-    "rust": {"full": "rust-full", "mixed": "rust-mixed"},
+    "rust": {"full": "rust-full"},
 }
 
 # definition -> (family, "module:key_function"). Literal on purpose: the static
@@ -224,7 +224,7 @@ def fragment_key(upstream_obligation_id: str, component_id: str) -> str:
 
 
 # The XLA lane a Rust lane's upstream replay receipts belong to (same precision).
-UPSTREAM_LANES = {"rust-full": "xla-full", "rust-mixed": "mixed"}
+UPSTREAM_LANES = {"rust-full": "xla-full"}
 
 
 def classify_receipt(record: dict[str, Any], lane: str) -> tuple[str, str] | None:

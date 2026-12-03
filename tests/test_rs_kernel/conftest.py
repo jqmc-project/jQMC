@@ -50,8 +50,10 @@ from __future__ import annotations
 import collections
 import contextlib
 import os
+from pathlib import Path
 
 import jax
+import pytest
 
 from tests._test_data_cache import qe_example_files_root
 
@@ -84,12 +86,29 @@ def pytest_configure(config):
     reporter session starts and would be swallowed.
     """
     import jqmc_rs
-    from jqmc._precision import configure, precision_policy_snapshot
+    from jqmc._precision import configure
 
     configure(config.getoption("--precision-mode"))
-    jqmc_rs.configure_native_precision(precision_policy_snapshot())
     n = int(os.environ.setdefault("JQMC_RS_NUM_THREADS", "4"))
     jqmc_rs.configure_threads(n)
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(config, items):
+    """Deselect this directory in a mixed-precision session.
+
+    Rust computes in fp64 only; mixed precision is a mode of the XLA route.
+    The tests of this directory run with the Rust route enabled, so a
+    ``--precision-mode=mixed`` session collects none of them.
+    """
+    if config.getoption("--precision-mode") != "mixed":
+        return
+    here = Path(__file__).resolve().parent
+    rust = [item for item in items if here in Path(str(item.path)).resolve().parents]
+    if rust:
+        config.hook.pytest_deselected(items=rust)
+        dropped = {id(item) for item in rust}
+        items[:] = [item for item in items if id(item) not in dropped]
 
 
 def pytest_report_header(config):

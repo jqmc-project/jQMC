@@ -1,25 +1,28 @@
-"""Deterministic output parser for jQMC stdout/stderr.
+"""Deterministic reader of jQMC results for the workflows.
 
-This module extracts **facts only** from jQMC log files using regular
-expressions.  It contains no heuristic judgments or convergence assessments
--- those belong to a higher-level diagnostics layer.
+This module extracts **facts only** from the files a jQMC run writes. It
+contains no heuristic judgments or convergence assessments -- those belong
+to a higher-level diagnostics layer.
+
+The results of ``jqmc`` are read from ``jqmc_output.jsonl`` in the work
+directory, the results of ``jqmc-tool`` from ``jqmc_tool_output.jsonl``
+(see ``doc/output_json.md``); no value is parsed from standard output. The
+run of a job is the last run of ``jqmc_output.jsonl`` whose input file is
+the job's input TOML; it is used only when it ends with an ``end`` record.
 
 For VMC it extracts the data of every optimization step, not only the
 last value.
 
-The text-level parsing (regular expressions, per-step VMC data, run
-metadata and the final-output fields) is implemented in
-:mod:`jqmc.output_parser`, which needs no work directory. This module adds
-output-file discovery from ``workflow_state.toml`` and the result dataclasses.
-
 Public API
 ----------
 parse_vmc_output(work_dir)
-    Parse VMC optimization stdout/stderr -> VMC_Diagnostic_Data.
+    Read the VMC optimization results -> VMC_Diagnostic_Data.
 parse_mcmc_output(work_dir)
-    Parse MCMC sampling stdout/stderr -> MCMC_Diagnostic_Data.
+    Read the MCMC sampling results -> MCMC_Diagnostic_Data.
 parse_lrdmc_output(work_dir)
-    Parse LRDMC stdout/stderr -> LRDMC_Diagnostic_Data.
+    Read the LRDMC results -> LRDMC_Diagnostic_Data.
+parse_lrdmc_ext_output(work_dir)
+    Read the LRDMC extrapolation results -> LRDMC_Ext_Diagnostic_Data.
 parse_input_params(toml_path)
     Extract key parameters from a TOML input file -> Input_Parameters.
 """
@@ -65,14 +68,15 @@ from logging import getLogger
 
 import toml
 
-from jqmc.output_parser import (
-    _RE_EXTRAP_ENERGY,
-    _RE_RESTART_CHECKPOINT,
-    parse_lrdmc_log,
-    parse_mcmc_log,
-    parse_run_metadata,
-    parse_vmc_log,
-    parse_vmc_steps,
+# The readers of the jqmc output files. Every module of jqmc_workflow takes
+# these names from here, so they are imported in one place only.
+from jqmc.output_json import (  # noqa: F401 (PER_RANK_VERBOSITIES: re-exported)
+    OUTPUT_FILENAME,
+    PER_RANK_VERBOSITIES,
+    TOOL_OUTPUT_FILENAME,
+    merge_run,
+    read_runs,
+    read_tool_records,
 )
 
 from ._results import (
@@ -85,13 +89,6 @@ from ._results import (
 )
 
 logger = getLogger("jqmc-workflow").getChild(__name__)
-
-
-# -- Text-level parsing ---------------------------------------------
-#
-# The regular expressions and text parsers live in ``jqmc.output_parser`` so
-# that drivers other than jqmc_workflow use the same implementation. This
-# module adds work-directory discovery and the result dataclasses.
 
 _STDERR_TAIL_LINES = 200
 
@@ -166,14 +163,6 @@ def _find_hamiltonian_h5(work_dir: str) -> str | None:
     return None
 
 
-def _parse_run_metadata(text: str) -> dict:
-    """Extract run-level metadata from a jQMC output file header.
-
-    See :func:`jqmc.output_parser.parse_run_metadata`.
-    """
-    return parse_run_metadata(text)
-
-
 def _apply_run_metadata(result, meta: dict) -> None:
     """Apply run metadata dict to a diagnostic data object."""
     result.num_mpi_processes = meta["num_mpi_processes"]
@@ -182,16 +171,81 @@ def _apply_run_metadata(result, meta: dict) -> None:
     result.jax_devices = meta["jax_devices"]
 
 
-def _find_output_files(work_dir: str) -> list:
-    """Return jQMC stdout files in *work_dir*, sorted by step index.
+# -- jqmc_output.jsonl / jqmc_tool_output.jsonl --------------------
 
-    Reads ``workflow_state.toml`` ``[[jobs]]`` records and returns the
-    ``output_file`` paths that exist on disk, ordered by ``step``.
+#: Job statuses whose run is meant to have completed.
+_DONE_STATUSES = ("fetched", "completed")
 
-    Only jobs in ``"fetched"`` or ``"completed"`` status are considered:
-    partial output left behind by cancelled / failed / still-submitted
-    jobs would otherwise pollute parser aggregations (timing breakdowns,
-    SNR series, force tables) with garbage data.
+
+def _read_job_runs(work_dir: str) -> list[list[dict]] | None:
+    """The runs of ``jqmc_output.jsonl`` in *work_dir*, or *None* when the file is absent."""
+    path = os.path.join(work_dir, OUTPUT_FILENAME)
+    if not os.path.isfile(path):
+        return None
+    return read_runs(path)
+
+
+def _last_run_of(runs: list[list[dict]], input_file: str) -> list[dict] | None:
+    """The records of the last run whose input file is *input_file*, or *None*."""
+    for records in reversed(runs):
+        if records[0]["input_parameters"]["input_file"] == input_file:
+            return records
+    return None
+
+
+def _job_records(runs: list[list[dict]] | None, work_dir: str, input_file: str) -> tuple[list[dict] | None, str | None]:
+    """``(records, None)`` of the run of the job *input_file* when it ended normally, else ``(None, why)``."""
+    if runs is None:
+        return None, f"jqmc wrote no {OUTPUT_FILENAME} run for {input_file} (no {OUTPUT_FILENAME} in {work_dir})"
+    records = _last_run_of(runs, input_file)
+    if records is None:
+        return None, f"jqmc wrote no {OUTPUT_FILENAME} run for {input_file}"
+    last = records[-1]
+    if last["record"] == "end":
+        return records, None
+    if last["record"] == "error":
+        return None, f"jqmc stopped with an error in the run of {input_file}: {last['exception']}"
+    return None, f"the jqmc run of {input_file} has no end record (it did not finish)"
+
+
+def job_run_problem(work_dir: str, input_file: str, *, require_run: bool = True) -> str | None:
+    """Why the jqmc run of the job *input_file* did not end normally, or *None* when it did.
+
+    The run of the job is the last run of ``jqmc_output.jsonl`` whose input
+    file is *input_file*. It ended normally when its last record is an
+    ``end`` record; an ``error`` record, a missing ``end`` record or no run
+    at all is abnormal. A restarted run repeats the step numbers of a run
+    that did not finish, so such a run is never used.
+
+    With ``require_run=False``, no run at all is not a problem: a job that
+    completed remotely but is not fetched yet has no local run.
+    """
+    try:
+        runs = _read_job_runs(work_dir)
+    except (OSError, ValueError) as exc:
+        return f"{OUTPUT_FILENAME} in {work_dir} cannot be read ({exc})"
+    if not require_run and (runs is None or _last_run_of(runs, input_file) is None):
+        return None
+    return _job_records(runs, work_dir, input_file)[1]
+
+
+def job_run(work_dir: str, input_file: str) -> dict | None:
+    """The fields of the jqmc run of the job *input_file* (:func:`merge_run`).
+
+    *None* when the run did not end normally; :func:`job_run_problem` says
+    why, and the completion check of the workflow reports it.
+    """
+    records, _ = _job_records(_read_job_runs(work_dir), work_dir, input_file)
+    return merge_run(records) if records is not None else None
+
+
+def finished_runs(work_dir: str) -> list[dict]:
+    """The runs of the jobs of *work_dir* that are fetched or completed and ended normally, by step.
+
+    The jobs come from ``workflow_state.toml`` ``[[jobs]]``, and the run of
+    each from ``jqmc_output.jsonl`` (:func:`job_run`). Partial runs of
+    cancelled, failed or still-submitted jobs, and runs without an end
+    record, are never used.
     """
     state_path = os.path.join(work_dir, "workflow_state.toml")
     if not os.path.isfile(state_path):
@@ -200,43 +254,92 @@ def _find_output_files(work_dir: str) -> list:
         state = toml.load(state_path)
     except Exception:
         return []
-    files = []
-    for job in state.get("jobs", []):
-        if job.get("status") not in ("fetched", "completed"):
-            continue
-        name = job.get("output_file", "")
-        if name:
-            path = os.path.join(work_dir, name)
-            if os.path.isfile(path):
-                files.append((job.get("step", 0), path))
-    files.sort()
-    return [path for _, path in files]
+    jobs = sorted(
+        (job.get("step", 0), job["input_file"])
+        for job in state.get("jobs", [])
+        if job.get("status") in _DONE_STATUSES and job.get("input_file")
+    )
+    if not jobs:
+        return []
+    runs = _read_job_runs(work_dir)
+    selected = []
+    for _, input_file in jobs:
+        records, _ = _job_records(runs, work_dir, input_file)
+        if records is not None:
+            selected.append(merge_run(records))
+    return selected
 
 
-def _parse_vmc_log_text(text: str) -> list:
-    """Parse VMC log text into a list of :class:`VMC_Step_Data`.
+def net_time_sec(run: dict | None) -> float | None:
+    """The net sampling time (sec) of a run: the sum over the steps for VMC, the run's own time otherwise."""
+    if run is None:
+        return None
+    if run["job_type"] == "vmc":
+        times = [step["net_time_sec"] for step in run["steps"] if step["net_time_sec"] is not None]
+        return sum(times) if times else None
+    return run["net_time_sec"]
 
-    One entry per ``Optimization step`` block, parsed by
-    :func:`jqmc.output_parser.parse_vmc_steps`. Lines before the first
-    ``Optimization step`` header are ignored.
 
-    Returns:
-        list of VMC_Step_Data:
-            One entry per optimization step found.
+def tool_record_count(work_dir: str) -> int:
+    """The number of records of ``jqmc_tool_output.jsonl`` in *work_dir* (0 when it is absent)."""
+    path = os.path.join(work_dir, TOOL_OUTPUT_FILENAME)
+    return len(read_tool_records(path)) if os.path.isfile(path) else 0
+
+
+def new_tool_record(work_dir: str, count_before: int, command: str) -> dict:
+    """The record that one ``jqmc-tool`` invocation of *command* appended in *work_dir*.
+
+    Args:
+        work_dir (str):
+            Directory in which ``jqmc-tool`` ran.
+        count_before (int):
+            :func:`tool_record_count` of *work_dir* just before the invocation.
+        command (str):
+            The command, for example ``"mcmc compute-energy"``.
+
+    Raises:
+        RuntimeError:
+            The file did not grow by exactly one record, its new record is
+            of another command, or it is an ``error`` record.
     """
-    names = set(VMC_Step_Data.__dataclass_fields__)
-    return [VMC_Step_Data(**{k: v for k, v in step.items() if k in names}) for step in parse_vmc_steps(text)]
+    path = os.path.join(work_dir, TOOL_OUTPUT_FILENAME)
+    records = read_tool_records(path) if os.path.isfile(path) else []
+    added = len(records) - count_before
+    if added != 1:
+        raise RuntimeError(f"jqmc-tool {command}: expected 1 new record in {path}, found {added}.")
+    record = records[-1]
+    if record.get("command") != command:
+        raise RuntimeError(f"jqmc-tool {command}: the new record of {path} is of {record.get('command')!r}.")
+    if record["record"] != "result":
+        raise RuntimeError(f"jqmc-tool {command} failed: {record.get('exception')}")
+    return record
 
 
 # -- VMC parser ----------------------------------------------------
 
 
-def parse_vmc_output(work_dir: str) -> VMC_Diagnostic_Data:
-    """Parse VMC optimization output from *work_dir*.
+def _vmc_steps(run: dict) -> list[VMC_Step_Data]:
+    """The optimization steps of a VMC run as :class:`VMC_Step_Data`."""
+    names = set(VMC_Step_Data.__dataclass_fields__)
+    return [VMC_Step_Data(**{k: v for k, v in step.items() if k in names}) for step in run["steps"]]
 
-    Discovers output files from ``workflow_state.toml`` ``[[jobs]]``
-    records, parses per-step data, and looks for
-    ``hamiltonian_data_opt_step_*.h5``.
+
+def _stderr_tail(work_dir: str) -> str:
+    """The tail of the ``stderr`` (or ``err``) file of *work_dir*, or ``""``."""
+    for name in ("stderr", "err"):
+        text = _read_text(os.path.join(work_dir, name))
+        if text:
+            return _tail(text)
+    return ""
+
+
+def parse_vmc_output(work_dir: str) -> VMC_Diagnostic_Data:
+    """Read the VMC optimization results of *work_dir*.
+
+    The runs are those of the fetched or completed ``workflow_state.toml``
+    ``[[jobs]]`` in ``jqmc_output.jsonl`` that ended normally, in job order;
+    the optimized Hamiltonian is the ``hamiltonian_data_opt_step_*.h5`` with
+    the largest step.
 
     Args:
         work_dir (str):
@@ -244,7 +347,7 @@ def parse_vmc_output(work_dir: str) -> VMC_Diagnostic_Data:
 
     Returns:
         VMC_Diagnostic_Data:
-            Structured parse result containing per-step data and metadata.
+            Structured result containing per-step data and metadata.
     """
     result = VMC_Diagnostic_Data()
 
@@ -252,36 +355,19 @@ def parse_vmc_output(work_dir: str) -> VMC_Diagnostic_Data:
         logger.warning("parse_vmc_output: directory not found: %s", work_dir)
         return result
 
-    # -- Discover and parse stdout files --
-    output_files = _find_output_files(work_dir)
-    all_steps: list[VMC_Step_Data] = []
+    runs = finished_runs(work_dir)
+    result.steps = [step for run in runs for step in _vmc_steps(run)]
 
-    for fpath in output_files:
-        text = _read_text(fpath)
-        if text is None:
-            continue
-        file_steps = _parse_vmc_log_text(text)
-        all_steps.extend(file_steps)
-
-    result.steps = all_steps
-
-    # -- Run-level metadata (MPI, walkers, JAX) from first output file --
-    if output_files:
-        first_text = _read_text(output_files[0])
-        if first_text:
-            _apply_run_metadata(result, _parse_run_metadata(first_text))
-
-    # Extract total_opt_steps from the last output file (the M in N/M)
-    if output_files:
-        last_text = _read_text(output_files[-1])
-        if last_text:
-            last = parse_vmc_log(last_text)
-            if last["total_opt_steps"] is not None:
-                result.total_opt_steps = last["total_opt_steps"]
-            # -- Optimization-level timing (appears once after all steps) --
-            if last["total_opt_time_sec"] is not None:
-                result.total_opt_time_sec = last["total_opt_time_sec"]
-            result.opt_timing_breakdown.update(last["opt_timing_breakdown"])
+    if runs:
+        # Run-level metadata (MPI, walkers, JAX) of the first run.
+        _apply_run_metadata(result, runs[0])
+        # total_opt_steps (the M in N/M) and the optimization timing of the last run.
+        last = runs[-1]
+        if last["total_opt_steps"] is not None:
+            result.total_opt_steps = last["total_opt_steps"]
+        if last["total_opt_time_sec"] is not None:
+            result.total_opt_time_sec = last["total_opt_time_sec"]
+        result.opt_timing_breakdown.update(last["opt_timing_breakdown"])
 
     # -- optimized hamiltonian --
     # Find hamiltonian_data_opt_step_*.h5 and sort numerically by step.
@@ -301,85 +387,32 @@ def parse_vmc_output(work_dir: str) -> VMC_Diagnostic_Data:
             work_dir,
         )
 
-    # -- restart checkpoint --
-    # Search all output files for the last "Dump restart checkpoint" line.
-    for fpath in reversed(output_files):
-        text = _read_text(fpath)
-        if text:
-            for m_rc in _RE_RESTART_CHECKPOINT.finditer(text):
-                result.restart_checkpoint = m_rc.group(1)
-            if result.restart_checkpoint is not None:
-                break
-
-    # -- stderr tail --
-    stderr_candidates = [
-        os.path.join(work_dir, "stderr"),
-        os.path.join(work_dir, "err"),
-    ]
-    # Also check output files for stderr content
-    for fpath in stderr_candidates:
-        text = _read_text(fpath)
-        if text:
-            result.stderr_tail = _tail(text)
+    # -- restart checkpoint: that of the last run that dumped one --
+    for run in reversed(runs):
+        if run["restart_checkpoint"] is not None:
+            result.restart_checkpoint = run["restart_checkpoint"]
             break
 
+    result.stderr_tail = _stderr_tail(work_dir)
     return result
 
 
-# -- MCMC parser ---------------------------------------------------
+# -- MCMC / LRDMC parsers ------------------------------------------
 
 
-def parse_mcmc_output(work_dir: str) -> MCMC_Diagnostic_Data:
-    """Parse MCMC sampling output from *work_dir*.
+def _read_sampling_results(work_dir: str, result, names: tuple) -> None:
+    """Fill *result* from the runs of *work_dir* and its ``workflow_state.toml`` result section.
 
-    Extracts acceptance ratio, walker weights, and net time from stdout.
-    Energy/error are extracted from the ``workflow_state.toml`` result
-    section (populated by jqmc-tool post-processing) or from stdout
-    if ``jqmc-tool mcmc compute-energy`` output is present.  The MPC
-    finite-size correction (``dE_mpc`` / ``dE_mpc_error``) comes from
-    the same section and stays *None* for a run without MPC.
-
-    Args:
-        work_dir (str):
-            Path to the MCMC working directory.
-
-    Returns:
-        MCMC_Diagnostic_Data:
-            Structured parse result.
+    The run metadata come from the first run, the diagnostics *names* and
+    the timing breakdown from the last run, the Hamiltonian file from the
+    input TOML and the energy, MPC correction, forces, stress and pressure
+    from the ``[result]`` section written by the workflow.
     """
-    result = MCMC_Diagnostic_Data()
-
-    if not os.path.isdir(work_dir):
-        logger.warning("parse_mcmc_output: directory not found: %s", work_dir)
-        return result
-
-    output_files = _find_output_files(work_dir)
-
-    # -- Run-level metadata (MPI, walkers, JAX) from first output file --
-    if output_files:
-        first_text = _read_text(output_files[0])
-        if first_text:
-            _apply_run_metadata(result, _parse_run_metadata(first_text))
-
-    # Parse the last output file (most recent run)
-    last_text = None
-    for fpath in reversed(output_files):
-        text = _read_text(fpath)
-        if text:
-            last_text = text
-            break
-
-    if last_text:
-        # Diagnostics -- the last occurrence of each line
-        last = parse_mcmc_log(last_text)
-        for name in (
-            "avg_walker_weight",
-            "acceptance_ratio",
-            "total_time_sec",
-            "precompilation_time_sec",
-            "net_time_sec",
-            "restart_checkpoint",
-        ):
+    runs = finished_runs(work_dir)
+    if runs:
+        _apply_run_metadata(result, runs[0])
+        last = runs[-1]
+        for name in names:
             if last[name] is not None:
                 setattr(result, name, last[name])
         result.timing_breakdown.update(last["timing_breakdown"])
@@ -412,24 +445,51 @@ def parse_mcmc_output(work_dir: str) -> MCMC_Diagnostic_Data:
         except Exception:
             pass
 
-    # -- stderr tail --
-    for name in ("stderr", "err"):
-        text = _read_text(os.path.join(work_dir, name))
-        if text:
-            result.stderr_tail = _tail(text)
-            break
+    result.stderr_tail = _stderr_tail(work_dir)
 
+
+def parse_mcmc_output(work_dir: str) -> MCMC_Diagnostic_Data:
+    """Read the MCMC sampling results of *work_dir*.
+
+    Acceptance ratio, walker weights and times come from the last run of
+    ``jqmc_output.jsonl`` that ended normally (see :func:`parse_vmc_output`).
+    Energy/error come from the ``workflow_state.toml`` result section
+    (populated by the ``jqmc-tool mcmc compute-energy`` post-processing),
+    as does the MPC finite-size correction (``dE_mpc`` / ``dE_mpc_error``),
+    which stays *None* for a run without MPC.
+
+    Args:
+        work_dir (str):
+            Path to the MCMC working directory.
+
+    Returns:
+        MCMC_Diagnostic_Data:
+            Structured result.
+    """
+    result = MCMC_Diagnostic_Data()
+
+    if not os.path.isdir(work_dir):
+        logger.warning("parse_mcmc_output: directory not found: %s", work_dir)
+        return result
+
+    names = (
+        "avg_walker_weight",
+        "acceptance_ratio",
+        "total_time_sec",
+        "precompilation_time_sec",
+        "net_time_sec",
+        "restart_checkpoint",
+    )
+    _read_sampling_results(work_dir, result, names)
     return result
 
 
-# -- LRDMC parser --------------------------------------------------
-
-
 def parse_lrdmc_output(work_dir: str) -> LRDMC_Diagnostic_Data:
-    """Parse LRDMC calculation output from *work_dir*.
+    """Read the LRDMC results of *work_dir*.
 
-    Extracts survived walkers ratio, average number of projections,
-    and net GFMC time from stdout.  Energy/error come from
+    Survived walkers ratio, average number of projections and times come
+    from the last run of ``jqmc_output.jsonl`` that ended normally (see
+    :func:`parse_vmc_output`). Energy/error come from the
     ``workflow_state.toml`` result section, as does the MPC finite-size
     correction (``dE_mpc`` / ``dE_mpc_error``), which stays *None* for a
     run without MPC.
@@ -440,7 +500,7 @@ def parse_lrdmc_output(work_dir: str) -> LRDMC_Diagnostic_Data:
 
     Returns:
         LRDMC_Diagnostic_Data:
-            Structured parse result.
+            Structured result.
     """
     result = LRDMC_Diagnostic_Data()
 
@@ -448,72 +508,15 @@ def parse_lrdmc_output(work_dir: str) -> LRDMC_Diagnostic_Data:
         logger.warning("parse_lrdmc_output: directory not found: %s", work_dir)
         return result
 
-    output_files = _find_output_files(work_dir)
-
-    # -- Run-level metadata (MPI, walkers, JAX) from first output file --
-    if output_files:
-        first_text = _read_text(output_files[0])
-        if first_text:
-            _apply_run_metadata(result, _parse_run_metadata(first_text))
-
-    # Parse the last output file
-    last_text = None
-    for fpath in reversed(output_files):
-        text = _read_text(fpath)
-        if text:
-            last_text = text
-            break
-
-    if last_text:
-        # Diagnostics -- the last occurrence of each line
-        last = parse_lrdmc_log(last_text)
-        for name in (
-            "survived_walkers_ratio",
-            "avg_num_projections",
-            "total_time_sec",
-            "precompilation_time_sec",
-            "net_time_sec",
-            "restart_checkpoint",
-        ):
-            if last[name] is not None:
-                setattr(result, name, last[name])
-        result.timing_breakdown.update(last["timing_breakdown"])
-
-    # -- hamiltonian_data_file from input TOML --
-    result.hamiltonian_data_file = _find_hamiltonian_h5(work_dir)
-
-    # -- Energy & forces from workflow_state.toml result section --
-    state_path = os.path.join(work_dir, "workflow_state.toml")
-    if os.path.isfile(state_path):
-        try:
-            state = toml.load(state_path)
-            res = state.get("result", {})
-            if "energy" in res:
-                result.energy = float(res["energy"])
-            if "energy_error" in res:
-                result.energy_error = float(res["energy_error"])
-            # MPC correction: absent for a run without MPC (the workflow
-            # never writes the keys in that case).
-            if "dE_mpc" in res:
-                result.dE_mpc = float(res["dE_mpc"])
-            if "dE_mpc_error" in res:
-                result.dE_mpc_error = float(res["dE_mpc_error"])
-            if "forces" in res and isinstance(res["forces"], list):
-                result.atomic_forces = res["forces"]
-            if "stress" in res and isinstance(res["stress"], dict):
-                result.stress_tensor = res["stress"]
-            if "pressure" in res and isinstance(res["pressure"], dict):
-                result.pressure = res["pressure"]
-        except Exception:
-            pass
-
-    # -- stderr tail --
-    for name in ("stderr", "err"):
-        text = _read_text(os.path.join(work_dir, name))
-        if text:
-            result.stderr_tail = _tail(text)
-            break
-
+    names = (
+        "survived_walkers_ratio",
+        "avg_num_projections",
+        "total_time_sec",
+        "precompilation_time_sec",
+        "net_time_sec",
+        "restart_checkpoint",
+    )
+    _read_sampling_results(work_dir, result, names)
     return result
 
 
@@ -521,10 +524,11 @@ def parse_lrdmc_output(work_dir: str) -> LRDMC_Diagnostic_Data:
 
 
 def parse_lrdmc_ext_output(work_dir: str) -> LRDMC_Ext_Diagnostic_Data:
-    """Parse LRDMC extrapolation output from *work_dir*.
+    """Read the LRDMC extrapolation results of *work_dir*.
 
-    Looks for ``For a -> 0 bohr: E = ...`` in the stdout of the
-    extrapolation step.
+    The extrapolated energy is that of the last ``lrdmc extrapolate-energy``
+    record of ``jqmc_tool_output.jsonl`` in *work_dir*, the directory in
+    which :class:`LRDMC_Ext_Workflow` runs ``jqmc-tool``.
 
     Args:
         work_dir (str):
@@ -532,7 +536,7 @@ def parse_lrdmc_ext_output(work_dir: str) -> LRDMC_Ext_Diagnostic_Data:
 
     Returns:
         LRDMC_Ext_Diagnostic_Data:
-            Structured parse result.
+            Structured result.
     """
     result = LRDMC_Ext_Diagnostic_Data()
 
@@ -540,17 +544,16 @@ def parse_lrdmc_ext_output(work_dir: str) -> LRDMC_Ext_Diagnostic_Data:
         logger.warning("parse_lrdmc_ext_output: directory not found: %s", work_dir)
         return result
 
-    output_files = _find_output_files(work_dir)
-
-    for fpath in reversed(output_files):
-        text = _read_text(fpath)
-        if text is None:
-            continue
-        m = _RE_EXTRAP_ENERGY.search(text)
-        if m:
-            result.extrapolated_energy = float(m.group(1))
-            result.extrapolated_energy_error = float(m.group(2))
-            break
+    tool_path = os.path.join(work_dir, TOOL_OUTPUT_FILENAME)
+    if os.path.isfile(tool_path):
+        # The last extrapolation decides: after a failed one no value is shown,
+        # even if an earlier one succeeded.
+        for record in reversed(read_tool_records(tool_path)):
+            if record["command"] == "lrdmc extrapolate-energy":
+                if record["record"] == "result":
+                    result.extrapolated_energy = record["extrapolated_energy"]
+                    result.extrapolated_energy_error = record["extrapolated_energy_error"]
+                break
 
     # -- per-alat results from workflow_state.toml --
     state_path = os.path.join(work_dir, "workflow_state.toml")
@@ -563,13 +566,7 @@ def parse_lrdmc_ext_output(work_dir: str) -> LRDMC_Ext_Diagnostic_Data:
         except Exception:
             pass
 
-    # -- stderr tail --
-    for name in ("stderr", "err"):
-        text = _read_text(os.path.join(work_dir, name))
-        if text:
-            result.stderr_tail = _tail(text)
-            break
-
+    result.stderr_tail = _stderr_tail(work_dir)
     return result
 
 

@@ -35,15 +35,19 @@ required_evidence:
   - pytest_node: tests/test_jqmc_kernel/test_integration_checkpoint_gfmc.py::test_lrdmc_cli_rejects_nonpositive_alat
     required_precision_modes: [full, mixed]
     required_parameter_cases:
-    - {job_type: lrdmc-tau, rust_on_cpu: '1', alat: 0.0}
-    - {job_type: lrdmc-tau, rust_on_cpu: '1', alat: -0.3}
-    - {job_type: lrdmc-tau, rust_on_cpu: '0', alat: 0.0}
-    - {job_type: lrdmc-tau, rust_on_cpu: '0', alat: -0.3}
-    - {job_type: lrdmc-bra, rust_on_cpu: '1', alat: 0.0}
-    - {job_type: lrdmc-bra, rust_on_cpu: '1', alat: -0.3}
-    - {job_type: lrdmc-bra, rust_on_cpu: '0', alat: 0.0}
-    - {job_type: lrdmc-bra, rust_on_cpu: '0', alat: -0.3}
+    - {job_type: lrdmc-tau, alat: 0.0}
+    - {job_type: lrdmc-tau, alat: -0.3}
+    - {job_type: lrdmc-bra, alat: 0.0}
+    - {job_type: lrdmc-bra, alat: -0.3}
+  - pytest_node: tests/test_jqmc_kernel/test_integration_checkpoint_gfmc.py::test_lrdmc_cli_rejects_nonpositive_alat_rust
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {job_type: lrdmc-tau, alat: 0.0}
+    - {job_type: lrdmc-tau, alat: -0.3}
+    - {job_type: lrdmc-bra, alat: 0.0}
+    - {job_type: lrdmc-bra, alat: -0.3}
   - pytest_node: tests/test_jqmc_kernel/test_integration_checkpoint_nonfinite_mpi.py::test_rank_local_invalid_alat_fails_collectively
+    required_execution_profiles: [{name: mpi, world_size: 2}]
     required_precision_modes: [full, mixed]
     required_parameter_cases:
     - {driver_name: GFMC_t}

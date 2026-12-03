@@ -18,5 +18,5 @@ required_evidence:
 - verdict_method: VM-MATH-REFERENCE-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_gfmc_stress_ecp_pbc_jnone_nn1_min_image.py::test_gfmc_stress_ecp_pbc_jnone_nn1_selects_min_image_nearest_nucleus
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases: [{shift: shift0}, {shift: shift1}, {shift: shift2}, {shift: shift3}]

@@ -77,9 +77,7 @@ sys.path.insert(0, str(POLICY_ROOT))
 from gdd.engine import contract_guard as _contract_guard_module
 from gdd.engine import hook_coverage as _hook_coverage_module
 from gdd.engine import skip_protection as _skip_protection_module
-from gdd.engine import rust_references as _rust_references_module
 from gdd.engine import tolerance_manifest as _tolerance_manifest_module
-from gdd.engine.rust_references import export_status, reference_sets, referenced_names
 from gdd.engine.contract_guard import (
     derived_obligation_errors,
     ledger_monotonicity_errors,
@@ -115,22 +113,15 @@ GUARD_FILES = (
     "gdd/engine/contract_guard.py",
     "gdd/engine/skip_protection.py",
     "gdd/engine/hook_coverage.py",
-    "gdd/engine/rust_references.py",
     "gdd/engine/tolerance_manifest.py",
 )
 DECISIVE_MODULES = (
     _contract_guard_module,
     _skip_protection_module,
     _hook_coverage_module,
-    _rust_references_module,
     _tolerance_manifest_module,
 )
 PRE_COMMIT_CONFIG = ".pre-commit-config.yaml"
-RUST_INVENTORY = "gdd/ssot/inventories/rust_inventory.yaml"
-# Standing rule: a rust_inventory export status may change without separate
-# review only when a test reference that the PR itself adds causes it. Every
-# other inventory change stays protected.
-RUST_TEST_REFERENCE_TRANSITIONS = frozenset({("production-only", "tested"), ("unused", "test-only")})
 
 # A protected or weakening change stays red; it is reviewed from the reported
 # changes and accepted only by merging the PR.
@@ -507,7 +498,7 @@ def _semantic_validation_errors(base_ref: str) -> tuple[list[str], dict[str, int
             try:
                 errors.extend(_test_source_skip_errors(base_ref, relative, path.read_text()))
             except (OSError, SyntaxError, ValueError, RecursionError) as exc:
-                errors.append(f"cannot check skip capabilities in {relative}: {exc}")
+                errors.append(f"cannot check skip declarations in {relative}: {exc}")
     return errors, {"added_guarantees": added_guarantees, "added_nodes": added_nodes}
 
 
@@ -656,7 +647,7 @@ def reviewed_inventory_change_errors(base_ref: str) -> list[str]:
         "gdd/ssot/inventories/derivative_exclusions.yaml",
         "gdd/ssot/inventories/medium_tolerance.yaml",
         "gdd/ssot/inventories/route_counters.yaml",
-        RUST_INVENTORY,
+        "gdd/ssot/inventories/rust_inventory.yaml",
     )
     errors = []
     for relative in protected:
@@ -664,88 +655,7 @@ def reviewed_inventory_change_errors(base_ref: str) -> list[str]:
         current = _current_text(relative)
         if before is None or before == current:
             continue
-        if relative == RUST_INVENTORY and current is not None:
-            errors.extend(rust_inventory_status_change_errors(base_ref, before, current))
-        else:
-            errors.append(f"{relative}: reviewed inventory or schema changed; explicit review required")
-    return errors
-
-
-def _base_test_references(base_ref: str) -> set[str]:
-    """Qualified Rust-export references in the trusted base's tests/ tree."""
-    archive = subprocess.run(
-        ["git", "archive", "--format=tar", base_ref, "--", "tests"], cwd=ROOT, capture_output=True, check=False
-    )
-    if archive.returncode:
-        raise ValueError(f"cannot extract trusted tests at {base_ref}: {archive.stderr.decode(errors='replace').strip()}")
-    with tempfile.TemporaryDirectory(prefix="gdd-base-tests-") as temporary:
-        with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as bundle:
-            bundle.extractall(temporary, filter="data")
-        return referenced_names(sorted(Path(temporary).rglob("*.py")))
-
-
-def rust_inventory_status_change_errors(base_ref: str, before_text: str, current_text: str) -> list[str]:
-    """Apply the standing Rust-inventory rule to a changed rust_inventory.yaml.
-
-    Accepted without separate review: only python_exports status changes
-    production-only -> tested or unused -> test-only, where the candidate's
-    recomputed status equals the new value, the export's test reference is
-    absent from the trusted base's tests/ and present in the candidate's, and
-    with the base tests the candidate production code still gives the old
-    status (the PR's own new test reference causes the change). Anything else,
-    including any other field, row or status change, needs separate review.
-    """
-    review = "explicit review required"
-    try:
-        before = yaml.safe_load(before_text)
-        after = yaml.safe_load(current_text)
-    except yaml.YAMLError as exc:
-        return [f"cannot parse {RUST_INVENTORY} for the standing Rust-inventory rule: {exc}"]
-    if not isinstance(before, dict) or not isinstance(after, dict):
-        return [f"{RUST_INVENTORY}: reviewed inventory is not a mapping; {review}"]
-    other = sorted(key for key in set(before) | set(after) if key != "python_exports" and before.get(key) != after.get(key))
-    if other:
-        return [
-            f"{RUST_INVENTORY}: changed reviewed fields {other} (only export statuses explained by new PR tests are accepted without review); {review}"
-        ]
-    before_rows = before.get("python_exports")
-    after_rows = after.get("python_exports")
-    if (
-        not isinstance(before_rows, list)
-        or not isinstance(after_rows, list)
-        or len(before_rows) != len(after_rows)
-        or any(
-            not isinstance(old, dict)
-            or not isinstance(new, dict)
-            or set(old) != {"name", "status"}
-            or set(new) != set(old)
-            or old["name"] != new["name"]
-            for old, new in zip(before_rows, after_rows)
-        )
-    ):
-        return [f"{RUST_INVENTORY}: python_exports rows were added, removed, renamed, reordered or reshaped; {review}"]
-    changed = [(old["name"], old["status"], new["status"]) for old, new in zip(before_rows, after_rows) if old != new]
-    if not changed:
-        return [f"{RUST_INVENTORY}: text changed without an export status change; {review}"]
-    production, tests = reference_sets(ROOT)
-    base_tests = _base_test_references(base_ref)
-    errors = []
-    for name, old, new in changed:
-        short = name.rsplit(".", 1)[-1]
-        if (old, new) not in RUST_TEST_REFERENCE_TRANSITIONS:
-            reason = "this transition is not one that a new test reference explains"
-        elif export_status(name, production, tests) != new:
-            reason = f"the candidate's recomputed status is {export_status(name, production, tests)!r}"
-        elif short in base_tests:
-            reason = "the trusted base's tests already reference it"
-        elif export_status(name, production, base_tests) != old:
-            reason = "the candidate's production references, not its new tests, change the status"
-        else:
-            continue
-        errors.append(
-            f"{RUST_INVENTORY}: export {name} status {old!r} -> {new!r} is not explained by test references "
-            f"this PR adds ({reason}); {review}"
-        )
+        errors.append(f"{relative}: reviewed inventory or schema changed; explicit review required")
     return errors
 
 

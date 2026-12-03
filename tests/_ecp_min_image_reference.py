@@ -182,3 +182,22 @@ def single_nucleus_ecp_on(structure_data: Structure_data, active: int = 0) -> Co
     )
     cp.sanity_check()
     return cp
+
+
+def nearest_nucleus_image_offsets(positions, cell, r_carts) -> tuple[np.ndarray, np.ndarray]:
+    """Nearest nucleus of each electron and the lattice offset of its nearest image.
+
+    Returns ``(nucleus, offset)`` with ``offset[e]`` the integer vector ``n`` that
+    minimizes ``|R_I - r_e + n @ cell|`` over every nucleus ``I`` and every image in
+    the brute-force box, ``nucleus[e]`` that ``I``. The raw vector ``R_I - r_e`` is
+    the minimum image exactly when ``offset[e]`` is zero.
+    """
+    n = np.array(list(itertools.product(range(-IMAGE_BOX, IMAGE_BOX + 1), repeat=3)), dtype=np.int64)
+    images = n @ np.asarray(cell, dtype=np.float64)
+    pos = np.asarray(positions, dtype=np.float64)
+    r = np.asarray(r_carts, dtype=np.float64).reshape(-1, 3)
+    diff = pos[None, :, None, :] - r[:, None, None, :] + images[None, None, :, :]
+    dist2 = np.sum(diff**2, axis=-1).reshape(r.shape[0], -1)
+    flat = np.argmin(dist2, axis=1)
+    nucleus, image = np.unravel_index(flat, (pos.shape[0], images.shape[0]))
+    return nucleus, n[image]

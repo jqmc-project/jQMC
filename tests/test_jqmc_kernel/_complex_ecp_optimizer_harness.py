@@ -60,6 +60,8 @@ from jqmc.jastrow_factor import Jastrow_data, Jastrow_two_body_data
 from jqmc.jqmc_optimizer import ParameterSelection
 from jqmc.trexio_wrapper import read_trexio_file
 from jqmc.wavefunction import Wavefunction_data, evaluate_wavefunction
+from tests._orthonormal_fixture_mos import loewdin_rows
+from tests._pairing_matrix_norm import orbital_gram
 
 from .complex_opt_ground_truth_harness import _FD_H, _fixed_configs
 
@@ -130,8 +132,13 @@ def build_ham(kind):
         perturb_up, perturb_dn = scale * rng.standard_normal(up.shape), scale * rng.standard_normal(dn.shape)
     gem = gem.replace(
         time_reversal=False,
-        orb_data_up_spin=gem.orb_data_up_spin.replace(mo_coefficients=up + perturb_up),
-        orb_data_dn_spin=gem.orb_data_dn_spin.replace(mo_coefficients=dn + perturb_dn),
+        # The perturbed rows are constructed orthonormal again in their AO overlaps (NumPy Loewdin).
+        orb_data_up_spin=gem.orb_data_up_spin.replace(
+            mo_coefficients=loewdin_rows(up + perturb_up, orbital_gram(gem.orb_data_up_spin.aos_data))
+        ),
+        orb_data_dn_spin=gem.orb_data_dn_spin.replace(
+            mo_coefficients=loewdin_rows(dn + perturb_dn, orbital_gram(gem.orb_data_dn_spin.aos_data))
+        ),
     )
     j2 = Jastrow_two_body_data.init_jastrow_two_body_data(
         jastrow_2b_param=0.8,

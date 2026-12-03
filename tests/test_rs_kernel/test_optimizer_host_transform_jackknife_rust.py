@@ -82,7 +82,12 @@ _SAMPLE_SHAPES = {"37": (37,), "2x3": (2, 3)}
 
 # Real wave functions (real fields, real tangent data, real sources): the host
 # transform takes its real route and returns float64.
-_REAL_WAVEFUNCTION_CASES = ("j2-j3-sd-real-source", "j3-frozen-j2-sd-active", "agpn-open-shell")
+_REAL_WAVEFUNCTION_CASES = (
+    "j2-j3-sd-real-source",
+    "j3-frozen-j2-sd-active",
+    "agpn-open-shell",
+    "sd-open-shell-time-reversal",
+)
 
 
 @pytest.mark.parametrize("rows", tuple(_SAMPLE_SHAPES))
@@ -109,15 +114,15 @@ def test_rust_host_transform_derivatives_matches_xla_twin(rust_route, case, rows
 def test_real_wavefunction_host_transform_is_float64_and_equals_complex_route_real_part(monkeypatch, route):
     """A real wave function's host transform is float64 and equals Re of the complex route.
 
-    J2 (Euclidean), J3 (symmetric linear tie) and SD MO (S-Stiefel rows) blocks with
+    J2 (Euclidean), J3 (symmetric linear tie) and SD MO (horizontal rows) blocks with
     real sources take the real route. The same sources cast to complex128 with a zero
     imaginary part force the complex route. Rust runs the same real-linear adjoint on
-    both routes, so they agree exactly; the NumPy complex route runs the S-Stiefel
+    both routes, so they agree exactly; the NumPy complex route runs the MO-row
     products in complex BLAS, so it agrees within the host coordinate-map pair.
     """
     monkeypatch.setenv("JQMC_FLAG_RUST_ON_CPU", "1" if route == "rust" else "0")
     blocks = case_blocks("j2-j3-sd-real-source")
-    assert {block.tangent_spec.kind for block in blocks} == {"euclidean", "linear_tie", "s_stiefel_rows"}
+    assert {block.tangent_spec.kind for block in blocks} == {"euclidean", "linear_tie", "s_horizontal_rows"}
     cmap = coordinate_map(blocks)
     components = source_components(blocks, (37,), complex_source=False, seed=8390)
     real_route = cmap.transform_derivatives(host_sources(blocks, components))

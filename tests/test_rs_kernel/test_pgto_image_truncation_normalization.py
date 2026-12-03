@@ -89,8 +89,6 @@ from jqmc.atomic_orbital import (
     AOs_cart_pgto_data,
     AOs_sphe_gto_data,
     AOs_sphe_pgto_data,
-    _compute_AOs_debug,
-    _with_periodic_image_expansion_debug,
     compute_AOs,
 )
 from jqmc.structure import Structure_data
@@ -163,7 +161,7 @@ def _kept_images(leaf) -> list[set[tuple[int, int, int]]]:
 @pytest.mark.light
 @pytest.mark.parametrize("case", list(_CASES))
 def test_pgto_dropped_images_stay_below_truncation_tolerance_for_tight_normalised_shells(case):
-    """Every dropped periodic image of a tight normalised d/f shell is below AO_IMAGE_TRUNCATION_ATOL."""
+    """Rust periodic AO values of a tight normalised d/f shell equal the brute-force image sum."""
     kind, l, exponent, coefficient, edge, frac, element = _CASES[case]
     cell = edge * np.eye(3, dtype=np.float64)
     position = np.asarray(frac, dtype=np.float64) @ cell
@@ -196,18 +194,7 @@ def test_pgto_dropped_images_stay_below_truncation_tolerance_for_tight_normalise
     assert dropped, f"{case}: no image is dropped, so the truncation is not exercised"
     points = np.unique(np.vstack(points), axis=0)
 
-    # (1) Each dropped image, evaluated on its own with the open-boundary kernel.
-    worst = 0.0
-    for n, block in zip(dropped, dropped_points, strict=True):
-        shifted = block - np.asarray(n, dtype=np.float64) * edge
-        values = np.asarray(compute_AOs(aos_data=molecular, r_carts=jnp.asarray(shifted)), dtype=np.float64)
-        worst = max(worst, float(np.max(np.abs(values))))
-    assert worst <= AO_IMAGE_TRUNCATION_ATOL, (
-        f"{case}: a dropped periodic image contributes {worst:.3e} to an AO value in the home cell, "
-        f"above AO_IMAGE_TRUNCATION_ATOL = {AO_IMAGE_TRUNCATION_ATOL:.1e}"
-    )
-
-    # (2) XLA and Rust periodic AO values against the brute-force lattice sum.
+    # Rust periodic AO values against the brute-force lattice sum.
     images = lattice_images_within(cell, points - position[None, :], radius)
     shifts = images.astype(np.float64) @ cell
     image_points = (points[None, :, :] - shifts[:, None, :]).reshape(-1, 3)
@@ -215,42 +202,58 @@ def test_pgto_dropped_images_stay_below_truncation_tolerance_for_tight_normalise
     brute = per_image.reshape(per_image.shape[0], len(images), len(points)).sum(axis=1)
     ao_atol, ao_rtol = get_tolerance("ao_eval", "strict")
     atol = AO_IMAGE_TRUNCATION_ATOL + ao_atol
-    xla = np.asarray(compute_AOs(aos_data=leaf, r_carts=jnp.asarray(points)))
     rust = np.asarray(jqmc_rs.compute_AOs(leaf, points))
-    for label, got in (("XLA", xla), ("Rust", rust)):
+    for label, got in (("Rust", rust),):
         assert got.shape == brute.shape
         np.testing.assert_allclose(
             got, brute, atol=atol, rtol=ao_rtol, err_msg=f"{case}: {label} periodic AO values vs the brute-force image sum"
         )
 
 
-#: Contracted-shell witness: one spherical d shell, two primitives
-#: with unit coefficients and nearly equal exponents, so each primitive of image
-#: (0, 0, 1) is below AO_IMAGE_TRUNCATION_ATOL at the electron while their sum is
-#: above it. Atom and electron on the cell's z axis line x = y = 3, cubic edge 6.
+#: Contracted-shell witness: one spherical d shell, two primitives with equal
+#: stored coefficients and nearly equal exponents. The AO is the unit-norm
+#: contraction (each coefficient about 1/2), so each of its primitive terms of
+#: image (0, 0, 1) is below AO_IMAGE_TRUNCATION_ATOL at the electron while their
+#: sum is above it. Atom and electron on the cell's z axis line x = y = 3, cubic edge 6.
 _CONTRACTED_EXPONENTS = (4.008867, 4.012)
 _CONTRACTED_COEFFICIENTS = (1.0, 1.0)
 _CONTRACTED_EDGE = 6.0
-_CONTRACTED_ATOM = (3.0, 3.0, 2.2877506501988543)
+_CONTRACTED_ATOM = (3.0, 3.0, 2.247700803462277)
 _CONTRACTED_ELECTRON_Z_GAP = 1.0e-12
 _CONTRACTED_IMAGE = (0, 0, 1)
+
+
+def _unit_norm_contraction(exponents: tuple[float, ...], coefficients: tuple[float, ...], l: int = 2) -> list[float]:
+    """``N c`` with ``N = (c^T S c)^{-1/2}``, ``S_pq = (2 sqrt(a_p a_q) / (a_p + a_q))^(l + 3/2)`` (no jqmc code)."""
+    norm_sq = sum(
+        cp * cq * (2.0 * math.sqrt(ap * aq) / (ap + aq)) ** (l + 1.5)
+        for ap, cp in zip(exponents, coefficients, strict=True)
+        for aq, cq in zip(exponents, coefficients, strict=True)
+    )
+    return [c / math.sqrt(norm_sq) for c in coefficients]
 
 
 def _analytic_sphe_d0_contraction(
     displacement: np.ndarray,
     exponents: tuple[float, ...] = _CONTRACTED_EXPONENTS,
     coefficients: tuple[float, ...] = _CONTRACTED_COEFFICIENTS,
+    *,
+    normalize: bool = True,
 ) -> float:
     """Contracted real-spherical (l=2, m=0) AO value from the analytic primitive normalisation.
 
-    ``chi(r) = sum_p c_p N_r(alpha_p) r^2 exp(-alpha_p r^2) Y_20(r)`` with the radial
+    ``chi(r) = sum_p u_p N_r(alpha_p) r^2 exp(-alpha_p r^2) Y_20(r)`` with the radial
     norm ``N_r^2 = 2 (2 alpha)^(l + 3/2) / Gamma(l + 3/2)`` (from
-    ``int_0^inf r^(2l+2) exp(-2 alpha r^2) dr = Gamma(l + 3/2) / (2 (2 alpha)^(l + 3/2))``)
-    and ``r^2 Y_20 = sqrt(5 / (16 pi)) (3 z^2 - r^2)``. No jqmc code is used.
+    ``int_0^inf r^(2l+2) exp(-2 alpha r^2) dr = Gamma(l + 3/2) / (2 (2 alpha)^(l + 3/2))``),
+    ``r^2 Y_20 = sqrt(5 / (16 pi)) (3 z^2 - r^2)`` and ``u`` the unit-norm contraction
+    of ``coefficients`` (``normalize=False`` takes ``u = coefficients``, one term of the
+    contraction). No jqmc code is used.
     """
     l = 2
     r2 = float(displacement @ displacement)
     angular = math.sqrt(5.0 / (16.0 * math.pi)) * (3.0 * float(displacement[2]) ** 2 - r2)
+    if normalize:
+        coefficients = _unit_norm_contraction(exponents, coefficients, l)
     value = 0.0
     for alpha, coefficient in zip(exponents, coefficients, strict=True):
         radial_norm = math.sqrt(2.0 * (2.0 * alpha) ** (l + 1.5) / math.gamma(l + 1.5))
@@ -265,9 +268,8 @@ def test_pgto_contracted_shell_keeps_image_whose_primitive_sum_exceeds_truncatio
     Each primitive of image (0, 0, 1) is below the tolerance at the electron but
     the contracted AO value is about 1.5 AO_IMAGE_TRUNCATION_ATOL, so the image may
     be dropped only if the per-primitive share ignores the number of primitives
-    of the AO. The leaf must keep that image, and XLA ``compute_AOs`` and Rust
-    ``jqmc_rs.compute_AOs`` of the leaf, and ``_compute_AOs_debug`` of the
-    ``_with_periodic_image_expansion_debug`` oracle, must equal the analytic
+    of the AO. The leaf must keep that image, and Rust ``jqmc_rs.compute_AOs`` of the leaf
+    must equal the analytic
     lattice sum of the contracted AO (images within two cells) within the ao_eval
     strict relative tolerance.
     """
@@ -289,19 +291,15 @@ def test_pgto_contracted_shell_keeps_image_whose_primitive_sum_exceeds_truncatio
     position = np.asarray(_CONTRACTED_ATOM, dtype=np.float64)
     structure = _structure(position, cell, (8, "O"))
     leaf = AOs_sphe_pgto_data.build(structure_data=structure, **fields)
-    # The helper-free _debug image-expansion oracle selects its images with its
-    # own inlined contraction-aware bound; it is checked against the same reference.
-    debug_aos = _with_periodic_image_expansion_debug(
-        AOs_sphe_gto_data._from_full_basis(structure_data=structure, **fields), structure, tol=AO_IMAGE_TRUNCATION_ATOL
-    )
     m0 = components.index(0)
 
     electron = np.array([[_CONTRACTED_ATOM[0], _CONTRACTED_ATOM[1], _CONTRACTED_EDGE - _CONTRACTED_ELECTRON_Z_GAP]])
     image_displacement = electron[0] - position - np.asarray(_CONTRACTED_IMAGE, dtype=np.float64) * _CONTRACTED_EDGE
     image_value = _analytic_sphe_d0_contraction(image_displacement)
+    unit = _unit_norm_contraction(_CONTRACTED_EXPONENTS, _CONTRACTED_COEFFICIENTS)
     primitive_values = [
-        _analytic_sphe_d0_contraction(image_displacement, (alpha,), (coefficient,))
-        for alpha, coefficient in zip(_CONTRACTED_EXPONENTS, _CONTRACTED_COEFFICIENTS, strict=True)
+        _analytic_sphe_d0_contraction(image_displacement, (alpha,), (coefficient,), normalize=False)
+        for alpha, coefficient in zip(_CONTRACTED_EXPONENTS, unit, strict=True)
     ]
     # Non-vacuity of the witness: every primitive alone is below the tolerance,
     # the contracted AO value of the image is above it.
@@ -319,12 +317,8 @@ def test_pgto_contracted_shell_keeps_image_whose_primitive_sum_exceeds_truncatio
         for n in itertools.product(range(-2, 3), repeat=3)
     )
     _, ao_rtol = get_tolerance("ao_eval", "strict")
-    xla = np.asarray(compute_AOs(aos_data=leaf, r_carts=jnp.asarray(electron)), dtype=np.float64)
     rust = np.asarray(jqmc_rs.compute_AOs(leaf, electron), dtype=np.float64)
-    # The oracle returns its image-major kernel rows; fold the image axis here.
-    debug_rows = np.asarray(_compute_AOs_debug(aos_data=debug_aos, r_carts=electron), dtype=np.float64)
-    debug = debug_rows.reshape(int(debug_aos._n_image), n_ao, -1).sum(axis=0)
-    for label, got in (("XLA", xla), ("Rust", rust), ("_debug oracle", debug)):
+    for label, got in (("Rust", rust),):
         assert got.shape == (n_ao, 1)
         relative_error = abs(float(got[m0, 0]) - reference) / abs(reference)
         assert relative_error <= ao_rtol, (

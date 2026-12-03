@@ -7,8 +7,8 @@ nucleus (or partner electron) at ``(5, 5, 5)`` Bohr and the moved electron at
 periodic. ``J(h) / h`` must equal the independent closed form of
 ``tests/test_jqmc_kernel/_jastrow_small_displacement_reference.py`` at the
 jastrow_eval strict zone tolerance of the active precision mode (the Rust
-f32 kernels run in the mixed lane). The closed form is evaluated in
-the active jastrow_eval dtype (fp32 in mixed, fp64 in full) from the
+route computes in fp64 only and runs in full). The closed form is evaluated in
+the active jastrow_eval dtype from the
 fp64-reconstructed separation cast to that dtype. The exp forms pin the ``exp_m1``
 evaluation of ``1 - exp(-x)``; the subtraction form returns 0 for the
 fp32 quotient at ``h = 2**-26``.

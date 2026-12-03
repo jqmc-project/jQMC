@@ -13,7 +13,7 @@ required_evidence:
 - verdict_method: VM-MATH-REFERENCE-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_jastrow_param_derivative_small_separation.py::test_rust_jastrow_param_derivative_small_separation_matches_closed_form
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {geometry: molecular, kind: J1, form: pade}
     - {geometry: molecular, kind: J1, form: exp}
@@ -31,9 +31,8 @@ required_evidence:
         reference: {role: exact-closed-form-param-derivative-quotient, expression: closed_derivative_over_h2}
         precision:
           full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [jastrow_eval]}
-          mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [jastrow_eval]}
   - pytest_node: tests/test_rs_kernel/test_jastrow_param_derivative_small_separation.py::test_rust_jastrow_exp_param_derivative_across_branch_points_matches_closed_form
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {geometry: molecular, kind: J1}
     - {geometry: molecular, kind: J2}
@@ -47,4 +46,3 @@ required_evidence:
         reference: {role: exact-closed-form-param-derivative-quotient, expression: closed_derivative_over_h2}
         precision:
           full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [jastrow_eval]}
-          mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [jastrow_eval]}

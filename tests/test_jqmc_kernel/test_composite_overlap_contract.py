@@ -117,7 +117,7 @@ def _midpoints(structure):
 def test_complex_composite_overlap_host_chunks_match_sampled_gram(monkeypatch, chunk_size):
     """Actual host chunk boundaries preserve the same sampled complex Gram.
 
-    The numerical composite quadrature (``_compute_overlap_matrix_composite_debug``,
+    The numerical composite quadrature (``_compute_overlap_matrix_debug``,
     the independent reference of the exact block-assembled production overlap)
     on the committed non-Gamma H2 pGTO plus three complex PW
     rows is evaluated on a
@@ -151,7 +151,7 @@ def test_complex_composite_overlap_host_chunks_match_sampled_gram(monkeypatch, c
         return original_evaluator(data, coordinates)
 
     monkeypatch.setattr(ao, target, observe)
-    actual = ao._compute_overlap_matrix_composite_debug(composite, (6, 6, 6))
+    actual = ao._compute_overlap_matrix_debug(composite, num_grid_points=(6, 6, 6))
     expected_lengths = [min(chunk_size, 216 - start) for start in range(0, 216, chunk_size)]
     assert seen == expected_lengths
     assert np.all(np.isfinite(actual)) and np.all(np.isfinite(expected))
@@ -162,25 +162,29 @@ def test_complex_composite_overlap_host_chunks_match_sampled_gram(monkeypatch, c
 
 @pytest.mark.gdd_electron_configuration(mode="required", position_source="explicit")
 def test_composite_overlap_evaluator_keeps_radial_parameters_dynamic():
-    """Localized overlap AO compilation preserves nonzero radial coefficient JVP.
+    """Localized overlap AO compilation keeps the radial parameters dynamic.
 
-    On the committed non-Gamma H2 pGTO plus PW component, scaling all pGTO
-    coefficients scales only its rows. The independent linearity identity
-    supplies a nonzero derivative at three fixed Cartesian points. Reusing
-    the same array-valued pytree with different coefficients must not capture
-    old parameters or trigger a new trace per value change.
+    On the committed non-Gamma H2 pGTO plus PW component, every AO has unit
+    norm for any stored contraction: scaling all pGTO coefficients leaves the
+    AOs unchanged and its JVP is zero (an independent identity), while scaling
+    the exponents changes only the pGTO rows. Reusing the same array-valued
+    pytree with different parameters must not capture old values or trigger a
+    new trace per value change.
     """
     _, pgto, pw, composite = _component()
     points = jnp.asarray([[0.21, 0.41, 0.73], [1.83, 2.31, -0.42], [3.74, 0.12, 1.29]])
     coefficients = jnp.asarray(pgto.radial.coefficients)
-    pgto = pgto.replace(radial=pgto.radial.replace(coefficients=coefficients))
+    exponents = jnp.asarray(pgto.radial.exponents)
+    pgto = pgto.replace(radial=pgto.radial.replace(coefficients=coefficients, exponents=exponents))
     composite = composite.replace(children=(pgto, pw))
     evaluator = ao._compute_composite_overlap_AOs
     base = evaluator(composite, points)
     base.block_until_ready()
     initial_cache_size = evaluator._cache_size()
-    modified = pgto.replace(radial=pgto.radial.replace(coefficients=coefficients * 1.125))
-    changed = evaluator(composite.replace(children=(modified, pw)), points)
+    scaled = pgto.replace(radial=pgto.radial.replace(coefficients=coefficients * 1.125))
+    same = evaluator(composite.replace(children=(scaled, pw)), points)
+    moved = pgto.replace(radial=pgto.radial.replace(exponents=exponents * 1.125))
+    changed = evaluator(composite.replace(children=(moved, pw)), points)
     changed.block_until_ready()
     assert evaluator._cache_size() == initial_cache_size
 
@@ -189,12 +193,11 @@ def test_composite_overlap_evaluator_keeps_radial_parameters_dynamic():
         return evaluator(composite.replace(children=(child, pw)), points)
 
     _, tangent = jax.jvp(value, (coefficients,), (coefficients,))
-    expected = jnp.concatenate((base[: pgto.num_ao], jnp.zeros_like(base[pgto.num_ao :])), axis=0)
     atol, rtol = get_tolerance_min(("ao_eval", "ao_grad_lap"), "strict")
-    assert np.all(np.isfinite(tangent)) and np.all(np.isfinite(expected))
-    assert np.max(np.abs(expected)) > atol
-    np.testing.assert_allclose(tangent, expected, atol=atol, rtol=rtol, equal_nan=False)
-    np.testing.assert_allclose(changed[: pgto.num_ao], base[: pgto.num_ao] * 1.125, atol=atol, rtol=rtol)
+    assert np.all(np.isfinite(tangent)) and np.max(np.abs(base[: pgto.num_ao])) > atol
+    np.testing.assert_allclose(tangent, jnp.zeros_like(base), atol=atol, rtol=rtol, equal_nan=False)
+    np.testing.assert_allclose(same, base, atol=atol, rtol=rtol)
+    assert np.max(np.abs(changed[: pgto.num_ao] - base[: pgto.num_ao])) > atol
     np.testing.assert_allclose(changed[pgto.num_ao :], base[pgto.num_ao :], atol=atol, rtol=rtol)
     jax.clear_caches()
 

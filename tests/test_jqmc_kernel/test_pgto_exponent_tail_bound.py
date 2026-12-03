@@ -64,6 +64,7 @@ _LI_GAMMA = _QE_DIR / "Li_gamma" / "out" / "li.save"
 _LI_K025 = _QE_DIR / "Li_k025" / "out" / "li_k025.save"
 _LI_TWIST = _QE_DIR / "Li_k_twist" / "out" / "li_twist.save"
 _O_LSDA = _QE_DIR / "O-lsda_gamma" / "out" / "o.save"
+_O_LSDA_K025 = _QE_DIR / "O-lsda_k025" / "out" / "o_k025.save"
 
 
 def _qe_save(name):
@@ -846,6 +847,165 @@ def test_manual_cutoff_propagates_infeasible_exponent_bounds(tmp_path):
         run_qe2jqmc(
             {"qe_save_dir": str(_LI_GAMMA), "kind": "pgto+pw", "upf_paths": [], "ecutwfc": 40.0},
             {},
+            str(output),
+        )
+    assert isinstance(error.value, ValueError)
+    assert not output.exists()
+
+
+# --- automatic cutoff: an infeasible derived-floor candidate (issue #1072) ---
+
+# A user-chosen tail tolerance tighter than the default. On the O LSDA ccECP save
+# at k = (1/4, 1/4, 1/4) (g_max = 5.90 Bohr^-1, alpha_max(l=1) = 1.352) the
+# coincident clipped seeds of one shell must spread on the ratio-2 ladder, and
+# that ladder reaches the derived exponent floor of the second automatic trial
+# of either route: the candidate is infeasible, the seed sweep is not.
+_AUTO_INFEASIBLE_TAIL_EPS = 1.0e-4
+# A user-fixed floor that the same spread ladder reaches already at the first trial.
+_AUTO_INFEASIBLE_FIXED_ALPHA_MIN = 0.5
+
+
+def _auto_seed_sweep_reference(save, twist_average):
+    """Seed-only automatic sweep of the route's up/ik=1 channel, built from public helpers.
+
+    Returns ``(seed_shells, up/down references for the exponent search, seed sweep)``.
+    The single-k route projects the occupied-only LSDA channels on the 7.5 Ry-first
+    ladder ``geomspace(min(sqrt(7.5 Ry), g_max / 2), g_max, 8)``; the twist route
+    projects all ik=1 bands on the default ladder of ``optimize_mixed_basis``. Both
+    taper the vacuum cell's PW coefficients and cap the ladder at
+    ``PW_PGTO_AUTO_MAX_ECUTWFC_RY``. No exponent optimisation is involved.
+    """
+    from jqmc._setting import (
+        PW_PGTO_AUTO_MAX_ECUTWFC_RY,
+        PW_PGTO_AUTO_MIN_ECUTWFC_RY,
+        PW_PGTO_AUTO_RESIDUAL_TARGET,
+        PW_PGTO_SVD_RCOND,
+    )
+    from jqmc.pw_pgto_projection import optimize_mixed_basis, taper_qe_reference
+    from jqmc.qe_wrapper import load_qe_reference, truncate_qe_reference_bands
+
+    if twist_average:
+        up = load_qe_reference(str(save), ik=1, spin="up")
+        dn = load_qe_reference(str(save), ik=1, spin="dw")
+        label_up, label_dn = "_ik1", "_ik1_dn"
+    else:
+        up_full = load_qe_reference(str(save), spin="up")
+        dn_full = load_qe_reference(str(save), spin="dw")
+        up = truncate_qe_reference_bands(up_full, int(up_full.bands.occupied_band_indices().max()) + 1)
+        dn = truncate_qe_reference_bands(dn_full, int(dn_full.bands.occupied_band_indices().max()) + 1)
+        label_up, label_dn = "", "_dn"
+    up, _ = taper_qe_reference(up, label=label_up)
+    dn, _ = taper_qe_reference(dn, label=label_dn)
+    seed_shells = _upf_shells(up, save / "O.ccECP.upf")
+    max_g_cut = float(np.sqrt(PW_PGTO_AUTO_MAX_ECUTWFC_RY))
+    if twist_average:
+        ladder = None
+    else:
+        g_max = min(float(np.sqrt(2.0 * up.ecutwfc)), max_g_cut)
+        ladder = np.geomspace(min(float(np.sqrt(PW_PGTO_AUTO_MIN_ECUTWFC_RY)), 0.5 * g_max), g_max, 8)
+    sweep = optimize_mixed_basis(
+        up,
+        seed_shells,
+        residual_target=PW_PGTO_AUTO_RESIDUAL_TARGET,
+        drop_diffuse=True,
+        max_g_cut=max_g_cut,
+        g_cut_values=ladder,
+        svd_rcond=PW_PGTO_SVD_RCOND,
+        occ_only=not twist_average,
+    )
+    return seed_shells, [up, dn], sweep
+
+
+def _deployed_up_basis(path, twist_average):
+    """(sorted (l, alpha) of the written pGTO block, PW Miller indices) of the up channel."""
+    import h5py
+
+    prefix = "shared/wavefunction_data" if twist_average else "wavefunction_data"
+    children = f"{prefix}/geminal_data/orb_data_up_spin/aos_data/children"
+    g_indices = "twists/twist_000/composite_child/g_indices" if twist_average else f"{children}/1/_g_indices"
+    with h5py.File(path, "r") as handle:
+        radial = handle[f"{children}/0/radial"]
+        pairs = sorted(zip(radial["angular_momentum"][()].tolist(), radial["exponents"][()].tolist(), strict=True))
+        millers = np.asarray(handle[g_indices][()], dtype=np.int64).reshape(-1, 3)
+    return pairs, millers
+
+
+@pytest.mark.heavy
+@pytest.mark.parametrize("twist_average", [False, True])
+def test_auto_cutoff_skips_infeasible_exponent_candidate(tmp_path, twist_average):
+    """ecutwfc='auto' rejects an infeasible derived-floor exponent candidate on the single-k and twist routes alike.
+
+    The exponent search of one automatic trial of the seed sweep is infeasible at
+    its derived floor (witnessed directly). The conversion must still finish, and
+    the written up-channel basis must equal the seed sweep's selected candidate
+    (independent reference: the seed-only ``optimize_mixed_basis`` sweep), i.e.
+    the skipped trial changed nothing.
+    """
+    from jqmc._setting import PW_PGTO_AUTO_RESIDUAL_TARGET, PW_PGTO_SVD_RCOND
+    from jqmc.jqmc_qe import run_qe2jqmc
+    from jqmc.pgto_exponent_optimizer import PGTOExponentBoundsError, optimize_pgto_exponents
+    from jqmc.pw_pgto_projection import filter_shells_by_alpha_min
+
+    save = _O_LSDA_K025
+    seed_shells, opt_refs, sweep = _auto_seed_sweep_reference(save, twist_average)
+    assert sweep.target_met
+    unmet = [trial for trial in sweep.trials if trial.mean_residual > PW_PGTO_AUTO_RESIDUAL_TARGET]
+    assert len(unmet) >= 2
+    # Trigger witness: the second automatic trial's candidate has no feasible exponent box.
+    trial = unmet[1]
+    with pytest.raises(PGTOExponentBoundsError, match="reaches the exponent floor"):
+        optimize_pgto_exponents(
+            opt_refs,
+            filter_shells_by_alpha_min(seed_shells, float(trial.alpha_min)),
+            occ_only=True,
+            svd_rcond=PW_PGTO_SVD_RCOND,
+            g_cut=float(trial.g_cut),
+            exponent_floor=float(trial.alpha_min),
+            exp_tail_eps=_AUTO_INFEASIBLE_TAIL_EPS,
+        )
+
+    output = tmp_path / "auto_tail_eps.h5"
+    run_qe2jqmc(
+        {
+            "qe_save_dir": str(save),
+            "kind": "pgto+pw",
+            "upf_paths": [],
+            "ecutwfc": "auto",
+            "alpha_min": None,
+            "exp_tail_eps": _AUTO_INFEASIBLE_TAIL_EPS,
+            "twist_average": twist_average,
+        },
+        {"j1_parameter": None, "j2_parameter": 1.0},
+        str(output),
+    )
+
+    assert output.is_file()
+    pairs, millers = _deployed_up_basis(output, twist_average)
+    best = sweep.best
+    assert pairs == sorted({(sum(prim.ang), prim.exponent) for prim in best.primitives})
+    np.testing.assert_array_equal(millers, best.pw_millers)
+
+
+@pytest.mark.light
+@pytest.mark.parametrize("twist_average", [False, True])
+def test_auto_cutoff_user_fixed_alpha_min_propagates_infeasible_exponent_bounds(tmp_path, twist_average):
+    """With ecutwfc='auto', a user-fixed alpha_min that leaves no feasible exponent box raises on both routes."""
+    from jqmc.jqmc_qe import run_qe2jqmc
+    from jqmc.pgto_exponent_optimizer import PGTOExponentBoundsError
+
+    output = tmp_path / "auto_fixed_alpha.h5"
+    with pytest.raises(PGTOExponentBoundsError, match="reaches the exponent floor 0.5") as error:
+        run_qe2jqmc(
+            {
+                "qe_save_dir": str(_O_LSDA_K025),
+                "kind": "pgto+pw",
+                "upf_paths": [],
+                "ecutwfc": "auto",
+                "alpha_min": _AUTO_INFEASIBLE_FIXED_ALPHA_MIN,
+                "exp_tail_eps": _AUTO_INFEASIBLE_TAIL_EPS,
+                "twist_average": twist_average,
+            },
+            {"j1_parameter": None, "j2_parameter": 1.0},
             str(output),
         )
     assert isinstance(error.value, ValueError)

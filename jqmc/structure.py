@@ -42,6 +42,7 @@ See :mod:`jqmc._precision` for details.
 import itertools
 import math
 import numbers
+from collections.abc import Sequence
 from functools import partial
 from logging import getLogger
 from typing import TYPE_CHECKING
@@ -56,6 +57,7 @@ from jax import numpy as jnp
 from jax.typing import DTypeLike
 from numpy import linalg as LA
 
+from . import _output_json as jsonl
 from ._setting import (
     AO_IMAGE_TRUNCATION_ATOL,
     ATOL_TILING_FRACTIONAL_BOUNDARY_SNAP,
@@ -543,11 +545,11 @@ class Structure_data:
 
     def _get_info(self) -> list[str]:
         """Return human-readable summary lines for logging."""
-        info_lines: list[str] = ["**" + self.__class__.__name__, f"  PBC flag = {self.pbc_flag}"]
+        info_lines: list[str] = ["**" + self.__class__.__name__, jsonl.PBC_FLAG(pbc=self.pbc_flag)]
         if self.pbc_flag:
-            info_lines.append(f"  vec A = {self.vec_a} Bohr")
-            info_lines.append(f"  vec B = {self.vec_b} Bohr")
-            info_lines.append(f"  vec C = {self.vec_c} Bohr")
+            info_lines.append(jsonl.LATTICE_VECTOR(name="A", value=self.vec_a))
+            info_lines.append(jsonl.LATTICE_VECTOR(name="B", value=self.vec_b))
+            info_lines.append(jsonl.LATTICE_VECTOR(name="C", value=self.vec_c))
         info_lines.append("  " + "-" * num_sep_line)
         info_lines.append("  element, label, Z, x, y, z in cartesian (Bohr)")
         info_lines.append("  " + "-" * num_sep_line)
@@ -555,8 +557,7 @@ class Structure_data:
             self.atomic_numbers, self.element_symbols, self.atomic_labels, self._positions_cart_np, strict=True
         ):
             info_lines.append(
-                f"  {element_symbol:s}, {atomic_label:s}, {atomic_number:.1f}, "
-                f"{position[0]:.8f}, {position[1]:.8f}, {position[2]:.8f}"
+                jsonl.ATOM(element=element_symbol, label=atomic_label, Z=float(atomic_number), position=position[:3])
             )
         info_lines.append("  " + "-" * num_sep_line)
         return info_lines
@@ -808,58 +809,6 @@ class Structure_data:
         )
         return float(volume / np.max(face_areas))
 
-    def primitive_image_list(
-        self,
-        exponent: float,
-        angular_L: int,
-        tol: float = AO_IMAGE_TRUNCATION_ATOL,
-    ) -> npt.NDArray[np.float64]:
-        r"""Lattice translations needed to periodise a primitive Gaussian.
-
-        For a primitive :math:`g_p(r) = (r - R_\mu)^{\alpha} \exp(-\alpha_p |r - R_\mu|^2)`
-        centred at :math:`R_\mu \in \Omega`, returns the set of integer lattice
-        translations :math:`\{T_n\}` whose image copy contributes above ``tol``
-        to the value at any point in the home cell :math:`\Omega`.
-
-        The envelope :math:`r^{L_p} \exp(-\alpha_p r^2)` peaks at
-        :math:`r_\text{peak} = \sqrt{L_p / (2 \alpha_p)}` and falls below
-        ``tol`` outside the radius
-
-        .. math::
-           r_\text{cut} =
-             \sqrt{\frac{\max(-\ln\text{tol}, 1)}{\alpha_p}} +
-             r_\text{peak}\, \max\!\left(1, \frac{\ln(1/\text{tol})}{\max(L_p, 1)}\right),
-
-        where the ``max(L_p, 1)`` guard keeps the s-orbital branch finite
-        (:math:`r_\text{peak} = 0`, second term vanishes,
-        :math:`r_\text{cut} = \sqrt{-\ln\text{tol} / \alpha_p}`).
-
-        A translation :math:`T_n` is retained when its closest approach to the
-        Minkowski sum :math:`\Omega - \Omega = \{\alpha T_a + \beta T_b + \gamma T_c :
-        |\alpha|, |\beta|, |\gamma| \le 1\}` is at most :math:`r_\text{cut}`,
-        i.e., the fractional offset of :math:`T_n` beyond the
-        :math:`(-1, 1)^3` box, mapped back to Cartesian, has norm
-        :math:`\le r_\text{cut}`. The criterion depends only on
-        :math:`(\alpha_p, L_p, \text{tol})` and the lattice --- **not** on
-        :math:`R_\mu` --- so the same list is reused across every primitive
-        sharing :math:`(\alpha_p, L_p)`.
-
-        Runs once at setup; numpy / fp64 throughout. Not a hot-path call.
-
-        Args:
-            exponent: Primitive Gaussian exponent :math:`\alpha_p` (Bohr\ :sup:`-2`).
-            angular_L: Total Cartesian angular momentum :math:`L_p = n_x + n_y + n_z`.
-            tol: Numerical truncation on the envelope. Defaults to
-                :data:`jqmc._setting.AO_IMAGE_TRUNCATION_ATOL`.
-
-        Returns:
-            npt.NDArray[np.float64]: Lattice translations :math:`T_n` with
-            shape ``(N_img, 3)`` in Bohr. Always includes :math:`T_0 = 0`.
-        """
-        if not self.pbc_flag:
-            raise ValueError("primitive_image_list is defined only for pbc_flag=True structures.")
-        return _primitive_image_list(self.cell, exponent, angular_L, tol)
-
 
 def normalize_tiling_matrix(tiling: npt.ArrayLike) -> npt.NDArray[np.int64]:
     """Return a validated integer ``(3, 3)`` supercell tiling matrix.
@@ -986,19 +935,6 @@ def tile_structure_data(primitive: Structure_data, tiling: npt.ArrayLike) -> Str
         element_symbols=tuple(primitive.element_symbols) * repetitions,
         atomic_labels=tuple(primitive.atomic_labels) * repetitions,
     )
-
-
-def _find_nearest_index_np(structure: Structure_data, r_cart: npt.ArrayLike) -> np.integer:
-    """Return the nearest atom index for one Cartesian position.
-
-    Args:
-        structure: Atomic positions and optional periodic cell.
-        r_cart: Cartesian position with shape ``(3,)`` in Bohr.
-
-    Returns:
-        NumPy integer containing the nearest nucleus index.
-    """
-    return _find_nearest_nucleus_indices_np(structure, r_cart, 1)[0]
 
 
 def _find_nearest_index_jnp(structure: Structure_data, r_cart: jax.Array) -> jax.Array:
@@ -1567,34 +1503,6 @@ def _minimum_image_shell_shifts(half_widths: tuple[int, int, int]) -> tuple[tupl
     return tuple(n for n in itertools.product(*axes) if any(n))
 
 
-@jit
-def _min_image_fractional_parallelepiped(diff: jax.Array, inv_cell: jax.Array) -> jax.Array:
-    """Parallelepiped-rounded fractional minimum image (NOT Wigner-Seitz).
-
-    Returns the fractional offset of ``diff`` after rounding to
-    :math:`(-1/2, 1/2]^3` along each lattice axis. The result is
-    **exact for orthogonal cells** but does **not** give the geometrically
-    nearest image on oblique cells (FCC primitive, hcp, rhombohedral,
-    triclinic): along oblique axes the true nearest image can lie outside
-    the parallelepiped wrap.
-
-    Used by Jastrow ``p(x)`` periodization where any periodicity-preserving
-    wrap suffices (``sin`` has period 1, so the choice of representative
-    does not change :math:`J_1` / :math:`J_2`). For Coulomb / ECP /
-    nearest-nucleus dispatch use :py:func:`_minimum_image_displacement`,
-    which is exact on arbitrary cells.
-
-    Args:
-        diff: Cartesian displacement with shape ``(3,)``.
-        inv_cell: Inverse lattice matrix, shape ``(3, 3)``.
-
-    Returns:
-        jax.Array: Wrapped fractional offset, shape ``(3,)``, in ``(-1/2, 1/2]``.
-    """
-    diff_frac = diff @ inv_cell
-    return diff_frac - jnp.round(diff_frac)
-
-
 @partial(jit, static_argnums=3)
 def _minimum_image_displacement(
     diff: jax.Array,
@@ -1605,17 +1513,23 @@ def _minimum_image_displacement(
     r"""Wigner-Seitz minimum-image displacement, exact for arbitrary cells.
 
     Returns the lattice-translated copy of ``diff`` with the smallest
-    Euclidean norm. The result is geometrically correct for orthorhombic,
-    monoclinic, triclinic, FCC primitive, hcp, and rhombohedral cells; the
-    naive ``round(diff @ inv_cell)`` parallelepiped trick is exact for
-    orthogonal cells only.
+    Euclidean norm, for one displacement (``diff.ndim == 1``) or for
+    displacements with arbitrary leading axes. The result is geometrically
+    correct for orthorhombic, monoclinic, triclinic, FCC primitive, hcp, and
+    rhombohedral cells; the naive ``round(diff @ inv_cell)`` parallelepiped
+    trick is exact for orthogonal cells only.
 
     The algorithm enumerates the :math:`(2 n_\text{max} + 1)^3` integer
     lattice translations in a box of half-width ``n_max`` (already wrapped
     once to the parallelepiped to keep the search box compact) and selects
     the closest. With ``n_max`` carried as a Python ``int`` and ``static``
     under JIT, the candidate count is a compile-time constant; no SIMT
-    divergence on GPU, no ragged ``lax.scan``.
+    divergence on GPU. One displacement takes the ``argmin`` over the
+    materialized ``(n_image, 3)`` candidates. Leading axes scan the
+    candidates with a running minimum, so the ``(..., n_image, 3)`` block is
+    never materialized for large batches; the strict ``<`` keeps the first
+    candidate on exact ties, as ``argmin`` does, so both branches select the
+    same image (one production of the minimum image, issue #1384).
 
     Caller responsibilities:
       * ``cell`` and ``inv_cell`` carry the desired numerical precision
@@ -1627,14 +1541,14 @@ def _minimum_image_displacement(
         (including non-reduced bases, issue #67).
 
     Args:
-        diff: Cartesian displacement, shape ``(3,)``, caller dtype.
+        diff: Cartesian displacements, shape ``(..., 3)``, caller dtype.
         cell: Lattice vectors as rows, shape ``(3, 3)``.
         inv_cell: Inverse of ``cell``, shape ``(3, 3)``.
         n_max: Static half-width of the integer-image enumeration box.
 
     Returns:
-        jax.Array: Wigner-Seitz minimum-image displacement, shape ``(3,)``,
-        in the same dtype as ``diff``.
+        jax.Array: Wigner-Seitz minimum-image displacements, same shape and
+        dtype as ``diff``.
     """
     diff_frac = diff @ inv_cell
     diff_frac = diff_frac - jnp.round(diff_frac)
@@ -1645,10 +1559,42 @@ def _minimum_image_displacement(
     n_grid = jnp.stack([na.reshape(-1), nb.reshape(-1), nc.reshape(-1)], axis=-1).astype(cell.dtype)
     T_images = n_grid @ cell
 
-    candidates = diff_wrapped[None, :] + T_images
-    d2 = jnp.sum(candidates * candidates, axis=-1)
-    best = jnp.argmin(d2)
-    return candidates[best]
+    if diff.ndim == 1:
+        candidates = diff_wrapped[None, :] + T_images
+        d2 = jnp.sum(candidates * candidates, axis=-1)
+        best = jnp.argmin(d2)
+        return candidates[best]
+
+    def _step(carry, translation):
+        best, best_d2 = carry
+        candidate = diff_wrapped + translation
+        d2 = jnp.sum(candidate * candidate, axis=-1)
+        better = d2 < best_d2
+        return (jnp.where(better[..., None], candidate, best), jnp.where(better, d2, best_d2)), None
+
+    init = (diff_wrapped, jnp.full(diff_wrapped.shape[:-1], jnp.inf, dtype=diff_wrapped.dtype))
+    (best, _), _ = jax.lax.scan(_step, init, T_images)
+    return best
+
+
+def _minimum_image_displacements(structure_data: Structure_data, diff: jax.Array) -> jax.Array:
+    r"""Wigner-Seitz minimum images of a structure, for displacements with arbitrary leading axes.
+
+    :py:func:`_minimum_image_displacement` with the cell of ``structure_data``
+    cast to the dtype of ``diff``. Molecules (``pbc_flag=False``, static)
+    return ``diff`` unchanged.
+
+    Args:
+        structure_data: Structure carrying ``pbc_flag``, the cell and ``_n_max``.
+        diff: Cartesian displacements with shape ``(..., 3)`` in Bohr and caller precision.
+
+    Returns:
+        jax.Array: Minimum-image displacements, same shape and dtype as ``diff``.
+    """
+    if not structure_data.pbc_flag:
+        return diff
+    cell = structure_data._cell_jnp.astype(diff.dtype)
+    return _minimum_image_displacement(diff, cell, _inv_3x3(cell), structure_data._n_max)
 
 
 def _minimum_image_displacement_debug(
@@ -1717,17 +1663,8 @@ def _primitive_image_radius(exponent: float, angular_L: int, tol: float) -> floa
     return r
 
 
-def _image_candidate_grid(cell: np.ndarray, r_cut: float) -> np.ndarray:
-    r"""Integer image candidates ``(n_a, n_b, n_c)`` as a float ``(K, 3)`` array.
-
-    Enumerates every lattice translation whose closest-approach test *could*
-    pass for the given ``r_cut``: a cube of half-width
-    ``ceil(r_cut / L_min) + 1`` where ``L_min`` is the cell inradius (the
-    ``+1`` covers the unit-width fractional box each per-image test sweeps).
-    Shared by the cell-cell (:py:func:`_primitive_image_list_indices`) and
-    per-atom (:py:func:`_primitive_image_list_indices_per_atom`) selectors so
-    both scan the same candidate set.
-    """
+def _image_candidate_bound(cell: np.ndarray, r_cut: float) -> int:
+    """Half-width ``ceil(r_cut / L_min) + 1`` of the candidate cube of :py:func:`_image_candidate_grid`."""
     cell = np.asarray(cell, dtype=np.float64)
     # cell_inradius (without needing a Structure_data instance).
     volume = float(np.abs(np.dot(cell[0], np.cross(cell[1], cell[2]))))
@@ -1740,7 +1677,21 @@ def _image_candidate_grid(cell: np.ndarray, r_cut: float) -> np.ndarray:
         dtype=np.float64,
     )
     L_min = float(volume / np.max(face_areas))
-    bound = int(np.ceil(r_cut / L_min)) + 1
+    return int(np.ceil(r_cut / L_min)) + 1
+
+
+def _image_candidate_grid(cell: np.ndarray, r_cut: float) -> np.ndarray:
+    r"""Integer image candidates ``(n_a, n_b, n_c)`` as a float ``(K, 3)`` array.
+
+    Enumerates every lattice translation whose closest-approach test *could*
+    pass for the given ``r_cut``: a cube of half-width
+    ``ceil(r_cut / L_min) + 1`` where ``L_min`` is the cell inradius (the
+    ``+1`` covers the unit-width fractional box each per-image test sweeps).
+    Shared by the cell-cell (:py:func:`_primitive_image_list_indices`) and
+    per-atom (:py:func:`_primitive_image_list_indices_per_atom`) selectors so
+    both scan the same candidate set.
+    """
+    bound = _image_candidate_bound(cell, r_cut)
     n_range = np.arange(-bound, bound + 1)
     na, nb, nc = np.meshgrid(n_range, n_range, n_range, indexing="ij")
     return np.stack([na.ravel(), nb.ravel(), nc.ravel()], axis=-1).astype(np.float64)
@@ -1898,6 +1849,27 @@ def _images_within_rcut_from_box(
     Raises:
         ValueError: if ``cell`` is non-finite or numerically singular.
     """
+    keep = _images_within_rcuts_from_box(cell, np.asarray([r_cut], dtype=np.float64), box_low, box_high)[0]
+    return n_candidates[keep].astype(np.int64)
+
+
+def _images_within_rcuts_from_box(
+    cell: np.ndarray,
+    r_cuts: np.ndarray,
+    box_low: np.ndarray,
+    box_high: np.ndarray,
+) -> np.ndarray:
+    r"""Keep masks of :py:func:`_images_within_rcut_from_box` for several cutoffs at once.
+
+    The 27 active-set feasible points of each candidate box do not depend on
+    the cutoff, so they are formed once and compared with every
+    ``r_cuts[r]``. Returns a boolean ``(len(r_cuts), K)`` array; row ``r``
+    is the selection of :py:func:`_images_within_rcut_from_box` at
+    ``r_cuts[r]``.
+
+    Raises:
+        ValueError: if ``cell`` is non-finite or numerically singular.
+    """
     cell = np.asarray(cell, dtype=np.float64)
     box_low = np.asarray(box_low, dtype=np.float64)
     box_high = np.asarray(box_high, dtype=np.float64)
@@ -1922,7 +1894,8 @@ def _images_within_rcut_from_box(
         pair_mantissas = np.array([split[1] for split in pair_splits])
         pair_exponents = np.array([split[2] for split in pair_splits], dtype=np.int64)
         reduced_pairs[pair] = (pair_units, pair_mantissas, pair_exponents, transform)
-    keep = np.zeros(box_low.shape[0], dtype=bool)
+    r_cuts = np.asarray(r_cuts, dtype=np.float64).reshape(-1)
+    keep = np.zeros((r_cuts.size, box_low.shape[0]), dtype=bool)
     for pattern in itertools.product((-1, 0, 1), repeat=3):
         free = [axis for axis in range(3) if pattern[axis] == 0]
         fixed = [axis for axis in range(3) if pattern[axis] != 0]
@@ -1958,9 +1931,9 @@ def _images_within_rcut_from_box(
             peak_exponent = np.frexp(np.max(np.abs(x), axis=1))[1]
             x = np.ldexp(x, -peak_exponent[:, None])
             length = np.sqrt(np.einsum("ki,ki->k", x, x))
-            within = length <= np.ldexp(r_cut, -(x_exponent + peak_exponent))
-        keep |= within | unsolved
-    return n_candidates[keep].astype(np.int64)
+            within = length[None, :] <= np.ldexp(r_cuts[:, None], -(x_exponent + peak_exponent)[None, :])
+        keep |= within | unsolved[None, :]
+    return keep
 
 
 def _primitive_image_list_indices(
@@ -1971,11 +1944,13 @@ def _primitive_image_list_indices(
 ) -> np.ndarray:
     r"""Integer ``(n_a, n_b, n_c)`` triplets for the primitive image set.
 
-    Sibling of :py:func:`_primitive_image_list`. Returns the **integer**
-    indices of the kept lattice translations instead of their Cartesian
-    values ``T_n = n @ cell``. The image-set selection logic is identical
-    to the Cartesian sibling --- the Cartesian helper is implemented as a
-    thin wrapper that converts these indices to Bohr.
+    The kept lattice translations ``T_n = n @ cell`` are those whose copy of
+    a primitive centred in the home cell :math:`\Omega` contributes above
+    ``tol`` somewhere in :math:`\Omega`: ``T_n`` is kept when its closest
+    approach to :math:`\Omega - \Omega` is at most the envelope radius
+    :py:func:`_primitive_image_radius`. The set depends only on
+    ``(exponent, angular_L, tol)`` and the lattice, and always contains
+    ``T_0``. Setup only; numpy / fp64.
 
     Used by the periodic AO image-expansion builder
     (:py:func:`jqmc.atomic_orbital._apply_image_expansion`) where set-style
@@ -1989,15 +1964,49 @@ def _primitive_image_list_indices(
         tol: Numerical envelope-truncation tolerance.
 
     Returns:
-        ndarray: Integer indices with shape ``(N_img, 3)``, dtype int64.
+        ndarray: Integer indices with shape ``(N_img, 3)``, dtype int64, rows
+        in lexicographic order of ``(n_a, n_b, n_c)``.
+    """
+    return _primitive_image_list_indices_batch(cell, [exponent], [angular_L], tol)[0]
+
+
+def _primitive_image_list_indices_batch(
+    cell: np.ndarray,
+    exponents: Sequence[float],
+    angular_Ls: Sequence[int],
+    tol: float = AO_IMAGE_TRUNCATION_ATOL,
+) -> list[np.ndarray]:
+    r"""Cell-cell image sets of several ``(exponent, L)`` keys in one closest-approach sweep.
+
+    Entry ``r`` is the set of :py:func:`_primitive_image_list_indices` for
+    ``(exponents[r], angular_Ls[r])``, in the same order. The candidates of
+    the largest cutoff are tested once against every cutoff
+    (:py:func:`_images_within_rcuts_from_box`); each key then keeps the
+    candidates of its own cube (:py:func:`_image_candidate_grid`), whose
+    lexicographic order is a sub-order of the larger cube's.
+
+    Canonical order (issue #1384): the candidate grid is built in
+    lexicographic order of ``(n_a, n_b, n_c)`` and the selection only masks
+    rows, so every returned set is in that order, the order of the
+    independent reference. The order is fixed here, at setup, and the
+    consumers' lattice sums see the same order on every call.
     """
     cell = np.asarray(cell, dtype=np.float64)
-    r_cut = _primitive_image_radius(exponent, angular_L, tol)
-    n = _image_candidate_grid(cell, r_cut)
+    r_cuts = np.array(
+        [_primitive_image_radius(float(e), int(L), tol) for e, L in zip(exponents, angular_Ls, strict=True)],
+        dtype=np.float64,
+    )
+    if r_cuts.size == 0:
+        return []
+    n = _image_candidate_grid(cell, float(np.max(r_cuts)))
     # Cell-to-cell closest approach: T_n vs the Minkowski difference
     # Omega - Omega (a parallelepiped of fractional side 2 centred at the
     # origin), i.e. the per-row fractional box [n - 1, n + 1].
-    return _images_within_rcut_from_box(cell, r_cut, n, n - 1.0, n + 1.0)
+    keep = _images_within_rcuts_from_box(cell, r_cuts, n - 1.0, n + 1.0)
+    reach = np.max(np.abs(n), axis=1)
+    return [
+        n[keep[r] & (reach <= _image_candidate_bound(cell, float(r_cut)))].astype(np.int64) for r, r_cut in enumerate(r_cuts)
+    ]
 
 
 def _primitive_image_list_indices_per_atom(
@@ -2043,7 +2052,9 @@ def _primitive_image_list_indices_per_atom(
         tol: Numerical envelope-truncation tolerance.
 
     Returns:
-        ndarray: Integer indices with shape ``(N_img, 3)``, dtype int64.
+        ndarray: Integer indices with shape ``(N_img, 3)``, dtype int64, rows
+        in lexicographic order of ``(n_a, n_b, n_c)`` (the candidate grid's
+        order; the shift by ``-f_A`` preserves it).
     """
     cell = np.asarray(cell, dtype=np.float64)
     s_A = np.asarray(frac_pos, dtype=np.float64).reshape(3)
@@ -2058,41 +2069,16 @@ def _primitive_image_list_indices_per_atom(
     return kept - f_A.astype(np.int64)[None, :]
 
 
-def _primitive_image_list(
-    cell: np.ndarray,
-    exponent: float,
-    angular_L: int,
-    tol: float = AO_IMAGE_TRUNCATION_ATOL,
-) -> np.ndarray:
-    r"""Vectorised primitive image enumeration (production setup helper).
-
-    See :py:meth:`Structure_data.primitive_image_list` for the contract. This
-    free function is the numpy production implementation; the explicit-loop
-    oracle :py:func:`_primitive_image_list_debug` sits beside it as the
-    golden cross-check. Delegates index selection to
-    :py:func:`_primitive_image_list_indices` and emits the Cartesian
-    translations via the same per-axis weighted sum used by ``_debug`` ---
-    routing through ``np.matmul`` / BLAS would introduce a different
-    floating-point reduction order and break bit-for-bit agreement.
-
-    Returns:
-        ndarray: Translations :math:`T_n` with shape ``(N_img, 3)``, fp64.
-    """
-    cell = np.asarray(cell, dtype=np.float64)
-    indices = _primitive_image_list_indices(cell, exponent, angular_L, tol)
-    na_kept = indices[:, 0].astype(np.float64)
-    nb_kept = indices[:, 1].astype(np.float64)
-    nc_kept = indices[:, 2].astype(np.float64)
-    return na_kept[:, None] * cell[0] + nb_kept[:, None] * cell[1] + nc_kept[:, None] * cell[2]
-
-
 def _primitive_image_list_debug(
     cell: np.ndarray,
     exponent: float,
     angular_L: int,
     tol: float = AO_IMAGE_TRUNCATION_ATOL,
 ) -> np.ndarray:
-    r"""Reference (numpy, fp64, explicit loops) for ``_primitive_image_list``.
+    r"""Reference (numpy, fp64, explicit loops) for ``_primitive_image_list_indices``.
+
+    Returns the Cartesian translations ``T_n`` of the image set (indices
+    ``np.rint(T_n @ inv(cell))``), in lexicographic order of ``n``.
 
     Independent oracle (issue #66): it shares only the envelope radius
     :py:func:`_primitive_image_radius` with production. The candidate range

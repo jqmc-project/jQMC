@@ -1,0 +1,50 @@
+id: MATH-TILING-PGTO-BSPLINE-COMPOSITE-001
+kind: mathematical
+name: Real-source pGTO+B-spline tiled blocks agree with an ordinary explicit supercell
+plain_language: >-
+  The QE pgto+bspline conversion with a tiling matrix stores, for every
+  primitive k of one complete coset, a composite of one complex pGTO child and
+  one complex B-spline child at the same primitive k and Bloch phase
+  convention, with one local occupied-orbital contraction. The spline child is
+  the per-k residual after the pGTO part, on the spline grid that the untiled
+  conversion selects from the source FFT grid and mesh factor. Restricted Li
+  and independent-spin O source fixtures are converted through the public CLI
+  for physical-supercell Gamma and one general supertwist. Both children
+  contribute nonzero orbital values. XLA tiled values, gradients and
+  Laplacians, inside and outside the physical cell, and the Slater
+  determinant equal an ordinary explicit-supercell reference that expands the
+  pGTO child with dense translation phases and replicates each spline control
+  lattice without refitting; native Rust values, gradients, Laplacians,
+  geminal matrix and determinant equal XLA. HDF5 save and reload keep the
+  k-local primitive children and spline grids and reproduce values,
+  gradients, Laplacians and determinants. Energies, forces, stress and
+  weighted twist ensembles of this route belong to the six-route source
+  contract; sampling, LRDMC, MPC and restart belong to the tiled runtime
+  contracts.
+verdict_methods: [VM-MATH-REFERENCE-001]
+contract_authority: cutover
+cutover_requirement: blocking
+required_evidence:
+- verdict_method: VM-MATH-REFERENCE-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_orbital_tiling_pgto_bspline.py::test_tiled_pgto_bspline_matches_explicit_supercell
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {spin: restricted, mode: gamma}
+    - {spin: restricted, mode: general}
+    - {spin: independent, mode: gamma}
+    - {spin: independent, mode: general}
+  - pytest_node: tests/test_jqmc_kernel/test_orbital_tiling_pgto_bspline.py::test_tiled_pgto_bspline_hdf5_roundtrip_keeps_primitive_blocks
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {spin: restricted, mode: gamma}
+    - {spin: restricted, mode: general}
+    - {spin: independent, mode: gamma}
+    - {spin: independent, mode: general}
+  - pytest_node: tests/test_rs_kernel/test_orbital_tiling_pgto_bspline.py::test_native_tiled_pgto_bspline_vgl_and_geminal_match_xla
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {spin: restricted, mode: gamma}
+    - {spin: restricted, mode: general}
+    - {spin: independent, mode: gamma}
+    - {spin: independent, mode: general}

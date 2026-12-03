@@ -97,7 +97,7 @@ forces (see the note in the MCMC section).
 ```bash
 cd 02vmc_JSD
 cp ../01DFT/H2_R_0.74.h5 .
-jqmc-tool trexio convert-to H2_R_0.74.h5 -j1 1.0 -j2 1.0 -j3 mo
+jqmc-tool trexio convert-to H2_R_0.74.h5 -j1 1.0 -j2 1.0 -j3 ao-small
 ```
 
 ```text
@@ -108,8 +108,9 @@ Hamiltonian data is saved in hamiltonian_data.h5.
 
 The generated `hamiltonian_data.h5` is a wave-function file in the jQMC
 format. `-j1` and `-j2` give the initial one- and two-body Jastrow
-parameters, and `-j3` the basis (`ao`: atomic orbitals, `mo`: molecular
-orbitals) of the three-body Jastrow factor.
+parameters. `-j3 ao-small` builds the three-body Jastrow factor from a compact
+subset of the GTO/pGTO atomic-orbital basis; `ao-medium` and `ao-large` select
+larger subsets, and `ao`/`ao-full` use the full AO basis.
 
 Use the supplied VMC input. Directly edit `vmc.toml` if you want to change a parameter.
 
@@ -153,10 +154,11 @@ mpirun -np 128 jqmc vmc.toml > out_vmc 2> out_vmc.e
 ```
 
 The 300 optimization steps took 507 s (`Total elapsed time for optimization
-300 steps. = 507.07 sec.`). Inspect the optimization with `jqmc-tool`:
+300 steps. = 507.07 sec.`). Inspect the optimization steps recorded in
+`jqmc_output.jsonl` with `jqmc-tool`:
 
 ```bash
-jqmc-tool vmc analyze-output out_vmc
+jqmc-tool vmc analyze-output jqmc_output.jsonl
 ```
 
 ```text
@@ -186,11 +188,7 @@ The energy is converged after about 150 steps. The important criteria are
 `Max generalized force` and `Max force S/N`. `Max generalized force` (the
 largest energy derivative with respect to a variational parameter) should be
 zero within its error bar; a practical criterion is `Max force S/N` < 4-5,
-reached here in the last ~100 steps. The optimizer log of the reference run
-printed the force error with three fixed decimals, so the `Max generalized
-force` errors in these tables carry one significant digit (`-0.0030(10)`
-is an error of 0.001); the current log prints at least two significant digits of the
-error.
+reached here in the last ~100 steps.
 
 ```bash
 cd ..
@@ -475,12 +473,10 @@ and gave the same energies.
 
 ```bash
 mpirun -np 128 jqmc vmc.toml > out_vmc 2> out_vmc.e
-jqmc-tool vmc analyze-output out_vmc
+jqmc-tool vmc analyze-output jqmc_output.jsonl
 ```
 
-The 200 steps took 1325 s. Output (excerpt). Entries such as `+0.053(0)`
-are not zero errors: the log of the reference run printed the force error
-with three fixed decimals, so an error below 5e-4 was written as `0.000`:
+The 200 steps took 1325 s. Output (excerpt):
 
 ```text
 ------------------------------------------------------

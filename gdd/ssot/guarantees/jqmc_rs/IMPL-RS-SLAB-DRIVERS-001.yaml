@@ -28,14 +28,6 @@ required_evidence:
             - det_eval
             - coulomb
             - jastrow_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - wf_kinetic
-            - ao_eval
-            - det_eval
-            - coulomb
-            - jastrow_grad_lap
   - pytest_node: tests/test_rs_kernel/test_slab_wavefunction_parity.py::test_slab_vmc_force_parity
   - pytest_node: tests/test_rs_kernel/test_slab_wavefunction_parity.py::test_slab_vmc_stress_parity
   - pytest_node: tests/test_rs_kernel/test_slab_wavefunction_parity.py::test_slab_gfmc_step_components_parity
@@ -52,14 +44,6 @@ required_evidence:
         precision:
           full:
             policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - wf_kinetic
-            - ao_eval
-            - det_eval
-            - coulomb
-            - jastrow_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
             zones:
             - wf_kinetic
             - ao_eval
@@ -84,14 +68,6 @@ required_evidence:
             - det_eval
             - coulomb
             - jastrow_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - wf_kinetic
-            - ao_eval
-            - det_eval
-            - coulomb
-            - jastrow_grad_lap
       comparison-3:
         site: tests/test_rs_kernel/test_slab_wavefunction_parity.py::test_slab_gfmc_step_components_parity#comparison-3
         comparator: numpy.isclose
@@ -103,14 +79,6 @@ required_evidence:
           expression: ref['b_L']
         precision:
           full:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - wf_kinetic
-            - ao_eval
-            - det_eval
-            - coulomb
-            - jastrow_grad_lap
-          mixed:
             policy: CMP-XLA-RUST-STRICT-001
             zones:
             - wf_kinetic

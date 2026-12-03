@@ -51,7 +51,7 @@ ROOT = Path(__file__).resolve().parents[2]
 WALKER = """
 use rayon::prelude::*;
 pub fn for_each_walker<T: Send>(py: Python<'_>, nw: usize, f: impl Fn(usize) -> T + Sync + Send) -> Vec<T> {
-    py.allow_threads(|| (0..nw).into_par_iter().map(f).collect())
+    py.detach(|| (0..nw).into_par_iter().map(f).collect())
 }
 """
 CONFIGURATION = (
@@ -59,12 +59,12 @@ CONFIGURATION = (
 )
 SERIAL = """
 fn py_native_vmc() {
-    hamiltonian_data.py().allow_threads(|| {
+    hamiltonian_data.py().detach(|| {
         run(&terms, seed, dt, epsilon, moves_per_block, n_warmup, n_blocks,)
     });
 }
 fn py_native_vmc_complex() {
-    hamiltonian_data.py().allow_threads(|| {
+    hamiltonian_data.py().detach(|| {
         run_complex(&terms, seed, dt, epsilon, moves_per_block, n_warmup, n_blocks,)
     });
 }
@@ -154,9 +154,11 @@ def test_rust_parallel_inventory_rejects_extra_gil_release(source_tree, filename
     """Reject GIL-release sites outside the three reviewed functions, including known files."""
     path = source_tree / SOURCE / filename
     old = path.read_text(encoding="utf-8") if path.exists() else ""
-    path.write_text(old + "\nfn unreviewed() { py.allow_threads(|| run()); }\n", encoding="utf-8")
-    errors = validation_errors(source_tree)
-    assert any(error.startswith(f"GIL-RELEASE-SITE: {filename}:") for error in errors), errors
+    # PyO3 >= 0.26 spells the GIL release ``detach``; the former ``allow_threads`` stays rejected too.
+    for release in ("detach", "allow_threads"):
+        path.write_text(old + f"\nfn unreviewed() {{ py.{release}(|| run()); }}\n", encoding="utf-8")
+        errors = validation_errors(source_tree)
+        assert any(error.startswith(f"GIL-RELEASE-SITE: {filename}:") for error in errors), (release, errors)
 
 
 @pytest.mark.parametrize(
@@ -165,14 +167,16 @@ def test_rust_parallel_inventory_rejects_extra_gil_release(source_tree, filename
         "py.allow_threads(|| (0..nw).into_par_iter().map(f).sum())",
         "py.allow_threads(|| { rayon::join(a, b); (0..nw).into_par_iter().map(f).collect() })",
         "py.allow_threads(|| (0..nw).into_par_iter().map(|w| f(w)).collect())",
+        "py.detach(|| (0..nw).into_par_iter().map(f).sum())",
+        "py.detach(|| { rayon::join(a, b); (0..nw).into_par_iter().map(f).collect() })",
+        "py.detach(|| (0..nw).into_par_iter().map(|w| f(w)).collect())",
+        "py.allow_threads(|| (0..nw).into_par_iter().map(f).collect())",
     ],
 )
 def test_rust_parallel_inventory_pins_ordered_walker_body(source_tree, replacement):
     """Reject changes to the reviewed indexed walker map-and-collect expression."""
     path = source_tree / SOURCE / "walker_batch.rs"
-    path.write_text(
-        WALKER.replace("py.allow_threads(|| (0..nw).into_par_iter().map(f).collect())", replacement), encoding="utf-8"
-    )
+    path.write_text(WALKER.replace("py.detach(|| (0..nw).into_par_iter().map(f).collect())", replacement), encoding="utf-8")
     errors = validation_errors(source_tree)
     assert "RAYON-WALKER-BODY: walker_batch.rs::for_each_walker ordered map/collect body changed" in errors
 

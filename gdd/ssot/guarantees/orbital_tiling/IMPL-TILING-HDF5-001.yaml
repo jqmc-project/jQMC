@@ -2,7 +2,7 @@ id: IMPL-TILING-HDF5-001
 kind: implementation
 name: Tiled Hamiltonians restore primitive storage and explicit spin sharing
 plain_language: >-
-  PW+pGTO composite blocks are also required, with both Cartesian and spherical
+  PW+pGTO and B-spline+pGTO composite blocks are also required, with both Cartesian and spherical
   GTO children where parameterized; independent supercell J3 remains separate.
   Tiled occupied SDs use explicitly typed primitive-block HDF5 providers without schema versions. Local backend
   and coefficient aliases are hard-linked across spin sectors and restored once;
@@ -33,6 +33,8 @@ required_evidence:
     - {backend: composite_cart, restricted: false}
     - {backend: composite_sphe, restricted: true}
     - {backend: composite_sphe, restricted: false}
+    - {backend: composite_bspline, restricted: true}
+    - {backend: composite_bspline, restricted: false}
 
   - pytest_node: tests/test_jqmc_kernel/test_orbital_tiling_hdf5.py::test_tiled_hdf5_rejects_incompatible_or_corrupted_contract
     required_precision_modes: [full, mixed]

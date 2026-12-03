@@ -12,7 +12,7 @@ plain_language: >-
   is not accepted as a job ID; the submission raises with the raw output instead of recording
   an ID that no listing can show. The reference is the job's own output, written only when
   the job ends, which must exist when the record becomes fetched. This is a
-  precision-independent Python workflow contract, owned by the full precision lane.
+  precision-independent Python workflow contract, judged in full and mixed precision.
 verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001]
 required_evidence:
 - verdict_method: VM-IMPL-REVIEWED-CONTRACT-001

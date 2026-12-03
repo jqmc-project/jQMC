@@ -16,14 +16,6 @@ verdict_methods: [VM-MATH-REVIEWED-IDENTITY-001]
 required_evidence:
 - verdict_method: VM-MATH-REVIEWED-IDENTITY-001
   nodes:
-  - pytest_node: tests/test_jqmc_kernel/test_shared_jastrow_convention.py::test_converter_builds_live_phase_free_j3_without_changing_determinant
-    required_precision_modes: [full, mixed]
-    required_parameter_cases:
-    - {kind: pgto-cartesian-complex}
-    - {kind: pgto-spherical-complex}
-    - {kind: plane-wave-complex}
-    - {kind: bspline-complex}
-    - {kind: pgto-plane-wave-complex}
   - pytest_node: tests/test_jqmc_kernel/test_shared_jastrow_convention.py::test_converter_ao_j3_is_phase_free_and_periodic
     required_precision_modes: [full, mixed]
     required_parameter_cases:

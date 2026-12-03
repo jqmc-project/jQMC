@@ -6,7 +6,8 @@ change any result there (issue #569: ``param_grad_ecp.rs::collect_mesh``). The H
 are rebuilt from the committed ``lithium.h5`` ccECP fixture through the public constructors by
 ``tests/test_jqmc_kernel/test_mcmc_sampler_stress_reference.py::_build_hamiltonian``, which maps
 the cubic bcc cell and its nuclei by a fixed non-symmetric deformation (all three cell angles
-differ from 90 degrees) and attaches active exp J1 and J2 factors:
+differ from 90 degrees), Loewdin-orthonormalizes the committed MO rows in the AO overlap of the
+mapped cell (``tests/_orthonormal_fixture_mos.py``) and attaches active exp J1 and J2 factors:
 
 * ``mild``: that deformation alone (the cell of the heavy strain finite-difference test);
 * ``skew``: cell and nuclei additionally mapped by :data:`TRICLINIC_SKEW`.

@@ -15,7 +15,7 @@ required_evidence:
 - verdict_method: VM-IMPL-BACKEND-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_richer_production_drivers.py::test_bspline_dtn_twist_long_interval_gfmc_values_match_xla
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {driver: n}
     - {driver: t}

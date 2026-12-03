@@ -1,0 +1,26 @@
+id: PHY-TREXIO-ECP-ABSENT-LOCAL-CHANNEL-001
+kind: physical
+name: A TREXIO ECP atom without a local channel has a zero local potential
+plain_language: >-
+  A TREXIO ECP atom whose terms carry no tag max_ang_mom_plus_1 has no local
+  channel, so its local potential is zero. The reader adds one explicit zero
+  local term (ang_mom = max_ang_mom_plus_1, coefficient 0, exponent 1, power 0)
+  to each such atom, and the strict ECP sanity check accepts the result. At
+  fixed electron positions the ECP local part and the total ECP energy equal
+  those of the same raw terms with the zero local term appended, built
+  directly from the HDF5 arrays. Cases: a ccECP whose local terms are removed
+  (the layout PySCF writes for a zero local part), and PySCF's vanishing ECP
+  (z_core 0, one zero ang_mom 0 term, max_ang_mom_plus_1 = 1) on an atom next
+  to an ECP atom, which reads as an all-electron atom (an atom with z_core 0
+  and only zero coefficients carries no ECP terms), so its reference carries
+  no terms for that atom.
+verdict_methods:
+- VM-PHY-INVARIANT-001
+required_evidence:
+- verdict_method: VM-PHY-INVARIANT-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_trexio_wrapper.py::test_absent_ecp_local_channel_reads_as_explicit_zero_local_term
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {case: local-channel-dropped}
+    - {case: pyscf-vanishing-ecp}

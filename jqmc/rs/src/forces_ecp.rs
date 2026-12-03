@@ -39,10 +39,12 @@ use numpy::ndarray::{Array2, ArrayView2};
 
 use crate::coulomb_potential::{legendre, legendre_deriv};
 use crate::data::JastrowData;
-use crate::determinant::{compute_geminal_all_elements, det_sign_lnabs, GeminalData, OrbData};
-use crate::forces::grad_lndet_wrt_r;
+use crate::determinant::{
+    moved_numerator_base, moved_ratio_weighted_inverse, GeminalData, OrbData,
+};
+use crate::forces::grad_lndet_wrt_r_gi;
 use crate::param_grad_ecp::collect_mesh;
-use crate::param_grad_el::det_grad_field;
+use crate::param_grad_el::det_grad_field_gi;
 
 fn with_moved(base: &ArrayView2<f64>, idx: usize, pos: [f64; 3]) -> Array2<f64> {
     let mut m = base.to_owned();
@@ -131,8 +133,11 @@ pub fn grad_ecp_force(
 
 /// `grad_ecp_force` reusing a caller-supplied BASE geminal inverse (`gem_forward_gi`):
 /// the MCMC observable VMC ECP force reuses the sweep SM inverse for the base-config
-/// `O_R(r)` (near-singular-stable). Mesh re-evals at shifted configs keep their own
-/// fresh inverse (jqmc `mesh-config re-evals use their own inverse`). `None` == fresh.
+/// `O_R(r)` (near-singular-stable). `None` == fresh. Each mesh configuration takes the
+/// ratio-weighted inverse `N' = R G'^{-1}` off the base inverse
+/// ([`moved_ratio_weighted_inverse`]) as the supplied inverse of its determinant fields, which
+/// are then `R` times their value (numerators) and are weighted by the ratio-free mesh weight:
+/// exact through a node of the moved geminal, no inverse of `G'` (issue #1332, D3).
 #[allow(clippy::too_many_arguments)]
 pub fn grad_ecp_force_gi(
     gem: &GeminalData,
@@ -173,23 +178,39 @@ pub fn grad_ecp_force_gi(
         None,
         crate::param_grad_ecp::NN_DEFAULT, // molecular ECP force: NN=1, 1:1 the non-local e_L
     );
-    let or_base =
-        crate::forces::grad_lndet_wrt_r_gi(gem, r_up, r_dn, nuc_up, nuc_dn, n_atom, g_inv);
+    let or_base = grad_lndet_wrt_r_gi(gem, r_up, r_dn, nuc_up, nuc_dn, n_atom, g_inv);
+    // Base `(G, X)` of the ratio-weighted inverses of every mesh configuration.
+    let numerator_base = moved_numerator_base(gem, r_up, r_dn, g_inv);
     let mut out = Array2::<f64>::zeros((n_atom, 3));
     for mp in &mesh {
-        let or = if mp.is_up {
-            let m = with_moved(r_up, mp.idx, mp.pos);
-            grad_lndet_wrt_r(gem, &m.view(), r_dn, nuc_up, nuc_dn, n_atom)
+        let (mu, md) = if mp.is_up {
+            (with_moved(r_up, mp.idx, mp.pos), r_dn.to_owned())
         } else {
-            let m = with_moved(r_dn, mp.idx, mp.pos);
-            grad_lndet_wrt_r(gem, r_up, &m.view(), nuc_up, nuc_dn, n_atom)
+            (r_up.to_owned(), with_moved(r_dn, mp.idx, mp.pos))
         };
-        out += &(or * mp.v_grid);
+        let (_, num) = moved_ratio_weighted_inverse(
+            gem,
+            &numerator_base,
+            &mu.view(),
+            &md.view(),
+            mp.is_up,
+            mp.idx,
+        );
+        // `v_grid * O_R(r') = v_weight * (R O_R(r'))`: the numerator field, ratio-free weight.
+        let or_num = grad_lndet_wrt_r_gi(
+            gem,
+            &mu.view(),
+            &md.view(),
+            nuc_up,
+            nuc_dn,
+            n_atom,
+            Some(&num.view()),
+        );
+        out += &(or_num * mp.v_weight);
     }
     out -= &(or_base * sum_v);
 
     // ===== Part (b): explicit projector / mesh geometry =====
-    let (s_base, l_base) = det_sign_lnabs(&compute_geminal_all_elements(gem, r_up, r_dn).view());
     let nv = weights.len();
     let uniq = uniq_nuclei(nucleus_index); // NN=1 candidate set (1:1 collect_mesh part (a))
                                            // group (atom, l) -> channel contraction terms (coef, pow, exp)
@@ -266,13 +287,19 @@ pub fn grad_ecp_force_gi(
                         } else {
                             (r_up.to_owned(), with_moved(r_dn, ei, rprime))
                         };
-                        let (sm, lm) = det_sign_lnabs(
-                            &compute_geminal_all_elements(gem, &mu.view(), &md.view()).view(),
+                        let (ratio, num) = moved_ratio_weighted_inverse(
+                            gem,
+                            &numerator_base,
+                            &mu.view(),
+                            &md.view(),
+                            spin == 0,
+                            ei,
                         );
-                        let ratio = sm * s_base * (lm - l_base).exp();
-                        let vgrid = vl * ((2 * l + 1) as f64) * pl * weights[v] * ratio;
-                        // O = gradlnPsi field at mesh config, electron e
-                        let (gdu, gdd) = det_grad_field(gem, &mu.view(), &md.view());
+                        // ratio-free weight: `oe` below is `R` times the drift (its numerator).
+                        let vweight = vl * ((2 * l + 1) as f64) * pl * weights[v];
+                        // R * O, O = gradlnPsi field at mesh config, electron e
+                        let (gdu, gdd) =
+                            det_grad_field_gi(gem, &mu.view(), &md.view(), Some(&num.view()));
                         let oe = if e < n_up {
                             [gdu[[e, 0]], gdu[[e, 1]], gdu[[e, 2]]]
                         } else {
@@ -290,7 +317,7 @@ pub fn grad_ecp_force_gi(
                             // explicit dc_t/dR_I = -(V_l' P_l u_hat + V_l P_l' dcostheta)
                             out[[i_atom, d]] -= pref * (vlp * pl * uei[d] + vl * dpl * dcth[d]);
                             // mesh-motion: dr'/dR = I - v_g(x)u_hat
-                            out[[i_atom, d]] += vgrid * (oe[d] - uei[d] * v_dot_o);
+                            out[[i_atom, d]] += vweight * (oe[d] - uei[d] * v_dot_o);
                         }
                     }
                 }
@@ -446,7 +473,9 @@ pub fn grad_v_ecp_wrt_r(
 
 /// `grad_v_ecp_wrt_r` reusing a caller-supplied BASE geminal inverse (`gem_forward_gi`):
 /// MCMC observable VMC ECP drift dV_ecp/dr reuses the sweep SM inverse for the
-/// base-config `O` field; mesh re-evals stay fresh. `None` == fresh.
+/// base-config `O` field. `None` == fresh. Each mesh configuration takes `N' = R G'^{-1}`
+/// off the base inverse as the supplied inverse of its drift (the numerator `R O`), weighted
+/// by the ratio-free mesh weight (issue #1332, D3).
 #[allow(clippy::too_many_arguments)]
 pub fn grad_v_ecp_wrt_r_gi(
     gem: &GeminalData,
@@ -481,9 +510,10 @@ pub fn grad_v_ecp_wrt_r_gi(
         }
         o
     };
-    let (gu0, gd0) = crate::param_grad_el::det_grad_field_gi(gem, r_up, r_dn, g_inv);
+    let (gu0, gd0) = det_grad_field_gi(gem, r_up, r_dn, g_inv);
     let o_base = o_full(&gu0, &gd0);
-    let (s_base, l_base) = det_sign_lnabs(&compute_geminal_all_elements(gem, r_up, r_dn).view());
+    // Base `(G, X)` of the ratio-weighted inverses of every mesh configuration.
+    let numerator_base = moved_numerator_base(gem, r_up, r_dn, g_inv);
     // NN=1 candidate set: atoms carrying a non-local channel (max_ang > 0), 1:1 the
     // non-local drift e_L (nearest-neighbour). The local drift stays all-pairs.
     let uniq: Vec<usize> = uniq_nuclei(nucleus_index)
@@ -556,12 +586,20 @@ pub fn grad_v_ecp_wrt_r_gi(
                         } else {
                             (r_up.to_owned(), with_moved(r_dn, ei, rprime))
                         };
-                        let (sm, lm) = det_sign_lnabs(
-                            &compute_geminal_all_elements(gem, &mu.view(), &md.view()).view(),
+                        let (ratio, num) = moved_ratio_weighted_inverse(
+                            gem,
+                            &numerator_base,
+                            &mu.view(),
+                            &md.view(),
+                            spin == 0,
+                            ei,
                         );
-                        let ratio = sm * s_base * (lm - l_base).exp();
-                        let vgrid = vl * ((2 * l + 1) as f64) * pl * weights[v] * ratio;
-                        let (gum, gdm) = det_grad_field(gem, &mu.view(), &md.view());
+                        // `vgrid * O_mesh` is the ratio-free `vweight` times the numerator field
+                        // `R O_mesh` (`o_mesh` below).
+                        let vweight = vl * ((2 * l + 1) as f64) * pl * weights[v];
+                        let vgrid = vweight * ratio;
+                        let (gum, gdm) =
+                            det_grad_field_gi(gem, &mu.view(), &md.view(), Some(&num.view()));
                         let o_mesh = o_full(&gum, &gdm);
                         // mesh-numerator: i!=e -> Vgrid*O_mesh[i]; i==e -> Vgrid*ueI*(v_g*O_mesh[e])
                         let v_dot_oe = vg[0] * o_mesh[[e, 0]]
@@ -570,11 +608,11 @@ pub fn grad_v_ecp_wrt_r_gi(
                         for i in 0..n_e {
                             if i == e {
                                 for d in 0..3 {
-                                    dv[[e, d]] += vgrid * uei[d] * v_dot_oe;
+                                    dv[[e, d]] += vweight * uei[d] * v_dot_oe;
                                 }
                             } else {
                                 for d in 0..3 {
-                                    dv[[i, d]] += vgrid * o_mesh[[i, d]];
+                                    dv[[i, d]] += vweight * o_mesh[[i, d]];
                                 }
                             }
                         }

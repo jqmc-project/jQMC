@@ -37,6 +37,5 @@ required_evidence:
   - pytest_node: tests/test_rs_kernel/test_periodic_j3_basis_updates.py::test_native_audit_ordinary_supercell_j3_update_and_restart
     required_precision_modes:
     - full
-    - mixed
     required_parameter_cases:
     - {}

@@ -14,7 +14,7 @@ required_evidence:
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_integration_gfmc_twist_average.py::TestGFMCTwoTwistCombine::test_two_distinct_twists_combine_equals_hand_weighted_standalone_runs
     executable_checks:
-      d8-h-003:
+      pair-h-003:
         site: tests/test_jqmc_kernel/test_integration_gfmc_twist_average.py::_assert_bz_hand_combine#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -26,11 +26,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
-      d8-h-004:
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+      pair-h-004:
         site: tests/test_jqmc_kernel/test_integration_gfmc_twist_average.py::_assert_bz_hand_combine#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -42,11 +42,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
-      d8-h-005:
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+      pair-h-005:
         site: tests/test_jqmc_kernel/test_integration_gfmc_twist_average.py::_assert_bz_hand_combine#comparison-3
         comparator: numpy.testing.assert_allclose
         actual:
@@ -58,11 +58,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
-      d8-h-006:
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+      pair-h-006:
         site: tests/test_jqmc_kernel/test_integration_gfmc_twist_average.py::_assert_bz_hand_combine#comparison-4
         comparator: numpy.testing.assert_allclose
         actual:
@@ -74,14 +74,14 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
         iterations:
           variable: label
           required_values: [F_TA, T_TA, P_TA]
-      d8-h-002:
+      pair-h-002:
         site: tests/test_jqmc_kernel/test_integration_gfmc_twist_average.py::_assert_bz_hand_combine#comparison-5
         comparator: numpy.testing.assert_allclose
         actual:
@@ -93,10 +93,10 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-BZ-MEAN-R-PYTHON-FP64-ZERO-001
         iterations:
           variable: label
           required_values: [F_TA, T_TA, P_TA]

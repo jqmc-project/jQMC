@@ -16,7 +16,7 @@ required_evidence:
   nodes:
   - pytest_node: tests/test_rs_kernel/test_driver_loops_rust_residues.py::test_run_optimize_two_sr_steps_h2_ecp_rust_equals_xla
     required_parameter_cases: [{case: h2_ecp_exp_j12}, {case: h2_ecp_exp_j123}]
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
   - pytest_node: tests/test_rs_kernel/test_driver_loops_rust_residues.py::test_rust_cli_mcmc_restart_equals_uninterrupted_rust_cli_run
     required_parameter_cases: [{}]
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]

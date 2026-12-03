@@ -19,7 +19,7 @@ required_evidence:
 - verdict_method: VM-IMPL-ROUTE-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_open_shell_single_spin.py::test_only_up_native_sweep_carried_geminal_has_no_seed_offset
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {num_up: 2, kind: sd}
     - {num_up: 3, kind: sd}

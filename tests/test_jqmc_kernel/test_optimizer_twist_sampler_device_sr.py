@@ -56,7 +56,7 @@ import numpy as np
 import pytest
 
 from jqmc._precision import is_mixed_precision_enabled
-from jqmc._setting import ATOL_C9_GAMMA_SR_UPDATE, RTOL_C9_GAMMA_SR_UPDATE
+from jqmc._setting import ATOL_GAMMA_SR_UPDATE, RTOL_GAMMA_SR_UPDATE
 
 pytestmark = [pytest.mark.without_chdir]
 
@@ -190,8 +190,8 @@ def test_multi_rank_twist_local_device_sr_matches_host_route(tmp_path):
     np.testing.assert_array_equal(result["sampler_sizes"], [_RANKS_PER_TWIST] * _WORLD_SIZE)
     host_q = result["host_q"]
     # The two twists solve different systems, so a solve that mixed them is visible.
-    assert np.max(np.abs(host_q[0] - host_q[2])) > ATOL_C9_GAMMA_SR_UPDATE + RTOL_C9_GAMMA_SR_UPDATE * np.max(np.abs(host_q))
-    np.testing.assert_allclose(result["device_q"], host_q, atol=ATOL_C9_GAMMA_SR_UPDATE, rtol=RTOL_C9_GAMMA_SR_UPDATE)
+    assert np.max(np.abs(host_q[0] - host_q[2])) > ATOL_GAMMA_SR_UPDATE + RTOL_GAMMA_SR_UPDATE * np.max(np.abs(host_q))
+    np.testing.assert_allclose(result["device_q"], host_q, atol=ATOL_GAMMA_SR_UPDATE, rtol=RTOL_GAMMA_SR_UPDATE)
     # The comparison above ran the multi-rank twist-local streaming route.
     assert all("sampler:wide-device-staged-mpi" in regime for regime in result["regimes"]), result["regimes"]
 

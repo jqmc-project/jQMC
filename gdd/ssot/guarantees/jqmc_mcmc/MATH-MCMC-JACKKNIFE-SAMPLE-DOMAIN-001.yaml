@@ -1,0 +1,51 @@
+id: MATH-MCMC-JACKKNIFE-SAMPLE-DOMAIN-001
+kind: mathematical
+name: MCMC jackknife estimates are refused where the delete-one jackknife is undefined
+plain_language: >-
+  The MCMC energy and force estimators take a delete-one jackknife over M = bins x walkers x ranks binned samples. It is
+  defined only for M >= 2 and a finite, positive delete-one weight sum W - w_m for every bin. With one walker, one rank and
+  one bin (M = 1), or with every walker weight zero (an epsilon_AS whose square overflows), MCMC.get_E and MCMC.get_aF raise
+  ValueError with the same reason jqmc-tool prints, on the XLA and the XLA + Rust routes, in full and mixed precision. The jqmc
+  mcmc and vmc jobs refuse M = 1 before any sample or checkpoint is made, and on all-zero weights they exit with the error
+  instead of printing E = nan and ending normally (vmc no longer reports a completed run with zero optimization steps). Where
+  the jackknife is defined, the result is unchanged: with two walkers and one bin, E, its error, the variance and the force
+  equal the closed-form two-sample jackknife (a + b) / 2 and |a - b| / 2 of the per-walker weighted means of the stored
+  histories.
+verdict_methods:
+- VM-MATH-REFERENCE-001
+- VM-ERROR-DISPOSITION-001
+required_evidence:
+- verdict_method: VM-MATH-REFERENCE-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_mcmc_jackknife_domain.py::test_two_walker_single_bin_estimators_match_closed_form_jackknife
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]
+  - pytest_node: tests/test_rs_kernel/test_mcmc_jackknife_domain_native.py::test_two_walker_single_bin_estimators_match_closed_form_jackknife
+    required_precision_modes: [full]
+    required_parameter_cases: [{}]
+- verdict_method: VM-ERROR-DISPOSITION-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_mcmc_jackknife_domain.py::test_driver_estimators_refuse_a_single_binned_sample
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]
+  - pytest_node: tests/test_jqmc_kernel/test_mcmc_jackknife_domain.py::test_driver_estimators_refuse_zero_delete_one_weight_sums
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]
+  - pytest_node: tests/test_jqmc_kernel/test_mcmc_jackknife_domain.py::test_cli_refuses_a_single_binned_sample_before_sampling
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{job_type: mcmc}, {job_type: vmc}]
+  - pytest_node: tests/test_jqmc_kernel/test_mcmc_jackknife_domain.py::test_cli_refuses_zero_walker_weights_instead_of_reporting_nan
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{job_type: mcmc}, {job_type: vmc}]
+  - pytest_node: tests/test_rs_kernel/test_mcmc_jackknife_domain_native.py::test_driver_estimators_refuse_a_single_binned_sample
+    required_precision_modes: [full]
+    required_parameter_cases: [{}]
+  - pytest_node: tests/test_rs_kernel/test_mcmc_jackknife_domain_native.py::test_driver_estimators_refuse_zero_delete_one_weight_sums
+    required_precision_modes: [full]
+    required_parameter_cases: [{}]
+  - pytest_node: tests/test_rs_kernel/test_mcmc_jackknife_domain_native.py::test_cli_refuses_a_single_binned_sample_before_sampling
+    required_precision_modes: [full]
+    required_parameter_cases: [{job_type: mcmc}, {job_type: vmc}]
+  - pytest_node: tests/test_rs_kernel/test_mcmc_jackknife_domain_native.py::test_cli_refuses_zero_walker_weights_instead_of_reporting_nan
+    required_precision_modes: [full]
+    required_parameter_cases: [{job_type: mcmc}, {job_type: vmc}]

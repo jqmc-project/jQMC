@@ -150,7 +150,7 @@ required_evidence:
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_atomic_orbital.py::TestPWLeaf::test_pw_value_grad_lap_consistency
     executable_checks:
-      d8-n-078:
+      pair-n-078:
         site: tests/test_jqmc_kernel/test_atomic_orbital.py::TestPWLeaf.test_pw_value_grad_lap_consistency#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -166,7 +166,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-LOOSE-BITZERO-001
-      d8-n-079:
+      pair-n-079:
         site: tests/test_jqmc_kernel/test_atomic_orbital.py::TestPWLeaf.test_pw_value_grad_lap_consistency#comparison-3
         comparator: numpy.testing.assert_allclose
         actual:
@@ -182,7 +182,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-LOOSE-BITZERO-001
-      d8-n-080:
+      pair-n-080:
         site: tests/test_jqmc_kernel/test_atomic_orbital.py::TestPWLeaf.test_pw_value_grad_lap_consistency#comparison-4
         comparator: numpy.testing.assert_allclose
         actual:
@@ -198,7 +198,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-LOOSE-BITZERO-001
-      d8-n-081:
+      pair-n-081:
         site: tests/test_jqmc_kernel/test_atomic_orbital.py::TestPWLeaf.test_pw_value_grad_lap_consistency#comparison-5
         comparator: numpy.testing.assert_allclose
         actual:
@@ -216,7 +216,7 @@ required_evidence:
             pair: TOL-PYTHON-LOOSE-BITZERO-001
   - pytest_node: tests/test_jqmc_kernel/test_atomic_orbital.py::TestBsplineLeaf::test_bspline_value_grad_lap_consistency
     executable_checks:
-      d8-n-082:
+      pair-n-082:
         site: tests/test_jqmc_kernel/test_atomic_orbital.py::TestBsplineLeaf.test_bspline_value_grad_lap_consistency#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -232,7 +232,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-LOOSE-BITZERO-001
-      d8-n-083:
+      pair-n-083:
         site: tests/test_jqmc_kernel/test_atomic_orbital.py::TestBsplineLeaf.test_bspline_value_grad_lap_consistency#comparison-3
         comparator: numpy.testing.assert_allclose
         actual:
@@ -248,7 +248,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-LOOSE-BITZERO-001
-      d8-n-084:
+      pair-n-084:
         site: tests/test_jqmc_kernel/test_atomic_orbital.py::TestBsplineLeaf.test_bspline_value_grad_lap_consistency#comparison-4
         comparator: numpy.testing.assert_allclose
         actual:
@@ -264,7 +264,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-LOOSE-BITZERO-001
-      d8-n-085:
+      pair-n-085:
         site: tests/test_jqmc_kernel/test_atomic_orbital.py::TestBsplineLeaf.test_bspline_value_grad_lap_consistency#comparison-5
         comparator: numpy.testing.assert_allclose
         actual:

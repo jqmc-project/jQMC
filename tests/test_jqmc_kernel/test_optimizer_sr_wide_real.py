@@ -1,4 +1,4 @@
-"""C9 real-coordinate wide SR preparation and solver oracles."""
+"""Real-coordinate wide SR preparation and solver oracles."""
 
 # Copyright (C) 2024- Kosuke Nakano
 # All rights reserved.
@@ -41,11 +41,11 @@ import pytest
 
 from jqmc._setting import (
     ATOL_BIT_EXACT,
-    ATOL_C9_GAMMA_SR_UPDATE,
+    ATOL_GAMMA_SR_UPDATE,
     ATOL_NONVACUITY_DISTINCTION,
     ATOL_PYTHON_FP64_LOOSE,
     ATOL_SR_SOLVER_VS_DENSE_SCALE,
-    RTOL_C9_GAMMA_SR_UPDATE,
+    RTOL_GAMMA_SR_UPDATE,
     RTOL_NONVACUITY_DISTINCTION,
     RTOL_PYTHON_FP64_AGGREGATOR_INVARIANT,
     RTOL_PYTHON_FP64_LOOSE,
@@ -449,8 +449,8 @@ def test_gamma_all_real_matches_frozen_pre_c9_normalized_reference():
         np.testing.assert_allclose(
             actual,
             reference,
-            rtol=RTOL_C9_GAMMA_SR_UPDATE,
-            atol=ATOL_C9_GAMMA_SR_UPDATE,
+            rtol=RTOL_GAMMA_SR_UPDATE,
+            atol=ATOL_GAMMA_SR_UPDATE,
         )
 
 
@@ -554,8 +554,8 @@ def test_wide_real_cpu_mpi_matches_redundant_dense_global_oracle():
         np.testing.assert_allclose(
             actual,
             expected,
-            rtol=RTOL_C9_GAMMA_SR_UPDATE,
-            atol=ATOL_C9_GAMMA_SR_UPDATE,
+            rtol=RTOL_GAMMA_SR_UPDATE,
+            atol=ATOL_GAMMA_SR_UPDATE,
         )
 
 

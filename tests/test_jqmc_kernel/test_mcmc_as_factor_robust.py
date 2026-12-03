@@ -60,6 +60,12 @@ from jqmc.determinant import _init_det_ratio_streaming_state, compute_AS_regular
 from jqmc.jastrow_factor import init_Jastrow_ratio_state
 from tests import _as_factor_cases as cases
 
+
+_RUST_FP64_ONLY = pytest.mark.skip_mixed_precision(
+    reason="the Rust route computes in fp64 only; mixed precision on it is refused",
+    alternative_guarantee_ref="IMPL-DRVH-RUST-ROUTE-MIXED-REFUSAL-001",
+)
+
 pytestmark = [pytest.mark.light, pytest.mark.without_chdir]
 
 _AS_ZONES = ("det_eval", "det_ratio")
@@ -169,8 +175,7 @@ def test_xla_as_factor_is_invariant_under_a_tiny_row_or_column(scale, spin):
     np.testing.assert_allclose(one, 1.0, atol=atol, rtol=rtol)
 
 
-@pytest.mark.parametrize("rust", ["0", "1"])
-def test_driver_walker_leaves_an_underflowing_state_at_zero_epsilon(monkeypatch, rust):
+def _driver_walker_leaves_an_underflowing_state_at_zero_epsilon(monkeypatch, rust):
     """With epsilon_AS = 0 the MCMC driver moves a walker started at a tiny geminal and w_L == 1.
 
     One walker of the x^12 model started at x = 1e-14 (|G| ~ 4e-171 in full precision; exactly 0 under the
@@ -199,3 +204,14 @@ def test_driver_walker_leaves_an_underflowing_state_at_zero_epsilon(monkeypatch,
     assert not np.array_equal(np.asarray(driver._MCMC__latest_r_up_carts), start), "the walker did not move"
     weights = np.asarray(driver.w_L)
     np.testing.assert_array_equal(weights, np.ones_like(weights))
+
+
+def test_driver_walker_leaves_an_underflowing_state_at_zero_epsilon(monkeypatch):
+    """XLA route of ``_driver_walker_leaves_an_underflowing_state_at_zero_epsilon``."""
+    _driver_walker_leaves_an_underflowing_state_at_zero_epsilon(monkeypatch=monkeypatch, rust="0")
+
+
+@_RUST_FP64_ONLY
+def test_driver_walker_leaves_an_underflowing_state_at_zero_epsilon_rust(monkeypatch):
+    """Rust route of ``_driver_walker_leaves_an_underflowing_state_at_zero_epsilon``; the Rust route computes in fp64 only."""
+    _driver_walker_leaves_an_underflowing_state_at_zero_epsilon(monkeypatch=monkeypatch, rust="1")

@@ -87,6 +87,7 @@ from jqmc.wavefunction import (
     Wavefunction_data,
     compute_kinetic_energy_all_elements,
 )
+from tests._precision_fidelity import mixed_vs_full
 from tests._test_data_cache import qe_example_files_root
 from tests._ecp_core_electrons import core_electrons_of
 from tests.test_jqmc_kernel._gdd_adapters import (
@@ -164,6 +165,29 @@ def _gdd_assert_array_equal(actual, reference, *args, **kwargs):
         _GDD_CONTEXT["assertions"].append(("exact", actual, reference, None))
 
 
+def _assert_mixed_analytic_matches_full(build_ham, analytic, zones):
+    """Mixed lane: the analytic derivative in mixed against the same analytic function in full.
+
+    ``build_ham`` rebuilds the case under each precision policy and ``analytic``
+    evaluates the analytic derivative on it (``tests._precision_fidelity.mixed_vs_full``).
+    Every output leaf is compared at the tolerance this test used for its
+    analytic-vs-autograd comparison in the mixed lane (the zones' ``medium``
+    pair). The analytic-vs-autograd comparison itself is made in the full lane,
+    where both sides compute in fp64.
+    """
+    # Issue #1436: a mixed result is compared with the same function in full
+    # (GDD rebuild, T3), not with the mixed autograd oracle, whose own fp32
+    # round-off follows a different expression tree.
+    mixed, full = mixed_vs_full(build_ham, analytic)
+    if _GDD_CONTEXT is not None:
+        _GDD_CONTEXT["reference_role"] = "xla-gfmc-analytical-full-precision"
+    atol, rtol = _gdd_get_tolerance_min(zones, "strict")
+    mixed_leaves, full_leaves = jax.tree_util.tree_leaves(mixed), jax.tree_util.tree_leaves(full)
+    assert len(mixed_leaves) == len(full_leaves)
+    for mixed_leaf, full_leaf in zip(mixed_leaves, full_leaves, strict=True):
+        _gdd_assert_allclose(np.asarray(mixed_leaf), np.asarray(full_leaf), atol=atol, rtol=rtol)
+
+
 def _gdd_source_for_case(function_name, parameters):
     stem = parameters.get("stem")
     if stem is not None:
@@ -216,7 +240,7 @@ def _finalize_gdd_gfmc_case(request, spec, context):
                     policy_id=policy_id,
                     precision_mode=current_precision_mode(),
                     actual_role="xla-gfmc-analytical",
-                    reference_role="xla-gfmc-autodiff-same-precision",
+                    reference_role=context.get("reference_role", "xla-gfmc-autodiff-same-precision"),
                     zones=zones,
                     level=level,
                 ),
@@ -1007,6 +1031,17 @@ def test_gfmc_t_force_analytic_vs_autograd_ecp(stem, alat, seed, scale, kind, nl
     if stem.startswith("N2_"):
         assert float(np.sum(np.asarray(w))) > 0.0
 
+    zones = ("ao_eval", "ao_grad_lap", "det_eval", "wf_kinetic", "coulomb")
+    if kind != "jnone":
+        zones = zones + ("jastrow_eval", "jastrow_grad_lap")
+    if current_precision_mode() == "mixed":
+        _assert_mixed_analytic_matches_full(
+            lambda: _build_ham_ecp(stem, kind),
+            lambda h: gfmc.grad_e_L_t_wrt_positions(h, r_up, r_dn, RT, alat, non_local_move=nlm),
+            zones,
+        )
+        return
+
     active0 = _extract_active_positions_from_ham(ham)
 
     if stem == "N2_ecp_ccpvtz_cart.h5" and kind == "jnone":
@@ -1027,9 +1062,6 @@ def test_gfmc_t_force_analytic_vs_autograd_ecp(stem, alat, seed, scale, kind, nl
 
     dR, dr_up, dr_dn = gfmc.grad_e_L_t_wrt_positions(ham, r_up, r_dn, RT, alat, non_local_move=nlm)
 
-    zones = ("ao_eval", "ao_grad_lap", "det_eval", "wf_kinetic", "coulomb")
-    if kind != "jnone":
-        zones = zones + ("jastrow_eval", "jastrow_grad_lap")
     atol, rtol = _gdd_get_tolerance_min(zones, "strict")
     _gdd_assert_allclose(np.asarray(dR), np.asarray(gR_oracle), atol=atol, rtol=rtol)
     _gdd_assert_allclose(np.asarray(dr_up), np.asarray(gru_oracle), atol=atol, rtol=rtol)
@@ -1052,14 +1084,22 @@ def test_gfmc_t_stress_analytic_vs_autograd_ecp(stem, alat, seed, scale, kind, n
     if stem.startswith("N2_"):
         assert float(np.sum(np.asarray(w))) > 0.0
 
+    zones = ("ao_eval", "ao_grad_lap", "det_eval", "wf_kinetic", "coulomb")
+    if kind != "jnone":
+        zones = zones + ("jastrow_eval", "jastrow_grad_lap")
+    if current_precision_mode() == "mixed":
+        _assert_mixed_analytic_matches_full(
+            lambda: _build_ham_ecp(stem, kind),
+            lambda h: gfmc.grad_e_L_t_wrt_strain(h, r_up, r_dn, RT, alat, non_local_move=nlm),
+            zones,
+        )
+        return
+
     eps0 = jnp.zeros((3, 3), dtype=jnp.float64)
     stress_oracle = _jit_strain_oracle(lambda e: _e_L_t_ecp_strained(ham, r_up, r_dn, RT, alat, e, non_local_move=nlm), eps0)
 
     stress = gfmc.grad_e_L_t_wrt_strain(ham, r_up, r_dn, RT, alat, non_local_move=nlm)
 
-    zones = ("ao_eval", "ao_grad_lap", "det_eval", "wf_kinetic", "coulomb")
-    if kind != "jnone":
-        zones = zones + ("jastrow_eval", "jastrow_grad_lap")
     atol, rtol = _gdd_get_tolerance_min(zones, "strict")
     _gdd_assert_allclose(np.asarray(stress), np.asarray(stress_oracle), atol=atol, rtol=rtol)
 
@@ -1607,6 +1647,17 @@ def test_gfmc_n_force_analytic_vs_autograd_ecp(stem, alat, seed, scale, kind, nl
     if stem.startswith("N2_"):
         assert float(np.sum(np.asarray(w))) > 0.0
 
+    zones = ("ao_eval", "ao_grad_lap", "det_eval", "wf_kinetic", "coulomb")
+    if kind != "jnone":
+        zones = zones + ("jastrow_eval", "jastrow_grad_lap")
+    if current_precision_mode() == "mixed":
+        _assert_mixed_analytic_matches_full(
+            lambda: _build_ham_ecp(stem, kind),
+            lambda h: gfmc.grad_e_L_n_wrt_positions(h, r_up, r_dn, RT, alat, non_local_move=nlm),
+            zones,
+        )
+        return
+
     active0 = _extract_active_positions_from_ham(ham)
 
     if stem == "N2_ecp_ccpvtz_cart.h5" and kind == "jnone":
@@ -1627,9 +1678,6 @@ def test_gfmc_n_force_analytic_vs_autograd_ecp(stem, alat, seed, scale, kind, nl
 
     dR, dr_up, dr_dn = gfmc.grad_e_L_n_wrt_positions(ham, r_up, r_dn, RT, alat, non_local_move=nlm)
 
-    zones = ("ao_eval", "ao_grad_lap", "det_eval", "wf_kinetic", "coulomb")
-    if kind != "jnone":
-        zones = zones + ("jastrow_eval", "jastrow_grad_lap")
     atol, rtol = _gdd_get_tolerance_min(zones, "strict")
     _gdd_assert_allclose(np.asarray(dR), np.asarray(gR_oracle), atol=atol, rtol=rtol)
     _gdd_assert_allclose(np.asarray(dr_up), np.asarray(gru_oracle), atol=atol, rtol=rtol)
@@ -1652,14 +1700,22 @@ def test_gfmc_n_stress_analytic_vs_autograd_ecp(stem, alat, seed, scale, kind, n
     if stem.startswith("N2_"):
         assert float(np.sum(np.asarray(w))) > 0.0
 
+    zones = ("ao_eval", "ao_grad_lap", "det_eval", "wf_kinetic", "coulomb")
+    if kind != "jnone":
+        zones = zones + ("jastrow_eval", "jastrow_grad_lap")
+    if current_precision_mode() == "mixed":
+        _assert_mixed_analytic_matches_full(
+            lambda: _build_ham_ecp(stem, kind),
+            lambda h: gfmc.grad_e_L_n_wrt_strain(h, r_up, r_dn, RT, alat, non_local_move=nlm),
+            zones,
+        )
+        return
+
     eps0 = jnp.zeros((3, 3), dtype=jnp.float64)
     stress_oracle = _jit_strain_oracle(lambda e: _e_L_n_ecp_strained(ham, r_up, r_dn, RT, alat, e, non_local_move=nlm), eps0)
 
     stress = gfmc.grad_e_L_n_wrt_strain(ham, r_up, r_dn, RT, alat, non_local_move=nlm)
 
-    zones = ("ao_eval", "ao_grad_lap", "det_eval", "wf_kinetic", "coulomb")
-    if kind != "jnone":
-        zones = zones + ("jastrow_eval", "jastrow_grad_lap")
     atol, rtol = _gdd_get_tolerance_min(zones, "strict")
     _gdd_assert_allclose(np.asarray(stress), np.asarray(stress_oracle), atol=atol, rtol=rtol)
 

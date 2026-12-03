@@ -82,93 +82,16 @@ from gdd.engine.precision_exclusions import (
     adversarial_chain_full_only_case,
     external_fp64_full_only,
 )
+from gdd.engine.execution_tables import (
+    MIXED_SKIP_ADMISSION_ERROR,
+    declared_profiles,
+    marker_precision_modes,
+    profile_marker_errors,
+)
 from gdd.engine.pinned_fixtures import PIN_MANIFEST, QE_EXAMPLE_ROOT_HELPER, fixture_digest, fixture_exists
 from gdd.engine.tolerance_provenance import ToleranceSourceIndex
 
-_COORDINATE_WORDS = ("electron", "walker", "coords", "r_up", "r_dn", "r_cart", "r_elec")
-_RANDOM_WORDS = ("random", "rng", "uniform", "normal", "permutation", "condition_target")
-_CONSTRUCTION_WORDS = (
-    "build",
-    "make",
-    "create",
-    "setup",
-    "load",
-    "read",
-    "convert",
-    "generate",
-    "fixture",
-    "hamiltonian",
-    "wavefunction",
-    "jastrow",
-    "geminal",
-    "orbital",
-)
-_EXPLICIT_CONSTRUCTION_SYMBOLS = ("_sample_lrdmc_rotation_matrix",)
-_PHYSICS_SYMBOL_WORDS = (
-    "AOs_",
-    "MOs_",
-    "SD_data",
-    "AGP",
-    "Geminal_data",
-    "Jastrow",
-    "Wavefunction",
-    "Hamiltonian",
-    "Coulomb",
-    "ECP",
-    "MCMC",
-    "GFMC",
-)
-_WAVEFUNCTION_KINETIC_APIS = (
-    "compute_kinetic_energy_all_elements",
-    "compute_kinetic_energy_all_elements_fast_update",
-    "_init_kinetic_energy_all_elements_streaming_state",
-    "_advance_kinetic_energy_all_elements_streaming_state",
-)
-_PHYSICS_API_WORDS = (
-    *_WAVEFUNCTION_KINETIC_APIS,
-    "compute_aos",
-    "compute_mos",
-    "compute_jastrow",
-    "compute_geminal_all_elements",
-    "compute_det_geminal",
-    "evaluate_wavefunction",
-    "evaluate_ln_wavefunction",
-    "compute_local_energy",
-    "read_trexio",
-    "rs_ham",
-    "_build_ham",
-    "_make_ham",
-    "load_twist",
-    "run_twist_average",
-    "_cli",
-)
-_ASSERTION_WORDS = ("assert", "allclose", "raises", "warns", "match", "equal")
-_CONDITIONING_PATTERN = re.compile(r"(?:^|[^a-z0-9])(?:cond(?:ition(?:ed|ing)?)?|sigma_min|machine_epsilon)(?:[^a-z0-9]|$)")
 _PATH_SUFFIXES = (".h5", ".xml", ".json", ".yaml", ".yml", ".toml", ".xyz", ".xsf", ".dat", ".txt", ".upf")
-_SUMMARY_ACRONYMS = {
-    "ad": "autodiff",
-    "ao": "AO",
-    "aos": "AOs",
-    "cli": "CLI",
-    "dtn": "DTN",
-    "ecp": "ECP",
-    "fd": "finite difference",
-    "gfmc": "GFMC",
-    "hdf5": "HDF5",
-    "hf": "HF",
-    "jvp": "JVP",
-    "lm": "LM",
-    "mcmc": "MCMC",
-    "mo": "MO",
-    "mos": "MOs",
-    "mpc": "MPC",
-    "pbc": "PBC",
-    "pp": "PP",
-    "qe": "QE",
-    "rng": "RNG",
-    "sr": "SR",
-    "xla": "XLA",
-}
 
 
 # Derivation-scoped memo tables.  Every table is keyed on the AST
@@ -2375,707 +2298,11 @@ def _case_strings_uncached(
     return strings
 
 
-def _calls(nodes: list[ast.AST]) -> list[str]:
-    return sorted(
-        {
-            name
-            for node in nodes
-            for child in _walk(node)
-            if isinstance(child, ast.Call)
-            for name in [_dotted_name(child.func)]
-            if name
-        }
-    )
-
-
-def _construction_calls(calls: list[str]) -> list[str]:
-    selected = [
-        name
-        for name in calls
-        if any(word.lower() in name.lower() for word in _CONSTRUCTION_WORDS)
-        or any(word in name for word in _PHYSICS_SYMBOL_WORDS)
-        or any(name.endswith(symbol) for symbol in _EXPLICIT_CONSTRUCTION_SYMBOLS)
-    ]
-    return selected or [name for name in calls if not any(word in name.lower() for word in _ASSERTION_WORDS)][:8]
-
-
-def _physics_symbols(calls: list[str]) -> list[str]:
-    return [
-        name
-        for name in calls
-        if any(word in name for word in _PHYSICS_SYMBOL_WORDS) or any(word in name.lower() for word in _PHYSICS_API_WORDS)
-    ]
-
-
-# A reachable call through which a test itself materializes a jqmc physics
-# object: a physics ``*_data`` constructor (or its ``.build``), a TREXIO load,
-# a reviewed Hamiltonian builder, or a production QMC driver. A test reaching
-# one cannot declare ``gdd_physics_object(mode="not-required")``.
-_PHYSICS_OBJECT_DATA_PREFIXES = (
-    "Hamiltonian",
-    "Wavefunction",
-    "Jastrow",
-    "Coulomb",
-    "Structure",
-    "MOs",
-    "AOs",
-    "AGP",
-    "SD",
-    "Geminal",
-    "Ewald",
-    "MPC",
-)
-_PHYSICS_OBJECT_BUILDERS = frozenset(
-    {
-        "read_trexio_file",
-        "rs_ham",
-        "_build_ham",
-        "_build_ham_for_cell",
-        "_make_ham",
-        "build_hamiltonian_from_wavefunction",
-        "load_twist",
-        "MCMC",
-        "GFMC_t",
-        "GFMC_n",
-        "run_qe2jqmc",
-        "convert_qe_to_twist_average_input",
-    }
-)
-
-
-def _physics_object_constructors(calls: list[str]) -> list[str]:
-    """Reachable calls that construct a jqmc physics object (see above)."""
-    found = []
-    for name in calls:
-        parts = name.split(".")
-        if any(part in _PHYSICS_OBJECT_BUILDERS for part in parts) or any(
-            part.endswith("_data") and part.startswith(_PHYSICS_OBJECT_DATA_PREFIXES) for part in parts
-        ):
-            found.append(name)
-    return sorted(set(found))
-
-
-def _runtime_physics_object_contract(
-    scope: str,
-    physics_symbols: list[str],
-    observations: list[dict[str, Any]],
-) -> tuple[str, str]:
-    """Return the machine disposition and its stable reason code."""
-    if scope == "not-applicable":
-        return "not-required", "no-wavefunction-or-component"
-    decisions = [row for row in observations if row.get("role") != "non-vacuity"]
-    if decisions and all(row.get("kind") == "expected-error" for row in decisions):
-        return "not-required", "expected-error-before-materialization"
-    if not physics_symbols:
-        return "not-required", "raw-numerical-component-fixture"
-    return "required", "exercised-runtime-route"
-
-
-def _inferred_wavefunction_scope(
-    calls: list[str],
-    sources: list[dict[str, str]],
-    declared_scope: str,
-    *,
-    production_driver_route: bool = False,
-) -> str:
-    lowered = " ".join(calls).lower()
-    leaves = {name.rsplit(".", 1)[-1].lower() for name in calls}
-    # TREXIO ingestion returns many components at once. A recognized consumer
-    # narrows the scope to the component actually exercised. With ingestion
-    # alone retain the complete loaded-object scope and its fixture obligation;
-    # that fallback is not evidence of a full-wavefunction physics evaluation.
-    trexio_ingestion = "read_trexio_file" in leaves
-    full_route_calls = {
-        "rs_ham",
-        "_run_gfmc",
-        "_build_ham_for_cell",
-        "_build_ham",
-        "_make_ham",
-        "mcmc",
-        "gfmc_n",
-        "gfmc_t",
-        "load_twist",
-        "build_hamiltonian_from_wavefunction",
-        "run_qe2jqmc",
-        "convert_qe_to_twist_average_input",
-    }
-    if production_driver_route or leaves.intersection(full_route_calls | set(_WAVEFUNCTION_KINETIC_APIS)):
-        return "full-wavefunction"
-    if any(
-        token in lowered
-        for token in (
-            "wavefunction_data",
-            "hamiltonian_data",
-            "evaluate_wavefunction",
-            "evaluate_ln_wavefunction",
-            "compute_local_energy",
-        )
-    ):
-        return "full-wavefunction"
-    if declared_scope == "not-applicable" and not trexio_ingestion:
-        return declared_scope
-    # Generic validation/replacement of a loaded tuple is not a component
-    # evaluation. Keep the complete ingestion-object scope for those tests.
-    component_calls = [name for name in calls if name.rsplit(".", 1)[-1] not in {"sanity_check", "replace"}]
-    component_lowered = " ".join(component_calls).lower() if trexio_ingestion else lowered
-    if any(token in component_lowered for token in ("jastrow", "compute_j1", "compute_j2", "compute_j3")):
-        return "jastrow-component"
-    if any(
-        token in component_lowered for token in ("geminal", "determinant", "compute_det", "agp_data", "agpn_data", "sd_data")
-    ):
-        return "determinant-component"
-    if any(token in component_lowered for token in ("compute_mos", "mos_data", "molecular_orbital")):
-        return "molecular-orbital-component"
-    if any(token in component_lowered for token in ("compute_aos", "aos_", "atomic_orbital")):
-        return "atomic-orbital-component"
-    if trexio_ingestion:
-        return "full-wavefunction"
-    return "not-applicable"
-
-
-def _is_coordinate_metadata(value: str) -> bool:
-    """Reject nuclear centres, derivatives and counts even in coordinate-like names."""
-    leaf = value.rsplit(".", 1)[-1].split("=", 1)[0].lstrip("_")
-    normalized = re.sub(r"[^a-z0-9]+", "_", value.lower()).strip("_")
-    normalized_leaf = re.sub(r"[^a-z0-9]+", "_", leaf.lower()).strip("_")
-    if normalized_leaf.startswith(("grad_", "gradient_", "interaction_", "interactions_", "mesh_")):
-        return True
-    if re.search(r"(?:^|_)r_(?:up|dn|cart|carts|elec)(?:_carts?)?_(?:min|max)$", normalized_leaf):
-        return True
-    if re.search(r"(?:^|_)(?:n|num|number|total)(?:_of)?_(?:electrons?|walkers?)(?:_|$)", normalized):
-        return True
-    if "core_electron" in normalized or "position_deriv" in normalized:
-        return True
-    tokens = set(normalized.split("_"))
-    if tokens.intersection({"atom", "atomic", "nuclear", "nucleus", "ion", "ionic"}) and not tokens.intersection(
-        {"electron", "electrons", "walker", "walkers"}
-    ):
-        return True
-    if (
-        ".structure_data.positions" in value
-        or ".structure.positions" in value
-        or re.search(r"(?:^|\.)(?:structure|struct|sd|aos_data|orb_data)[^=]*\.?_?positions_cart", value.lower())
-    ):
-        return True
-    # Uppercase R is the repository convention for nuclear centres; lowercase
-    # r is an electron or AO-evaluation point.  Uppercase constants that say
-    # R_UP/R_DN explicitly remain electron coordinates.
-    if leaf.startswith(("R_cart", "R_carts")):
-        return True
-    return False
-
-
-def _is_coordinate_symbol(value: str) -> bool:
-    """Recognize electron/evaluation coordinates, never nuclear/count metadata."""
-    if _is_coordinate_metadata(value):
-        return False
-    leaf = value.rsplit(".", 1)[-1].split("=", 1)[0].lstrip("_")
-    normalized_leaf = re.sub(r"[^a-z0-9]+", "_", leaf.lower()).strip("_")
-    if leaf[:1].islower() and re.fullmatch(r"r|ru\d*|rd\d*", leaf.lower()):
-        return True
-    if normalized_leaf == "r_pbc":
-        return True
-    if any(
-        re.search(rf"(?:^|_){re.escape(word)}s?(?:_|$)", normalized_leaf)
-        for word in ("r_up", "r_dn", "r_cart", "r_elec", "coords")
-    ):
-        return True
-    if re.search(r"(?:^|_)walker(?:s)?(?:_|$)", normalized_leaf):
-        walker_tokens = set(normalized_leaf.split("_"))
-        return bool(walker_tokens.intersection({"batch", "state", "projected", "coordinates", "positions"}))
-    tokens = set(normalized_leaf.split("_"))
-    return bool(
-        tokens.intersection({"electron", "electrons"})
-        and tokens.intersection({"position", "positions", "configuration", "configurations", "coords"})
-    )
-
-
-def _is_production_driver_route(calls: list[str], nodes: list[ast.AST]) -> bool:
-    """Identify tests whose call actually constructs/runs a walker driver.
-
-    ``_cli()`` is a production driver route in the end-to-end CLI tests, but
-    not when the driver class is replaced by a sentinel that only audits text
-    formatting.  Keeping that distinction here prevents both a missing walker
-    fixture contract and a fictitious one on the counter/formatting tests.
-    """
-    leaves = {name.rsplit(".", 1)[-1].lower() for name in calls}
-    if leaves.intersection({"mcmc", "gfmc_n", "gfmc_t"}):
-        return True
-    if "_cli" not in leaves:
-        return False
-    # Logging-only entrypoint tests stop at the header hook, before distributed
-    # initialization or input construction. Recognize a scoped replacement with
-    # an unconditionally raising local function, not a marker/name exemption.
-    raising = set()
-    for node in nodes:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            body = node.body
-            if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
-                body = body[1:]
-            if len(body) == 1 and isinstance(body[0], ast.Raise) and body[0].exc is not None:
-                raising.add(node.name)
-    cli_calls = {
-        child
-        for node in nodes
-        for child in _walk(node)
-        if isinstance(child, ast.Call) and _dotted_name(child.func).rsplit(".", 1)[-1] == "_cli"
-    }
-    for node in nodes:
-        for call in _walk(node):
-            if (
-                isinstance(call, ast.Call)
-                and _dotted_name(call.func).rsplit(".", 1)[-1] in {"setattr", "delattr"}
-                and any(isinstance(arg, ast.Constant) and arg.value == "_print_header" for arg in call.args)
-                and not (len(call.args) == 3 and isinstance(call.args[2], ast.Name) and call.args[2].id in raising)
-            ):
-                return True  # A replacement may undo the early-stop hook.
-    stopped = set()
-    for node in nodes:
-        for block in _walk(node):
-            if not isinstance(block, ast.With) or len(block.items) != 1:
-                continue
-            item = block.items[0]
-            if (
-                not isinstance(item.context_expr, ast.Call)
-                or _dotted_name(item.context_expr.func) != "monkeypatch.context"
-                or not isinstance(item.optional_vars, ast.Name)
-            ):
-                continue
-            setters = {}
-            for statement in block.body:
-                if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call):
-                    call = statement.value
-                    if (
-                        _dotted_name(call.func) == f"{item.optional_vars.id}.setattr"
-                        and len(call.args) == 3
-                        and isinstance(call.args[1], ast.Constant)
-                        and call.args[1].value == "_print_header"
-                        and isinstance(call.args[2], ast.Name)
-                        and call.args[2].id in raising
-                    ):
-                        setters[_dotted_name(call.args[0])] = call
-                for call in _walk(statement):
-                    if call in cli_calls and isinstance(call.func, ast.Attribute):
-                        target = _dotted_name(call.func.value)
-                        if target in setters and call.lineno > setters[target].lineno:
-                            stopped.add(call)
-    if cli_calls and stopped == cli_calls:
-        return False
-    source = "\n".join(_source_expression(node) for node in nodes)
-    return not re.search(r"monkeypatch\.setattr\([^\n]+(?:MCMC|VMC|LRDMC)[^\n]+Sentinel", source)
-
-
-def _coordinate_symbols(nodes: list[ast.AST]) -> list[str]:
-    # Reuse the same source walk for the separate classification passes.
-    flattened = [child for node in nodes for child in _walk(node)]
-    # These module APIs take their evaluation coordinates as argument 1 or
-    # r_carts=. Do not recognize arbitrary `points`/`positions` identifiers:
-    # the consuming API, not their spelling or a TREXIO loader, establishes
-    # that they are AO/MO evaluation points. Keep this signature list exact;
-    # similarly named constructors and bound methods have different inputs.
-    evaluation_apis = {
-        "compute_AOs",
-        "compute_AOs_grad",
-        "compute_AOs_laplacian",
-        "compute_AOs_value_grad_lap",
-        "compute_MOs",
-        "compute_MOs_grad",
-        "compute_MOs_laplacian",
-        "compute_MOs_value_grad_lap",
-        "sphe_basis_param_jvp",
-        "pw_value_grad_lap_dcell",
-        "bspline_value_grad_lap_dcell",
-        # Jitted overlap-sample AO evaluator (aos_data, r_carts).
-        "_compute_composite_overlap_AOs",
-    }
-    # ``evaluator = ao._compute_composite_overlap_AOs`` binds a local name to
-    # one of these exact APIs; calls through that name have the same slots.
-    evaluation_aliases = {
-        target.id
-        for child in flattened
-        if isinstance(child, ast.Assign) and isinstance(child.value, (ast.Name, ast.Attribute))
-        for target in child.targets
-        if isinstance(target, ast.Name) and _dotted_name(child.value).rsplit(".", 1)[-1] in evaluation_apis
-    }
-    coordinate_consumers = (
-        "compute_aos",
-        "compute_mos",
-        "evaluate_swct",
-        "ao_cart_deriv",
-        "compute_aos_bspline",
-        "compute_aos_vgl",
-        "pgto_",
-        "bspline_value_grad_lap",
-    )
-    bare_r_is_coordinate = any(
-        isinstance(child, ast.Call)
-        and any(token in _dotted_name(child.func).lower() for token in coordinate_consumers)
-        and any(
-            isinstance(descendant, ast.Name) and descendant.id == "r"
-            for argument in (*child.args, *(keyword.value for keyword in child.keywords))
-            for descendant in ast.walk(argument)
-        )
-        for child in flattened
-    )
-    called_names = {_dotted_name(child.func).rsplit(".", 1)[-1] for child in flattened if isinstance(child, ast.Call)}
-    values = {
-        value
-        for child in flattened
-        for value in [
-            _dotted_name(child) if isinstance(child, ast.Attribute) else child.id if isinstance(child, ast.Name) else ""
-        ]
-        if value
-        and not value.lower().lstrip("_").startswith(("num_", "number_"))
-        and _is_coordinate_symbol(value)
-        and value.rsplit(".", 1)[-1] not in called_names
-        and (value.rsplit(".", 1)[-1].lstrip("_") != "r" or bare_r_is_coordinate)
-    }
-    values.update(
-        f"{child.arg}={_source_expression(child.value)}"
-        for child in flattened
-        if isinstance(child, ast.keyword)
-        and child.arg
-        and _is_coordinate_symbol(child.arg)
-        and not (isinstance(child.value, ast.Constant) and isinstance(child.value.value, (int, float, bool)))
-        and not (isinstance(child.value, (ast.Name, ast.Attribute)) and _is_coordinate_metadata(_dotted_name(child.value)))
-    )
-    for child in flattened:
-        if not isinstance(child, ast.Call):
-            continue
-        api = _dotted_name(child.func).rsplit(".", 1)[-1]
-        if api in evaluation_apis or (isinstance(child.func, ast.Name) and api in evaluation_aliases):
-            coordinate_slots = ((1, "r_carts"),)
-        elif api == "compute_geminal_all_elements":
-            coordinate_slots = ((1, "r_up_carts"), (2, "r_dn_carts"))
-        else:
-            continue
-        for position, keyword in coordinate_slots:
-            argument = next((item.value for item in child.keywords if item.arg == keyword), None)
-            if argument is None and len(child.args) > position:
-                argument = child.args[position]
-            if isinstance(argument, (ast.Name, ast.Attribute)):
-                symbol = _dotted_name(argument)
-                if not _is_coordinate_metadata(symbol):
-                    values.add(symbol)
-    return sorted(values)
-
-
-_UNRESOLVED_BRANCH = object()
-_BRANCH_SELECTOR_TYPES = (str, int, float, bool, type(None))
-
-
-def _branch_condition(test: ast.expr, selector: dict[str, Any], *, bool_names: bool = False) -> Any:
-    """Statically decide an ``if`` test from one parametrize case.
-
-    Only ``param ==/!=/in/not in literal`` (``is``/``is not`` against
-    None/True/False), ``not``, ``and`` and ``or`` over such terms are decided.
-    With ``bool_names`` (finiteness stability verification only) a bare
-    parameter whose case value is a ``bool`` is decided too.
-    Anything else is ``_UNRESOLVED_BRANCH``: the caller keeps every branch.
-    """
-    if bool_names and isinstance(test, ast.Name) and type(selector.get(test.id)) is bool:
-        return selector[test.id]
-    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
-        value = _branch_condition(test.operand, selector, bool_names=bool_names)
-        return value if value is _UNRESOLVED_BRANCH else not value
-    if isinstance(test, ast.BoolOp):
-        values = [_branch_condition(value, selector, bool_names=bool_names) for value in test.values]
-        if any(value is _UNRESOLVED_BRANCH for value in values):
-            return _UNRESOLVED_BRANCH
-        return all(values) if isinstance(test.op, ast.And) else any(values)
-    if not isinstance(test, ast.Compare) or len(test.ops) != 1:
-        return _UNRESOLVED_BRANCH
-    left, operator, right = test.left, test.ops[0], test.comparators[0]
-    if not isinstance(left, ast.Name) and isinstance(right, ast.Name) and isinstance(operator, (ast.Eq, ast.NotEq)):
-        left, right = right, left
-    if not isinstance(left, ast.Name) or left.id not in selector:
-        return _UNRESOLVED_BRANCH
-    value = selector[left.id]
-    if type(value) not in _BRANCH_SELECTOR_TYPES:
-        return _UNRESOLVED_BRANCH
-    try:
-        literal = ast.literal_eval(right)
-    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
-        return _UNRESOLVED_BRANCH
-    if isinstance(operator, (ast.Eq, ast.NotEq)):
-        if type(literal) not in _BRANCH_SELECTOR_TYPES:
-            return _UNRESOLVED_BRANCH
-        return (value == literal) is isinstance(operator, ast.Eq)
-    if isinstance(operator, (ast.In, ast.NotIn)):
-        if not isinstance(literal, (tuple, list, set, frozenset)) or any(
-            type(item) not in _BRANCH_SELECTOR_TYPES for item in literal
-        ):
-            return _UNRESOLVED_BRANCH
-        return (value in literal) is isinstance(operator, ast.In)
-    if isinstance(operator, (ast.Is, ast.IsNot)) and literal in (None, True, False) and type(literal) in (bool, type(None)):
-        return (value is literal) is isinstance(operator, ast.Is)
-    return _UNRESOLVED_BRANCH
-
-
-def _branch_pruned_test(
-    test: ast.FunctionDef | ast.AsyncFunctionDef, selector: dict[str, Any], *, bool_names: bool = False
-) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
-    """Return ``test`` without the ``if`` branches this case never takes.
-
-    The result is a shallow copy whose kept statements are the original AST
-    nodes, so identity-keyed lexical lookups (imports, aliases) still apply.
-
-    Conservative by construction: ``None`` (no pruning) when nothing was
-    decided, and a parameter that the body rebinds (assignment, loop/with/
-    except target, walrus, del, import, global/nonlocal) or that is not an
-    argument of ``test`` is never used to decide a branch. Nested functions,
-    lambdas and classes are kept whole; an undecidable ``if`` keeps every branch.
-    """
-    arguments = {argument.arg for argument in (*test.args.posonlyargs, *test.args.args, *test.args.kwonlyargs)}
-    rebound: set[str] = set()
-    for child in _walk(test):
-        if isinstance(child, ast.Name) and isinstance(child.ctx, (ast.Store, ast.Del)):
-            rebound.add(child.id)
-        elif isinstance(child, (ast.Global, ast.Nonlocal)):
-            rebound.update(child.names)
-        elif isinstance(child, (ast.Import, ast.ImportFrom)):
-            rebound.update((alias.asname or alias.name).split(".", 1)[0] for alias in child.names)
-        elif isinstance(child, ast.ExceptHandler) and child.name:
-            rebound.add(child.name)
-    usable = {
-        name: value
-        for name, value in selector.items()
-        if name in arguments and name not in rebound and type(value) in _BRANCH_SELECTOR_TYPES
-    }
-    if not usable:
-        return None
-    pruned = False
-
-    def prune_block(statements: list[ast.stmt]) -> list[ast.stmt]:
-        kept: list[ast.stmt] = []
-        for statement in statements:
-            kept.extend(prune_statement(statement))
-        return kept
-
-    def prune_statement(statement: ast.stmt) -> list[ast.stmt]:
-        # Kept statements are the ORIGINAL nodes (or shallow copies of their
-        # containers): identity-keyed lexical indices still resolve them.
-        nonlocal pruned
-        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            return [statement]
-        if isinstance(statement, ast.If):
-            decided = _branch_condition(statement.test, usable, bool_names=bool_names)
-            if decided is not _UNRESOLVED_BRANCH:
-                pruned = True
-                return prune_block(statement.body if decided else statement.orelse)
-        replaced: dict[str, Any] = {}
-        for field in ("body", "orelse", "finalbody"):
-            block = getattr(statement, field, None)
-            if isinstance(block, list) and block and all(isinstance(item, ast.stmt) for item in block):
-                new_block = prune_block(block)
-                if len(new_block) != len(block) or any(x is not y for x, y in zip(new_block, block)):
-                    replaced[field] = new_block or [ast.Pass()]
-        handlers = getattr(statement, "handlers", None)
-        if isinstance(handlers, list) and handlers:
-            new_handlers = []
-            for handler in handlers:
-                new_body = prune_block(handler.body)
-                if len(new_body) != len(handler.body) or any(x is not y for x, y in zip(new_body, handler.body)):
-                    handler = copy.copy(handler)
-                    handler.body = new_body or [ast.Pass()]
-                new_handlers.append(handler)
-            if any(x is not y for x, y in zip(new_handlers, handlers)):
-                replaced["handlers"] = new_handlers
-        if not replaced:
-            return [statement]
-        shallow = copy.copy(statement)
-        for field, value in replaced.items():
-            setattr(shallow, field, value)
-        return [shallow]
-
-    body = prune_block(test.body)
-    if not pruned:
-        return None
-    shallow_test = copy.copy(test)
-    shallow_test.body = body or [ast.Pass()]
-    return shallow_test
-
-
-def _case_coordinates_required(
-    index: _ModuleIndex,
-    test: ast.FunctionDef | ast.AsyncFunctionDef,
-    class_nodes: list[ast.ClassDef],
-    fixture_reachable: list[ast.AST],
-    selector: dict[str, Any],
-    *,
-    fixture_names: frozenset[str] | None = None,
-    _forward_depth: int = 0,
-) -> bool | None:
-    """Whether one parametrize case reaches an electron/evaluation coordinate.
-
-    The case graph is the node graph with ``test`` replaced by its
-    branch-pruned copy. ``None``: no branch of ``test`` is decided by this
-    case, so the node obligation stands unchanged.
-
-    By default every fixture graph is part of the case graph (a fixture runs
-    for every case). With ``fixture_names`` the BRANCH-OWN graph is used
-    instead: fixture graphs are left out, and a fixture argument referenced in
-    the body is not followed to a same-named module function. Only a verified
-    per-case declaration uses that narrower graph.
-
-    A test whose whole body forwards its arguments to an imported test function
-    (a forwarding entry) is judged on that function's branch, with
-    the forwarded fixture values' graphs included (or, branch-own, excluded).
-    """
-    pruned = _branch_pruned_test(test, selector)
-    if pruned is None:
-        forward = None if _forward_depth >= 2 or class_nodes else _forwarded_case(index, test, selector)
-        if forward is None:
-            return None
-        target_index, target, target_selector, fixture_pairs = forward
-        if fixture_names is None:
-            target_fixtures = list(fixture_reachable)
-            target_fixtures.extend(_fixture_closure(index, [argument for argument, _ in fixture_pairs]))
-            target_fixtures.extend(_fixture_closure(target_index, [parameter for _, parameter in fixture_pairs]))
-            target_fixture_names = None
-        else:
-            target_fixtures = []
-            target_fixture_names = frozenset(parameter for _, parameter in fixture_pairs)
-        return _case_coordinates_required(
-            target_index,
-            target,
-            [],
-            target_fixtures,
-            target_selector,
-            fixture_names=target_fixture_names,
-            _forward_depth=_forward_depth + 1,
-        )
-    if fixture_names is None:
-        case_reachable = index.reachable(pruned, class_nodes)
-        seen = {id(node) for node in case_reachable}
-        for node in fixture_reachable:
-            if id(node) not in seen:
-                seen.add(id(node))
-                case_reachable.append(node)
-    else:
-        # Expand the pruned body by hand, one level, so a fixture ARGUMENT is
-        # never followed to its module-level fixture function; every other
-        # referenced helper contributes its whole ordinary reachable graph.
-        class_members: dict[str, ast.AST] = {}
-        for class_node in class_nodes:
-            for member in class_node.body:
-                if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    class_members.setdefault(member.name, member)
-                elif isinstance(member, (ast.Assign, ast.AnnAssign)):
-                    for target in member.targets if isinstance(member, ast.Assign) else [member.target]:
-                        for target_name in _target_names(target):
-                            class_members.setdefault(target_name, member)
-        names = {child.id for child in ast.walk(pruned) if isinstance(child, ast.Name)}
-        names.update(child.attr for child in ast.walk(pruned) if isinstance(child, ast.Attribute))
-        names.update(_dotted_name(child.func).rsplit(".", 1)[-1] for child in ast.walk(pruned) if isinstance(child, ast.Call))
-        case_reachable = [pruned]
-        seen = {id(pruned)}
-        for name in sorted(names - fixture_names):
-            target = class_members.get(name) or index.functions.get(name) or index.assignments.get(name)
-            if target is None:
-                continue
-            for node in index.reachable(target, class_nodes):
-                if id(node) not in seen:
-                    seen.add(id(node))
-                    case_reachable.append(node)
-    dependencies = index.assertion_dependencies(case_reachable, include_callbacks=False)
-    return bool(_coordinate_symbols(dependencies)) or _is_production_driver_route(_calls(dependencies), dependencies)
-
-
-def _forwarded_case(
-    index: _ModuleIndex, test: ast.FunctionDef | ast.AsyncFunctionDef, selector: dict[str, Any]
-) -> tuple[_ModuleIndex, ast.FunctionDef | ast.AsyncFunctionDef, dict[str, Any], list[tuple[str, str]]] | None:
-    """Resolve ``def test_x(a, b): imported_check(a, b)`` to the forwarded function.
-
-    Only a body that is exactly one call of an imported module-level test
-    function with the test's own arguments passed positionally qualifies.
-    Returns the target index and function, the selector renamed to the
-    target's parameters, and (argument, parameter) pairs for the other
-    (fixture) arguments; ``None`` for anything else.
-    """
-    body = list(test.body)
-    if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
-        body = body[1:]
-    if len(body) != 1 or not isinstance(body[0], ast.Expr) or not isinstance(body[0].value, ast.Call):
-        return None
-    call = body[0].value
-    arguments = {argument.arg for argument in (*test.args.posonlyargs, *test.args.args, *test.args.kwonlyargs)}
-    if (
-        not isinstance(call.func, ast.Name)
-        or call.func.id not in index.imported_test_functions
-        or call.keywords
-        or not all(isinstance(argument, ast.Name) and argument.id in arguments for argument in call.args)
-    ):
-        return None
-    path, symbol = index.imported_test_functions[call.func.id]
-    target_index = _module_index(path)
-    target = target_index.functions.get(symbol)
-    if target is None:
-        return None
-    parameters = [argument.arg for argument in (*target.args.posonlyargs, *target.args.args)]
-    if len(parameters) != len(call.args) or target.args.vararg is not None or target.args.kwonlyargs:
-        return None
-    target_selector: dict[str, Any] = {}
-    fixture_pairs: list[tuple[str, str]] = []
-    for argument, parameter in zip(call.args, parameters):
-        if argument.id in selector:
-            target_selector[parameter] = selector[argument.id]
-        else:
-            fixture_pairs.append((argument.id, parameter))
-    return (target_index, target, target_selector, fixture_pairs) if target_selector else None
-
-
-def _fixture_closure(index: _ModuleIndex, names: list[str]) -> list[ast.AST]:
-    """Graphs of the named fixture functions (local or imported test functions) and their fixtures."""
-    result: list[ast.AST] = []
-    seen_nodes: set[int] = set()
-    queue = [(index, name) for name in names]
-    seen_names: set[tuple[Path, str]] = set()
-    while queue:
-        owner, name = queue.pop()
-        if (owner.path, name) in seen_names:
-            continue
-        seen_names.add((owner.path, name))
-        function, home = owner.functions.get(name), owner
-        if function is None and name in owner.imported_test_functions:
-            path, symbol = owner.imported_test_functions[name]
-            home = _module_index(path)
-            function = home.functions.get(symbol)
-        if function is None:
-            continue
-        for node in home.reachable(function, []):
-            if id(node) not in seen_nodes:
-                seen_nodes.add(id(node))
-                result.append(node)
-        queue.extend(
-            (home, argument.arg)
-            for argument in (*function.args.posonlyargs, *function.args.args, *function.args.kwonlyargs)
-            if argument.arg not in {"self", "cls", "request"}
-        )
-    return result
-
-
-def _case_electron_declarations(case: dict[str, Any]) -> list[dict[str, str]]:
-    """``pytest.param(..., marks=pytest.mark.gdd_electron_configuration(...))`` on one case."""
-    declarations: list[dict[str, str]] = []
-    for mark in case.get("markers", ()):
-        if "gdd_electron_configuration" not in str(mark):
-            continue
-        try:
-            expression = ast.parse(str(mark), mode="eval").body
-        except SyntaxError as exc:
-            raise ValueError(f"unreadable per-case gdd_electron_configuration mark {mark!r}") from exc
-        declarations.extend(_marker_contracts([expression], "gdd_electron_configuration"))
-    return declarations
-
-
-# Per-case finiteness-only evidence. ``smoke`` is admitted only under
-# the smoke verdict method; ``stability`` (finite and bounded at a reviewed
-# ill-conditioned point, never accuracy evidence) only on a statically decided
-# branch that performs no numerical comparison.
+# Per-case finiteness-only evidence. ``smoke`` is admitted only under the
+# smoke verdict method; ``stability`` (finite and bounded at a reviewed
+# ill-conditioned point, never accuracy evidence) under any other.
 _FINITENESS_EVIDENCE_MARK = "gdd_finiteness_evidence"
 _FINITENESS_EVIDENCE_MODES = {"smoke": "VM-NUM-SMOKE-001", "stability": None}
-_NUMERICAL_OBSERVATION_KINDS = frozenset({"tolerance-comparison", "exact-comparison", "numerical-bound"})
 
 
 def _case_finiteness_declarations(case: dict[str, Any]) -> list[dict[str, str]]:
@@ -3092,79 +2319,14 @@ def _case_finiteness_declarations(case: dict[str, Any]) -> list[dict[str, str]]:
     return declarations
 
 
-def _case_finiteness_evidence(
-    pytest_node: str,
-    test: ast.FunctionDef | ast.AsyncFunctionDef,
-    test_path: Path,
-    verdict_method: str,
-    observations: list[dict[str, Any]],
-    concrete_cases: list[dict[str, Any]],
-    direct_parameter_names: set[str],
-) -> None:
-    """Verify and record per-case finiteness-only declarations.
+def _case_finiteness_evidence(pytest_node: str, verdict_method: str, concrete_cases: list[dict[str, Any]]) -> None:
+    """Validate and record per-case finiteness-only declarations, by table.
 
-    A declaration is accepted only when (i) it is a single per-case mark with a
-    known mode and a non-blank reason, (ii) ``smoke`` sits on the smoke verdict
-    method and ``stability`` does not, (iii) the case asserts, with
-    unconditional test-body finiteness assertions, every output the node's
-    numerical comparisons would judge (every non-underscore target of the
-    test-body assignments that bind a comparison operand), (iv) for
-    ``stability`` the case's statically decided branch reaches none of the
-    node's numerical comparisons, all of which lie in the test body, and
-    (v) at least one case of the node keeps its numerical obligation.
-    Anything else raises ``ValueError``.
+    A declaration is one per-case mark with a known ``mode`` and a non-blank
+    ``reason``; ``smoke`` is admitted exactly under the smoke verdict method and
+    ``stability`` under any other; at least one case of the node keeps its
+    numerical claim. What the case asserts is judged by the test and review.
     """
-    relative = str(test_path.relative_to(ROOT))
-    first, last = test.lineno, getattr(test, "end_lineno", test.lineno)
-
-    def in_test(observation: dict[str, Any]) -> bool:
-        location = observation.get("source_location", {})
-        return location.get("path") == relative and first <= int(location.get("line", -1)) <= last
-
-    # The comparisons the completion gate requires (its ``needed_kinds`` rule:
-    # tolerance comparisons when the node declares any), and the helper calls
-    # that may carry them; bare preconditions are not the skipped verdict.
-    kinds = {observation.get("kind") for observation in observations}
-    needed_kinds = {"tolerance-comparison"} if "tolerance-comparison" in kinds else kinds & _NUMERICAL_OBSERVATION_KINDS
-    numerical = [
-        observation
-        for observation in observations
-        if observation.get("kind") in needed_kinds or observation.get("kind") == "comparison-helper-call"
-    ]
-    operand_names: set[str] = set()
-    for observation in numerical:
-        if not in_test(observation):
-            continue
-        try:
-            parsed = ast.parse(str(observation.get("expression", "")), mode="eval")
-        except SyntaxError:
-            continue
-        operand_names.update(child.id for child in ast.walk(parsed) if isinstance(child, ast.Name))
-    outputs: list[str] = []
-    for statement in test.body:
-        if not isinstance(statement, (ast.Assign, ast.AnnAssign)):
-            continue
-        targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
-        names = [
-            child.id
-            for target in targets
-            for child in ast.walk(target)
-            if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store)
-        ]
-        if operand_names.intersection(names):
-            outputs.extend(name for name in names if not name.startswith("_") and name not in outputs)
-    finiteness_by_line = {
-        int(observation["source_location"]["line"]): observation["id"]
-        for observation in observations
-        if observation.get("kind") == "finiteness" and in_test(observation)
-    }
-    covered: dict[str, set[str]] = {}
-    for statement in test.body:
-        if isinstance(statement, ast.Assert) and statement.lineno in finiteness_by_line:
-            names = {child.id for child in ast.walk(statement.test) if isinstance(child, ast.Name)}
-            for name in names:
-                covered.setdefault(name, set()).add(finiteness_by_line[statement.lineno])
-
     declared = 0
     for case in concrete_cases:
         declarations = _case_finiteness_declarations(case)
@@ -3184,234 +2346,56 @@ def _case_finiteness_evidence(
             raise ValueError(f"{where}: finiteness-only smoke is admitted only under VM-NUM-SMOKE-001, not {verdict_method}")
         if mode == "stability" and verdict_method == _FINITENESS_EVIDENCE_MODES["smoke"]:
             raise ValueError(f"{where}: a smoke-method node declares finiteness-only smoke, not stability")
-        if not outputs:
-            raise ValueError(f"{where}: no test-body output of the node's numerical comparisons is identifiable")
-        uncovered = [name for name in outputs if not covered.get(name)]
-        if uncovered:
-            raise ValueError(f"{where}: the case does not assert finiteness of every declared output {uncovered}")
-        if mode == "stability":
-            if any(not in_test(observation) for observation in numerical):
-                raise ValueError(f"{where}: a numerical comparison outside the test body cannot be verified unselected")
-            selector = {name: value for name, value in case.get("selector", {}).items() if name in direct_parameter_names}
-            pruned = _branch_pruned_test(test, selector, bool_names=True)
-            kept = {child.lineno for child in ast.walk(pruned or test) if hasattr(child, "lineno")}
-            reached = sorted(
-                observation["id"]
-                for observation in numerical
-                if int(observation["source_location"]["line"]) in kept
-                and (pruned is not None or "conditional_execution" not in observation)
-            )
-            if reached:
-                raise ValueError(f"{where}: stability evidence, but the case's branch reaches numerical comparisons {reached}")
-            if pruned is None:
-                raise ValueError(f"{where}: stability evidence needs a branch statically decided by the case")
         case["finiteness_evidence"] = {
             "mode": mode,
             "reason": reason,
-            "outputs": outputs,
-            "finiteness_observations": sorted(set().union(*(covered[name] for name in outputs))),
             "declared_by": f"pytest.param marks=pytest.mark.{_FINITENESS_EVIDENCE_MARK}",
-            "verified_by": "gdd.engine.case_binding_inventory._case_finiteness_evidence",
-            "decision": "per-case-finiteness-evidence",
         }
     if declared and declared == len(concrete_cases):
         raise ValueError(f"{pytest_node}: every case is finiteness-only; the node keeps no numerical claim")
 
 
-def _seed_literals(nodes: list[ast.AST], *, source_index: ToleranceSourceIndex | None = None) -> list[Any]:
-    seeds: list[Any] = []
-    for node in nodes:
-        for child in _walk(node):
-            if isinstance(child, ast.keyword) and child.arg and "seed" in child.arg.lower():
-                try:
-                    value = ast.literal_eval(child.value)
-                except (ValueError, TypeError, SyntaxError):
-                    value = _source_expression(child.value)
-                if value not in seeds:
-                    seeds.append(value)
-            elif isinstance(child, ast.Call) and child.args:
-                call_name = _dotted_name(child.func).lower()
-                # A method named .seed is not necessarily NumPy's global RNG.
-                # Reuse lexical import/alias resolution and reject shadowed or
-                # ambiguous bindings. This describes source, not executed state.
-                numpy_global_seed = source_index is not None and source_index.expression(child.func) == {
-                    "kind": "imported-reference",
-                    "name": "numpy.random.seed",
-                }
-                if call_name.endswith(("default_rng", "randomstate")) or numpy_global_seed:
-                    try:
-                        value = ast.literal_eval(child.args[0])
-                    except (ValueError, TypeError, SyntaxError):
-                        value = _source_expression(child.args[0])
-                    if value not in seeds:
-                        seeds.append(value)
-    return sorted(seeds, key=lambda value: repr(value))
+#: The declared electron-configuration vocabulary of ``pytest.mark.gdd_electron_configuration``.
+_ELECTRON_MARK = "gdd_electron_configuration"
+_ELECTRON_MODES = ("required", "not-required")
+_ELECTRON_POSITION_SOURCES = ("explicit", "seeded-random", "production-driver-generated")
 
 
-def _evaluation_conditioning_contract(
-    tree: ast.AST,
-    nodes: list[ast.AST],
-    assertions: list[str],
-    parameter_names: set[str],
-    pytest_node: str,
-) -> dict[str, Any] | None:
-    """Derive a declared evaluation-kappa screen or return ``None``.
+def _electron_declaration(contracts: list[dict[str, str]], where: str, declared_by: str) -> dict[str, str] | None:
+    """Validate one ``gdd_electron_configuration`` declaration by table; ``None`` when undeclared.
 
-    Only an assertion over a name containing ``evaluation_kappa`` declares the
-    metric, and its cap must be a local name assigned from the central
-    ``jqmc._precision.get_evaluation_kappa_max(zone, level, degree)`` call. A
-    metric assertion without such a cap is a derivation error (fail closed),
-    never a silently unconstrained case. The cond(G) contract is not consulted
-    or changed here.
+    At most one mark per node (test, classes, module ``pytestmark``) or per
+    case; ``mode`` is required or not-required; ``position_source``, when
+    given, is one of the declared vocabulary; not-required needs a reason and
+    names no position source.
     """
-    if not any("evaluation_kappa" in assertion for assertion in assertions):
+    if not contracts:
         return None
-    from gdd.engine import evaluation_conditioning as kappa
-
-    metric_assertions = []
-    for assertion in sorted(set(assertions)):
-        if not re.search(r"evaluation_kappa", assertion):
-            continue
-        try:
-            metric, _comparison, cap_symbol = kappa._comparison_parts(assertion)
-        except (ValueError, SyntaxError) as exc:
-            raise ValueError(f"{pytest_node}: unsupported evaluation-kappa assertion {assertion!r}: {exc}") from exc
-        if not kappa.is_evaluation_kappa_name(metric):
-            raise ValueError(f"{pytest_node}: evaluation-kappa assertion {assertion!r} must constrain the metric")
-        metric_assertions.append((assertion, metric, cap_symbol))
-    if not metric_assertions:
-        return None
-    imported = any(
-        isinstance(statement, ast.ImportFrom)
-        and statement.module == kappa.CAP_MODULE
-        and any(alias.name == kappa.CAP_FUNCTION and alias.asname is None for alias in statement.names)
-        for statement in _walk(tree)
-    )
-    caps: dict[str, list[ast.Call]] = {}
-    for node in nodes:
-        for child in _walk(node):
-            if not isinstance(child, ast.Assign) or len(child.targets) != 1 or not isinstance(child.targets[0], ast.Name):
-                continue
-            if isinstance(child.value, ast.Call) and _dotted_name(child.value.func) == kappa.CAP_FUNCTION:
-                caps.setdefault(child.targets[0].id, []).append(child.value)
-    cap_symbols = {cap_symbol for _assertion, _metric, cap_symbol in metric_assertions}
-    if len(cap_symbols) != 1:
-        raise ValueError(f"{pytest_node}: evaluation-kappa assertions must share one central cap")
-    cap_symbol = cap_symbols.pop()
-    calls = caps.get(cap_symbol, [])
-    if not imported or len(calls) != 1:
-        raise ValueError(
-            f"{pytest_node}: evaluation-kappa cap {cap_symbol!r} must be assigned once from the imported central "
-            f"{kappa.CAP_RESOLVER}"
-        )
-    call = calls[0]
-    if call.keywords or len(call.args) != 3:
-        raise ValueError(f"{pytest_node}: the central evaluation-kappa cap takes exactly (zone, level, degree)")
-    zone, level, degree = call.args
-    if not (isinstance(zone, ast.Constant) and isinstance(zone.value, str)):
-        raise ValueError(f"{pytest_node}: evaluation-kappa cap zone must be a literal zone name")
-    if not (isinstance(level, ast.Constant) and isinstance(level.value, str)):
-        raise ValueError(f"{pytest_node}: evaluation-kappa cap level must be a literal level")
-    if isinstance(degree, ast.Name) and degree.id in parameter_names:
-        degree_spec: dict[str, Any] = {"selector": degree.id}
-    elif isinstance(degree, ast.Constant) and type(degree.value) is int and degree.value >= 0:
-        degree_spec = {"literal": degree.value}
-    else:
-        raise ValueError(f"{pytest_node}: evaluation-kappa cap degree must be a test parameter or an integer literal")
-    contract = {
-        "subject": kappa.SUBJECT,
-        "definition": kappa.DEFINITION,
-        "operator": kappa.OPERATOR,
-        "metric_symbols": sorted({metric for _assertion, metric, _cap in metric_assertions}),
-        "cap": {
-            "symbol": cap_symbol,
-            "resolver": kappa.CAP_RESOLVER,
-            "zone": zone.value,
-            "level": level.value,
-            "degree": degree_spec,
-        },
-        "constraints": [assertion for assertion, _metric, _cap in metric_assertions],
-        "realized_observation": dict(kappa.REALIZED_OBSERVATION),
-    }
-    errors = kappa.contract_errors(contract)
-    if errors:
-        raise ValueError(f"{pytest_node}: {'; '.join(errors)}")
-    return contract
+    if len(contracts) > 1:
+        raise ValueError(f"{where}: more than one {_ELECTRON_MARK} mark is declared")
+    row = contracts[0]
+    mode, source, reason = row.get("mode"), row.get("position_source"), row.get("reason")
+    if mode not in _ELECTRON_MODES:
+        raise ValueError(f"{where}: invalid {_ELECTRON_MARK} mode {mode!r}")
+    if source is not None and source not in _ELECTRON_POSITION_SOURCES:
+        raise ValueError(f"{where}: invalid {_ELECTRON_MARK} position_source {source!r}")
+    if mode == "not-required" and (not reason or not reason.strip() or source is not None):
+        raise ValueError(f"{where}: a not-required {_ELECTRON_MARK} needs a reason and no position_source")
+    declaration = {"mode": mode}
+    if source is not None:
+        declaration["position_source"] = source
+    if reason:
+        declaration["reason"] = reason
+    declaration["declared_by"] = f"{declared_by}.{_ELECTRON_MARK}"
+    return declaration
 
 
-def _geminal_conditioning_assertions(nodes: list[ast.AST], assertions: list[str]) -> list[str]:
-    """Select only constraints whose condition number belongs to geminal ``G``.
-
-    Generic basis/projector conditions (for example the pGTO+PW Schur
-    complement) are useful tests, but they are not the electron-configuration
-    ``cond(G)`` contract.  Follow the small, explicit data flow used by the
-    tests instead of relabelling every variable containing ``cond``.
-    """
-    condition_symbols: set[str] = set()
-
-    def explicit_geminal_metric(name: str) -> bool:
-        normalized = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
-        return any(
-            token in normalized for token in ("cond_g", "condition_g", "sigma_min_g", "sigma_max_g", "cond_times_epsilon")
-        )
-
-    for node in nodes:
-        for child in _walk(node):
-            if isinstance(child, (ast.Name, ast.Attribute)):
-                name = _dotted_name(child)
-                if explicit_geminal_metric(name):
-                    condition_symbols.add(name.rsplit(".", 1)[-1])
-            if not isinstance(child, (ast.Assign, ast.AnnAssign)) or child.value is None:
-                continue
-            value_source = _source_expression(child.value)
-            call_names = {_dotted_name(call.func) for call in ast.walk(child.value) if isinstance(call, ast.Call)}
-            geminal_condition = explicit_geminal_metric(value_source) or any(
-                name.endswith("linalg.cond")
-                and any(token in value_source for token in ("geminal", "compute_geminal", "compute_G", "(G)", " G"))
-                for name in call_names
-            )
-            if not geminal_condition:
-                continue
-            targets = child.targets if isinstance(child, ast.Assign) else [child.target]
-            condition_symbols.update(name for target in targets for name in _target_names(target))
-
-    # Propagate a known per-draw cond(G) into simple collection accumulators
-    # such as ``observed_cond.append(cond_g)``.
-    for node in nodes:
-        for child in _walk(node):
-            if not isinstance(child, ast.Call) or not child.args:
-                continue
-            call_name = _dotted_name(child.func)
-            if not call_name.endswith(".append"):
-                continue
-            argument_names = {_dotted_name(item) for item in ast.walk(child.args[0]) if isinstance(item, ast.Name)}
-            if argument_names.intersection(condition_symbols):
-                condition_symbols.add(call_name.rsplit(".append", 1)[0].rsplit(".", 1)[-1])
-
-    selected: list[str] = []
-    for assertion in assertions:
-        lowered = assertion.lower()
-        names = set(re.findall(r"\b[A-Za-z_]\w*\b", assertion))
-        if (
-            names.intersection(condition_symbols)
-            or any(token in lowered for token in ("cond_g", "condition_g", "sigma_min_g", "sigma_max_g", "cond_times_epsilon"))
-            or ("linalg.cond" in lowered and "geminal" in lowered)
-        ):
-            selected.append(assertion)
-    return selected
-
-
-def _test_summary(test: ast.FunctionDef | ast.AsyncFunctionDef) -> dict[str, str]:
-    """Copy the test docstring, with a declared name-derived fallback."""
+def _test_summary(test: ast.FunctionDef | ast.AsyncFunctionDef) -> dict[str, Any]:
+    """Copy the test docstring; its absence is recorded, and the materializer refuses it."""
     docstring = ast.get_docstring(test, clean=True)
-    if docstring:
-        return {"statement": docstring, "source": "test-docstring"}
-
-    words = [_SUMMARY_ACRONYMS.get(word, word) for word in test.name.removeprefix("test_").split("_")]
-    statement = " ".join(words)
-    if statement:
-        statement = statement[0].upper() + statement[1:] + "."
-    return {"statement": statement, "source": "pytest-function-name-fallback"}
+    if not docstring:
+        return {"statement": None, "source": "absent"}
+    return {"statement": docstring, "source": "test-docstring"}
 
 
 def _claim_id(test_path: Path, parts: list[str]) -> str:
@@ -3419,145 +2403,6 @@ def _claim_id(test_path: Path, parts: list[str]) -> str:
     tokens = [test_path.stem.removeprefix("test_"), *parts[:-1], parts[-1].removeprefix("test_")]
     slug = "-".join(re.sub(r"[^a-z0-9]+", "-", token.lower()).strip("-") for token in tokens)
     return slug.strip("-")
-
-
-def _assertion_kind(expression: str, call_name: str = "", context: str = "") -> tuple[str, str]:
-    """Classify the decision, never diagnostic strings or coincidental names.
-
-    A conjunction proves each conjunct. A disjunction/conditional does not
-    prove that its numerical comparison ran; its leaves must be tracked
-    separately. Unknown predicates remain visible but are not numerical oracles.
-    """
-    try:
-        root = ast.parse(expression, mode="eval").body
-        if isinstance(root, ast.Call) and call_name and call_name != _dotted_name(root.func):
-            # Alias resolution must not erase a bound receiver such as
-            # ``np.isfinite(values).all()``: its dotted leaf is just "all",
-            # but that name alone no longer contains the checked predicate.
-            root.func = ast.parse(call_name, mode="eval").body
-    except SyntaxError:
-        return "unclassified-predicate", "non-vacuity"
-
-    def structural(node: ast.AST) -> bool:
-        # np.eye(actual.shape[0]) is a numerical reference, not a shape.
-        if isinstance(node, ast.Attribute):
-            return node.attr in {"shape", "dtype", "ndim", "size"}
-        if isinstance(node, ast.Subscript):
-            return structural(node.value)
-        if isinstance(node, ast.UnaryOp):
-            return structural(node.operand)
-        if isinstance(node, (ast.BinOp, ast.Tuple, ast.List)):
-            operands = [node.left, node.right] if isinstance(node, ast.BinOp) else node.elts
-            # Arithmetic/packing of dimensions is still metadata. Do not
-            # taint real numerical values merely normalized by a dimension.
-            return any(structural(value) for value in operands) and all(
-                structural(value) or isinstance(value, ast.Constant) for value in operands
-            )
-        if isinstance(node, ast.Call):
-            name = _dotted_name(node.func)
-            leaf = name.rsplit(".", 1)[-1]
-            if name in {"len", "type", "isinstance"}:
-                return True
-            if leaf in {"shape", "size", "ndim", "dtype"}:
-                return True
-            # A value-preserving container/cast cannot turn shape metadata
-            # into a numerical oracle. Constructors such as eye(shape[0])
-            # deliberately remain values, not metadata.
-            reducers = {"sum", "prod", "min", "max", "amin", "amax"}
-            if leaf in {"asarray", "array", "asanyarray", "tuple", "list", "int", "float"} | reducers:
-                if node.args and structural(node.args[0]):
-                    return True
-            if isinstance(node.func, ast.Attribute) and node.func.attr in {"tolist", "astype", "copy"} | reducers:
-                return structural(node.func.value)
-        return False
-
-    def classify(node: ast.AST) -> tuple[str, str]:
-        if isinstance(node, ast.IfExp):
-            return "compound-disjunction", "non-vacuity"
-        if isinstance(node, ast.BoolOp):
-            kinds = [classify(value) for value in node.values]
-            if isinstance(node.op, ast.Or):
-                numerical = {"tolerance-comparison", "exact-comparison", "numerical-bound"}
-                if all(kind in numerical and role == "verdict" for kind, role in kinds):
-                    return "numerical-bound", "verdict"
-                return "compound-disjunction", "non-vacuity"
-            for kind in ("tolerance-comparison", "exact-comparison", "numerical-bound"):
-                if (kind, "verdict") in kinds:
-                    return kind, "verdict"
-            return kinds[0]
-        if isinstance(node, ast.UnaryOp):
-            if isinstance(node.op, ast.Not):
-                kind, role = classify(node.operand)
-                if kind in {"tolerance-comparison", "exact-comparison", "numerical-bound"}:
-                    # Non-vacuity controls often require two values to differ.
-                    # That is useful, but cannot certify numerical agreement.
-                    return "numerical-distinction", "non-vacuity"
-                return kind, role
-            return classify(node.operand)
-        if isinstance(node, ast.Compare):
-            operands = [node.left, *node.comparators]
-            if any(isinstance(op, ast.NotEq) for op in node.ops):
-                # Distinguishing a corrupted output is useful negative
-                # evidence, never proof that an output equals its oracle.
-                return "numerical-distinction", "non-vacuity"
-            if any(isinstance(value, ast.Constant) and value.value is False for value in operands) and any(
-                classify(value)[0] == "tolerance-comparison" for value in operands
-            ):
-                return "numerical-distinction", "non-vacuity"
-            if any(isinstance(op, (ast.Is, ast.IsNot)) for op in node.ops):
-                if any(isinstance(value, ast.Constant) and value.value is None for value in operands):
-                    return "existence", "non-vacuity"
-                return "structural-identity", "verdict"
-            if any(isinstance(value, ast.Call) and _dotted_name(value.func) == "len" for value in operands):
-                return "cardinality-comparison", "verdict"
-            if any(structural(value) for value in operands):
-                return "shape-or-dtype", "non-vacuity"
-            if any(isinstance(op, (ast.In, ast.NotIn)) for op in node.ops) or any(
-                isinstance(value, ast.Constant) and isinstance(value.value, (str, bool)) for value in operands
-            ):
-                return "structural-identity", "verdict"
-            if any(classify(value)[0] == "tolerance-comparison" for value in operands):
-                return "tolerance-comparison", "verdict"
-            if all(isinstance(op, ast.Eq) for op in node.ops):
-                return "exact-comparison", "verdict"
-            return "numerical-bound", "verdict"
-        if isinstance(node, ast.Call):
-            leaf = _dotted_name(node.func).rsplit(".", 1)[-1].lower()
-            if leaf in {"raises", "warns"}:
-                return "expected-error", "verdict"
-            if leaf in {"hasattr", "isinstance", "issubclass"}:
-                return "existence", "non-vacuity"
-            if leaf in {
-                "allclose",
-                "isclose",
-                "approx",
-                "assert_allclose",
-                "assert_almost_equal",
-                "assert_array_almost_equal",
-                "assert_array_max_ulp",
-            }:
-                if any(structural(value) for value in node.args[:2]):
-                    return "shape-or-dtype", "non-vacuity"
-                return "tolerance-comparison", "verdict"
-            if leaf in {"array_equal", "assert_equal", "assert_array_equal"}:
-                if any(structural(value) for value in node.args[:2]):
-                    return "shape-or-dtype", "non-vacuity"
-                return "exact-comparison", "verdict"
-            if leaf in {"isfinite", "isnan", "isinf"} or leaf.startswith("_assert_finite"):
-                return "finiteness", "non-vacuity" if "precondition" in context.lower() else "safety"
-            if leaf in {"all", "any", "bool"}:
-                value = node.args[0] if node.args else node.func.value if isinstance(node.func, ast.Attribute) else None
-                if value is not None:
-                    if leaf == "any" and classify(value)[0] in {"tolerance-comparison", "exact-comparison", "numerical-bound"}:
-                        # A single matching array entry does not establish
-                        # agreement of the declared output with its reference.
-                        return "partial-comparison", "non-vacuity"
-                    return classify(value)
-            if leaf.startswith(("assert", "_assert")):
-                return "assertion-helper", "non-vacuity"
-        return "unclassified-predicate", "non-vacuity"
-
-    return classify(root)
 
 
 def _tolerance_arguments(call: ast.Call, call_name: str) -> dict[str, str]:
@@ -3882,6 +2727,22 @@ def _assertion_contract(nodes: list[ast.AST], path: Path, test: ast.AST | None =
             return None
         return contract
 
+    def statement_form(node: ast.AST, parent_of: dict[int, ast.AST]) -> str:
+        """Where the site sits: an assert, a call statement, a raise guard, a return, a raises context or a nested call."""
+        if isinstance(node, ast.Assert):
+            return "assert"
+        if isinstance(node, ast.Return):
+            return "return"
+        parent = parent_of.get(id(node))
+        grandparent = parent_of.get(id(parent)) if parent is not None else None
+        if grandparent is not None and assertion_guard(grandparent) is node:
+            return "guard"
+        if isinstance(parent, ast.Expr) and parent.value is node:
+            return "expression"
+        if isinstance(parent, ast.withitem):
+            return "raises-context"
+        return "nested-call"
+
     def add(
         node: ast.AST,
         expression: str,
@@ -3889,7 +2750,6 @@ def _assertion_contract(nodes: list[ast.AST], path: Path, test: ast.AST | None =
         actual: str | None = None,
         reference: str | None = None,
         tolerance: dict[str, str] | None = None,
-        context: str = "",
     ) -> None:
         source_path = getattr(node, "_gdd_source_path", path)
         key = (source_path.as_posix(), node.lineno, node.col_offset, expression)
@@ -3897,43 +2757,33 @@ def _assertion_contract(nodes: list[ast.AST], path: Path, test: ast.AST | None =
             return
         seen.add(key)
         resolved_name = resolve_call(node, call_name)
-        # Resolve imported comparator aliases inside reducers too, without
-        # rewriting the source expression or its operand provenance.
-        classification_tree = ast.parse(expression, mode="eval")
-        for call in ast.walk(classification_tree):
-            if isinstance(call, ast.Call):
-                name = _dotted_name(call.func)
-                resolved = resolve_call(node, name)
-                if resolved and resolved != name:
-                    call.func = ast.parse(resolved, mode="eval").body
-        kind, role = _assertion_kind(ast.unparse(classification_tree), resolved_name, context)
-        if kind == "exact-comparison":
-            expression_node = ast.parse(expression, mode="eval").body
-            if isinstance(expression_node, ast.Compare) and len(expression_node.ops) == 1:
+        expression_node = ast.parse(expression, mode="eval").body
+        # Operand slots by fixed rule: the first fixed-table comparator call in
+        # the expression names its two positional operands (``x ==
+        # pytest.approx(y)``: the compared side and the approx argument);
+        # otherwise a single-operator comparison names its two sides.
+        comparator_found = False
+        for comparator in ast.walk(expression_node):
+            if not isinstance(comparator, ast.Call):
+                continue
+            name = resolve_call(node, _dotted_name(comparator.func))
+            if name.rsplit(".", 1)[-1] not in {"approx", "allclose", "isclose", "assert_allclose"}:
+                continue
+            if name.endswith("approx") and isinstance(expression_node, ast.Compare):
                 actual = _source_expression(expression_node.left)
-                reference = _source_expression(expression_node.comparators[0])
-        if kind == "tolerance-comparison":
-            # ``actual == pytest.approx(reference)`` and compound assertions
-            # contain their comparator below the assertion's root node.
-            expression_node = ast.parse(expression, mode="eval").body
-            for comparator in ast.walk(expression_node):
-                if not isinstance(comparator, ast.Call):
-                    continue
-                name = resolve_call(node, _dotted_name(comparator.func))
-                if name.rsplit(".", 1)[-1] not in {"approx", "allclose", "isclose", "assert_allclose"}:
-                    continue
-                if name.endswith("approx") and isinstance(expression_node, ast.Compare):
-                    actual = _source_expression(expression_node.left)
-                    reference = _source_expression(comparator.args[0]) if comparator.args else None
-                elif len(comparator.args) >= 2:
-                    actual, reference = (_source_expression(argument) for argument in comparator.args[:2])
-                tolerance = _tolerance_arguments(comparator, name)
-                break
+                reference = _source_expression(comparator.args[0]) if comparator.args else None
+            elif len(comparator.args) >= 2:
+                actual, reference = (_source_expression(argument) for argument in comparator.args[:2])
+            tolerance = _tolerance_arguments(comparator, name)
+            comparator_found = True
+            break
+        if not comparator_found and isinstance(expression_node, ast.Compare) and len(expression_node.ops) == 1:
+            actual = _source_expression(expression_node.left)
+            reference = _source_expression(expression_node.comparators[0])
         observation: dict[str, Any] = {
             **source_index(source_path).observation_address(node),
             "end_lineno": node.end_lineno,
-            "role": role,
-            "kind": kind,
+            "statement": statement_form(node, parents),
             "expression": expression,
         }
         if isinstance(node, ast.Return):
@@ -3953,7 +2803,7 @@ def _assertion_contract(nodes: list[ast.AST], path: Path, test: ast.AST | None =
             if isinstance(ancestor, (ast.BoolOp, ast.IfExp)):
                 observation["unsupported_execution"] = "short-circuited comparator call needs an explicit assertion"
             ancestor = parents.get(id(ancestor))
-        if id(node) in unconditional and kind in {"tolerance-comparison", "exact-comparison", "numerical-bound"}:
+        if id(node) in unconditional:
             observation["required_execution"] = True
         containing_function = parents.get(id(node))
         while containing_function is not None and not isinstance(containing_function, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -3966,18 +2816,22 @@ def _assertion_contract(nodes: list[ast.AST], path: Path, test: ast.AST | None =
                     for statement in containing_function.body:
                         visit_required(statement, required_nodes)
                 invocation_required[identity] = required_nodes
-            if id(node) in invocation_required[identity] and kind in {
-                "tolerance-comparison",
-                "exact-comparison",
-                "numerical-bound",
-            }:
+            if id(node) in invocation_required[identity]:
                 observation["required_in_invocation"] = function_scope(containing_function, source_path.as_posix())
-        if kind in {"tolerance-comparison", "exact-comparison", "numerical-bound"}:
+        conditional = conditional_execution(node, parents, source_path.as_posix(), test)
+        if conditional is not None:
+            observation["conditional_execution"] = conditional
+        provenance = tolerance_source(node, source_path)
+        inequality = (
+            source_index(source_path).inequality_observation(node)
+            if isinstance(node, ast.Assert) and provenance["status"] != "source-described"
+            else None
+        )
+        if provenance["status"] == "source-described" or inequality is not None:
+            # A comparison site: a fixed-table comparator call, or a
+            # hand-written inequality in a reviewed form.
             if source_index(source_path).unreachable_comparison(node):
                 observation["unsupported_execution"] = "statically unreachable numerical comparison in a constant if arm"
-            conditional = conditional_execution(node, parents, source_path.as_posix(), test)
-            if conditional is not None:
-                observation["conditional_execution"] = conditional
             if not observation.get("required_in_invocation") and conditional is None:
                 observation.setdefault(
                     "unsupported_execution",
@@ -3992,14 +2846,9 @@ def _assertion_contract(nodes: list[ast.AST], path: Path, test: ast.AST | None =
                 moved = {key: observation.pop(key) for key in EXECUTION_SCOPE_KEYS if key in observation}
                 observation["expected_rejection"] = context_id
                 rejections[context_id] = {"scope": moved, "end_lineno": rejection["end_lineno"]}
-        inequality = (
-            source_index(source_path).inequality_observation(node)
-            if kind == "numerical-bound" and isinstance(node, ast.Assert)
-            else None
-        )
         if inequality is not None:
             # A hand-written bound in a reviewed form names its two operands
-            # and tolerance symbols; it stays a numerical-bound observation.
+            # and tolerance symbols.
             symbols = inequality["comparisons"][0]["symbols"]
             actual, reference = symbols["actual"], symbols["reference"]
         if actual is not None:
@@ -4007,7 +2856,7 @@ def _assertion_contract(nodes: list[ast.AST], path: Path, test: ast.AST | None =
         if reference is not None:
             observation["reference"] = reference
         if (
-            kind in {"tolerance-comparison", "exact-comparison"}
+            provenance["status"] == "source-described"
             and actual
             and reference
             and actual != reference
@@ -4016,12 +2865,8 @@ def _assertion_contract(nodes: list[ast.AST], path: Path, test: ast.AST | None =
             observation["unsupported_execution"] = "numerical comparison uses aliases of the same source value"
         if tolerance:
             observation["tolerance_arguments"] = tolerance
-        if kind == "tolerance-comparison":
-            observation["tolerance_provenance"] = tolerance_source(node, source_path)
-        elif kind == "exact-comparison":
-            provenance = tolerance_source(node, source_path)
-            if provenance["status"] == "source-described":
-                observation["tolerance_provenance"] = provenance
+        if provenance["status"] == "source-described":
+            observation["tolerance_provenance"] = provenance
         elif inequality is not None:
             observation["tolerance_provenance"] = inequality
         observation_nodes[observation["id"]] = node
@@ -4043,7 +2888,6 @@ def _assertion_contract(nodes: list[ast.AST], path: Path, test: ast.AST | None =
                     _source_expression(guarded.args[0]) if guarded.args else None,
                     _source_expression(guarded.args[1]) if len(guarded.args) > 1 else None,
                     _tolerance_arguments(guarded, call_name),
-                    _source_expression(message) if message is not None else "",
                 )
                 if len(observations) > before:
                     # The statement completes only past its raise suite.
@@ -4057,8 +2901,7 @@ def _assertion_contract(nodes: list[ast.AST], path: Path, test: ast.AST | None =
                 actual = _source_expression(call.args[0]) if call is not None and call.args else None
                 reference = _source_expression(call.args[1]) if call is not None and len(call.args) > 1 else None
                 tolerance = _tolerance_arguments(call, call_name) if call is not None else None
-                context = _source_expression(child.msg) if child.msg is not None else ""
-                add(child, expression, call_name, actual, reference, tolerance, context)
+                add(child, expression, call_name, actual, reference, tolerance)
             elif isinstance(child, ast.Return) and child.value is not None:
                 # Boolean comparator helpers (assert _close(...)) often return
                 # a bound instead of raising. The returned decision has its
@@ -4072,9 +2915,9 @@ def _assertion_contract(nodes: list[ast.AST], path: Path, test: ast.AST | None =
                 if isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
                     owner.name in predicate_helpers or returning_scope in predicate_functions
                 ):
-                    expression = _source_expression(child.value)
-                    if _assertion_kind(expression)[0] in {"tolerance-comparison", "exact-comparison", "numerical-bound"}:
-                        add(child, expression)
+                    # Every value returned by a predicate helper is its decision site.
+                    if not (isinstance(child.value, ast.Constant) and child.value.value is None):
+                        add(child, _source_expression(child.value))
             elif isinstance(child, ast.Call):
                 call_name = resolve_call(child, _dotted_name(child.func))
                 if not _is_assertion_call(call_name):
@@ -4102,40 +2945,6 @@ def _assertion_contract(nodes: list[ast.AST], path: Path, test: ast.AST | None =
                     if isinstance(context, ast.Call) and _dotted_name(context.func).endswith("raises"):
                         add(context, _source_expression(context), _dotted_name(context.func))
 
-    # Some contracts intentionally assert that a validator/reader/driver call
-    # completes without raising.  Make that oracle explicit instead of
-    # allowing an assertion-free pytest pass to masquerade as typed evidence.
-    # Only direct statements in the test body are eligible; setup/build calls
-    # hidden in helpers are not silently promoted to verdicts.
-    if not observations and nodes:
-        test = nodes[0]
-        if isinstance(test, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            for statement in test.body:
-                call: ast.Call | None = None
-                if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call):
-                    call = statement.value
-                elif isinstance(statement, (ast.Assign, ast.AnnAssign)):
-                    value = statement.value
-                    if isinstance(value, ast.Call):
-                        call = value
-                if call is None:
-                    continue
-                call_name = _dotted_name(call.func)
-                if any(token in call_name.lower() for token in ("clear_cache", "cache_clear")):
-                    continue
-                expression = _source_expression(call)
-                key = (call.lineno, call.col_offset, expression)
-                if key in seen:
-                    continue
-                seen.add(key)
-                observations.append(
-                    {
-                        **source_index(path).observation_address(call),
-                        "role": "verdict",
-                        "kind": "successful-return",
-                        "expression": expression,
-                    }
-                )
     for context_id, rejection in rejections.items():
         context_observation = next((item for item in observations if item["id"] == context_id), None)
         scope = rejection["scope"]
@@ -4146,10 +2955,16 @@ def _assertion_contract(nodes: list[ast.AST], path: Path, test: ast.AST | None =
             context_observation.pop(key, None)
         context_observation.update(copy.deepcopy(scope))
         context_observation["expected_error_context"] = {"function": function, "end_lineno": rejection["end_lineno"]}
+
+    # A comparison procedure is a function holding an assert statement (or its
+    # raise-guard and returned-decision forms) or a comparator-table call.
+    def decision_site(row: dict[str, Any]) -> bool:
+        return row["statement"] in {"assert", "guard", "return"} or "tolerance_provenance" in row
+
     numerical_functions = {
         row.get("required_in_invocation") or row.get("conditional_execution", {}).get("function")
         for row in observations
-        if row["kind"] in {"tolerance-comparison", "exact-comparison", "numerical-bound"}
+        if decision_site(row)
     }
     calls = []
     expected_calls = {}
@@ -4248,7 +3063,7 @@ def _assertion_contract(nodes: list[ast.AST], path: Path, test: ast.AST | None =
         numerical = [
             row
             for row in observations
-            if row["kind"] in {"tolerance-comparison", "exact-comparison", "numerical-bound"}
+            if decision_site(row)
             and (row.get("required_in_invocation") or row.get("conditional_execution", {}).get("function")) in reachable
         ]
         if not numerical:
@@ -4289,8 +3104,7 @@ def _assertion_contract(nodes: list[ast.AST], path: Path, test: ast.AST | None =
             **address,
             "id": identity,
             "end_lineno": call.end_lineno,
-            "role": "route-engagement",
-            "kind": "comparison-helper-call",
+            "statement": "assert" if enclosing(call, ast.Assert) is not None else statement_form(call, call_parents),
             "expression": _source_expression(call),
             "helper_call": {"callee": target, "position": [call.lineno, call.end_lineno, call.col_offset, call.end_col_offset]},
         }
@@ -4340,8 +3154,6 @@ def _assertion_contract(nodes: list[ast.AST], path: Path, test: ast.AST | None =
             numerical = {key: value for key, value in row.items() if key != "helper_call"}
             numerical.update(
                 id=identity + "-value",
-                kind="numerical-bound",
-                role="verdict",
                 actual=described["actual"],
                 reference=described["reference"],
                 tolerance_provenance=described["provenance"],
@@ -4358,8 +3170,7 @@ def _assertion_contract(nodes: list[ast.AST], path: Path, test: ast.AST | None =
                     **source_index(source).observation_address(reference),
                     "id": source_index(source).observation_address(reference)["id"] + "-helper-reference",
                     "end_lineno": reference.end_lineno,
-                    "role": "route-engagement",
-                    "kind": "comparison-helper-reference",
+                    "statement": "callback-reference",
                     "expression": _source_expression(reference),
                     "unsupported_execution": "call the comparison procedure explicitly instead of passing an untraced callback",
                 }
@@ -4367,44 +3178,14 @@ def _assertion_contract(nodes: list[ast.AST], path: Path, test: ast.AST | None =
     return sorted(observations, key=lambda row: (row["id"], row["expression"]))
 
 
+def _is_mark(node: ast.AST, marker: str) -> bool:
+    """The decorator or mark expression names exactly ``marker`` (its last dotted segment)."""
+    target = node.func if isinstance(node, ast.Call) else node
+    return isinstance(target, (ast.Name, ast.Attribute)) and _dotted_name(target).rsplit(".", 1)[-1] == marker
+
+
 def _has_marker(nodes: list[ast.AST], marker: str) -> bool:
-    return any(
-        marker in _dotted_name(decorator.func if isinstance(decorator, ast.Call) else decorator)
-        for node in nodes
-        for decorator in getattr(node, "decorator_list", ())
-    )
-
-
-def _module_has_marker(tree: ast.Module, marker: str) -> bool:
-    for statement in tree.body:
-        targets: list[ast.AST] = []
-        value: ast.AST | None = None
-        if isinstance(statement, ast.Assign):
-            targets, value = statement.targets, statement.value
-        elif isinstance(statement, ast.AnnAssign):
-            targets, value = [statement.target], statement.value
-        if value is None or not any("pytestmark" in _target_names(target) for target in targets):
-            continue
-        if any(
-            marker in _dotted_name(child.func if isinstance(child, ast.Call) else child)
-            for child in ast.walk(value)
-            if isinstance(child, (ast.Call, ast.Attribute, ast.Name))
-        ):
-            return True
-    return False
-
-
-def _marker_reasons(nodes: list[ast.AST], marker: str) -> list[str]:
-    reasons: list[str] = []
-    for node in nodes:
-        candidates = getattr(node, "decorator_list", None)
-        children = candidates if candidates is not None else _walk(node)
-        for child in children:
-            if not isinstance(child, ast.Call) or marker not in _dotted_name(child.func):
-                continue
-            reason = next((keyword.value for keyword in child.keywords if keyword.arg == "reason"), None)
-            reasons.append(_source_expression(reason) if reason is not None else "reason-not-declared")
-    return reasons
+    return any(_is_mark(decorator, marker) for node in nodes for decorator in getattr(node, "decorator_list", ()))
 
 
 def _marker_contracts(nodes: list[ast.AST], marker: str) -> list[dict[str, str]]:
@@ -4419,74 +3200,97 @@ def _marker_contracts(nodes: list[ast.AST], marker: str) -> list[dict[str, str]]
         candidates = getattr(node, "decorator_list", None)
         children = candidates if candidates is not None else _walk(node)
         for child in children:
-            if not isinstance(child, ast.Call) or marker not in _dotted_name(child.func):
+            if not isinstance(child, ast.Call) or not _is_mark(child, marker):
                 continue
-            keywords = {keyword.arg: keyword.value for keyword in child.keywords if keyword.arg is not None}
-            row: dict[str, str] = {}
-            for field in ("reason", "alternative_guarantee_ref", "mode", "position_source"):
-                value = keywords.get(field)
-                if isinstance(value, ast.Constant) and isinstance(value.value, str):
-                    row[field] = value.value
-                elif value is not None:
-                    row[field] = _source_expression(value)
-            contracts.append(row)
+            contracts.append(_mark_contract(child))
     return contracts
 
 
-def _module_marker_reasons(tree: ast.Module, marker: str) -> list[str]:
-    values: list[ast.AST] = []
+def _mark_contract(mark: ast.AST) -> dict[str, str]:
+    """The review keywords of one mark expression (none for a bare ``pytest.mark.name``)."""
+    keywords = {keyword.arg: keyword.value for keyword in getattr(mark, "keywords", ()) if keyword.arg is not None}
+    row: dict[str, str] = {}
+    for field in ("reason", "alternative_guarantee_ref", "mode", "position_source"):
+        value = keywords.get(field)
+        if isinstance(value, ast.Constant) and isinstance(value.value, str):
+            row[field] = value.value
+        elif value is not None:
+            row[field] = _source_expression(value)
+    return row
+
+
+def _module_mark_aliases(tree: ast.Module) -> dict[str, ast.AST]:
+    """Module-level names bound exactly once to a ``pytest.mark`` expression."""
+    bound: dict[str, list[ast.AST]] = {}
     for statement in tree.body:
         if isinstance(statement, ast.Assign):
-            if any("pytestmark" in _target_names(target) for target in statement.targets):
-                values.append(statement.value)
-        elif isinstance(statement, ast.AnnAssign) and "pytestmark" in _target_names(statement.target):
-            if statement.value is not None:
-                values.append(statement.value)
-    return _marker_reasons(values, marker)
-
-
-def _numerical_oracle_precision_exclusion(contract: dict[str, str]) -> bool:
-    reason = contract.get("reason", "")
-    lowered = reason.lower()
-    if "finite difference" in lowered or "finite-difference" in lowered or "fd " in lowered or "fd /" in lowered:
-        return True
-    # An AD cross-check can itself be precision-limited even though the
-    # production analytical route is supported in mixed precision.  It is a
-    # typed numerical-oracle exclusion only when the test names a blocking
-    # mixed-precision alternative explicitly; prose alone cannot create it.
-    return bool(contract.get("alternative_guarantee_ref")) and any(
-        token in lowered for token in ("autodiff", "autograd", "cross-check")
-    )
-
-
-def _numerical_oracle_marker(mark: str) -> bool:
-    """Classify a source-rendered per-parameter mixed-skip marker."""
-    lowered = mark.lower()
-    if "finite difference" in lowered or "finite-difference" in lowered or "fd " in lowered or "fd /" in lowered:
-        return True
-    return "alternative_guarantee_ref" in lowered and any(token in lowered for token in ("autodiff", "autograd", "cross-check"))
-
-
-def _marker_alternative_ref(mark: str) -> str | None:
-    match = re.search(r"alternative_guarantee_ref\s*=\s*(['\"])([^'\"]+)\1", mark)
-    return match.group(2) if match is not None else None
-
-
-def _selector_backends(selector: dict[str, Any]) -> list[str]:
-    """Resolve an explicitly parameterized backend to its receipt identity."""
-    selected: set[str] = set()
-    for key in ("backend", "mode"):
-        value = selector.get(key)
-        if not isinstance(value, str):
+            for target in statement.targets:
+                for name in _target_names(target):
+                    bound.setdefault(name, []).append(statement.value if isinstance(target, ast.Name) else None)
+        elif isinstance(statement, ast.AnnAssign) and isinstance(statement.target, ast.Name):
+            bound.setdefault(statement.target.id, []).append(statement.value)
+    aliases = {}
+    for name, values in bound.items():
+        if len(values) != 1 or values[0] is None:
             continue
-        normalized = value.lower()
-        if normalized in {"xla", "jax"}:
-            selected.add("xla")
-        elif normalized in {"rust", "fast", "native"}:
-            selected.add("rust")
-        elif normalized == "python":
-            selected.add("python")
-    return [backend for backend in ("xla", "rust", "python") if backend in selected]
+        value = values[0]
+        target = value.func if isinstance(value, ast.Call) else value
+        if isinstance(target, ast.Attribute) and _dotted_name(target).startswith("pytest.mark."):
+            aliases[name] = value
+    return aliases
+
+
+def _declared_marks(nodes: list[ast.AST], tree: ast.Module, marker: str) -> list[dict[str, str]]:
+    """Exact-name ``marker`` marks declared on a test, its classes and the module ``pytestmark``.
+
+    A decorator, or a top-level ``pytestmark`` element, that is a module-level
+    name bound once to a ``pytest.mark`` expression is read through that
+    binding. Each mark yields its review keywords.
+    """
+    aliases = _module_mark_aliases(tree)
+
+    def resolved(node: ast.AST) -> ast.AST:
+        return aliases.get(node.id, node) if isinstance(node, ast.Name) else node
+
+    marks = [resolved(decorator) for node in nodes for decorator in getattr(node, "decorator_list", ())]
+    for statement in tree.body:
+        targets: list[ast.AST] = []
+        value: ast.AST | None = None
+        if isinstance(statement, ast.Assign):
+            targets, value = statement.targets, statement.value
+        elif isinstance(statement, ast.AnnAssign):
+            targets, value = [statement.target], statement.value
+        if value is None or not any("pytestmark" in _target_names(target) for target in targets):
+            continue
+        elements = value.elts if isinstance(value, (ast.List, ast.Tuple)) else [value]
+        marks.extend(resolved(element) for element in elements)
+    return [_mark_contract(mark) for mark in marks if _is_mark(mark, marker)]
+
+
+def _case_marks(case: dict[str, Any], marker: str) -> list[dict[str, str]]:
+    """Exact-name ``marker`` marks on one ``pytest.param`` case."""
+    contracts = []
+    for mark in case.get("markers", ()):
+        try:
+            expression = ast.parse(str(mark), mode="eval").body
+        except SyntaxError as exc:
+            raise ValueError(f"unreadable per-case mark {mark!r}") from exc
+        if _is_mark(expression, marker):
+            contracts.append(_mark_contract(expression))
+    return contracts
+
+
+def _mixed_precision_exclusion(contracts: list[dict[str, str]], where: str) -> dict[str, Any]:
+    """The exclusion of an admitted ``skip_mixed_precision`` that names its alternative guarantee."""
+    if any(not row.get("alternative_guarantee_ref") for row in contracts):
+        raise ValueError(f"{where}: {MIXED_SKIP_ADMISSION_ERROR}")
+    return {
+        "mode": "mixed",
+        "disposition": "not-applicable",
+        "kind": "finite-difference-or-numerical-oracle-not-applicable",
+        "reason": "; ".join(row.get("reason", "reason-not-declared") for row in contracts),
+        "alternative_guarantee_refs": sorted({row["alternative_guarantee_ref"] for row in contracts}),
+    }
 
 
 def _execution_contract(
@@ -4494,163 +3298,46 @@ def _execution_contract(
     pytest_node: str,
     test: ast.FunctionDef | ast.AsyncFunctionDef,
     class_nodes: list[ast.ClassDef],
-    reachable: list[ast.AST],
-    calls: list[str],
-    concrete_cases: list[dict[str, Any]],
-    realized_scope: str,
     module_tree: ast.Module,
+    execution_profiles: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    path = pytest_node.split("::", 1)[0]
-    source = "\n".join(_source_expression(node) for node in reachable)
+    """Precision lanes and execution profile of a node, read from declarations by table.
+
+    The lanes come from the exact-name ``skip_mixed_precision`` /
+    ``skip_full_precision`` marks on the test, its classes and the module
+    ``pytestmark``. A mixed skip is either the reviewed external-fp64 entry or
+    names its ``alternative_guarantee_ref``. The profile is the registration's
+    authored ``required_execution_profiles`` (default serial/1), checked against
+    the MPI-world markers.
+    """
     decorators: list[ast.AST] = [*class_nodes, test]
-    mixed_skip_contracts = _marker_contracts(decorators, "skip_mixed_precision")
-    mixed_skip_reasons = [row.get("reason", "reason-not-declared") for row in mixed_skip_contracts]
-    # Full-precision-only rule for external fp64 references: exactly the seven
-    # TurboRVB external-fp64-literal nodes, with exactly the reviewed marker, are
-    # full-only. Every other non-FD mixed skip stays unsupported (forbidden).
-    is_external_fp64_full_only = external_fp64_full_only(pytest_node, mixed_skip_contracts)
-    if path.startswith("tests/test_jqmc_workflow/"):
-        precision_modes = ["not-applicable"]
-        precision_reason = "workflow/serialization contract does not execute a precision-dependent numerical kernel"
-    elif (
-        path.endswith("test_mixed_precision.py")
-        or ("if not is_mixed_precision_enabled()" in source and "pytest.skip" in source)
-        or _marker_contracts(decorators, "skip_full_precision")
-        or _module_marker_reasons(module_tree, "skip_full_precision")
-    ):
-        precision_modes = ["mixed"]
-        precision_reason = None
-    elif is_external_fp64_full_only:
-        precision_modes = ["full"]
-        precision_reason = EXTERNAL_FP64_FULL_ONLY_REASON
-    elif mixed_skip_contracts and all(_numerical_oracle_precision_exclusion(row) for row in mixed_skip_contracts):
-        precision_modes = ["full"]
-        precision_reason = "; ".join(mixed_skip_reasons)
-    else:
-        precision_modes = ["full", "mixed"]
-        precision_reason = None
-
-    declared_backends = {backend for case in concrete_cases for backend in _selector_backends(case.get("selector", {}))}
-
-    rust_subject = path.startswith("tests/test_rs_kernel/") or any(name.startswith("jqmc_rs.") for name in calls)
-    xla_numeric_subject = any(
-        token in name.lower()
-        for name in calls
-        for token in (
-            "compute_aos",
-            "compute_mos",
-            "compute_ewald",
-            "compute_jastrow",
-            "compute_geminal",
-            "compute_det",
-            "evaluate_wavefunction",
-            "evaluate_ln_wavefunction",
-            "compute_local_energy",
-        )
+    mixed = _declared_marks(decorators, module_tree, "skip_mixed_precision")
+    full = _declared_marks(decorators, module_tree, "skip_full_precision")
+    try:
+        precision_modes = marker_precision_modes(bool(mixed), bool(full))
+        profiles = declared_profiles(execution_profiles)
+    except ValueError as exc:
+        raise ValueError(f"{pytest_node}: {exc}") from exc
+    profile_errors = profile_marker_errors(
+        profiles,
+        skip_serial=bool(_declared_marks(decorators, module_tree, "skip_serial")),
+        mpi_only=bool(_declared_marks(decorators, module_tree, "mpi_only")),
+        skip_mpi=bool(_declared_marks(decorators, module_tree, "skip_mpi")),
     )
-    if declared_backends:
-        backends = [backend for backend in ("xla", "rust", "python") if backend in declared_backends]
-    elif rust_subject:
-        backends = ["rust"]
-    elif (
-        realized_scope == "not-applicable"
-        and not xla_numeric_subject
-        and not any(name.startswith(("jax.", "jnp.")) for name in calls)
-    ):
-        backends = ["python"]
-    else:
-        backends = ["xla"]
-
-    # Launcher identity belongs to the governed test itself.  Looking through
-    # every reachable helper overclassified ordinary serial optimizer tests
-    # whenever a shared helper also contained an MPI branch.  Likewise a
-    # ``requires_mpirun`` availability marker on a test that *spawns* an MPI
-    # subprocess does not mean pytest itself runs under MPI.
-    test_source = _source_expression(test)
-    # A launch requirement may be owned by a pytest fixture injected directly
-    # into the governed test.  Inspect only those direct fixture definitions:
-    # following every reachable helper would overclassify serial tests that
-    # happen to share a helper containing an unrelated MPI branch.
-    argument_names = {
-        argument.arg
-        for argument in (*test.args.posonlyargs, *test.args.args, *test.args.kwonlyargs)
-        if argument.arg not in {"self", "cls", "request"}
-    }
-    direct_fixture_sources = []
-    for candidate in module_tree.body:
-        if not isinstance(candidate, (ast.FunctionDef, ast.AsyncFunctionDef)) or candidate.name not in argument_names:
-            continue
-        if not any(
-            _dotted_name(decorator.func if isinstance(decorator, ast.Call) else decorator).endswith("pytest.fixture")
-            for decorator in candidate.decorator_list
-        ):
-            continue
-        direct_fixture_sources.append(_source_expression(candidate))
-    launcher_source = "\n".join((test_source, *direct_fixture_sources))
-    test_name = test.name.lower()
-    file_stem = Path(path).stem.lower()
-    launch_size_read = (
-        bool(re.search(r"(?:Get_size|process_count|get_mpi_size)\s*\(", launcher_source))
-        or bool(re.search(r"\b(?:mpi_size|world_size)\s*(?:!=|==|<|>)", launcher_source))
-        or bool(re.search(r"\b\w+\.size\s*(?:%|!=|==|<|>)", launcher_source))
-    )
-    explicitly_serial_world = bool(
-        re.search(r"Get_size\s*\(\s*\)\s*!=\s*1", launcher_source) and "pytest.skip" in launcher_source
-    )
-    mpi_named = file_stem.endswith("_mpi") or "_mpi" in file_stem or "multirank" in test_name
-
-    # MPI-world eligibility markers, read like the precision markers
-    # (tests/conftest.py deselects a marked test outside its world):
-    # ``skip_serial`` is an MPI launch, ``skip_mpi`` a single process.
-    def _declares(marker: str) -> bool:
-        return bool(_marker_contracts(decorators, marker) or _module_marker_reasons(module_tree, marker))
-
-    declared_mpi = _declares("skip_serial")
-    explicitly_serial_world = explicitly_serial_world or _declares("skip_mpi")
-    needs_mpi = (
-        mpi_named or declared_mpi or (launch_size_read and "pytest.skip" in launcher_source and not explicitly_serial_world)
-    )
-    profiles = [{"name": "mpi", "world_size": 2}] if needs_mpi else [{"name": "serial", "world_size": 1}]
-    execution: dict[str, Any] = {
-        "precision_modes": precision_modes,
-        "backends": backends,
-        "profiles": profiles,
-    }
-    if precision_reason is not None:
-        if precision_modes == ["not-applicable"]:
-            execution["precision_exclusion"] = {
-                "mode": "precision",
-                "disposition": "not-applicable",
-                "kind": "precision-independent-contract",
-                "reason": precision_reason,
-            }
-        elif is_external_fp64_full_only:
-            execution["precision_exclusion"] = {
-                "mode": "mixed",
-                "disposition": "not-applicable",
-                "kind": EXTERNAL_FP64_FULL_ONLY_KIND,
-                "reason": precision_reason,
-                "decision": EXTERNAL_FP64_FULL_ONLY_DECISION,
-                "alternative_guarantee_refs": [],
-            }
-        else:
-            alternative_refs = sorted(
-                {row["alternative_guarantee_ref"] for row in mixed_skip_contracts if row.get("alternative_guarantee_ref")}
-            )
-            execution["precision_exclusion"] = {
-                "mode": "mixed",
-                "disposition": "not-applicable",
-                "kind": "finite-difference-or-numerical-oracle-not-applicable",
-                "reason": precision_reason,
-                "alternative_guarantee_refs": alternative_refs,
-            }
-    non_fd_skips = [
-        row.get("reason", "reason-not-declared")
-        for row in mixed_skip_contracts
-        if not is_external_fp64_full_only and not _numerical_oracle_precision_exclusion(row)
-    ]
-    if non_fd_skips:
-        execution["unsupported_mixed_skips"] = non_fd_skips
+    if profile_errors:
+        raise ValueError(f"{pytest_node}: {'; '.join(profile_errors)}")
+    execution: dict[str, Any] = {"precision_modes": precision_modes, "profiles": profiles}
+    if external_fp64_full_only(pytest_node, mixed):
+        execution["precision_exclusion"] = {
+            "mode": "mixed",
+            "disposition": "not-applicable",
+            "kind": EXTERNAL_FP64_FULL_ONLY_KIND,
+            "reason": EXTERNAL_FP64_FULL_ONLY_REASON,
+            "decision": EXTERNAL_FP64_FULL_ONLY_DECISION,
+            "alternative_guarantee_refs": [],
+        }
+    elif mixed:
+        execution["precision_exclusion"] = _mixed_precision_exclusion(mixed, pytest_node)
     return execution
 
 
@@ -4706,40 +3393,26 @@ def _source_snapshot(test_path: Path, reachable: list[ast.AST]) -> str:
     return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
 
 
-def _assertions(nodes: list[ast.AST]) -> tuple[list[str], list[str]]:
-    assertions: set[str] = set()
-    tolerances: set[str] = set()
-    for node in nodes:
-        for child in _walk(node):
-            if isinstance(child, ast.Assert):
-                assertions.add(_source_expression(child.test))
-            elif isinstance(child, ast.Call):
-                name = _dotted_name(child.func)
-                if _is_assertion_call(name):
-                    assertions.add(name)
-            if isinstance(child, (ast.Name, ast.Attribute)):
-                name = _dotted_name(child)
-                if any(token in name.upper() for token in ("ATOL", "RTOL", "MAXULP", "TOLERANCE")):
-                    tolerances.add(name)
-    return sorted(assertions), sorted(tolerances)
-
-
 def derive_case_binding(
     pytest_node: str,
     expected_cases: int,
     verdict_method: str,
-    wavefunction_scope: str,
+    execution_profiles: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Return the deterministic binding snapshot for one registered pytest node."""
+    """Return the deterministic binding snapshot for one registered pytest node.
+
+    ``execution_profiles`` is the registration's authored
+    ``required_execution_profiles``; ``None`` is the serial default.
+    """
     with derivation_cache():
-        return _derive_case_binding(pytest_node, expected_cases, verdict_method, wavefunction_scope)
+        return _derive_case_binding(pytest_node, expected_cases, verdict_method, execution_profiles)
 
 
 def _derive_case_binding(
     pytest_node: str,
     expected_cases: int,
     verdict_method: str,
-    wavefunction_scope: str,
+    execution_profiles: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     parts = pytest_node.split("::")
     test_path = ROOT / parts[0]
@@ -4752,14 +3425,6 @@ def _derive_case_binding(
     decorators.extend(test.decorator_list)
     no_committed_artifact_contracts = _marker_contracts([*class_nodes, test], "gdd_no_committed_artifact")
     no_committed_artifact_reasons = [row.get("reason", "reason-not-declared") for row in no_committed_artifact_contracts]
-    electron_overrides = _marker_contracts([*class_nodes, test], "gdd_electron_configuration")
-    if len(electron_overrides) > 1:
-        raise ValueError(f"{pytest_node}: more than one gdd_electron_configuration marker is declared")
-    electron_override = electron_overrides[0] if electron_overrides else {}
-    physics_overrides = _marker_contracts([*class_nodes, test], "gdd_physics_object")
-    if len(physics_overrides) > 1:
-        raise ValueError(f"{pytest_node}: more than one gdd_physics_object marker is declared")
-    physics_override = physics_overrides[0] if physics_overrides else {}
     # Directly parametrized arguments carry their selector value into the body;
     # ``indirect`` ones pass through a fixture and never decide a branch.
     direct_parameter_names: set[str] = set()
@@ -4893,28 +3558,8 @@ def _derive_case_binding(
             paths = _repo_artifacts(case_strings, test_path)
             selected = [source_by_path[path] for path in paths if path in source_by_path]
         case_artifacts[case["case"]] = selected
-    fallback_sources = sources if len(sources) == 1 and not any(case_artifacts.values()) else []
-    # Imported test-driver calls need the same coordinate/physics contract as
-    # their directly written bodies. Keep artifact/case inference above local:
-    # helper parameter tables must not broaden the caller fixture universe.
-    # A merely passed callback is not evidence that its driver was invoked.
-    physics_dependencies = index.assertion_dependencies(reachable, include_callbacks=False)
-    calls = _calls(physics_dependencies)
-    construction = _construction_calls(calls)
-    physics = _physics_symbols(calls)
-    coordinates = _coordinate_symbols(physics_dependencies)
-    generators = [
-        name
-        for name in calls
-        if any(word in name.lower() for word in _RANDOM_WORDS) and name.rsplit(".", 1)[-1] not in {"get_state", "set_state"}
-    ]
-    assertions, tolerances = _assertions(reachable)
     assertion_dependencies = index.assertion_dependencies(reachable)
     assertion_contract = _assertion_contract(assertion_dependencies, test_path.relative_to(ROOT), test)
-    driver_coordinates = _is_production_driver_route(calls, physics_dependencies) or (
-        electron_override.get("mode") == "required"
-        and electron_override.get("position_source") == "production-driver-generated"
-    )
 
     if sources:
         sources = [{**row, "sha256": _sha256(ROOT / row["path"])} for row in sources]
@@ -4924,10 +3569,7 @@ def _derive_case_binding(
             "cases": [
                 {
                     "case": case["case"],
-                    "artifacts": [
-                        {**row, "sha256": _sha256(ROOT / row["path"])}
-                        for row in (case_artifacts[case["case"]] or fallback_sources)
-                    ],
+                    "artifacts": [{**row, "sha256": _sha256(ROOT / row["path"])} for row in case_artifacts[case["case"]]],
                 }
                 for case in concrete_cases
             ],
@@ -4940,209 +3582,50 @@ def _derive_case_binding(
         source_binding = {"kind": "not-applicable", "reason": reason}
         input_kind = "parameter-set"
 
-    realized_scope = _inferred_wavefunction_scope(
-        calls,
-        sources,
-        wavefunction_scope,
-        production_driver_route=driver_coordinates,
+    electron = _electron_declaration(
+        _declared_marks([*class_nodes, test], index.tree, _ELECTRON_MARK), pytest_node, "pytest.mark"
     )
-    runtime_object, runtime_object_basis = _runtime_physics_object_contract(
-        realized_scope,
-        physics,
-        assertion_contract,
-    )
-    # An explicit per-test physics-object disposition, mirroring
-    # gdd_electron_configuration. "not-required" needs a reason and is rejected
-    # when the test itself reaches a physics-object constructor or a production
-    # driver route; "required" can only strengthen the derived disposition.
-    declared_physics_mode = physics_override.get("mode")
-    if declared_physics_mode not in {None, "required", "not-required"}:
-        raise ValueError(f"{pytest_node}: invalid GDD physics-object mode {declared_physics_mode!r}")
-    physics_declaration: dict[str, str] = {}
-    if declared_physics_mode == "not-required":
-        reason = physics_override.get("reason")
-        if not reason or not reason.strip():
-            raise ValueError(f"{pytest_node}: not-required physics object needs a reason")
-        constructors = _physics_object_constructors(calls)
-        if constructors or driver_coordinates:
-            raise ValueError(
-                f"{pytest_node}: not-required physics object conflicts with reachable physics-object construction "
-                f"{constructors or ['production-driver-route']}"
-            )
-        runtime_object, runtime_object_basis = "not-required", "declared-no-physics-object"
-        physics_declaration = {
-            "runtime_object_reason": reason,
-            "runtime_object_declared_by": "pytest.mark.gdd_physics_object",
-        }
-    elif declared_physics_mode == "required":
-        runtime_object, runtime_object_basis = "required", "declared-physics-object"
-        physics_declaration = {"runtime_object_declared_by": "pytest.mark.gdd_physics_object"}
-    if realized_scope == "not-applicable":
-        wavefunction: dict[str, Any] = {
-            "scope": "not-applicable",
-            "runtime_object": runtime_object,
-            "reason": "test does not construct a wavefunction",
-            "runtime_object_basis": runtime_object_basis,
-            **physics_declaration,
-        }
-    else:
-        wavefunction = {
-            "scope": realized_scope,
-            "runtime_object": runtime_object,
-            "runtime_object_basis": runtime_object_basis,
-            **physics_declaration,
-            "construction": list(construction),
-            "physics_symbols": physics or ["explicit-raw-numerical-component-fixture"],
-        }
-
-    declared_electron_mode = electron_override.get("mode")
-    if declared_electron_mode not in {None, "required", "not-required"}:
-        raise ValueError(f"{pytest_node}: invalid GDD electron-configuration mode {declared_electron_mode!r}")
-    if declared_electron_mode == "not-required":
-        reason = electron_override.get("reason")
-        if not reason:
-            raise ValueError(f"{pytest_node}: not-required electron configuration needs a reason")
-        electron = {
-            "mode": "not-required",
-            "reason": reason,
-            "declared_by": "pytest.mark.gdd_electron_configuration",
-        }
-    elif coordinates or driver_coordinates or declared_electron_mode == "required":
-        generic_conditioning_assertions = [
-            assertion for assertion in assertions if _CONDITIONING_PATTERN.search(assertion.lower())
-        ]
-        conditioning_assertions = _geminal_conditioning_assertions(physics_dependencies, generic_conditioning_assertions)
-        declared_position_source = electron_override.get("position_source")
-        electron: dict[str, Any] = {
-            "mode": "required",
-            "position_source": (
-                declared_position_source
-                or ("seeded-random" if generators else "production-driver-generated" if driver_coordinates else "explicit")
-            ),
-            "coordinate_symbols": coordinates or (["production-driver-walker-state"] if driver_coordinates else []),
-            "generators": (
-                ["explicit-test-source"]
-                if declared_position_source == "explicit"
-                else generators or (["production-driver-initialization"] if driver_coordinates else ["explicit-test-source"])
-            ),
-            "seeds": (
-                ["not-applicable"]
-                if declared_position_source == "explicit"
-                else _seed_literals(
-                    physics_dependencies, source_index=_tolerance_source_index(index.tree, test_path.relative_to(ROOT))
-                )
-                or ["no-seed-random-generator-observed"]
-            ),
-            "cond_G": (
-                {
-                    "subject": "geminal-matrix-G",
-                    "operator": "asserted-runtime-constraint",
-                    "constraints": conditioning_assertions,
-                    "realized_observation": {
-                        "value": "runtime-receipt-required",
-                        "dimension": "runtime-receipt-required",
-                        "dtype": "runtime-receipt-required",
-                        "accepted_draw": "runtime-receipt-required-if-sampled",
-                    },
-                }
-                if conditioning_assertions
-                else "not-limited"
-            ),
-        }
-        if conditioning_assertions:
-            electron["conditioning_assertions"] = conditioning_assertions
-        evaluation_conditioning = _evaluation_conditioning_contract(
-            index.tree, physics_dependencies, assertions, parameter_names, pytest_node
-        )
-        if evaluation_conditioning is not None:
-            electron["evaluation_conditioning"] = evaluation_conditioning
-        if electron_override:
-            electron["declared_by"] = "pytest.mark.gdd_electron_configuration"
-    else:
-        electron = {"mode": "not-required", "reason": "no electron/evaluation-coordinate symbol is reachable"}
-    # Per-parametrize-case electron disposition. A derived node
-    # obligation is narrowed for a case only when the case's branch-pruned
-    # graph (fixtures included) reaches no coordinate evaluation. A per-case
-    # ``gdd_electron_configuration(mode="not-required", reason=...)`` mark is
-    # accepted only on a statically decided branch whose own graph (fixtures
-    # excluded) reaches none; on an undecided branch it is recorded as not
-    # applied (obligation kept); any other per-case declaration is rejected.
     for case in concrete_cases:
-        declarations = _case_electron_declarations(case)
-        selector = {name: value for name, value in case.get("selector", {}).items() if name in direct_parameter_names}
-        if declarations:
-            where = f"{pytest_node}[{case.get('parameter_id', case['case'])}]"
-            if len(declarations) > 1:
-                raise ValueError(f"{where}: more than one per-case gdd_electron_configuration mark is declared")
-            declaration = declarations[0]
-            if declaration.get("mode") != "not-required" or not declaration.get("reason"):
-                raise ValueError(f"{where}: a per-case electron declaration must be mode='not-required' with a reason")
-            if electron["mode"] != "required" or declared_electron_mode is not None:
-                raise ValueError(f"{where}: a per-case electron declaration needs a derived node-level 'required' obligation")
-            branch_own = _case_coordinates_required(
-                index, test, class_nodes, fixture_reachable, selector, fixture_names=frozenset(pytest_fixtures)
-            )
-            if branch_own is None:
-                # Not verifiable here (e.g. a forwarding entry that
-                # mirrors the forwarded checker's cases): the obligation stays.
-                case["electron_declaration_not_applied"] = {
-                    "declared_reason": declaration["reason"],
-                    "why": "no branch of this test is statically decided by the case; the node obligation is kept",
-                    "decision": "per-case-electron-disposition",
-                }
-                continue
-            if branch_own:
-                raise ValueError(f"{where}: per-case 'not-required' declared, but the case's own branch reaches coordinates")
-            case["electron_configuration"] = {
-                "mode": "not-required",
-                "reason": declaration["reason"],
-                "declared_by": "pytest.param marks=pytest.mark.gdd_electron_configuration",
-                "verified_by": "gdd.engine.case_binding_inventory._branch_pruned_test (branch-own graph)",
-                "decision": "per-case-electron-disposition",
-            }
-        elif (
-            electron["mode"] == "required"
-            and declared_electron_mode is None
-            and _case_coordinates_required(index, test, class_nodes, fixture_reachable, selector) is False
-        ):
-            case["electron_configuration"] = {
-                "mode": "not-required",
-                "reason": "branch-pruned static derivation: no electron/evaluation-coordinate symbol is reachable "
-                "on this parametrize case's branch",
-                "derived_by": "gdd.engine.case_binding_inventory._branch_pruned_test",
-                "decision": "per-case-electron-disposition",
-            }
+        where = f"{pytest_node}[{case.get('parameter_id', case['case'])}]"
+        declared = _electron_declaration(_case_marks(case, _ELECTRON_MARK), where, "pytest.param marks=pytest.mark")
+        if declared is not None:
+            case["electron_configuration"] = declared
 
     # Per-case finiteness-only evidence (smoke / stability); per case only.
     if _marker_contracts([*class_nodes, test], _FINITENESS_EVIDENCE_MARK):
         raise ValueError(f"{pytest_node}: {_FINITENESS_EVIDENCE_MARK} is a per-case (pytest.param) declaration only")
-    _case_finiteness_evidence(
-        pytest_node, test, test_path, verdict_method, assertion_contract, concrete_cases, direct_parameter_names
-    )
+    _case_finiteness_evidence(pytest_node, verdict_method, concrete_cases)
 
     claim_id = _claim_id(test_path, parts[1:])
     execution = _execution_contract(
         pytest_node=pytest_node,
         test=test,
         class_nodes=class_nodes,
-        reachable=reachable,
-        calls=calls,
-        concrete_cases=concrete_cases,
-        realized_scope=realized_scope,
         module_tree=index.tree,
+        execution_profiles=execution_profiles,
     )
     for case in concrete_cases:
-        case_backends = _selector_backends(case.get("selector", {}))
-        if case_backends:
-            case["backends"] = case_backends
-        mixed_marks = [mark for mark in case.get("markers", ()) if "skip_mixed_precision" in mark]
-        if not mixed_marks:
+        where = f"{pytest_node}[{case.get('parameter_id', case['case'])}]"
+        case_mixed = _case_marks(case, "skip_mixed_precision")
+        case_full = _case_marks(case, "skip_full_precision")
+        if not case_mixed and not case_full:
             continue
+        try:
+            case["precision_modes"] = marker_precision_modes(
+                bool(case_mixed) or execution["precision_modes"] == ["full"],
+                bool(case_full) or execution["precision_modes"] == ["mixed"],
+            )
+        except ValueError as exc:
+            raise ValueError(f"{where}: {exc}") from exc
+        if not case_mixed:
+            continue
+        mixed_marks = [
+            mark for mark in case.get("markers", ()) if _is_mark(ast.parse(str(mark), mode="eval").body, "skip_mixed_precision")
+        ]
         # Full-precision-only rule for the adversarial LRDMC chains: exactly the
         # policy=adversarial case of the three Rust LRDMC long-chain nodes, with
         # exactly the reviewed marker, is full-only. Nothing else qualifies.
         if adversarial_chain_full_only_case(pytest_node, case.get("parameter_id"), case.get("selector"), mixed_marks):
-            case["precision_modes"] = ["full"]
             case["precision_exclusion"] = {
                 "mode": "mixed",
                 "disposition": "not-applicable",
@@ -5152,19 +3635,7 @@ def _derive_case_binding(
                 "alternative_guarantee_refs": [],
             }
             continue
-        if all(_numerical_oracle_marker(mark) for mark in mixed_marks):
-            alternative_refs = sorted({ref for mark in mixed_marks if (ref := _marker_alternative_ref(mark)) is not None})
-            case["precision_modes"] = ["full"]
-            case["precision_exclusion"] = {
-                "mode": "mixed",
-                "disposition": "not-applicable",
-                "kind": "finite-difference-or-numerical-oracle-not-applicable",
-                "reason": "; ".join(mixed_marks),
-                "alternative_guarantee_refs": alternative_refs,
-            }
-        else:
-            case["precision_modes"] = list(execution["precision_modes"])
-            case["unsupported_mixed_skips"] = [mark for mark in mixed_marks if not _numerical_oracle_marker(mark)]
+        case["precision_exclusion"] = _mixed_precision_exclusion(case_mixed, where)
     return {
         "test_summary": _test_summary(test),
         "claim_refs": [claim_id],
@@ -5179,16 +3650,12 @@ def _derive_case_binding(
         },
         "input": {
             "kind": input_kind,
-            "construction": construction,
             "committed_artifacts": artifacts,
         },
         "sources": source_binding,
-        "wavefunction": wavefunction,
-        "electron_configuration": electron,
+        **({"electron_configuration": electron} if electron is not None else {}),
         "comparison": {
             "verdict_method": verdict_method,
-            "assertions": assertions or ["bare-test-completion-or-exception-contract"],
-            "tolerance_symbols": tolerances or ["not-declared"],
             "typed_observations": assertion_contract,
         },
     }

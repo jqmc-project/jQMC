@@ -1,0 +1,44 @@
+id: IMPL-RS-GRID-DET-PERIODIC-J3-HOME-CELL-001
+kind: implementation
+name: Native periodic GTO J3 beside a B-spline determinant is evaluated in its own home cell
+plain_language: >-
+  A periodic GTO three-body Jastrow is evaluated at the home-cell representative of each electron and
+  quadrature point, through the J3 orbital's own cell, also when the determinant is a B-spline leaf that
+  needs no wrap. Input: the QE Li Gamma ccECP B-spline SD with exp J1/J2 and an active independent
+  UPF-seeded periodic pGTO J3 (ao-small), live non-local ECP channels, and two walkers whose electrons
+  sit near a nucleus but whole lattice vectors outside the home cell. The production real energy chunk
+  (two steps, injected normals, identity mesh, J3 w-dot ECP fold engaged on every local energy) and the
+  per-step native local energy (exact mesh, supplied geminal inverse) equal XLA compute_local_energy at
+  the same walkers. The production native c-axis assembler equals the XLA analytical compute_grad_e_L
+  reduced by _reduce_c_param_grads, per element and per walker, for the J3 matrix and the J3 basis
+  exponent and coefficient blocks (kinetic plus non-local ECP mesh terms). Full and mixed are judged
+  separately at the existing driver and periodic e_L c-axis backend-consistency policies.
+verdict_methods: [VM-IMPL-BACKEND-PARITY-001]
+required_evidence:
+- verdict_method: VM-IMPL-BACKEND-PARITY-001
+  nodes:
+  - pytest_node: tests/test_rs_kernel/test_grid_det_periodic_j3_wrap.py::test_bspline_periodic_j3_local_energy_matches_xla_outside_home_cell
+    required_precision_modes: [full]
+    required_parameter_cases: [{}]
+    executable_checks:
+      bspline-periodic-j3-local-energy:
+        site: tests/test_rs_kernel/test_chain_modes.py::_assert_value_parity#comparison-1
+        comparator: numpy.testing.assert_allclose
+        actual: {role: native-real-chunk-and-per-step-energy, expression: rust_value}
+        reference: {role: xla-from-scratch-energy-at-same-walkers, expression: xla_value}
+        precision:
+          full: {policy: CMP-XLA-RUST-MEDIUM-001, zones: [ao_eval, jastrow_eval, det_eval, coulomb, wf_kinetic, swct]}
+  - pytest_node: tests/test_rs_kernel/test_grid_det_periodic_j3_wrap.py::test_bspline_periodic_j3_e_L_parameter_gradients_match_xla_outside_home_cell
+    required_precision_modes: [full]
+    required_parameter_cases: [{}]
+    executable_checks:
+      bspline-periodic-j3-e-l-parameter-gradients:
+        site: tests/test_rs_kernel/test_grid_det_periodic_j3_wrap.py::test_bspline_periodic_j3_e_L_parameter_gradients_match_xla_outside_home_cell#comparison-1
+        comparator: numpy.testing.assert_allclose
+        actual: {role: native-production-c-param-assembler, expression: got}
+        reference: {role: xla-production-c-param-reducer, expression: ref}
+        precision:
+          full: {policy: CMP-XLA-RUST-MEDIUM-001, zones: [ao_eval, mo_eval, mo_grad, mo_lap, det_grad_lap, wf_kinetic, jastrow_grad_lap]}
+        iterations:
+          variable: block
+          required_values: [j3_basis_coeff, j3_basis_exp, j3_matrix]

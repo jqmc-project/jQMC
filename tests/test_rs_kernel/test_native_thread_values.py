@@ -40,7 +40,7 @@ import jax
 import numpy as np
 import pytest
 
-from jqmc._precision import get_tolerance_min, precision_policy_snapshot
+from jqmc._precision import get_tolerance_min
 from jqmc.coulomb_potential import icosahedron_sym_mesh_Nv12
 from jqmc.determinant import compute_geminal_all_elements
 from tests.test_jqmc_kernel.test_mcmc_acceptance_reference import _input
@@ -48,7 +48,7 @@ from tests.test_jqmc_kernel.test_mcmc_acceptance_reference import _input
 pytestmark = [pytest.mark.heavy, pytest.mark.without_chdir]
 
 
-def _worker(connection, width, ham, up, down, inverse, policy):
+def _worker(connection, width, ham, up, down, inverse):
     try:
         import jqmc_rs
 
@@ -57,11 +57,10 @@ def _worker(connection, width, ham, up, down, inverse, policy):
         live_width = jqmc_rs.current_num_threads()
         # The parent compares this actual native width with its request;
         # keep the verdict outside this worker's exception-transport handler.
-        jqmc_rs.configure_native_precision(policy)
         gd, jd = ham.wavefunction_data.geminal_data, ham.wavefunction_data.jastrow_data
         cp = ham.coulomb_potential_data
         complex_, pbc = bool(np.iscomplexobj(inverse)), bool(ham.structure_data.pbc_flag)
-        ctx = jqmc_rs.build_obs_ctx(gd, jd, cp, complex_, pbc, pbc, precision_policy=policy)
+        ctx = jqmc_rs.build_obs_ctx(gd, jd, cp, complex_, pbc, pbc)
         weights = np.asarray(icosahedron_sym_mesh_Nv12.weights)
         points = np.tile(np.asarray(icosahedron_sym_mesh_Nv12.grid_points)[None], (len(up), 1, 1))
         energy = getattr(ctx, "e_L_complex_batch" if complex_ else "e_L_batch")(up, down, weights, points, inverse)
@@ -103,7 +102,7 @@ def _evaluate(width, ham, up, down, inverse):
     ham = jax.tree_util.tree_map(lambda leaf: np.asarray(leaf) if isinstance(leaf, jax.Array) else leaf, ham)
     context = multiprocessing.get_context("spawn")
     parent, child = context.Pipe(duplex=False)
-    process = context.Process(target=_worker, args=(child, width, ham, up, down, inverse, precision_policy_snapshot()))
+    process = context.Process(target=_worker, args=(child, width, ham, up, down, inverse))
     process.start()
     child.close()
     try:

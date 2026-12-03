@@ -158,7 +158,7 @@ def _explicit_assertion_helpers(root: Path, key: str, observations: list, cases:
                 conditional = row.get("conditional_execution", {})
                 caller = row.get("required_in_invocation") or conditional.get("function")
                 if (
-                    row.get("kind") == "comparison-helper-call"
+                    "helper_call" in row
                     and not row.get("unsupported_execution")
                     and "expected_error" not in row["helper_call"]
                     and caller in expanded
@@ -185,7 +185,7 @@ def primary_binding_errors(root: Path, node: dict, *, cases: int | None = None, 
     count = cases if cases is not None else check_gdd_module_ledgers._actual_cases(key, count_errors)
     if count_errors or count is None:
         return [f"{key}: case inventory: {message}" for message in count_errors]
-    binding = case_binding_inventory.derive_case_binding(key, count, method, "full-wavefunction")
+    binding = case_binding_inventory.derive_case_binding(key, count, method)
     observations = binding["comparison"]["typed_observations"]
     # A definition reachable through an escaped callback is still lexical
     # evidence only. Follow the engine's explicit comparison-procedure calls.
@@ -193,7 +193,7 @@ def primary_binding_errors(root: Path, node: dict, *, cases: int | None = None, 
     while True:
         expanded = set(reachable_helpers)
         for observation in observations:
-            if observation.get("kind") != "comparison-helper-call" or observation.get("unsupported_execution"):
+            if "helper_call" not in observation or observation.get("unsupported_execution"):
                 continue
             conditional = observation.get("conditional_execution", {})
             caller = observation.get("required_in_invocation") or conditional.get("function")

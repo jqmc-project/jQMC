@@ -184,16 +184,11 @@ pub(crate) fn legendre_deriv(l: i64, x: f64) -> f64 {
     }
 }
 
-/// Full Jastrow value `J = J1 + J2 + J3 + J_DTN` evaluated in the `jastrow_ratio` zone.
+/// Full Jastrow value `J = J1 + J2 + J3 + J_DTN`.
 ///
 /// Every caller is a full-recompute reference / fallback route that forms the ratio
 /// `exp(J(R') - J(R))` from two of these values (ECP mesh references and fallbacks,
-/// discretized-kinetic references, mesh force / strain fallbacks, debug oracles). The
-/// precision policy assigns that ratio to `jastrow_ratio` (float64 in both modes), so
-/// each component, its coefficients and the sum are evaluated in that zone, never in
-/// `jastrow_eval` (float32 in mixed), whose rounding of `|J|` the difference would keep
-/// (issue #781). In full precision this equals the `jastrow_eval` evaluation bit
-/// for bit.
+/// discretized-kinetic references, mesh force / strain fallbacks, debug oracles).
 #[inline]
 pub(crate) fn jastrow_value_for_ratio(
     j: &JastrowData,
@@ -201,26 +196,18 @@ pub(crate) fn jastrow_value_for_ratio(
     r_up: &ArrayView2<f64>,
     r_dn: &ArrayView2<f64>,
 ) -> f64 {
-    const ZONE: &str = "jastrow_ratio";
     let mut v = 0.0;
-    let f32_arithmetic = j.precision_policy.is_f32(ZONE);
-    let add = |acc: f64, x: f64| -> f64 {
-        if f32_arithmetic {
-            ((acc as f32) + (x as f32)) as f64
-        } else {
-            acc + x
-        }
-    };
+    let add = |acc: f64, x: f64| -> f64 { acc + x };
     if let Some(ob) = &j.one_body {
         v = add(
             v,
-            crate::jastrow_factor::compute_jastrow_one_body_in_zone(ob, ZONE, r_up, r_dn),
+            crate::jastrow_factor::compute_jastrow_one_body(ob, r_up, r_dn),
         );
     }
     if let Some(tb) = &j.two_body {
         v = add(
             v,
-            crate::jastrow_factor::compute_jastrow_two_body_in_zone(tb, ZONE, r_up, r_dn),
+            crate::jastrow_factor::compute_jastrow_two_body(tb, r_up, r_dn),
         );
     }
     if let Some((orb, jm)) = j3 {
@@ -235,19 +222,11 @@ pub(crate) fn jastrow_value_for_ratio(
         let ad = orb.compute(&rdw.view());
         v = add(
             v,
-            crate::jastrow_factor::compute_jastrow_three_body_value_with_policy(
-                jm,
-                &au.view(),
-                &ad.view(),
-                f32_arithmetic,
-            ),
+            crate::jastrow_factor::compute_jastrow_three_body_value(jm, &au.view(), &ad.view()),
         );
     }
     if let Some(dtn) = &j.dtn {
-        v = add(
-            v,
-            crate::dtn::compute_dtn_value_in_zone(dtn, ZONE, r_up, r_dn),
-        );
+        v = add(v, crate::dtn::compute_dtn_value(dtn, r_up, r_dn));
     }
     v
 }
@@ -397,31 +376,30 @@ fn row_distance(a: &ArrayView2<f64>, i: usize, b: &ArrayView2<f64>, j: usize) ->
 /// only): pure MO-projected GTO orbital with the flat shell tables. PW /
 /// B-spline / bare-AO fall back to the batched orb-mesh path.
 pub(crate) fn ecp_wdot_ok(orb: &OrbData, cutoff: bool) -> bool {
-    cutoff
-        && orb.pw.is_none()
-        && orb.bspline.is_none()
-        && matches!(
-            orb.aos.kind,
-            crate::atomic_orbital::AoKind::Sphe | crate::atomic_orbital::AoKind::Cart
-        )
-        && !orb.aos.shells.is_empty()
-        && orb.aos.num_ao > 0
-        && orb.mo_coefficients.is_some()
+    orb.sole_gto().is_some_and(|aos| {
+        cutoff
+            && matches!(
+                aos.kind,
+                crate::atomic_orbital::AoKind::Sphe | crate::atomic_orbital::AoKind::Cart
+            )
+            && !aos.shells.is_empty()
+            && aos.num_ao > 0
+            && orb.mo_coefficients.is_some()
+    })
 }
 
-/// J3 analogue of [`ecp_wdot_ok`]. Unlike the determinant path, a J3 orbital
-/// may be either a raw AO basis or an MO projection; both can be folded into a
-/// raw-AO contraction vector before entering the quadrature loop.
+/// J3 analogue of [`ecp_wdot_ok`]. The J3 orbital is a raw GTO/pGTO AO basis, folded
+/// into a raw-AO contraction vector before entering the quadrature loop.
 pub(crate) fn ecp_j3_wdot_ok(orb: &OrbData, cutoff: bool) -> bool {
-    cutoff
-        && orb.pw.is_none()
-        && orb.bspline.is_none()
-        && matches!(
-            orb.aos.kind,
-            crate::atomic_orbital::AoKind::Sphe | crate::atomic_orbital::AoKind::Cart
-        )
-        && !orb.aos.shells.is_empty()
-        && orb.aos.num_ao > 0
+    orb.sole_gto().is_some_and(|aos| {
+        cutoff
+            && matches!(
+                aos.kind,
+                crate::atomic_orbital::AoKind::Sphe | crate::atomic_orbital::AoKind::Cart
+            )
+            && !aos.shells.is_empty()
+            && aos.num_ao > 0
+    })
 }
 
 /// Fold the J3 single-move exponent into one raw-AO weight row per electron.
@@ -431,8 +409,7 @@ pub(crate) fn ecp_j3_wdot_ok(orb: &OrbData, cutoff: bool) -> bool {
 ///   (j1 + cross_other + rowsum(W_same) - W_same[:,i])`.
 ///
 /// The parenthesized vector is fixed for an electron throughout one local
-/// energy evaluation. Project it through C once (when the J3 basis is MO) and
-/// the ECP mesh needs only `AO_raw(mesh).weight - base`, avoiding both the full
+/// energy evaluation, so the ECP mesh needs only `AO_raw(mesh).weight - base`, avoiding both the full
 /// AO mesh and the dense J3 ratio matvec at every quadrature point.
 pub(crate) fn ecp_j3_wdot_all(
     orb: &OrbData,
@@ -460,16 +437,8 @@ pub(crate) fn ecp_j3_wdot_all(
             base[i] += aos[[a, i]] * qa;
         }
     }
-    match &orb.mo_coefficients {
-        Some(c) => {
-            debug_assert_eq!(c.nrows(), n_orb);
-            (crate::determinant::matmul(&q.view(), &c.view()), base)
-        }
-        None => {
-            debug_assert_eq!(orb.aos.num_ao, n_orb);
-            (q, base)
-        }
-    }
+    debug_assert_eq!(orb.ao_count(), n_orb);
+    (q, base)
 }
 
 /// ALL-electron contraction vectors for the ECP-nl mesh det ratios, UP moves
@@ -634,10 +603,10 @@ pub(crate) const FAST_ECP_NONLOCAL_RADIAL_CUT: f64 = 1.0e-12;
 /// electron, integrate the single-electron wavefunction ratio over a quadrature
 /// sphere weighted by `(2l+1)*P_l(costheta)*w_v`. `grid_points` are pre-rotated by RT.
 ///
-/// On the FAST route (`cutoff` and `geminal_inv` both set) pairs with
+/// On the FAST route (`cutoff`) pairs with
 /// `|v_t| < FAST_ECP_NONLOCAL_RADIAL_CUT` are dropped (see that constant); the
 /// kept / dropped pair counts go to the route-predicate counters 16 / 17.
-/// Every other route evaluates every pair, bit-identically to before the cut.
+/// With `cutoff = false`, every pair is evaluated.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_ecp_nonlocal_parts_all_pairs(
     geminal: &GeminalData,
@@ -656,12 +625,12 @@ pub fn compute_ecp_nonlocal_parts_all_pairs(
     nn: usize,
     j3: Option<(&OrbData, &ArrayView2<f64>)>,
     cell_nmax: Option<(&ArrayView2<f64>, i32)>,
-    geminal_inv: Option<&ArrayView2<f64>>,
+    geminal_inv: &ArrayView2<f64>,
     cutoff: bool,
     det_state_in: Option<&crate::determinant::DetRatioState>,
     j3_state_in: Option<&crate::jastrow_factor::J3RatioState>,
 ) -> f64 {
-    let radial_cut = if cutoff && geminal_inv.is_some() {
+    let radial_cut = if cutoff {
         FAST_ECP_NONLOCAL_RADIAL_CUT
     } else {
         0.0
@@ -698,11 +667,9 @@ pub fn compute_ecp_nonlocal_parts_all_pairs(
 /// [`compute_ecp_nonlocal_parts_all_pairs`] with an explicit radial cut
 /// `radial_cut >= 0` (Ha), returning `(value, kept_pairs, dropped_pairs)`.
 ///
-/// The cut applies only on the Sherman-Morrison route (`geminal_inv` set): an
-/// (electron, term) pair with `|v_t(r)| < radial_cut` is skipped before its
+/// An (electron, term) pair with `|v_t(r)| < radial_cut` is skipped before its
 /// quadrature mesh is built. `radial_cut = 0` drops nothing (`|v| < 0` is never
-/// true, NaN is kept). The pair counts are 0 when no cut applies. Exposed so the
-/// tests can compare the cut and the uncut FAST route on identical input.
+/// true, NaN is kept). The pair counts are 0 when no cut applies.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_ecp_nonlocal_parts_all_pairs_radial_cut(
     geminal: &GeminalData,
@@ -721,7 +688,7 @@ pub(crate) fn compute_ecp_nonlocal_parts_all_pairs_radial_cut(
     nn: usize,
     j3: Option<(&OrbData, &ArrayView2<f64>)>,
     cell_nmax: Option<(&ArrayView2<f64>, i32)>,
-    geminal_inv: Option<&ArrayView2<f64>>,
+    geminal_inv: &ArrayView2<f64>,
     // Opt-in per-AO distance cutoff on the mesh orbital eval (dropped AO values < 1e-12;
     // production e_L only -- the bit-exact test path passes `false`).
     cutoff: bool,
@@ -730,8 +697,8 @@ pub(crate) fn compute_ecp_nonlocal_parts_all_pairs_radial_cut(
     // `init_det_ratio_state` re-eval (2 full orbital evals + 2 lambda GEMMs).
     // The sweep state is single-convention (seeded/streamed with
     // `compute_single`); the fast chunk passes it for MOLECULAR leaves only
-    // because single and batch evaluation are identical there. The reference
-    // path passes `None` and reinitializes the batch per local-energy call.
+    // because single and batch evaluation are identical there. Other callers
+    // pass `None` and reinitialize the batch per local-energy call.
     det_state_in: Option<&crate::determinant::DetRatioState>,
     // Caller-supplied streaming J3-ratio state: `Some` skips the per-e_L
     // `init_j3_ratio_state` rebuild (2 dense n_orb^2 x Ne faer GEMMs). The MCMC sweep
@@ -746,20 +713,14 @@ pub(crate) fn compute_ecp_nonlocal_parts_all_pairs_radial_cut(
         radial_cut >= 0.0,
         "ECP radial cut must be non-negative: {radial_cut}"
     );
-    // SM route only: the exact full-recompute branch (`geminal_inv = None`) never cuts.
-    let radial_cut = if geminal_inv.is_some() {
-        radial_cut
-    } else {
-        0.0
-    };
     let mut n_kept = 0_u64;
     let mut n_dropped = 0_u64;
-    // Fast-update path (Sherman-Morrison / matrix-determinant lemma): when the
-    // base geminal inverse G^{-1} is supplied, each mesh-point det ratio
+    // Fast-update path (Sherman-Morrison / matrix-determinant lemma): each
+    // mesh-point det ratio from the supplied base geminal inverse G^{-1}
     // det(G_mesh)/det(G_base) = 1 + v*G^{-1}[:,i] (up move, row i changed) or
     // 1 + G^{-1}[j,:]*u (dn move, col j changed) -- O(N) instead of an O(N^3)
     // full geminal rebuild + LU. Mirrors jqmc's compute_local_energy_fast reuse
-    // of the streaming inverse. `None` keeps the exact full-recompute path.
+    // of the streaming inverse.
     // Home-cell-wrapped electron coordinates for the SM-path base AO evaluations
     // only, replicating jqmc's `compute_AOs` internal wrap: the base
     // determinant/J3 orbital matrices are the full-image value (consistent with the
@@ -767,19 +728,25 @@ pub(crate) fn compute_ecp_nonlocal_parts_all_pairs_radial_cut(
     // the nucleus geometry (`rel`, mesh points), the Jastrow ratio and the Legendre
     // angle keep the RAW coordinate (jqmc's non-invariant reference: its nonlocal
     // Jastrow ratio differs raw vs wrapped by ~0.06 Ha). No-op for molecular / PW.
-    let r_up_ao = crate::atomic_orbital::wrap_r(&geminal.orb_up.aos, r_up);
-    let r_dn_ao = crate::atomic_orbital::wrap_r(&geminal.orb_dn.aos, r_dn);
+    let r_up_ao = geminal
+        .orb_up
+        .wrap_electrons(r_up)
+        .unwrap_or_else(|| r_up.to_owned());
+    let r_dn_ao = geminal
+        .orb_dn
+        .wrap_electrons(r_dn)
+        .unwrap_or_else(|| r_dn.to_owned());
     let r_up_ao_v = r_up_ao.view();
     let r_dn_ao_v = r_dn_ao.view();
     // Re-init only when the caller did not supply a state (bit-exact paths).
-    let det_state_owned = if det_state_in.is_none() {
-        geminal_inv
-            .map(|_| crate::determinant::init_det_ratio_state(geminal, &r_up_ao_v, &r_dn_ao_v))
-    } else {
-        None
-    };
-    let det_state: Option<&crate::determinant::DetRatioState> =
-        det_state_in.or(det_state_owned.as_ref());
+    let det_state_owned = det_state_in
+        .is_none()
+        .then(|| crate::determinant::init_det_ratio_state(geminal, &r_up_ao_v, &r_dn_ao_v));
+    let det_state = det_state_in.unwrap_or_else(|| {
+        det_state_owned
+            .as_ref()
+            .expect("determinant ratio state initialized when caller does not supply one")
+    });
     let inv_cell = cell_nmax.map(|(c, _)| crate::ewald::inv3(c));
     // rel = R - r_e, Wigner-Seitz minimum-imaged under PBC.
     let rel_vec = |rx0: f64, ry0: f64, rz0: f64| -> [f64; 3] {
@@ -819,42 +786,26 @@ pub(crate) fn compute_ecp_nonlocal_parts_all_pairs_radial_cut(
         d.iter().take(nn).map(|&(_, ia)| ia).collect()
     };
     let nv = weights.len();
-    // Base det sign/ln|det|: consumed ONLY by the exact full-recompute branch
-    // (`geminal_inv = None`). The SM path never reads them -- skip the full
-    // geminal rebuild + LU there (it would be dead work).
-    let (sd, ld) = if geminal_inv.is_some() {
-        (0.0, 0.0)
-    } else {
-        det_sign_lnabs(&compute_geminal_all_elements(geminal, r_up, r_dn).view())
-    };
-    // Base log-Jastrow for the per-mesh ratio. Only needed for the exact
-    // full-recompute path (geminal_inv = None); the SM path uses incremental
-    // single-move ratios that are relative to the base directly.
-    let jd = if det_only || geminal_inv.is_some() {
-        0.0
-    } else {
-        jastrow_value_for_ratio(jastrow, j3, r_up, r_dn)
-    };
     // Fast single-move Jastrow-ratio state (mirrors the MCMC sweep): when the SM
     // det path is active, replace the O(n_orb*N) per-mesh full jastrow_value_for_ratio
     // recompute (the e_L hot spot) with O(n_orb+N) rank-1 ratios.
     // Reuse the sweep's advanced J3 state when supplied (fast + molecular),
     // else rebuild fresh (bit-exact path / periodic). `j3_owned` holds the fresh build
     // only when we actually rebuild; `j3_ratio_state` is the borrowed handle used below.
-    let j3_owned = if j3_state_in.is_none() && !det_only && geminal_inv.is_some() {
+    let j3_owned = if j3_state_in.is_none() && !det_only {
         j3.map(|(orb, jm)| {
-            // J3 base orbitals wrap internally too (the J3 mesh orbitals below use
-            // the wrapped mesh), so the J3 ratio stays full-image-consistent.
-            let au = orb.compute(&r_up_ao_v);
-            let ad = orb.compute(&r_dn_ao_v);
+            // The J3 base orbitals wrap with the J3 leaf's OWN cell (jqmc `compute_AOs`
+            // wraps per AO leaf), not the determinant's: a periodic pGTO J3 beside a
+            // B-spline / PW determinant (no determinant wrap) must still be evaluated
+            // in the home cell, or its static image tiling collapses (#1282). Same
+            // wrap as the J3 mesh orbitals below, so the J3 ratio stays consistent.
+            let ruw = orb.wrap_electrons(r_up).unwrap_or_else(|| r_up.to_owned());
+            let rdw = orb.wrap_electrons(r_dn).unwrap_or_else(|| r_dn.to_owned());
+            let au = orb.compute(&ruw.view());
+            let ad = orb.compute(&rdw.view());
             crate::timed!(
                 "ecp.j3_setup",
-                crate::jastrow_factor::init_j3_ratio_state_with_policy(
-                    jm,
-                    &au.view(),
-                    &ad.view(),
-                    jastrow.precision_policy.is_f32("jastrow_ratio"),
-                )
+                crate::jastrow_factor::init_j3_ratio_state(jm, &au.view(), &ad.view(),)
             )
         })
     } else {
@@ -885,21 +836,25 @@ pub(crate) fn compute_ecp_nonlocal_parts_all_pairs_radial_cut(
     // orb-mesh path (bit-exact mode).
     // Each eligible decision (inverse + ratio state present) is recorded in the
     // route-predicate counters (observability only; see `gfmc::record_ecp_wdot`).
-    let wdot_up_all = match (geminal_inv, &det_state) {
-        (Some(ginv), Some(st)) => {
-            let engaged = ecp_wdot_ok(&geminal.orb_up, cutoff);
-            crate::gfmc::record_ecp_wdot(engaged);
-            engaged.then(|| crate::timed!("ecp.wbuild", ecp_wdot_all_up(geminal, st, ginv)))
-        }
-        _ => None,
+    let wdot_up_all = {
+        let engaged = ecp_wdot_ok(&geminal.orb_up, cutoff);
+        crate::gfmc::record_ecp_wdot(engaged);
+        engaged.then(|| {
+            crate::timed!(
+                "ecp.wbuild",
+                ecp_wdot_all_up(geminal, det_state, geminal_inv)
+            )
+        })
     };
-    let wdot_dn_all = match (geminal_inv, &det_state) {
-        (Some(ginv), Some(st)) => {
-            let engaged = ecp_wdot_ok(&geminal.orb_dn, cutoff);
-            crate::gfmc::record_ecp_wdot(engaged);
-            engaged.then(|| crate::timed!("ecp.wbuild", ecp_wdot_all_dn(geminal, st, ginv)))
-        }
-        _ => None,
+    let wdot_dn_all = {
+        let engaged = ecp_wdot_ok(&geminal.orb_dn, cutoff);
+        crate::gfmc::record_ecp_wdot(engaged);
+        engaged.then(|| {
+            crate::timed!(
+                "ecp.wbuild",
+                ecp_wdot_all_dn(geminal, det_state, geminal_inv)
+            )
+        })
     };
     let j3_wdot_up_all = match (j3, j3_ratio_state) {
         (Some((orb, jm)), Some(st)) => {
@@ -976,214 +931,203 @@ pub(crate) fn compute_ecp_nonlocal_parts_all_pairs_radial_cut(
             // ONLY; the Legendre angle (`cosv`) and the min-image Jastrow / DTN
             // ratios keep the RAW geometry (translation-invariant). No-op for
             // molecular / pure PW / B-spline.
-            let mesh_pts_w = crate::atomic_orbital::wrap_r(&geminal.orb_up.aos, &mesh_pts.view());
-            match (geminal_inv, &det_state) {
-                (Some(ginv), Some(st)) => {
-                    let j3_wdot = j3_wdot_up_all
-                        .as_ref()
-                        .map(|(wt, base)| (wt.row(i), base[i]));
-                    let j3_wdrs = j3_wdot.as_ref().map(|(w, _)| {
-                        let mut drs = vec![0.0_f64; nv];
-                        crate::timed!("ecp.j3_wdot", {
-                            let ws = w.as_slice().expect("J3 W row contiguous");
-                            let orb = j3.unwrap().0;
-                            match orb.aos.kind {
-                                crate::atomic_orbital::AoKind::Sphe => {
-                                    crate::atomic_orbital::dot_aos_multi_cutoff_sphe(
-                                        &orb.aos,
-                                        &mesh_pts_w.view(),
-                                        ws,
-                                        &mut drs,
-                                    )
-                                }
-                                crate::atomic_orbital::AoKind::Cart => {
-                                    crate::atomic_orbital::dot_aos_multi_cutoff_cart(
-                                        &orb.aos,
-                                        &mesh_pts_w.view(),
-                                        ws,
-                                        &mut drs,
-                                    )
-                                }
+            let mesh_pts_w = geminal
+                .orb_up
+                .wrap_electrons(&mesh_pts.view())
+                .unwrap_or_else(|| mesh_pts.clone());
+            // The J3 mesh orbitals wrap with the J3 leaf's own cell (see the J3 base
+            // orbitals above); identical to `mesh_pts_w` when the determinant is a
+            // periodic GTO leaf of the same cell.
+            let j3_mesh_pts_w = j3.map(|(orb, _)| {
+                orb.wrap_electrons(&mesh_pts.view())
+                    .unwrap_or_else(|| mesh_pts.clone())
+            });
+            {
+                let ginv = geminal_inv;
+                let st = det_state;
+                let j3_wdot = j3_wdot_up_all
+                    .as_ref()
+                    .map(|(wt, base)| (wt.row(i), base[i]));
+                let j3_wdrs = j3_wdot.as_ref().map(|(w, _)| {
+                    let mut drs = vec![0.0_f64; nv];
+                    crate::timed!("ecp.j3_wdot", {
+                        let ws = w.as_slice().expect("J3 W row contiguous");
+                        let orb = j3.unwrap().0;
+                        let j3_pts = j3_mesh_pts_w
+                            .as_ref()
+                            .expect("J3 mesh wrapped with the J3 leaf");
+                        let aos = orb.sole_gto().expect("J3 w-dot GTO fast path");
+                        match aos.kind {
+                            crate::atomic_orbital::AoKind::Sphe => {
+                                crate::atomic_orbital::dot_aos_multi_cutoff_sphe(
+                                    aos,
+                                    &j3_pts.view(),
+                                    ws,
+                                    &mut drs,
+                                )
                             }
-                        });
-                        drs
+                            crate::atomic_orbital::AoKind::Cart => {
+                                crate::atomic_orbital::dot_aos_multi_cutoff_cart(
+                                    aos,
+                                    &j3_pts.view(),
+                                    ws,
+                                    &mut drs,
+                                )
+                            }
+                        }
                     });
-                    let j3_mesh = if j3_wdot.is_none() {
-                        crate::timed!(
-                            "ecp.j3_compute",
-                            j3.map(|(orb, _)| orb.compute(&mesh_pts_w.view()))
+                    drs
+                });
+                let j3_mesh = if j3_wdot.is_none() {
+                    crate::timed!(
+                        "ecp.j3_compute",
+                        j3.zip(j3_mesh_pts_w.as_ref())
+                            .map(|((orb, _), pts)| orb.compute(&pts.view()))
+                    )
+                } else {
+                    None
+                };
+                // Fast cutoff path: electron-fixed w-dot contraction (dr from a
+                // single O(n_surviving_ao) AO dot per mesh point; the MO mesh is
+                // never formed). Same bilinear form as the batched path below,
+                // contracted in the cheap order -- fp-reordered, so gated to the
+                // cutoff (fast, floor-compared) mode only.
+                let wdot = wdot_up_all.as_ref().map(|(wt, cb)| (wt.row(i), cb[i]));
+                // One shell sweep contracts ALL nv mesh points (8-lane exp).
+                let wdrs = wdot.as_ref().map(|(w, _)| {
+                    let mut drs = vec![0.0_f64; nv];
+                    crate::timed!("ecp.wdot", {
+                        let ws = w.as_slice().expect("W row contiguous");
+                        let aos = geminal
+                            .orb_up
+                            .sole_gto()
+                            .expect("determinant w-dot GTO fast path");
+                        match aos.kind {
+                            crate::atomic_orbital::AoKind::Sphe => {
+                                crate::atomic_orbital::dot_aos_multi_cutoff_sphe(
+                                    aos,
+                                    &mesh_pts_w.view(),
+                                    ws,
+                                    &mut drs,
+                                )
+                            }
+                            crate::atomic_orbital::AoKind::Cart => {
+                                crate::atomic_orbital::dot_aos_multi_cutoff_cart(
+                                    aos,
+                                    &mesh_pts_w.view(),
+                                    ws,
+                                    &mut drs,
+                                )
+                            }
+                        }
+                    });
+                    drs
+                });
+                // Batched SM path: one orb.compute + one v-GEMM over all nv pts
+                // (up move: row i changed; det ratio = 1 + v*G^-^1[:,i]).
+                let orb_vmesh = if wdot.is_none() {
+                    let orb_mesh = crate::timed!(
+                        "ecp.orb_compute",
+                        if cutoff {
+                            geminal.orb_up.compute_mo_cutoff(&mesh_pts_w.view())
+                        } else {
+                            geminal.orb_up.compute(&mesh_pts_w.view())
+                        }
+                    );
+                    Some(crate::timed!(
+                        "ecp.sm_vgemm",
+                        crate::determinant::compute_v_up_move_batch(
+                            geminal,
+                            st,
+                            i,
+                            &orb_mesh.view()
                         )
-                    } else {
-                        None
-                    };
-                    // Fast cutoff path: electron-fixed w-dot contraction (dr from a
-                    // single O(n_surviving_ao) AO dot per mesh point; the MO mesh is
-                    // never formed). Same bilinear form as the batched path below,
-                    // contracted in the cheap order -- fp-reordered, so gated to the
-                    // cutoff (fast, floor-compared) mode only.
-                    let wdot = wdot_up_all.as_ref().map(|(wt, cb)| (wt.row(i), cb[i]));
-                    // One shell sweep contracts ALL nv mesh points (8-lane exp).
-                    let wdrs = wdot.as_ref().map(|(w, _)| {
-                        let mut drs = vec![0.0_f64; nv];
-                        crate::timed!("ecp.wdot", {
-                            let ws = w.as_slice().expect("W row contiguous");
-                            match geminal.orb_up.aos.kind {
-                                crate::atomic_orbital::AoKind::Sphe => {
-                                    crate::atomic_orbital::dot_aos_multi_cutoff_sphe(
-                                        &geminal.orb_up.aos,
-                                        &mesh_pts_w.view(),
-                                        ws,
-                                        &mut drs,
-                                    )
-                                }
-                                crate::atomic_orbital::AoKind::Cart => {
-                                    crate::atomic_orbital::dot_aos_multi_cutoff_cart(
-                                        &geminal.orb_up.aos,
-                                        &mesh_pts_w.view(),
-                                        ws,
-                                        &mut drs,
-                                    )
-                                }
-                            }
-                        });
-                        drs
-                    });
-                    // Batched SM path: one orb.compute + one v-GEMM over all nv pts
-                    // (up move: row i changed; det ratio = 1 + v*G^-^1[:,i]).
-                    let orb_vmesh = if wdot.is_none() {
-                        let orb_mesh = crate::timed!(
-                            "ecp.orb_compute",
-                            if cutoff {
-                                geminal.orb_up.compute_mo_cutoff(&mesh_pts_w.view())
-                            } else {
-                                geminal.orb_up.compute(&mesh_pts_w.view())
-                            }
-                        );
-                        Some(crate::timed!(
-                            "ecp.sm_vgemm",
-                            crate::determinant::compute_v_up_move_batch(
-                                geminal,
-                                st,
+                    ))
+                } else {
+                    None
+                };
+                // DTN mesh ratios for all nv points at once (old-side + fixed
+                // r_kI table hoisted out of the per-mesh loop).
+                let dtn_mesh: Option<Vec<f64>> = if det_only {
+                    None
+                } else {
+                    jastrow.dtn.as_ref().map(|dtn| {
+                        let mut o = vec![0.0_f64; nv];
+                        crate::timed!(
+                            "ecp.dtn_ratio",
+                            crate::dtn::compute_dtn_ratio_mesh(
+                                dtn,
+                                r_up,
+                                r_dn,
+                                true,
                                 i,
-                                &orb_mesh.view()
+                                &mesh_pts.view(),
+                                &mut o
                             )
-                        ))
-                    } else {
-                        None
+                        );
+                        o
+                    })
+                };
+                // J1/J2 ratios for all nv points, old-side terms hoisted
+                // (bitwise identical to the per-point routine).
+                let j12_mesh = j12_mesh_ratios(
+                    jastrow,
+                    j12_fast_prep.as_ref(),
+                    r_up,
+                    r_dn,
+                    true,
+                    i,
+                    &mesh_pts.view(),
+                    det_only,
+                    nv,
+                );
+                for v in 0..nv {
+                    let dr = match (&wdot, &orb_vmesh) {
+                        (Some((_, c_base)), _) => 1.0 + wdrs.as_ref().unwrap()[v] - c_base,
+                        (None, Some(vmesh)) => {
+                            let mut d = 1.0_f64;
+                            for a in 0..vmesh.nrows() {
+                                d += vmesh[[a, v]] * ginv[[a, i]];
+                            }
+                            d
+                        }
+                        (None, None) => unreachable!(),
                     };
-                    // DTN mesh ratios for all nv points at once (old-side + fixed
-                    // r_kI table hoisted out of the per-mesh loop).
-                    let dtn_mesh: Option<Vec<f64>> = if det_only {
-                        None
+                    let jfac = if det_only {
+                        1.0
                     } else {
-                        jastrow.dtn.as_ref().map(|dtn| {
-                            let mut o = vec![0.0_f64; nv];
-                            crate::timed!(
-                                "ecp.dtn_ratio",
-                                crate::dtn::compute_dtn_ratio_mesh(
-                                    dtn,
-                                    r_up,
-                                    r_dn,
+                        let mut jr = j12_mesh[v];
+                        if let (Some((_, jm)), Some(st3), Some(jm_mesh)) =
+                            (j3, j3_ratio_state, &j3_mesh)
+                        {
+                            for a in 0..jm_mesh.nrows() {
+                                j3_col[a] = jm_mesh[[a, v]];
+                            }
+                            let j3r = crate::timed!(
+                                "ecp.j3_ratio",
+                                crate::jastrow_factor::j3_ratio_with_scratch(
+                                    jm,
+                                    st3,
                                     true,
                                     i,
-                                    &mesh_pts.view(),
-                                    &mut o
+                                    &j3_col,
+                                    &mut j3_aos_p,
+                                    &mut j3_v,
                                 )
                             );
-                            o
-                        })
+                            jr = crate::jastrow_factor::multiply_ratio_components(jr, j3r);
+                        } else if let (Some((_, base)), Some(drs)) = (&j3_wdot, &j3_wdrs) {
+                            jr = crate::jastrow_factor::multiply_ratio_components(
+                                jr,
+                                (drs[v] - base).exp(),
+                            );
+                        }
+                        if let Some(dr) = &dtn_mesh {
+                            jr = crate::jastrow_factor::multiply_ratio_components(jr, dr[v]);
+                        }
+                        jr
                     };
-                    // J1/J2 ratios for all nv points, old-side terms hoisted
-                    // (bitwise identical to the per-point routine).
-                    let j12_mesh = j12_mesh_ratios(
-                        jastrow,
-                        j12_fast_prep.as_ref(),
-                        r_up,
-                        r_dn,
-                        true,
-                        i,
-                        &mesh_pts.view(),
-                        det_only,
-                        nv,
-                    );
-                    for v in 0..nv {
-                        let dr = match (&wdot, &orb_vmesh) {
-                            (Some((_, c_base)), _) => 1.0 + wdrs.as_ref().unwrap()[v] - c_base,
-                            (None, Some(vmesh)) => {
-                                let mut d = 1.0_f64;
-                                for a in 0..vmesh.nrows() {
-                                    d += vmesh[[a, v]] * ginv[[a, i]];
-                                }
-                                d
-                            }
-                            (None, None) => unreachable!(),
-                        };
-                        let jfac = if det_only {
-                            1.0
-                        } else {
-                            let mut jr = j12_mesh[v];
-                            if let (Some((_, jm)), Some(st3), Some(jm_mesh)) =
-                                (j3, j3_ratio_state, &j3_mesh)
-                            {
-                                for a in 0..jm_mesh.nrows() {
-                                    j3_col[a] = jm_mesh[[a, v]];
-                                }
-                                let j3r = crate::timed!(
-                                    "ecp.j3_ratio",
-                                    crate::jastrow_factor::j3_ratio_with_scratch(
-                                        jm,
-                                        st3,
-                                        true,
-                                        i,
-                                        &j3_col,
-                                        &mut j3_aos_p,
-                                        &mut j3_v,
-                                    )
-                                );
-                                jr = crate::jastrow_factor::multiply_ratio_components(
-                                    jastrow, jr, j3r,
-                                );
-                            } else if let (Some((_, base)), Some(drs)) = (&j3_wdot, &j3_wdrs) {
-                                jr = crate::jastrow_factor::multiply_ratio_components(
-                                    jastrow,
-                                    jr,
-                                    (drs[v] - base).exp(),
-                                );
-                            }
-                            if let Some(dr) = &dtn_mesh {
-                                jr = crate::jastrow_factor::multiply_ratio_components(
-                                    jastrow, jr, dr[v],
-                                );
-                            }
-                            jr
-                        };
-                        acc += ((2 * l + 1) as f64) * legendre(l, cosv[v]) * weights[v] * jfac * dr;
-                    }
-                }
-                _ => {
-                    // Full-recompute reference (geminal_inv = None). The moved
-                    // electron uses the home-cell-wrapped mesh point (see above) so
-                    // its AO does not collapse when the sphere leaves the cell.
-                    let mut mesh = r_up.to_owned();
-                    for v in 0..nv {
-                        mesh[[i, 0]] = mesh_pts_w[[v, 0]];
-                        mesh[[i, 1]] = mesh_pts_w[[v, 1]];
-                        mesh[[i, 2]] = mesh_pts_w[[v, 2]];
-                        let (sn, ln) = det_sign_lnabs(
-                            &compute_geminal_all_elements(geminal, &mesh.view(), r_dn).view(),
-                        );
-                        let det_ratio = sn * sd * (ln - ld).exp();
-                        let jfac = if det_only {
-                            1.0
-                        } else {
-                            (jastrow_value_for_ratio(jastrow, j3, &mesh.view(), r_dn) - jd).exp()
-                        };
-                        acc += ((2 * l + 1) as f64)
-                            * legendre(l, cosv[v])
-                            * weights[v]
-                            * jfac
-                            * det_ratio;
-                    }
+                    acc += ((2 * l + 1) as f64) * legendre(l, cosv[v]) * weights[v] * jfac * dr;
                 }
             }
             v_total += v_l * acc;
@@ -1222,203 +1166,193 @@ pub(crate) fn compute_ecp_nonlocal_parts_all_pairs_radial_cut(
             }
             // Periodicity guarantor (see the up-electron block): wrap the mesh
             // points into the home cell for the AO evals only.
-            let mesh_pts_w = crate::atomic_orbital::wrap_r(&geminal.orb_dn.aos, &mesh_pts.view());
-            match (geminal_inv, &det_state) {
-                (Some(ginv), Some(st)) => {
-                    let j3_wdot = j3_wdot_dn_all
-                        .as_ref()
-                        .map(|(wt, base)| (wt.row(i), base[i]));
-                    let j3_wdrs = j3_wdot.as_ref().map(|(w, _)| {
-                        let mut drs = vec![0.0_f64; nv];
-                        crate::timed!("ecp.j3_wdot", {
-                            let ws = w.as_slice().expect("J3 W row contiguous");
-                            let orb = j3.unwrap().0;
-                            match orb.aos.kind {
-                                crate::atomic_orbital::AoKind::Sphe => {
-                                    crate::atomic_orbital::dot_aos_multi_cutoff_sphe(
-                                        &orb.aos,
-                                        &mesh_pts_w.view(),
-                                        ws,
-                                        &mut drs,
-                                    )
-                                }
-                                crate::atomic_orbital::AoKind::Cart => {
-                                    crate::atomic_orbital::dot_aos_multi_cutoff_cart(
-                                        &orb.aos,
-                                        &mesh_pts_w.view(),
-                                        ws,
-                                        &mut drs,
-                                    )
-                                }
+            let mesh_pts_w = geminal
+                .orb_dn
+                .wrap_electrons(&mesh_pts.view())
+                .unwrap_or_else(|| mesh_pts.clone());
+            // J3 mesh orbitals: the J3 leaf's own wrap (see the up-electron block).
+            let j3_mesh_pts_w = j3.map(|(orb, _)| {
+                orb.wrap_electrons(&mesh_pts.view())
+                    .unwrap_or_else(|| mesh_pts.clone())
+            });
+            {
+                let ginv = geminal_inv;
+                let st = det_state;
+                let j3_wdot = j3_wdot_dn_all
+                    .as_ref()
+                    .map(|(wt, base)| (wt.row(i), base[i]));
+                let j3_wdrs = j3_wdot.as_ref().map(|(w, _)| {
+                    let mut drs = vec![0.0_f64; nv];
+                    crate::timed!("ecp.j3_wdot", {
+                        let ws = w.as_slice().expect("J3 W row contiguous");
+                        let orb = j3.unwrap().0;
+                        let j3_pts = j3_mesh_pts_w
+                            .as_ref()
+                            .expect("J3 mesh wrapped with the J3 leaf");
+                        let aos = orb.sole_gto().expect("J3 w-dot GTO fast path");
+                        match aos.kind {
+                            crate::atomic_orbital::AoKind::Sphe => {
+                                crate::atomic_orbital::dot_aos_multi_cutoff_sphe(
+                                    aos,
+                                    &j3_pts.view(),
+                                    ws,
+                                    &mut drs,
+                                )
                             }
-                        });
-                        drs
+                            crate::atomic_orbital::AoKind::Cart => {
+                                crate::atomic_orbital::dot_aos_multi_cutoff_cart(
+                                    aos,
+                                    &j3_pts.view(),
+                                    ws,
+                                    &mut drs,
+                                )
+                            }
+                        }
                     });
-                    let j3_mesh = if j3_wdot.is_none() {
-                        crate::timed!(
-                            "ecp.j3_compute",
-                            j3.map(|(orb, _)| orb.compute(&mesh_pts_w.view()))
+                    drs
+                });
+                let j3_mesh = if j3_wdot.is_none() {
+                    crate::timed!(
+                        "ecp.j3_compute",
+                        j3.zip(j3_mesh_pts_w.as_ref())
+                            .map(|((orb, _), pts)| orb.compute(&pts.view()))
+                    )
+                } else {
+                    None
+                };
+                // Fast cutoff path (see the up-electron block): electron-fixed
+                // w-dot contraction, fp-reordered so cutoff-mode only.
+                let wdot = wdot_dn_all.as_ref().map(|(wt, cb)| (wt.row(i), cb[i]));
+                // One shell sweep contracts ALL nv mesh points (8-lane exp).
+                let wdrs = wdot.as_ref().map(|(w, _)| {
+                    let mut drs = vec![0.0_f64; nv];
+                    crate::timed!("ecp.wdot", {
+                        let ws = w.as_slice().expect("W row contiguous");
+                        let aos = geminal
+                            .orb_dn
+                            .sole_gto()
+                            .expect("determinant w-dot GTO fast path");
+                        match aos.kind {
+                            crate::atomic_orbital::AoKind::Sphe => {
+                                crate::atomic_orbital::dot_aos_multi_cutoff_sphe(
+                                    aos,
+                                    &mesh_pts_w.view(),
+                                    ws,
+                                    &mut drs,
+                                )
+                            }
+                            crate::atomic_orbital::AoKind::Cart => {
+                                crate::atomic_orbital::dot_aos_multi_cutoff_cart(
+                                    aos,
+                                    &mesh_pts_w.view(),
+                                    ws,
+                                    &mut drs,
+                                )
+                            }
+                        }
+                    });
+                    drs
+                });
+                // dn move: col i changed; det ratio = 1 + G^-^1[i,:]*u.
+                let orb_umesh = if wdot.is_none() {
+                    let orb_mesh = crate::timed!(
+                        "ecp.orb_compute",
+                        if cutoff {
+                            geminal.orb_dn.compute_mo_cutoff(&mesh_pts_w.view())
+                        } else {
+                            geminal.orb_dn.compute(&mesh_pts_w.view())
+                        }
+                    );
+                    Some(crate::timed!(
+                        "ecp.sm_vgemm",
+                        crate::determinant::compute_u_dn_move_batch(
+                            geminal,
+                            st,
+                            i,
+                            &orb_mesh.view()
                         )
-                    } else {
-                        None
-                    };
-                    // Fast cutoff path (see the up-electron block): electron-fixed
-                    // w-dot contraction, fp-reordered so cutoff-mode only.
-                    let wdot = wdot_dn_all.as_ref().map(|(wt, cb)| (wt.row(i), cb[i]));
-                    // One shell sweep contracts ALL nv mesh points (8-lane exp).
-                    let wdrs = wdot.as_ref().map(|(w, _)| {
-                        let mut drs = vec![0.0_f64; nv];
-                        crate::timed!("ecp.wdot", {
-                            let ws = w.as_slice().expect("W row contiguous");
-                            match geminal.orb_dn.aos.kind {
-                                crate::atomic_orbital::AoKind::Sphe => {
-                                    crate::atomic_orbital::dot_aos_multi_cutoff_sphe(
-                                        &geminal.orb_dn.aos,
-                                        &mesh_pts_w.view(),
-                                        ws,
-                                        &mut drs,
-                                    )
-                                }
-                                crate::atomic_orbital::AoKind::Cart => {
-                                    crate::atomic_orbital::dot_aos_multi_cutoff_cart(
-                                        &geminal.orb_dn.aos,
-                                        &mesh_pts_w.view(),
-                                        ws,
-                                        &mut drs,
-                                    )
-                                }
-                            }
-                        });
-                        drs
-                    });
-                    // dn move: col i changed; det ratio = 1 + G^-^1[i,:]*u.
-                    let orb_umesh = if wdot.is_none() {
-                        let orb_mesh = crate::timed!(
-                            "ecp.orb_compute",
-                            if cutoff {
-                                geminal.orb_dn.compute_mo_cutoff(&mesh_pts_w.view())
-                            } else {
-                                geminal.orb_dn.compute(&mesh_pts_w.view())
-                            }
-                        );
-                        Some(crate::timed!(
-                            "ecp.sm_vgemm",
-                            crate::determinant::compute_u_dn_move_batch(
-                                geminal,
-                                st,
+                    ))
+                } else {
+                    None
+                };
+                let dtn_mesh: Option<Vec<f64>> = if det_only {
+                    None
+                } else {
+                    jastrow.dtn.as_ref().map(|dtn| {
+                        let mut o = vec![0.0_f64; nv];
+                        crate::timed!(
+                            "ecp.dtn_ratio",
+                            crate::dtn::compute_dtn_ratio_mesh(
+                                dtn,
+                                r_up,
+                                r_dn,
+                                false,
                                 i,
-                                &orb_mesh.view()
+                                &mesh_pts.view(),
+                                &mut o
                             )
-                        ))
-                    } else {
-                        None
+                        );
+                        o
+                    })
+                };
+                let j12_mesh = j12_mesh_ratios(
+                    jastrow,
+                    j12_fast_prep.as_ref(),
+                    r_up,
+                    r_dn,
+                    false,
+                    i,
+                    &mesh_pts.view(),
+                    det_only,
+                    nv,
+                );
+                for v in 0..nv {
+                    let dr = match (&wdot, &orb_umesh) {
+                        (Some((_, c_base)), _) => 1.0 + wdrs.as_ref().unwrap()[v] - c_base,
+                        (None, Some(umesh)) => {
+                            let mut d = 1.0_f64;
+                            for a in 0..umesh.nrows() {
+                                d += ginv[[i, a]] * umesh[[a, v]];
+                            }
+                            d
+                        }
+                        (None, None) => unreachable!(),
                     };
-                    let dtn_mesh: Option<Vec<f64>> = if det_only {
-                        None
+                    let jfac = if det_only {
+                        1.0
                     } else {
-                        jastrow.dtn.as_ref().map(|dtn| {
-                            let mut o = vec![0.0_f64; nv];
-                            crate::timed!(
-                                "ecp.dtn_ratio",
-                                crate::dtn::compute_dtn_ratio_mesh(
-                                    dtn,
-                                    r_up,
-                                    r_dn,
+                        let mut jr = j12_mesh[v];
+                        if let (Some((_, jm)), Some(st3), Some(jm_mesh)) =
+                            (j3, j3_ratio_state, &j3_mesh)
+                        {
+                            for a in 0..jm_mesh.nrows() {
+                                j3_col[a] = jm_mesh[[a, v]];
+                            }
+                            let j3r = crate::timed!(
+                                "ecp.j3_ratio",
+                                crate::jastrow_factor::j3_ratio_with_scratch(
+                                    jm,
+                                    st3,
                                     false,
                                     i,
-                                    &mesh_pts.view(),
-                                    &mut o
+                                    &j3_col,
+                                    &mut j3_aos_p,
+                                    &mut j3_v,
                                 )
                             );
-                            o
-                        })
+                            jr = crate::jastrow_factor::multiply_ratio_components(jr, j3r);
+                        } else if let (Some((_, base)), Some(drs)) = (&j3_wdot, &j3_wdrs) {
+                            jr = crate::jastrow_factor::multiply_ratio_components(
+                                jr,
+                                (drs[v] - base).exp(),
+                            );
+                        }
+                        if let Some(dr) = &dtn_mesh {
+                            jr = crate::jastrow_factor::multiply_ratio_components(jr, dr[v]);
+                        }
+                        jr
                     };
-                    let j12_mesh = j12_mesh_ratios(
-                        jastrow,
-                        j12_fast_prep.as_ref(),
-                        r_up,
-                        r_dn,
-                        false,
-                        i,
-                        &mesh_pts.view(),
-                        det_only,
-                        nv,
-                    );
-                    for v in 0..nv {
-                        let dr = match (&wdot, &orb_umesh) {
-                            (Some((_, c_base)), _) => 1.0 + wdrs.as_ref().unwrap()[v] - c_base,
-                            (None, Some(umesh)) => {
-                                let mut d = 1.0_f64;
-                                for a in 0..umesh.nrows() {
-                                    d += ginv[[i, a]] * umesh[[a, v]];
-                                }
-                                d
-                            }
-                            (None, None) => unreachable!(),
-                        };
-                        let jfac = if det_only {
-                            1.0
-                        } else {
-                            let mut jr = j12_mesh[v];
-                            if let (Some((_, jm)), Some(st3), Some(jm_mesh)) =
-                                (j3, j3_ratio_state, &j3_mesh)
-                            {
-                                for a in 0..jm_mesh.nrows() {
-                                    j3_col[a] = jm_mesh[[a, v]];
-                                }
-                                let j3r = crate::timed!(
-                                    "ecp.j3_ratio",
-                                    crate::jastrow_factor::j3_ratio_with_scratch(
-                                        jm,
-                                        st3,
-                                        false,
-                                        i,
-                                        &j3_col,
-                                        &mut j3_aos_p,
-                                        &mut j3_v,
-                                    )
-                                );
-                                jr = crate::jastrow_factor::multiply_ratio_components(
-                                    jastrow, jr, j3r,
-                                );
-                            } else if let (Some((_, base)), Some(drs)) = (&j3_wdot, &j3_wdrs) {
-                                jr = crate::jastrow_factor::multiply_ratio_components(
-                                    jastrow,
-                                    jr,
-                                    (drs[v] - base).exp(),
-                                );
-                            }
-                            if let Some(dr) = &dtn_mesh {
-                                jr = crate::jastrow_factor::multiply_ratio_components(
-                                    jastrow, jr, dr[v],
-                                );
-                            }
-                            jr
-                        };
-                        acc += ((2 * l + 1) as f64) * legendre(l, cosv[v]) * weights[v] * jfac * dr;
-                    }
-                }
-                _ => {
-                    let mut mesh = r_dn.to_owned();
-                    for v in 0..nv {
-                        mesh[[i, 0]] = mesh_pts_w[[v, 0]];
-                        mesh[[i, 1]] = mesh_pts_w[[v, 1]];
-                        mesh[[i, 2]] = mesh_pts_w[[v, 2]];
-                        let (sn, ln) = det_sign_lnabs(
-                            &compute_geminal_all_elements(geminal, r_up, &mesh.view()).view(),
-                        );
-                        let det_ratio = sn * sd * (ln - ld).exp();
-                        let jfac = if det_only {
-                            1.0
-                        } else {
-                            (jastrow_value_for_ratio(jastrow, j3, r_up, &mesh.view()) - jd).exp()
-                        };
-                        acc += ((2 * l + 1) as f64)
-                            * legendre(l, cosv[v])
-                            * weights[v]
-                            * jfac
-                            * det_ratio;
-                    }
+                    acc += ((2 * l + 1) as f64) * legendre(l, cosv[v]) * weights[v] * jfac * dr;
                 }
             }
             v_total += v_l * acc;
@@ -1816,7 +1750,6 @@ mod tests {
         d.n_image = 1;
         d.num_ao_kernel = k;
         d.molecular_sphe = kind == AoKind::Sphe;
-        d.precision_policy = crate::PrecisionPolicy::full();
         d.centers = Array2::from_shape_vec((k, 3), centers).unwrap();
         d.finalize()
     }
@@ -1828,7 +1761,6 @@ mod tests {
     /// full determinants and Jastrow values (reduction-order tolerance). Checked
     /// at the production EPS and at a data-derived EPS that drops half the pairs
     /// (so the dropped sum is far above the tolerance); both drop and keep pairs.
-    /// The exact route (`geminal_inv = None`) never cuts and stays bit-identical.
     #[test]
     fn fast_ecp_radial_cut_drops_exactly_sub_bound_pairs() {
         use crate::atomic_orbital::AoKind;
@@ -1907,21 +1839,20 @@ mod tests {
                 orb_num_dn: r_dn.nrows(),
             };
             let jas = JastrowData {
-                precision_policy: crate::PrecisionPolicy::full(),
                 one_body: None,
                 two_body: Some(JastrowTwoBodyData {
-                    precision_policy: crate::PrecisionPolicy::full(),
                     jastrow_2b_param: 1.0,
                     jastrow_2b_type: "pade".to_string(),
                     pbc_flag: false,
                     cell: None,
                 }),
                 three_body: None,
-                three_body_complex_only: false,
                 dtn: None,
             };
             let g = compute_geminal_all_elements(&gem, &r_up.view(), &r_dn.view());
-            let ginv = crate::determinant::inverse(&g.view());
+            let ginv = crate::determinant::geminal_inverse_guarded(&g.view());
+            let det_state =
+                crate::determinant::init_det_ratio_state(&gem, &r_up.view(), &r_dn.view());
             let (s0, l0) = det_sign_lnabs(&g.view());
             let j0 = jastrow_value_for_ratio(&jas, None, &r_up.view(), &r_dn.view());
             // Independent per-pair data: |v_t| and the full-recompute contribution v_t * acc.
@@ -1974,8 +1905,7 @@ mod tests {
                 }
             }
             let ginv_v = ginv.view();
-            // `sm`: FAST Sherman-Morrison route (mesh cutoff on); otherwise the exact route.
-            let run = |sm: bool, cut: f64| {
+            let run = |cut: f64| {
                 compute_ecp_nonlocal_parts_all_pairs_radial_cut(
                     &gem,
                     &jas,
@@ -1993,14 +1923,14 @@ mod tests {
                     1,
                     None,
                     None,
-                    if sm { Some(&ginv_v) } else { None },
+                    &ginv_v,
                     true,
-                    None,
+                    Some(&det_state),
                     None,
                     cut,
                 )
             };
-            let (full, k0, d0) = run(true, 0.0);
+            let (full, k0, d0) = run(0.0);
             assert_eq!((k0, d0), (0, 0), "no cut, no pair count");
             // Data-derived EPS strictly between the two middle |v_t| values.
             let mut mags: Vec<f64> = pairs.iter().map(|p| p.0).collect();
@@ -2008,7 +1938,7 @@ mod tests {
             let (lo, hi) = (mags[mags.len() / 2 - 1], mags[mags.len() / 2]);
             assert!(lo < hi, "fixture needs distinct middle |v_t|");
             for eps in [FAST_ECP_NONLOCAL_RADIAL_CUT, (lo * hi).sqrt()] {
-                let (cut_val, kept, dropped) = run(true, eps);
+                let (cut_val, kept, dropped) = run(eps);
                 let want_dropped = pairs.iter().filter(|p| p.0 < eps).count() as u64;
                 assert_eq!(dropped, want_dropped, "{label} eps={eps}: dropped pairs");
                 assert_eq!(
@@ -2032,15 +1962,6 @@ mod tests {
                         "{label}: dropped sum {dropped_sum:e} below tolerance"
                     );
                 }
-                // The exact route ignores the cut: bit-identical, no pair count.
-                let (ex_cut, ke, de) = run(false, eps);
-                let (ex_full, _, _) = run(false, 0.0);
-                assert_eq!((ke, de), (0, 0));
-                assert_eq!(
-                    ex_cut.to_bits(),
-                    ex_full.to_bits(),
-                    "{label}: exact route changed by the cut"
-                );
             }
         }
     }

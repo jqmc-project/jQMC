@@ -63,9 +63,11 @@ from typer.testing import CliRunner
 
 from jqmc import jqmc_cli
 from jqmc._checkpoint import load_observables_from_checkpoint
-from jqmc._precision import get_tolerance_min, is_mixed_precision_enabled
+from jqmc._precision import get_tolerance, get_tolerance_min, is_mixed_precision_enabled
 from jqmc._twist_average import load_twist, load_twist_average_input
 from jqmc._twist_checkpoint import save_shared_state, twist_checkpoint_path, write_twist_optimized_hamiltonian
+from jqmc.atomic_orbital import compute_overlap_matrix
+from jqmc.determinant import AGPn_data, SD_data
 from jqmc.hamiltonians import Hamiltonian_data, _save_dataclass_to_hdf5
 from jqmc.jqmc_tool import hamiltonian_app, trexio_app, vmc_app
 from jqmc.wavefunction import evaluate_ln_wavefunction
@@ -99,6 +101,7 @@ _J2 = f"{_JAS}/jastrow_two_body_data/jastrow_2b_param"
 _J3 = f"{_JAS}/jastrow_three_body_data/j_matrix"
 _J3_RADIAL = f"{_JAS}/jastrow_three_body_data/orb_data/radial"
 _DTN = f"{_JAS}/jastrow_dtn_data"
+_MO_BACKED = ("SD_data", "AGPn_data")
 
 
 def _flags(**selected):
@@ -158,6 +161,21 @@ def bases(tmp_path_factory):
     convert("molecular-dtn", "H2_ecp_ccpvtz_cart.h5", "--jastrow-dtn", "u_chi_f")
     convert("pbc-gamma-sd", "H2_pbc_ae_cart.h5", "-j2", "1.0", "-j3", "ao-small")
     convert("twist-combined", "lithium_twist_222.h5", "-j1", "1.0", "-j2", "1.0", "--twist-average")
+    convert("n-independent-spin-sd", "N_ae_ccpvdz_cart.h5", "-j2", "1.0")
+    # Time-reversal open shell (5 up / 2 dn) with mixed occupied rows, so the two-stage orthonormalization matters.
+    independent = Hamiltonian_data.load_from_hdf5(paths["n-independent-spin-sd"])
+    up = independent.wavefunction_data.geminal_data.orb_data_up_spin
+    rotation, _ = np.linalg.qr(np.random.default_rng(5).normal(size=(5, 5)))
+    rohf = SD_data.build(
+        num_electron_up=5,
+        num_electron_dn=2,
+        mos_up=up.replace(mo_coefficients=np.ascontiguousarray(rotation @ np.asarray(up.mo_coefficients))),
+        time_reversal=True,
+    )
+    paths["n-time-reversal-open-shell-sd"] = root / "n-time-reversal-open-shell-sd.h5"
+    independent.replace(wavefunction_data=independent.wavefunction_data.replace(geminal_data=rohf)).save_to_hdf5(
+        paths["n-time-reversal-open-shell-sd"]
+    )
     for key, target in (("molecular-agp", "jagp"), ("molecular-agpn", "jagpn")):
         paths[key] = root / f"{key}.h5"
         result = _invoke(hamiltonian_app, ["conv-wf", paths["molecular-sd"], "-c", target, "-o", paths[key]])
@@ -175,24 +193,39 @@ def _perturbed(block, rng, scale):
     return block.replace(values=np.asarray(new, dtype=values.dtype))
 
 
-def _step(wavefunction, flags, rng, scale, token):
-    """Apply one random update of every published block through the production owners."""
+def _tied_perturbed(block, rng, scale):
+    """As ``_perturbed``, but the two halves of a time-reversal basis block move together, as its linear tie maps them."""
+    if not (block.name.startswith("lambda_basis") and block.tangent_spec.kind == "linear_tie"):
+        return _perturbed(block, rng, scale)
+    values = np.asarray(block.values)
+    half = scale * rng.standard_normal(values.size // 2)
+    delta = np.concatenate([half, half])
+    new = values * np.exp(delta) if block.name.endswith("basis_exp") else values + delta
+    return block.replace(values=np.asarray(new, dtype=values.dtype))
+
+
+def _step(wavefunction, flags, rng, scale, token, perturb=_perturbed):
+    """Apply one random update of every published block through the production owners.
+
+    Like an optimizer step, the result is stored in its canonical form (orthonormal
+    MO rows, unit-norm contractions), so every step file loads.
+    """
     jastrow, geminal = wavefunction.jastrow_data, wavefunction.geminal_data
     for block in wavefunction.get_variational_blocks(state_token=token, **flags):
-        updated = _perturbed(block, rng, scale)
+        updated = perturb(block, rng, scale)
         jastrow = jastrow.apply_block_update(updated)
         geminal = geminal.apply_block_update(updated)
-    return wavefunction.replace(jastrow_data=jastrow, geminal_data=geminal)
+    return wavefunction.replace(jastrow_data=jastrow, geminal_data=geminal).canonicalized()
 
 
-def _write_steps(base, directory, flags, count, *, seed, scale=2.0e-3, first_step=1):
+def _write_steps(base, directory, flags, count, *, seed, scale=2.0e-3, first_step=1, perturb=_perturbed):
     """``count`` consecutive single-twist steps of a random walk starting from ``base``."""
     directory.mkdir(parents=True, exist_ok=True)
     hamiltonian = Hamiltonian_data.load_from_hdf5(base)
     rng = np.random.default_rng(seed)
     paths = []
     for step in range(first_step, first_step + count):
-        wavefunction = _step(hamiltonian.wavefunction_data, flags, rng, scale, ("average-wf-test", step))
+        wavefunction = _step(hamiltonian.wavefunction_data, flags, rng, scale, ("average-wf-test", step), perturb)
         hamiltonian = hamiltonian.replace(wavefunction_data=wavefunction)
         paths.append(directory / f"hamiltonian_data_opt_step_{step}.h5")
         hamiltonian.save_to_hdf5(paths[-1])
@@ -293,26 +326,198 @@ def _average(inputs, output):
     return result
 
 
+def _orthonormalized_groups(tree, differing):
+    """Determinants whose MO rows average-wf must orthonormalize: an SD / AGPn whose MOs or AO basis were averaged."""
+
+    def class_name(leaf):
+        value = tree[leaf][()]
+        return value.decode() if isinstance(value, bytes) else str(value)
+
+    if not any(leaf.startswith("/twists/") for leaf in tree):
+        mo_backed = class_name(f"{_GEM}@_class_name") in _MO_BACKED
+        return [_GEM] if mo_backed and any(leaf.startswith(f"{_GEM}/orb_data_") for leaf in differing) else []
+    if class_name("/shared/wavefunction_data/geminal_data@_class_name") not in _MO_BACKED:
+        return []
+    twists = sorted({match.group(0) for leaf in tree if (match := re.match(r"^/twists/twist_\d{3}", leaf))})
+    return [g for g in twists if any(leaf.startswith((f"{g}/mo_coefficients_", f"{g}/aos_data_")) for leaf in differing)]
+
+
+def _rewritten_leaves(groups):
+    leaves = set()
+    for group in groups:
+        if group.startswith("/twists/"):
+            leaves |= {f"{group}/mo_coefficients_up", f"{group}/mo_coefficients_dn", f"{group}/lambda_matrix"}
+        else:
+            leaves |= {f"{group}/orb_data_{spin}_spin/mo_coefficients" for spin in ("up", "dn")}
+            leaves |= {f"{group}/lambda_diag", f"{group}/lambda_unpaired"}
+    return leaves
+
+
+def _assert_orthonormalized_mean(trees, out, output, groups):
+    """Each rewritten determinant is the NumPy mean made orthonormal in the averaged basis, with its wavefunction kept.
+
+    Independent references: the row Gram ``conj(C) S C^T`` with ``S`` from
+    ``compute_overlap_matrix`` of the output's own AO leaf must be the
+    identity; an SD keeps the row space of each spin (hence each determinant
+    up to a constant); an AGPn keeps the AO geminal matrix of the NumPy mean,
+    with the paired block normalized to <G|G> = N_dn.
+    """
+    atol, rtol = get_tolerance("det_eval", "strict")
+
+    def mean(leaf):
+        stack = np.stack([tree[leaf] for tree in trees])
+        return np.mean(stack.astype(np.complex128 if np.iscomplexobj(stack) else np.float64), axis=0)
+
+    def geminal_matrix(c_up, c_dn, lambda_paired, lambda_unpaired):
+        return np.hstack([c_up.T @ lambda_paired @ c_dn, c_up.T @ lambda_unpaired])
+
+    for group in groups:
+        twist = group.startswith("/twists/")
+        hamiltonian = load_twist(str(output), int(group[-3:])) if twist else Hamiltonian_data.load_from_hdf5(output)
+        geminal = hamiltonian.wavefunction_data.geminal_data
+        up, dn = (
+            (f"{group}/mo_coefficients_up", f"{group}/mo_coefficients_dn")
+            if twist
+            else tuple(f"{group}/orb_data_{spin}_spin/mo_coefficients" for spin in ("up", "dn"))
+        )
+        for leaf, orb in ((up, geminal.orb_data_up_spin), (dn, geminal.orb_data_dn_spin)):
+            rows = out[leaf]
+            if rows.shape[0]:
+                overlap = np.asarray(compute_overlap_matrix(orb.aos_data))
+                np.testing.assert_allclose(
+                    rows.conj() @ overlap @ rows.T, np.eye(rows.shape[0]), atol=atol, rtol=rtol, err_msg=leaf
+                )
+        if geminal.time_reversal:
+            np.testing.assert_array_equal(out[dn], np.conj(out[up][: out[dn].shape[0]]))
+        if isinstance(geminal, SD_data):
+            for leaf in (up, dn):
+                rows, reference = out[leaf], mean(leaf)
+                if rows.shape[0]:
+                    projector = np.linalg.pinv(reference) @ reference
+                    np.testing.assert_allclose(
+                        rows @ projector, rows, atol=atol, rtol=rtol, err_msg=f"{leaf}: row space changed"
+                    )
+            continue
+        assert isinstance(geminal, AGPn_data)
+        n = out[up].shape[0]
+        if twist:
+            lam, lam_mean = out[f"{group}/lambda_matrix"], mean(f"{group}/lambda_matrix")
+            new = (np.real(np.diag(lam[:, :n])), lam[:, n:])
+            old = (np.real(np.diag(lam_mean[:, :n])), lam_mean[:, n:])
+        else:
+            new = (out[f"{group}/lambda_diag"], out[f"{group}/lambda_unpaired"].reshape(n, -1))
+            old = (mean(f"{group}/lambda_diag"), mean(f"{group}/lambda_unpaired").reshape(n, -1))
+        # The paired block is stored normalized to <G|G> = N_dn: the mean geminal's
+        # <G|G> in the mean (non-orthonormal) MO rows fixes the expected scale.
+        overlap_up = np.asarray(compute_overlap_matrix(geminal.orb_data_up_spin.aos_data))
+        overlap_dn = np.asarray(compute_overlap_matrix(geminal.orb_data_dn_spin.aos_data))
+        gram_up = mean(up).conj() @ overlap_up @ mean(up).T
+        gram_dn = mean(dn).conj() @ overlap_dn @ mean(dn).T
+        paired_mean = np.diag(old[0])
+        pair_norm = np.real(np.einsum("ab,ac,cd,bd->", paired_mean.conj(), gram_up, paired_mean, gram_dn))
+        scale = np.sqrt(int(geminal.num_electron_dn) / pair_norm)
+        np.testing.assert_allclose(
+            geminal_matrix(out[up], out[dn], np.diag(new[0]), new[1]),
+            geminal_matrix(mean(up), mean(dn), scale * np.diag(old[0]), old[1]),
+            atol=atol,
+            rtol=rtol,
+            err_msg=f"{group}: the AGPn geminal matrix changed",
+        )
+
+
+def _assert_output_invariants(output):
+    """Orthonormal determinant MOs and the linear relations of the ansatz, on every loaded twist of an output."""
+    atol, rtol = get_tolerance("det_eval", "strict")
+    for hamiltonian in _load_every_twist(output):
+        geminal = hamiltonian.wavefunction_data.geminal_data
+        if isinstance(geminal, (SD_data, AGPn_data)):
+            for orb in (geminal.orb_data_up_spin, geminal.orb_data_dn_spin):
+                rows = np.asarray(orb.mo_coefficients)
+                if rows.shape[0]:
+                    overlap = np.asarray(compute_overlap_matrix(orb.aos_data))
+                    np.testing.assert_allclose(rows.conj() @ overlap @ rows.T, np.eye(rows.shape[0]), atol=atol, rtol=rtol)
+            if geminal.time_reversal:
+                up = np.asarray(geminal.orb_data_up_spin.mo_coefficients)
+                dn = np.asarray(geminal.orb_data_dn_spin.mo_coefficients)
+                np.testing.assert_array_equal(dn, np.conj(up[: dn.shape[0]]))
+        elif geminal.time_reversal:
+            paired = np.asarray(geminal.lambda_matrix)[:, : geminal.orb_num_dn]
+            np.testing.assert_array_equal(paired, paired.conj().T)
+        if geminal.time_reversal:
+            np.testing.assert_array_equal(np.asarray(geminal.ao_exponents_up), np.asarray(geminal.ao_exponents_dn))
+            np.testing.assert_array_equal(np.asarray(geminal.ao_coefficients_up), np.asarray(geminal.ao_coefficients_dn))
+        j3 = hamiltonian.wavefunction_data.jastrow_data.jastrow_three_body_data
+        if j3 is not None:
+            block = np.asarray(j3.j_matrix)[:, :-1]
+            np.testing.assert_array_equal(block, block.T)
+
+
 def _assert_uniform_mean(inputs, output, expected_leaves):
-    """Averaged leaves equal the NumPy mean of the inputs; every other leaf keeps the first input's bits."""
+    """Averaged leaves equal the NumPy mean of the inputs; every other leaf keeps the first input's bits.
+
+    The MO (and AGPn lambda) leaves of a determinant whose MOs or basis were
+    averaged are the NumPy mean orthonormalized in the averaged basis; see
+    :func:`_assert_orthonormalized_mean`. An AGP pairing matrix is the NumPy
+    mean with its paired block normalized to <G|G> = N_dn.
+    """
     trees = [_without_provenance(_read_tree(path)) for path in inputs]
     out = _read_tree(output)
     differing = {leaf for leaf in trees[0] if any(not _same_bits(trees[0][leaf], tree[leaf]) for tree in trees[1:])}
     assert differing == set(expected_leaves), "the inputs do not change exactly the hand-listed parameters"
     assert set(out[f"/@{_PROVENANCE}leaves"].astype(str)) == differing
     assert _without_provenance(out).keys() == trees[0].keys()
+    groups = _orthonormalized_groups(trees[0], differing)
+    assert sorted(out[f"/@{_PROVENANCE}mo_orthonormalized"].astype(str)) == sorted(groups)
+    rewritten = _rewritten_leaves(groups)
+    _assert_orthonormalized_mean(trees, out, output, groups)
     atol, rtol = get_tolerance_min(_ALL_ZONES, "strict")
     for leaf, first in trees[0].items():
         actual = out[leaf]
+        if leaf in rewritten:
+            assert actual.dtype == first.dtype and actual.shape == first.shape
+            continue
         if leaf not in differing:
             assert _same_bits(actual, first), f"invariant leaf {leaf} was not copied bitwise"
             continue
         stack = np.stack([tree[leaf] for tree in trees])
         assert actual.dtype == first.dtype and actual.shape == first.shape
         work = np.complex128 if np.iscomplexobj(stack) else np.float64
-        np.testing.assert_allclose(actual.astype(work), np.mean(stack.astype(work), axis=0), atol=atol, rtol=rtol, err_msg=leaf)
+        mean = np.mean(stack.astype(work), axis=0)
+        if leaf.endswith("/radial/coefficients"):
+            mean = _unit_norm_contractions(out, leaf, mean)
+        if leaf == f"{_GEM}/lambda_matrix":
+            mean = _normalized_pairing_matrix(output, mean)
+        np.testing.assert_allclose(actual.astype(work), mean, atol=atol, rtol=rtol, err_msg=leaf)
         constant = np.all(stack == stack[0], axis=0)
         np.testing.assert_array_equal(actual[constant], first[constant], err_msg=f"{leaf}: constant elements re-rounded")
+
+
+def _unit_norm_contractions(out, leaf, mean):
+    """The mean contractions, each scaled to unit norm in the averaged exponents (closed-form S_l)."""
+    group = leaf.rsplit("/", 1)[0]
+    alpha = out[f"{group}/exponents"]
+    shells = out[f"{group}/shell_prim_to_shell"].ravel()
+    powers = out[f"{group}/angular_momentum"].ravel() + 1.5
+    scaled = np.array(mean, dtype=np.float64)
+    for shell, power in enumerate(powers):
+        idx = np.flatnonzero(shells == shell)
+        a = alpha[idx]
+        overlap = (2.0 * np.sqrt(np.outer(a, a)) / np.add.outer(a, a)) ** power
+        scaled[idx] /= np.sqrt(scaled[idx] @ overlap @ scaled[idx])
+    return scaled
+
+
+def _normalized_pairing_matrix(output, mean):
+    """The mean AO-basis AGP pairing matrix with its paired block scaled to <G|G> = N_dn (dense AO overlap)."""
+    geminal = Hamiltonian_data.load_from_hdf5(output).wavefunction_data.geminal_data
+    overlap_up = np.asarray(compute_overlap_matrix(geminal.orb_data_up_spin))
+    overlap_dn = np.asarray(compute_overlap_matrix(geminal.orb_data_dn_spin))
+    n = geminal.orb_num_dn
+    paired = mean[:, :n]
+    pair_norm = np.real(np.einsum("ab,ac,cd,bd->", paired.conj(), overlap_up, paired, overlap_dn))
+    scaled = np.array(mean, copy=True)
+    scaled[:, :n] *= np.sqrt(int(geminal.num_electron_dn) / pair_norm)
+    return scaled
 
 
 def _load_every_twist(path):
@@ -348,6 +553,48 @@ def test_average_wf_equals_numpy_mean_and_keeps_invariant_leaves(tmp_path, bases
     assert int(out[f"/@{_PROVENANCE}num_sources"]) == 4
     assert str(out[f"/@{_PROVENANCE}weighting"]) == "uniform"
     _load_every_twist(output)[0].sanity_check()
+    _assert_output_invariants(output)
+
+
+_GEMINAL_RADIAL = {
+    f"{_GEM}/orb_data_{spin}_spin/aos_data/radial/{name}" for spin in ("up", "dn") for name in ("exponents", "coefficients")
+}
+# Each case: base fixture, optimized-parameter flags, and the hand-listed leaves those flags change.
+_ORTHONORMALIZATION_CASES = {
+    "molecular-sd-time-reversal-mo-and-basis": (
+        "molecular-sd",
+        _flags(opt_geminal=True, opt_lambda_basis_exp=True, opt_lambda_basis_coeff=True),
+        {*_MO, *_GEMINAL_RADIAL},
+    ),
+    "n-independent-spin-sd-mo": ("n-independent-spin-sd", _flags(opt_geminal=True), set(_MO)),
+    "n-time-reversal-open-shell-sd-mo": ("n-time-reversal-open-shell-sd", _flags(opt_geminal=True), set(_MO)),
+}
+
+
+@pytest.mark.light
+@pytest.mark.parametrize("case", sorted(_ORTHONORMALIZATION_CASES))
+def test_average_wf_orthonormalizes_the_averaged_determinant(tmp_path, bases, case):
+    """The mean MO rows, not orthonormal in the averaged basis, are made orthonormal with each determinant kept.
+
+    Covers the averaged Gaussian basis (the overlap is that of the mean
+    exponents and coefficients), independent spins and a time-reversal open
+    shell (two-stage, so the dn determinant is kept). The linear relations of
+    the ansatz hold bitwise in the output.
+    """
+    base, flags, expected = _ORTHONORMALIZATION_CASES[case]
+    inputs = _write_steps(bases[base], tmp_path / "steps", flags, 4, seed=1214, scale=1.0e-2, perturb=_tied_perturbed)
+    output = tmp_path / "averaged.h5"
+    result = _average(inputs, output)
+    assert result.exit_code == 0, (result.output, result.exception)
+    _assert_uniform_mean(inputs, output, expected)
+    assert _read_tree(output)[f"/@{_PROVENANCE}mo_orthonormalized"].astype(str).tolist() == [_GEM]
+    _assert_output_invariants(output)
+    # The plain mean is measurably off the orthonormal manifold of the averaged basis.
+    geminal = Hamiltonian_data.load_from_hdf5(output).wavefunction_data.geminal_data
+    trees = [_read_tree(path) for path in inputs]
+    plain = np.mean(np.stack([tree[_MO[0]] for tree in trees]), axis=0)
+    overlap = np.asarray(compute_overlap_matrix(geminal.orb_data_up_spin.aos_data))
+    assert np.max(np.abs(plain @ overlap @ plain.T - np.eye(plain.shape[0]))) > 1.0e-6
 
 
 @pytest.mark.light
@@ -373,6 +620,7 @@ def test_average_wf_twist_equals_numpy_mean_and_round_trips(tmp_path, twist_step
         np.testing.assert_array_equal(
             np.asarray(geminal.orb_data_dn_spin.mo_coefficients), np.conj(up[: geminal.num_electron_dn])
         )
+    _assert_output_invariants(output)
 
 
 @pytest.mark.light
@@ -393,6 +641,7 @@ def test_average_wf_single_input_is_bitwise_identity(tmp_path, bases, twist_step
     assert actual[f"/@{_PROVENANCE}sources"].astype(str).tolist() == [str(source)]
     assert actual[f"/@{_PROVENANCE}steps"].tolist() == [1]
     assert actual[f"/@{_PROVENANCE}leaves"].size == 0
+    assert actual[f"/@{_PROVENANCE}mo_orthonormalized"].size == 0
     _load_every_twist(output)
 
 
@@ -436,7 +685,7 @@ def _refusal_inputs(tmp_path, bases, twist_steps, case):
         assert result.exit_code == 0, result.output
         return [*inputs, *_write_steps(other, tmp_path / "medium", sd_flags, 1, seed=3, first_step=4)], output, "has shape"
     if case == "basis-values":
-        _set_dataset(inputs[1], f"{_GEM}/orb_data_up_spin/aos_data/ao_coefficient_scales", lambda s: s * 1.5)
+        _set_dataset(inputs[1], f"{_GEM}/orb_data_up_spin/aos_data/polynominal_order_x", lambda s: s[::-1])
         return inputs, output, "the basis set differs"
     if case == "frozen-j1-optimization":
         frozen = _write_steps(
@@ -572,17 +821,25 @@ def test_average_wf_warns_when_parameters_do_not_change_together(tmp_path, bases
 
 
 @pytest.mark.light
-@pytest.mark.parametrize("base", ["molecular-sd", "molecular-agp", "molecular-agpn", "molecular-dtn", "pbc-gamma-sd"])
+@pytest.mark.parametrize(
+    "base", ["molecular-sd", "molecular-agp", "molecular-agpn", "molecular-dtn", "pbc-gamma-sd", "n-independent-spin-sd"]
+)
 def test_average_wf_accepts_every_leaf_the_optimizer_updates(tmp_path, bases, base):
     """Every leaf written back by a published variational block is averaged, and no other leaf changes.
 
     For each block of ``get_variational_blocks`` with every optimization flag
-    set, a pair of files that differ only by that block's update (through the
-    production ``apply_block_update`` owners) must average successfully, and
-    the averaged leaves are exactly the leaves the update changed.
+    the optimizer accepts set, a pair of files that differ only by that
+    block's update (through the production ``apply_block_update`` owners) must
+    average successfully, and the averaged leaves are exactly the leaves the
+    update changed. A time-reversal geminal has one AO basis for both spins,
+    so its ``lambda_basis_*`` step moves the up and dn halves together (the
+    tied coordinate); an independent-spin geminal moves them independently.
+    The basis of an AGPn geminal is not optimized (``run_optimize`` refuses it).
     """
     hamiltonian = Hamiltonian_data.load_from_hdf5(bases[base])
     all_flags = dict.fromkeys(_NO_FLAGS, True)
+    if isinstance(hamiltonian.wavefunction_data.geminal_data, AGPn_data):
+        all_flags.update(opt_lambda_basis_exp=False, opt_lambda_basis_coeff=False)
     token = ("average-wf-allowlist", 0)
     wavefunction = hamiltonian.wavefunction_data
     blocks = wavefunction.get_variational_blocks(state_token=token, **all_flags)
@@ -597,7 +854,7 @@ def test_average_wf_accepts_every_leaf_the_optimizer_updates(tmp_path, bases, ba
     rng = np.random.default_rng(3)
     checked = 0
     for index, block in enumerate(blocks):
-        updated = _perturbed(block, rng, 1.0e-2)
+        updated = _tied_perturbed(block, rng, 1.0e-2)
         moved = identity.replace(
             jastrow_data=identity.jastrow_data.apply_block_update(updated),
             geminal_data=identity.geminal_data.apply_block_update(updated),
@@ -609,6 +866,15 @@ def test_average_wf_accepts_every_leaf_the_optimizer_updates(tmp_path, bases, ba
         changed = {leaf for leaf in first if not _same_bits(first[leaf], second[leaf])}
         if not changed:  # e.g. SD / AGPn orbital-basis blocks are published but not written back
             continue
+        if block.name.startswith("lambda_basis"):
+            # One basis for both spins under time reversal; independent spins move each basis on its own.
+            radial = sorted(
+                leaf for leaf in changed if leaf.endswith("/radial/exponents") or leaf.endswith("/radial/coefficients")
+            )
+            up = [second[leaf] for leaf in radial if "orb_data_up_spin" in leaf]
+            dn = [second[leaf] for leaf in radial if "orb_data_dn_spin" in leaf]
+            assert len(up) == len(dn) == 1, (block.name, radial)
+            assert np.array_equal(up[0], dn[0]) == bool(moved.geminal_data.time_reversal), block.name
         output = tmp_path / f"average_{index}.h5"
         result = _average([reference, candidate], output)
         assert result.exit_code == 0, (block.name, result.stderr)
@@ -648,11 +914,12 @@ def _inject_mean(hamiltonian, inputs):
 @pytest.mark.gdd_electron_configuration(mode="required", position_source="seeded-random")
 @pytest.mark.parametrize("layout", ["molecular-sd", "pbc-gamma-sd"])
 def test_average_wf_output_evaluates_the_mean_parameter_wavefunction(tmp_path, bases, layout):
-    """The averaged file reloads and gives a finite ln|Psi| equal to the NumPy-mean-parameter wavefunction.
+    """The averaged file reloads and is the NumPy-mean-parameter wavefunction up to a constant factor.
 
-    The determinant needs only the averaged coefficients, so no
-    re-orthonormalization is applied; for a single determinant a row
-    re-orthonormalization would only rescale Psi by a constant.
+    The mean MO rows are orthonormalized in the averaged AO overlap, which for
+    a single determinant only rescales Psi: ln|Psi| differs from that of the
+    NumPy-mean J1/J2/J3 and MO coefficients set directly by the same constant
+    at every configuration, and the output rows are orthonormal.
     """
     flags = _flags(opt_J1_param=layout == "molecular-sd", opt_J2_param=True, opt_J3_param=True, opt_geminal=True)
     inputs = _write_steps(bases[layout], tmp_path / "steps", flags, 5, seed=4)
@@ -665,6 +932,7 @@ def test_average_wf_output_evaluates_the_mean_parameter_wavefunction(tmp_path, b
     center = np.asarray(averaged.structure_data.positions)
     geminal = averaged.wavefunction_data.geminal_data
     atol, rtol = get_tolerance_min(("ao_eval", "mo_eval", "det_eval", "jastrow_eval", "wf_eval"), "strict")
+    actuals, expecteds = [], []
     for _ in range(3):
         r_up = center[rng.integers(len(center), size=geminal.num_electron_up)] + rng.normal(
             scale=0.7, size=(geminal.num_electron_up, 3)
@@ -675,7 +943,12 @@ def test_average_wf_output_evaluates_the_mean_parameter_wavefunction(tmp_path, b
         actual = float(evaluate_ln_wavefunction(averaged.wavefunction_data, r_up, r_dn))
         expected = float(evaluate_ln_wavefunction(reference, r_up, r_dn))
         assert np.isfinite(actual)
-        np.testing.assert_allclose(actual, expected, atol=atol, rtol=rtol)
+        actuals.append(actual)
+        expecteds.append(expected)
+    # One constant shift (the orthonormalization factor) maps the mean-parameter ln|Psi| onto the output's.
+    shift = actuals[0] - expecteds[0]
+    np.testing.assert_allclose(actuals, np.asarray(expecteds) + shift, atol=atol, rtol=rtol)
+    _assert_output_invariants(output)
 
 
 def _run_jqmc(root, monkeypatch, payload):

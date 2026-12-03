@@ -271,6 +271,15 @@ $$
 
 Here $\odot$ represents the algebraic Hadamard product, $(A\odot A)_{ij} = A_{ij}\,A_{ij}$ (no complex conjugation). Notice that $\sum_l \nabla_l^2 \ln D(\vec{x})$ is a scalar value.
 
+The term $-\bigl(\vec{\nabla}_l \ln D\bigr)\cdot\bigl(\vec{\nabla}_l \ln D\bigr)$ of $\nabla_l^2 \ln D$ cancels against the same term of $\vec{W}\cdot\vec{W}$. jQMC therefore does not form $\nabla_l^2 \ln D$ for the kinetic energy; it assembles, per electron,
+
+$$
+K_l(\vec{x}) = -\frac{1}{2}\Bigl[\frac{\nabla_l^2 D(\vec{x})}{D(\vec{x})} + \nabla_l^2 J(\vec{x})
++ \vec{\nabla}_l J(\vec{x})\cdot\bigl(\vec{\nabla}_l J(\vec{x}) + 2\,\vec{\nabla}_l \ln D(\vec{x})\bigr)\Bigr],
+$$
+
+where $\nabla_l^2 D/D$ is the trace term above, $\bigl(F^{(\nabla^2,\uparrow)}F^{-1}\bigr)_{l,l}$ or $\bigl(F^{-1}F^{(\nabla^2,\downarrow)}\bigr)_{l,l}$, and all products are algebraic. Near a node of the determinant, where $F$ has a small singular value $\sigma$, $\bigl(\vec{\nabla}_l \ln D\bigr)\cdot\bigl(\vec{\nabla}_l \ln D\bigr)$ is of order $1/\sigma^{2}$ while $K_l$ is of order $1/\sigma$; subtracting that term and adding it back would leave a rounding error of order $\epsilon/\sigma^{2}$, a relative error of order $\epsilon\,\mathrm{cond}(F)$. The direct form never forms the term and carries no such error.
+
 The gradients and Laplacians of geminals can be computed from those of atomic orbitals or molecular orbitals:
 
 $$
@@ -392,8 +401,7 @@ $$
 $$
 
 This is a scalar value. jQMC evaluates the per-electron gradients and
-Laplacians of the Jastrow terms in closed form; automatic differentiation
-with JAX is used to cross-check them in the test suite.
+Laplacians of the Jastrow terms in closed form.
 
 ### Kinetic-energy assembly for complex $\Psi$
 
@@ -448,7 +456,7 @@ A periodic cell must be neutral. If `n_electron` is supplied, construction check
 
 ### Ewald settings
 
-Ewald setup uses `eta`, real-space cutoff `r_real_cut`, and reciprocal cutoff `g_max`. Users normally set only `ewald_tol` (default `1e-10`); automatic selection derives the three scalars from it. Tighter tolerance increases cutoffs. For neutral cells `eta` is a cost parameter, not an energy parameter. Detailed truncation-error and automatic-selection formulation is work in progress.
+Ewald setup uses `eta`, real-space cutoff `r_real_cut`, and reciprocal cutoff `g_max`. Users normally set only `ewald_tol` (default `1e-10`); automatic selection derives the three scalars from it. Tighter tolerance increases cutoffs. `ewald_tol` must be finite with `0 < ewald_tol <= exp(-1)` (about 0.368); other values are rejected with an error. For neutral cells `eta` is a cost parameter, not an energy parameter. Detailed truncation-error and automatic-selection formulation is work in progress.
 
 ### Save, reload and vacuum slabs
 
@@ -473,7 +481,7 @@ Input keys are optional in the `[coulomb]` section of the `jqmc` TOML input:
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `mpc` | `false` | Accumulate the MPC correction. Requires a periodic Hamiltonian. |
-| `mpc_cutoff` | `30.0` (Ha) | Reciprocal-space kinetic-energy cutoff of the MPC kernel and density grid. Convergence parameter: double it until `dE_MPC` stops moving. |
+| `mpc_cutoff` | `30.0` (Ha) | Reciprocal-space kinetic-energy cutoff of the MPC kernel and density grid. Convergence parameter: double it until `dE_MPC` stops moving. Must be finite and at least `0.5 * G_min^2`, the first non-zero reciprocal shell of the cell (`G_min` the length of the shortest non-zero reciprocal lattice vector); a smaller value keeps only `G = 0` and is rejected. |
 
 `mpc = true` is supported for `job_type = mcmc`, `lrdmc-bra` and `lrdmc-tau` (single twist and twist-averaged); it is rejected for `job_type = vmc`, because wavefunction optimization does not publish a final MPC estimate. Run an MCMC or LRDMC sampling job after optimization. Output reports `dE_MPC` and corrected total `E_MPC`; Python API getters are `get_dE_mpc` and `get_E_mpc` of the MCMC / LRDMC drivers, next to Ewald `get_E`.
 
@@ -682,7 +690,7 @@ radius $r_{i,I}$ centered on $\mathbf{R}_I$ -- the radial coordinate
 is unchanged. The polyhedron is randomly rotated at each MCMC /
 LRDMC measurement. The Haar sampler draws three independent
 $u_0,u_1,u_2\sim U[0,1)$ and forms
-$R=R_z(\alpha)R_y(\beta)R_x(\gamma)$ with
+$R=R_z(\gamma)R_y(\beta)R_x(\alpha)$ with
 $\alpha=2\pi u_0$, $\beta=\arcsin(2u_1-1)$, and $\gamma=2\pi u_2$;
 the implementation returns $R_T=R^T$. Two uniformly sampled angles are
 not a Haar rotation. LRDMC uses independent random keys for its kinetic

@@ -14,7 +14,7 @@ required_evidence:
 - verdict_method: VM-IMPL-BACKEND-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_mcmc_raw_ao_rank.py::test_native_mcmc_raw_ao_agp_matches_xla
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {pattern_id: WF-PATTERN-007, expected_rank: 7}
     - {pattern_id: WF-PATTERN-013, expected_rank: 8}

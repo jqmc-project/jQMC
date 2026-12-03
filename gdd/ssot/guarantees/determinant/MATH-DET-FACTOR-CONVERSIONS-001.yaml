@@ -187,7 +187,7 @@ required_evidence:
             - det_eval
   - pytest_node: tests/test_jqmc_kernel/test_geminal_factor_conversion.py::TestAOToMOFactorConversion::test_independent_complex_bilinear_round_trip_with_unpaired
     executable_checks:
-      d8-n-124:
+      pair-n-124:
         site: tests/test_jqmc_kernel/test_geminal_factor_conversion.py::TestAOToMOFactorConversion.test_independent_complex_bilinear_round_trip_with_unpaired#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -199,13 +199,13 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-TIGHT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-PYTHON-FP64-TIGHT-R-PYTHON-FP64-LOOSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-TIGHT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-PYTHON-FP64-TIGHT-R-PYTHON-FP64-LOOSE-001
   - pytest_node: tests/test_jqmc_kernel/test_geminal_factor_conversion.py::TestAOToMOFactorConversion::test_truncated_open_shell_retains_spectrum_and_orthogonal_unpaired_rows
     executable_checks:
-      d8-n-125:
+      pair-n-125:
         site: tests/test_jqmc_kernel/test_geminal_factor_conversion.py::TestAOToMOFactorConversion.test_truncated_open_shell_retains_spectrum_and_orthogonal_unpaired_rows#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -217,11 +217,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-TIGHT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-PYTHON-FP64-TIGHT-R-PYTHON-FP64-LOOSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-TIGHT-R-PYTHON-FP64-LOOSE-001
-      d8-n-126:
+            pair: TOL-PAIR-PYTHON-FP64-TIGHT-R-PYTHON-FP64-LOOSE-001
+      pair-n-126:
         site: tests/test_jqmc_kernel/test_geminal_factor_conversion.py::TestAOToMOFactorConversion.test_truncated_open_shell_retains_spectrum_and_orthogonal_unpaired_rows#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -229,18 +229,18 @@ required_evidence:
           expression: occupations
         reference:
           role: source-reference-value
-          expression: np.array([5.0, 4.0, 3.0, 0.0])
+          expression: retained * np.sqrt(2.0 / np.sum(retained**2))
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-TIGHT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-PYTHON-FP64-TIGHT-R-PYTHON-FP64-LOOSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-TIGHT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-PYTHON-FP64-TIGHT-R-PYTHON-FP64-LOOSE-001
   - pytest_node: tests/test_jqmc_kernel/test_geminal_factor_conversion.py::TestMOToAGPnFactorConversion::test_independent_complex_svd_absorption_preserves_dense_geminal
   - pytest_node: tests/test_jqmc_kernel/test_geminal_factor_conversion.py::TestMOToAGPnFactorConversion::test_real_gamma_indefinite_core_and_first_update_keep_signed_occupations
     executable_checks:
-      d8-n-127:
+      pair-n-127:
         site: tests/test_jqmc_kernel/test_geminal_factor_conversion.py::TestMOToAGPnFactorConversion.test_real_gamma_indefinite_core_and_first_update_keep_signed_occupations#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -252,11 +252,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-TIGHT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-PYTHON-FP64-TIGHT-R-PYTHON-FP64-LOOSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-TIGHT-R-PYTHON-FP64-LOOSE-001
-      d8-n-128:
+            pair: TOL-PAIR-PYTHON-FP64-TIGHT-R-PYTHON-FP64-LOOSE-001
+      pair-n-128:
         site: tests/test_jqmc_kernel/test_geminal_factor_conversion.py::TestMOToAGPnFactorConversion.test_real_gamma_indefinite_core_and_first_update_keep_signed_occupations#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -268,10 +268,10 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-TIGHT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-PYTHON-FP64-TIGHT-R-PYTHON-FP64-LOOSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-TIGHT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-PYTHON-FP64-TIGHT-R-PYTHON-FP64-LOOSE-001
       signed-lambda-diag-step-stored:
         site: tests/test_jqmc_kernel/test_geminal_factor_conversion.py::TestMOToAGPnFactorConversion.test_real_gamma_indefinite_core_and_first_update_keep_signed_occupations#exact-comparison-2
         comparator: numpy.testing.assert_array_equal
@@ -286,8 +286,8 @@ required_evidence:
         actual: {role: source-computed-value, expression: _represented_ao(stepped)}
         reference: {role: numpy-mo-factor-product-with-signed-occupations, expression: C_stepped.T @ np.diag(stepped_occupations) @ C_stepped}
         precision:
-          full: {policy: CMP-SOURCE-CENTRAL-PAIR-001, pair: TOL-D8-PYTHON-FP64-TIGHT-R-PYTHON-FP64-LOOSE-001}
-          mixed: {policy: CMP-SOURCE-CENTRAL-PAIR-001, pair: TOL-D8-PYTHON-FP64-TIGHT-R-PYTHON-FP64-LOOSE-001}
+          full: {policy: CMP-SOURCE-CENTRAL-PAIR-001, pair: TOL-PAIR-PYTHON-FP64-TIGHT-R-PYTHON-FP64-LOOSE-001}
+          mixed: {policy: CMP-SOURCE-CENTRAL-PAIR-001, pair: TOL-PAIR-PYTHON-FP64-TIGHT-R-PYTHON-FP64-LOOSE-001}
 - verdict_method: VM-ERROR-DISPOSITION-001
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_geminal_factor_conversion.py::TestMOToAGPnFactorConversion::test_rank_truncation_preconditions

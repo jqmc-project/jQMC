@@ -17,7 +17,7 @@ required_evidence:
 - verdict_method: VM-IMPL-BACKEND-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_richer_production_drivers.py::test_native_mcmc_random_mesh_energies_match_haar_recompute
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {pattern: mol_ecp_sphe_j12, complex_chunk: false}
     - {pattern: twist_sphepgto_j12, complex_chunk: true}
@@ -29,4 +29,3 @@ required_evidence:
         reference: {role: xla-energy-at-scipy-haar-rotation, expression: reference}
         precision:
           full: {policy: CMP-XLA-RUST-STRICT-001, zones: [ao_eval, jastrow_eval, det_eval, coulomb, wf_kinetic]}
-          mixed: {policy: CMP-XLA-RUST-STRICT-001, zones: [ao_eval, jastrow_eval, det_eval, coulomb, wf_kinetic]}

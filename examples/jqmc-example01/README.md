@@ -130,7 +130,7 @@ to a jQMC wave function:
 ```bash
 cd 02vmc_JSD
 cp ../01DFT/water_ccecp_ccpvtz.h5 .
-jqmc-tool trexio convert-to water_ccecp_ccpvtz.h5 -j2 1.0 -j3 mo
+jqmc-tool trexio convert-to water_ccecp_ccpvtz.h5 -j2 1.0 -j3 ao-small
 ```
 
 ```text
@@ -140,9 +140,10 @@ Hamiltonian data is saved in hamiltonian_data.h5.
 
 The generated `hamiltonian_data.h5` is a wave-function file in the jQMC
 format. `-j2` sets the initial value of the two-body Jastrow parameter and
-`-j3` the basis of the three-body Jastrow factor: `mo` uses the molecular
-orbitals (its matrix starts at zero), the `ao-*` choices use subsets of the
-atomic orbitals (see the command-line reference).
+`-j3` selects the GTO/pGTO atomic-orbital basis of the three-body Jastrow
+factor. The `ao-small`, `ao-medium`, and `ao-large` choices use progressively
+larger shell subsets; `ao` and `ao-full` use the full AO basis (see the
+command-line reference).
 
 Settings in `vmc.toml`: every optimization step samples 500 measurements per
 walker (4 walkers per rank), discards 30 and uses 10 bins; `delta = 0.15` is
@@ -196,10 +197,11 @@ mpirun -np 128 jqmc vmc.toml > out_vmc 2> out_vmc.e
 ```
 
 With 128 ranks one optimization step took 11 s (55 min for 300 steps).
-Check the convergence with `jqmc-tool`:
+Check the convergence with `jqmc-tool`, which reads the optimization steps
+that `jqmc` recorded in `jqmc_output.jsonl` in the working directory:
 
 ```bash
-jqmc-tool vmc analyze-output out_vmc
+jqmc-tool vmc analyze-output jqmc_output.jsonl
 ```
 
 ```text
@@ -250,7 +252,7 @@ around -17.09 Ha; the dumps after step ~50 are converged.
 You can also plot the energy and forces:
 
 ```bash
-jqmc-tool vmc analyze-output out_vmc -p -s vmc.jpg
+jqmc-tool vmc analyze-output jqmc_output.jsonl -p -s vmc.jpg
 ```
 
 ![VMC optimization](02vmc_JSD/vmc.jpg)
@@ -262,8 +264,9 @@ If an optimization has not converged, restart it: set `restart = true` in
 `hamiltonian_data_opt_step_N.h5` dumps continue the step numbering. Do not
 change `num_mcmc_per_measurement`, `Dt`, `epsilon_AS`, `mcmc_seed` or
 `number_of_walkers`: they are restored from `restart.h5`.
-`jqmc-tool vmc analyze-output out_vmc out_vmc_cont` analyzes both runs
-together. (This run did not need a restart.)
+The restart appends its run to `jqmc_output.jsonl`, so
+`jqmc-tool vmc analyze-output jqmc_output.jsonl` analyzes both runs together.
+(This run did not need a restart.)
 
 ## Compute Energy (MCMC)
 

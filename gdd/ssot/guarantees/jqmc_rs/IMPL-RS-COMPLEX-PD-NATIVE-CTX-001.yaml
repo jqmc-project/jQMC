@@ -16,7 +16,7 @@ required_evidence:
 - verdict_method: VM-IMPL-ROUTE-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_param_grad_el.py::test_complex_pd_adapter_native_ctx_matches_free_kernels
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {method: el_ecp_j1}
     - {method: el_ecp_j2}

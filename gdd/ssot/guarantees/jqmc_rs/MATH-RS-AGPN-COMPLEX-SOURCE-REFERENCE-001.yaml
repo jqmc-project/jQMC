@@ -11,7 +11,8 @@ plain_language: Before anchoring Rust parity, XLA analytical optimizer sources f
   not its analytical parameter-gradient implementation; AO, spatial kinetic and ECP forward evaluators remain shared.
   Both real and imaginary output components are differentiated in the same precision. Complex unpaired parameters
   also require the imaginary-coordinate derivative to equal i times the holomorphic source. Projecting away the
-  imaginary output must fail the same comparison. Real parameter domains, log-absolute diagnostics and LRDMC fixed-phase
+  imaginary output must fail the same comparison. The automatic-differentiation debug of the complex ln(Psi) source
+  equals the same log reference on the same three inputs. Real parameter domains, log-absolute diagnostics and LRDMC fixed-phase
   projection are distinct quantities and are not redefined by this guarantee. All original Full and Mixed real-coordinate
   AD cases, strict/medium comparison bands and capability controls remain because lambda-dependent reference and
   production arithmetic reaching claimed outputs is FP64 conditional on frozen orbital/background inputs. Independent
@@ -51,6 +52,48 @@ required_evidence:
         comparator: numpy.testing.assert_allclose
         actual:
           role: xla-analytical-complex-parameter-source
+          expression: actual[name]
+        reference:
+          role: same-precision-real-coordinate-forward-ad
+          expression: expected
+        precision:
+          full:
+            policy: CMP-ZONE-ALLCLOSE-STRICT-001
+            zones:
+            - ao_eval
+            - mo_eval
+            - mo_grad
+            - mo_lap
+            - det_grad_lap
+            - wf_kinetic
+            - jastrow_grad_lap
+          mixed:
+            policy: CMP-ZONE-ALLCLOSE-MEDIUM-001
+            zones:
+            - ao_eval
+            - mo_eval
+            - mo_grad
+            - mo_lap
+            - det_grad_lap
+            - wf_kinetic
+            - jastrow_grad_lap
+  - pytest_node: tests/test_jqmc_kernel/test_agpn_complex_derivative_reference.py::test_agpn_complex_autodiff_ln_psi_source_matches_real_coordinate_reference
+    required_precision_modes:
+    - full
+    - mixed
+    required_parameter_cases:
+    - case: closed-real
+      fixture_path: tests/trexio_example_files/H4_pbc_ae_k025_cart.h5
+    - case: open-real
+      fixture_path: tests/qe_example_files/O-lsda_k025/out/o_k025.save
+    - case: open-complex
+      fixture_path: tests/qe_example_files/O-lsda_k025/out/o_k025.save
+    executable_checks:
+      autodiff-complex-real-coordinate-reference:
+        site: tests/test_jqmc_kernel/test_agpn_complex_derivative_reference.py::test_agpn_complex_autodiff_ln_psi_source_matches_real_coordinate_reference#comparison-1
+        comparator: numpy.testing.assert_allclose
+        actual:
+          role: xla-autodiff-complex-parameter-source
           expression: actual[name]
         reference:
           role: same-precision-real-coordinate-forward-ad

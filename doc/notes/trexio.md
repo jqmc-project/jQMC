@@ -51,6 +51,8 @@ def read_trexio_file(
     trexio_file: str,
     store_tuple: bool = False,
     twist_ik: int | None = None,
+    *,
+    orbital_selection: str = "integer",
 ) -> tuple[
     Structure_data,
     AOs_sphe_gto_data | AOs_cart_gto_data
@@ -69,6 +71,7 @@ def read_trexio_file(
 *   `trexio_file` (str): The file path to the TREXIO file (typically `.h5`).
 *   `store_tuple` (bool, default=`False`): If `True`, stores list-like fields as tuples, which makes the returned objects immutable. `jqmc-tool trexio convert-to` uses `True`. Loading is slower with `True`; the choice does not change the physical content.
 *   `twist_ik` (int or `None`, default=`None`): Select a zero-based k-point from a multi-k TREXIO file. `None` selects row zero; when more than one row is present, the loader emits a warning.
+*   `orbital_selection` (str, keyword-only, default=`"integer"`): Select occupied orbitals using `"integer"` or, for periodic files, `"occupation"`. See {ref}`sec:orbital_selection` for the selection rules.
 
 **Returns:**
 
@@ -112,6 +115,11 @@ The wrapper distinguishes between Cartesian and Spherical Harmonic basis sets vi
     `AOs_cart_gto_data` or `AOs_cart_pgto_data` object, depending on the boundary
     condition.
 
+**AO normalization:** any distribution of the AO normalization over
+`basis.prim_factor`, `basis.shell_factor` and `ao.normalization` is accepted;
+the AOs, the MO coefficients and the stored contractions follow the
+conventions of sec. {ref}`subsec:ao_unit_norm`.
+
 **Spherical Harmonics:**
 *   If `ao_cartesian` is false, an `AOs_sphe_gto_data` or
     `AOs_sphe_pgto_data` object is initialized.
@@ -127,8 +135,21 @@ The wrapper distinguishes between Cartesian and Spherical Harmonic basis sets vi
     *   **Unrestricted (UHF)**: Used whenever `spin_dependent` is true, including broken-symmetry cases with equal electron counts. Alpha and beta coefficients are read separately.
 *   **Occupation selection**: `SD_data` stores exactly
     $N_\uparrow$/$N_\downarrow$ occupied rows selected from the TREXIO
-    occupations. The single- and multi-twist loaders apply this same rule;
-    virtual TREXIO bands never enter canonical SD storage.
+    occupations by `orbital_selection` ({ref}`sec:orbital_selection`). The
+    default `integer` takes the occupied rows of integer occupations and
+    refuses fractional periodic occupations; `occupation` takes, per spin, the
+    rows of largest clipped occupation (a restricted row counts both spins:
+    it is ordered by `min(max(f, 0), 2)` and its down spin holds `f - 1`), with
+    $N_\uparrow$/$N_\downarrow$ the file's `electron_up_num` /
+    `electron_dn_num`, and is available for periodic files only. The single-
+    and multi-twist loaders and the tiled reader (over the whole coset) apply
+    the same rule; virtual TREXIO bands never enter canonical SD storage.
+*   **Orthonormalization**: the selected occupied rows are orthonormalized in
+    the AO overlap of their basis (a L\"owdin step, paired rows first for a
+    restricted open shell), so every determinant changes by a constant factor
+    only and the stored MOs follow the MO orthonormality convention of
+    sec. {ref}`subsec:ao_unit_norm`. Rows of a PySCF file are orthonormal to
+    round-off already; linearly dependent selected rows are refused.
 
 #### 5. Time-reversal pairing of the spin channels
 
@@ -183,8 +204,7 @@ The file needs at least two k-points. An `ao*` J3 basis (`-j3 ao`, `ao-small`,
 `ao-medium`, `ao-large` or `ao-full`) is built once from the file's AO basis,
 which is common to all k-points, in its spherical or Cartesian form. The Bloch
 phase is removed, so the J3 basis is an ordinary periodic GTO basis, and every
-twist shares the same J3 basis and matrix. `-j3 mo` is rejected: MO orbitals
-differ from one twist to another, so they cannot form one shared J3 basis.
+twist shares the same J3 basis and matrix.
 `--ao-conv-to` is not available. Every twist, including $\Gamma$, uses
 the complex Bloch determinant representation. The output selects the twist-averaged
 calculation in `jqmc` in the same way as a `jqmc-tool qe --twist-average` file.
@@ -200,3 +220,10 @@ instead; see {doc}`ao` and {doc}`workflows`.
     *   Core charges ($Z_{\text{core}}$)
     *   Angular momentum limits
     *   Exponents, coefficients, and powers ($n$) for the Gaussian expansion of the potential.
+*   A physical ECP whose local channel is absent from the file is completed
+    with an explicit zero local term. A PySCF "vanishing ECP" on an
+    all-electron atom is different: when `z_core` is zero and every term on
+    that atom has a zero coefficient, the terms are placeholders and are
+    removed. The atom remains all-electron for the Coulomb interaction, the
+    nearest-ECP projector selection and the J_DTN Kato cusp. A zero-core ECP
+    with any nonzero potential term remains an ECP.

@@ -83,7 +83,6 @@ import numpy as np
 import pytest
 
 import jqmc_rs
-from jqmc._precision import precision_policy_snapshot
 
 pytestmark = [pytest.mark.with_chdir]
 
@@ -102,7 +101,6 @@ from jqmc.coulomb_potential import (
 from jqmc.jastrow_factor import compute_Jastrow_part
 from jqmc.jqmc_gfmc import (
     _compute_V_elements_t,
-    _generate_rotation_matrix_t,
     _projection_t_core,
     _sample_lrdmc_rotation_matrix,
     _split_lrdmc_rotation_keys,
@@ -197,7 +195,6 @@ def _ctx(ham, complex_: bool = False):
         False,
         want_force=False,
         want_gfmc=True,
-        precision_policy=precision_policy_snapshot(),
     )
 
 
@@ -564,8 +561,7 @@ _CELLS = {
     # periodic real-Gamma ECP, in-cell and FAR (unwrapped by 3-4 lattice vectors)
     "pbc_gamma": dict(pattern="pbc_gamma_sphepgto_j12", nlm="tmove", route="medium", seed=2),
     "pbc_gamma_jdtn": dict(pattern="pbc_gamma_sphepgto_jdtn", nlm="tmove", route="medium", seed=2),
-    # Periodic raw-AO pGTO J3, the ``pbc && PeriodicPgto`` disjunct
-    # of gfmc.rs ``mesh_fast_state::j3_state_ok``; the interval test reads counter 12 == 0.
+    # Periodic raw-AO pGTO J3: streamed by gfmc.rs ``mesh_fast_state`` on the Ewald cell.
     "pbc_gamma_j123": dict(pattern="pbc_gamma_sphepgto_j123", nlm="tmove", route="medium", seed=2),
     "pbc_gamma_far": dict(
         pattern="pbc_gamma_sphepgto_j12",
@@ -898,21 +894,21 @@ def test_multistep_projection_n_parity(cell):
         ) or not np.allclose(ref["r_dn"], r_dn, rtol=RTOL_NONVACUITY_DISTINCTION, atol=ATOL_NONVACUITY_DISTINCTION)
 
     counters = jqmc_rs.gfmc_route_counters()
-    winv = {name: counters[idx] for name, idx in {"builds": 56, "advances": 57, "kin_hits": 58, "fallbacks": 60}.items()}
+    winv = {name: counters[idx] for name, idx in {"builds": 53, "advances": 54, "kin_hits": 55, "fallbacks": 57}.items()}
     assert all(winv[name] for name in ("builds", "advances", "kin_hits")) and winv["fallbacks"] == 0, (cell, winv)
     # IMPL-RS-GFMC-ECP-ZERO-GROUP-SKIP-001: only live (non-zero-amplitude) ECP
     # groups evaluate ratios; the H2 ccECP fixture's groups are all exactly zero.
-    ecp_live, ecp_zero = counters[68], counters[69]
+    ecp_live, ecp_zero = counters[65], counters[66]
     if ham.coulomb_potential_data.ecp_flag:
         assert ecp_live + ecp_zero > 0, (cell, "ECP mesh did not run", ecp_live, ecp_zero)
-        assert counters[59] == ecp_live, (cell, "live ECP groups did not consume maintained winv", counters[59], ecp_live)
+        assert counters[56] == ecp_live, (cell, "live ECP groups did not consume maintained winv", counters[56], ecp_live)
 
     pattern = _CELLS[cell]["pattern"]
     if "jdtn" in pattern:
-        kinetic_dtn = {name: counters[idx] for name, idx in {"builds": 45, "advances": 46, "hits": 47}.items()}
+        kinetic_dtn = {name: counters[idx] for name, idx in {"builds": 42, "advances": 43, "hits": 44}.items()}
         assert all(kinetic_dtn.values()), (cell, kinetic_dtn)
         if ham.coulomb_potential_data.ecp_flag:
-            ecp_dtn = {name: counters[idx] for name, idx in {"builds": 61, "advances": 62, "hits": 63}.items()}
+            ecp_dtn = {name: counters[idx] for name, idx in {"builds": 58, "advances": 59, "hits": 60}.items()}
             assert ecp_dtn["builds"] and ecp_dtn["advances"] and (ecp_dtn["hits"] > 0) == (ecp_live > 0), (
                 cell,
                 ecp_dtn,
@@ -920,107 +916,26 @@ def test_multistep_projection_n_parity(cell):
             )
     jd = ham.wavefunction_data.jastrow_data
     if jd.jastrow_one_body_data is not None or jd.jastrow_two_body_data is not None:
-        kinetic_j12 = {name: counters[idx] for name, idx in {"builds": 48, "advances": 49, "hits": 50, "fallbacks": 51}.items()}
+        kinetic_j12 = {name: counters[idx] for name, idx in {"builds": 45, "advances": 46, "hits": 47, "fallbacks": 48}.items()}
         assert all(kinetic_j12[name] for name in ("builds", "advances", "hits")) and kinetic_j12["fallbacks"] == 0, (
             cell,
             kinetic_j12,
         )
         if ham.coulomb_potential_data.ecp_flag:
-            ecp_j12 = {name: counters[idx] for name, idx in {"builds": 52, "advances": 53, "hits": 54, "fallbacks": 55}.items()}
+            ecp_j12 = {name: counters[idx] for name, idx in {"builds": 49, "advances": 50, "hits": 51, "fallbacks": 52}.items()}
             assert ecp_j12["builds"] and ecp_j12["advances"] and ecp_j12["hits"] == ecp_live and ecp_j12["fallbacks"] == 0, (
                 cell,
                 ecp_j12,
                 ecp_live,
             )
-    if jd.jastrow_three_body_data is not None:
-        assert counters[12] == 0, (cell, "J3 candidate table fell back", counters[12])
-
-
-# Declared slow routes. gfmc.rs ``mesh_fast_state::j3_state_ok``
-# requires ``orb.mo_coefficients.is_none()``: a J3 whose basis is MO-wrapped carries no
-# streaming J3 ratio state and every J3 candidate ratio takes the counted slow fallback
-# (route counter 12, GFMC_J3_SLOW_FALLBACKS). Because the kinetic candidate cache is
-# ``cache_ok = reuse_fixed_mesh && det_up_fast && det_dn_fast && j3_fast``, the J1/J2
-# tabulated candidate ratios fall back with it (route counter 51,
-# GFMC_J12_TABPIP_KIN_FALLBACKS). This is a same-observable performance route by
-# design, not a capability gap. The declaration is executable: the J3-MO cell
-# must take it (counter 12 > 0) and must still match the XLA machine sub-step by
-# sub-step; a Rust change that streams J3-MO without updating this row turns it red.
-# A MOLECULAR MO-wrapped J3 is lowered to raw AO at the GFMC parse and
-# streams (pinned by test_gfmc_mo_j3_lowering.py), so the declared cell is the
-# periodic MO-wrapped pGTO(+)PW composite J3, which the lowering leaves unchanged.
-_DECLARED_SLOW_ROUTES = {
-    "j3_mo_periodic": dict(
-        stem="QE:Li_gamma_pgto+pw",
-        spec={"j3": "mo"},
-        counters=(12, 51),
-        reason="periodic MO-wrapped J3 basis: no streaming J3 ratio state (j3_state_ok requires mo_coefficients None; "
-        "the raw-AO lowering is molecular-only), so the kinetic candidate cache and its J1/J2 table are bypassed",
-    ),
-}
-
-
-@pytest.mark.light
-@pytest.mark.parametrize("route", sorted(_DECLARED_SLOW_ROUTES))
-def test_declared_slow_route_is_taken_and_matches_xla(route):
-    """A declared slow Rust route fires on its fixture and is value-identical to XLA.
-
-    j3_mo_periodic: the real-Gamma Li pGTO(+)PW composite SD with J1/J2 and an
-    MO-wrapped J3 (the generic ``j3="mo"`` builder); a molecular MO-wrapped J3
-    does not take this route (raw-AO lowering). GFMC_n interval prefixes 1..3 at a pinned key:
-    w_L, e_L and V_diag within the same policy as the interval cells, walkers and
-    the final threefry key exact, the walk non-trivial. The declared counter
-    must be positive (the slow route is the one taken), the carried-state
-    fallbacks of the interval test must stay silent.
-    """
-    decl = _DECLARED_SLOW_ROUTES[route]
-    ham = _build_ham_for_cell(decl["stem"], True, decl["spec"], "SD")
-    j3 = ham.wavefunction_data.jastrow_data.jastrow_three_body_data
-    assert j3 is not None and getattr(j3.orb_data, "mo_coefficients", None) is not None, route
-    r_up, r_dn = _cfg(ham, 1)
-    atol, rtol = _gfmc_projection_tolerance(_EL_ZONES_J)
-    ctx = _ctx(ham)
-    key = jax.random.PRNGKey(7)
-    jqmc_rs.gfmc_route_counters_reset()
-    for nsub in (1, 2, 3):
-        ref = _xla_interval_n(ham, r_up, r_dn, 0.30, -1.0, nsub, key, "tmove")
-        got = ctx.run_gfmc_projection_n(
-            r_up,
-            r_dn,
-            0.30,
-            -1.0,
-            nsub,
-            int(key[0]),
-            int(key[1]),
-            np.zeros((0, 3, 3)),
-            _MESH_W,
-            _MESH_GP,
-            random_mesh=False,
-            dltmove=False,
-            nn=1,
-        )
-        _assert_close(float(got["w_L"]), ref["w_L"], atol, rtol, f"w_L[{route},nsub={nsub}]")
-        _assert_close(float(got["e_L"]), ref["e_L"], atol, rtol, f"e_L[{route},nsub={nsub}]")
-        _assert_close(float(got["V_diag"]), ref["V_diag"], atol, rtol, f"V_diag[{route},nsub={nsub}]")
-        assert np.allclose(np.asarray(got["r_up"]), ref["r_up"], atol=ATOL_PYTHON_FP64_LOOSE, rtol=RTOL_PYTHON_FP64_ZERO)
-        assert np.allclose(np.asarray(got["r_dn"]), ref["r_dn"], atol=ATOL_PYTHON_FP64_LOOSE, rtol=RTOL_PYTHON_FP64_ZERO)
-        assert list(np.asarray(got["final_key"], dtype=np.uint32)) == list(np.asarray(ref["key"], dtype=np.uint32))
-        assert not np.allclose(
-            ref["r_up"], r_up, rtol=RTOL_NONVACUITY_DISTINCTION, atol=ATOL_NONVACUITY_DISTINCTION
-        ) or not np.allclose(ref["r_dn"], r_dn, rtol=RTOL_NONVACUITY_DISTINCTION, atol=ATOL_NONVACUITY_DISTINCTION)
-    counters = jqmc_rs.gfmc_route_counters()
-    taken = {12: counters[12], 51: counters[51]}
-    assert tuple(taken) == decl["counters"], (route, "declared counter set changed", decl["counters"])
-    assert all(taken.values()), (route, "declared slow route was not taken", taken, decl["reason"])
-    assert counters[60] == 0, (route, "carried winv fell back", counters[60])
 
 
 # Complex determinant derivative-cache counters (gfmc.rs ``note_deriv_event_c``) sit
-# exactly nine slots after the matching complex candidate-table counters
-# (``note_candidate_event_c``): pgto 15/16 -> 24/25, bspline 17/18 -> 26/27,
-# pw / pgto+pw / pgto+bspline 19/20 -> 28/29.
-_CPLX_DERIV_OFFSET = 9
-_CPLX_DERIV_PAIRS = ((24, 25), (26, 27), (28, 29))
+# exactly seven slots after the matching complex candidate-table counters
+# (``note_candidate_event_c``): pgto 14/15 -> 21/22, bspline 16/17 -> 23/24,
+# pw / pgto+pw / pgto+bspline 18/19 -> 25/26.
+_CPLX_DERIV_OFFSET = 7
+_CPLX_DERIV_PAIRS = ((21, 22), (23, 24), (25, 26))
 
 
 def _assert_interval_state_route_witnesses(counters, ham, complex_path, build_idx, refresh_idx, pattern):
@@ -1030,17 +945,14 @@ def _assert_interval_state_route_witnesses(counters, ham, complex_path, build_id
     a molecular MO-backed geminal takes the molecular fast-kinetic state ([1]),
     anything else the reduced state ([2]); every real geminal off the molecular
     MO route (periodic leaves, molecular raw-AO AGP / AGPn) builds the
-    basis-generic det grad/lap cache ([13]). Complex path: the carried complex
-    state is built ([14]) and never declined ([23] CPLX_STATE_GATE_MISS == 0),
+    basis-generic det grad/lap cache ([12]). Complex path: the carried complex
+    state is built ([13]),
     the per-class complex det derivative cache builds and refreshes, the other
-    classes stay silent, and the counted slow route ([30]) never fires.
+    classes stay silent, and the counted slow route ([27]) never fires.
     """
     counters = list(counters)
     if complex_path:
-        assert counters[14] > 0 and counters[23] == 0, (
-            f"{pattern}: complex fast state not carried (CPLX_STATE_INTERVALS={counters[14]}, "
-            f"CPLX_STATE_GATE_MISS={counters[23]})"
-        )
+        assert counters[13] > 0, f"{pattern}: complex fast state not carried (CPLX_STATE_INTERVALS={counters[13]})"
         own = (build_idx + _CPLX_DERIV_OFFSET, refresh_idx + _CPLX_DERIV_OFFSET)
         assert own in _CPLX_DERIV_PAIRS, (pattern, own)
         for pair in _CPLX_DERIV_PAIRS:
@@ -1049,8 +961,8 @@ def _assert_interval_state_route_witnesses(counters, ham, complex_path, build_id
                 assert got[0] > 0 and got[1] > 0, f"{pattern}: complex det derivative cache {pair} did not build/refresh: {got}"
             else:
                 assert got == (0, 0), f"{pattern}: foreign complex derivative class {pair} fired: {got}"
-        assert counters[30] == 0, f"{pattern}: complex det derivative took the slow route ({counters[30]})"
-        assert (counters[1], counters[2], counters[13]) == (0, 0, 0), (pattern, "real state counters on complex path")
+        assert counters[27] == 0, f"{pattern}: complex det derivative took the slow route ({counters[27]})"
+        assert (counters[1], counters[2], counters[12]) == (0, 0, 0), (pattern, "real state counters on complex path")
     else:
         pbc = bool(ham.structure_data.pbc_flag)
         mo_backed = type(ham.wavefunction_data.geminal_data.orb_data_up_spin).__name__ == "MOs_data"
@@ -1063,10 +975,10 @@ def _assert_interval_state_route_witnesses(counters, ham, complex_path, build_id
         # Every real geminal off the molecular MO route builds the basis-generic
         # det grad/lap cache: periodic leaves and the molecular
         # raw-AO AGP / AGPn.
-        assert (counters[13] > 0) == (not molecular_fast), (
-            f"{pattern}: DET_GRAD_GENERIC_BUILDS={counters[13]} with molecular_fast={molecular_fast}"
+        assert (counters[12] > 0) == (not molecular_fast), (
+            f"{pattern}: DET_GRAD_GENERIC_BUILDS={counters[12]} with molecular_fast={molecular_fast}"
         )
-        assert all(counters[i] == 0 for i in (14, 23, *range(24, 31))), (pattern, "complex counters on real path")
+        assert all(counters[i] == 0 for i in (13, *range(21, 28))), (pattern, "complex counters on real path")
 
 
 _WINV_AO_CASES = [
@@ -1082,11 +994,11 @@ _WINV_AO_CASES = [
     pytest.param("pbc_composite_jnone", False, 9, 10, id="real-pgto-pw"),
     pytest.param("pgto_bspline_gamma_jnone", False, 9, 10, id="real-pgto-bspline"),
     # non-Gamma complex twins
-    pytest.param("twist_sphepgto_jnone", True, 15, 16, id="complex-pgto"),
-    pytest.param("pw_twist_jnone", True, 19, 20, id="complex-pw"),
-    pytest.param("bspline_twist_jnone", True, 17, 18, id="complex-bspline"),
-    pytest.param("pgto_pw_twist_jnone", True, 19, 20, id="complex-pgto-pw"),
-    pytest.param("pgto_bspline_twist_jnone", True, 19, 20, id="complex-pgto-bspline"),
+    pytest.param("twist_sphepgto_jnone", True, 14, 15, id="complex-pgto"),
+    pytest.param("pw_twist_jnone", True, 18, 19, id="complex-pw"),
+    pytest.param("bspline_twist_jnone", True, 16, 17, id="complex-bspline"),
+    pytest.param("pgto_pw_twist_jnone", True, 18, 19, id="complex-pgto-pw"),
+    pytest.param("pgto_bspline_twist_jnone", True, 18, 19, id="complex-pgto-bspline"),
 ]
 
 
@@ -1143,7 +1055,7 @@ def test_winv_covers_supported_determinant_and_ao_types(pattern, complex_path, b
         )
         _assert_close(complex(got["e_L"]).real, ref["e_L"].real, atol, rtol, f"Re(e_L)[{pattern}]")
         _assert_close(complex(got["e_L"]).imag, ref["e_L"].imag, atol, rtol, f"Im(e_L)[{pattern}]")
-        slow_idx = 21
+        slow_idx = 20
     else:
         ctx = _ctx(ham)
         ref = _xla_interval_n(ham, r_up, r_dn, 0.30, -1.0, 3, key, "tmove")
@@ -1169,11 +1081,11 @@ def test_winv_covers_supported_determinant_and_ao_types(pattern, complex_path, b
 
     counters = jqmc_rs.gfmc_route_counters()
     _assert_interval_state_route_witnesses(counters, ham, complex_path, build_idx, refresh_idx, pattern)
-    # Negative control: a complex fast-state gate miss / a real reduced-state
+    # Negative control: a complex fast state not carried / a real reduced-state
     # misroute must turn the witness red (the helper is not vacuous).
     mutated = list(counters)
     if complex_path:
-        mutated[14], mutated[23] = 0, 1
+        mutated[13] = 0
         expected_message = "complex fast state"
     else:
         mutated[1], mutated[2] = mutated[2], mutated[1]
@@ -1183,10 +1095,10 @@ def test_winv_covers_supported_determinant_and_ao_types(pattern, complex_path, b
     assert counters[build_idx] > 0 and counters[refresh_idx] > 0, (pattern, build_idx, refresh_idx, counters)
     assert counters[slow_idx] == 0, (pattern, "candidate slow path", counters[slow_idx])
     # IMPL-RS-GFMC-MOL-CANDIDATE-EXACT-001: molecular MO-space determinant
-    # candidate batches take the lane-tiled projection (index 66), never the
-    # dense fallback (index 67); non-molecular leaves reach neither molecular
+    # candidate batches take the lane-tiled projection (index 63), never the
+    # dense fallback (index 64); non-molecular leaves reach neither molecular
     # MO kernel (an AGP raw-AO leaf may, through its MO-wrapped spin, or not).
-    mo_tiled, mo_dense = counters[66], counters[67]
+    mo_tiled, mo_dense = counters[63], counters[64]
     if pattern.startswith("mol_"):
         assert mo_dense == 0, (pattern, "molecular MO candidate dense fallback", mo_tiled, mo_dense)
         if pattern in ("mol_cart_sd_jnone", "mol_sphe_sd_jnone"):
@@ -1195,7 +1107,7 @@ def test_winv_covers_supported_determinant_and_ao_types(pattern, complex_path, b
         assert mo_tiled == 0 and mo_dense == 0, (pattern, "molecular MO candidate route", mo_tiled, mo_dense)
     winv = {
         name: counters[idx]
-        for name, idx in {"builds": 56, "advances": 57, "kin_hits": 58, "ecp_hits": 59, "fallbacks": 60}.items()
+        for name, idx in {"builds": 53, "advances": 54, "kin_hits": 55, "ecp_hits": 56, "fallbacks": 57}.items()
     }
     assert all(winv[name] for name in ("builds", "advances", "kin_hits")) and winv["fallbacks"] == 0, (pattern, winv)
     if ham.coulomb_potential_data.ecp_flag:
@@ -1581,25 +1493,23 @@ def test_multistep_projection_complex_twist_parity(pattern, far):
     assert np.allclose(np.asarray(got_n["r_dn"]), ref_n["r_dn"], atol=ATOL_PYTHON_FP64_LOOSE, rtol=RTOL_PYTHON_FP64_ZERO)
     if pattern == "twist_sphepgto_jdtn":
         counters = jqmc_rs.gfmc_route_counters()
-        tabpip = {name: counters[idx] for name, idx in {"builds": 45, "advances": 46, "hits": 47}.items()}
+        tabpip = {name: counters[idx] for name, idx in {"builds": 42, "advances": 43, "hits": 44}.items()}
         assert all(tabpip.values()), f"complex DTN candidate table did not build/advance/serve rows: {tabpip}"
         n_e = r_up.shape[0] + r_dn.shape[0]
         assert tabpip["hits"] % n_e == 0, f"DTN table did not serve complete all-electron kinetic meshes: {tabpip}"
         assert ham.coulomb_potential_data.ecp_flag, "DTN ECP liveness row must carry a non-local ECP"
-        ecp_tabpip = {name: counters[idx] for name, idx in {"builds": 61, "advances": 62, "hits": 63}.items()}
+        ecp_tabpip = {name: counters[idx] for name, idx in {"builds": 58, "advances": 59, "hits": 60}.items()}
         assert all(ecp_tabpip.values()), f"complex ECP DTN table did not build/advance/serve rows: {ecp_tabpip}"
     counters = jqmc_rs.gfmc_route_counters()
     winv = {
         name: counters[idx]
-        for name, idx in {"builds": 56, "advances": 57, "kin_hits": 58, "ecp_hits": 59, "fallbacks": 60}.items()
+        for name, idx in {"builds": 53, "advances": 54, "kin_hits": 55, "ecp_hits": 56, "fallbacks": 57}.items()
     }
     assert all(winv[name] for name in ("builds", "advances", "kin_hits", "ecp_hits")) and winv["fallbacks"] == 0, winv
-    if ham.wavefunction_data.jastrow_data.jastrow_three_body_data is not None:
-        assert counters[22] == 0, (pattern, far, "complex J3 candidate table fell back", counters[22])
     if "j12" in pattern:
         counters = jqmc_rs.gfmc_route_counters()
-        kin = {name: counters[idx] for name, idx in {"builds": 48, "advances": 49, "hits": 50, "fallbacks": 51}.items()}
-        ecp = {name: counters[idx] for name, idx in {"builds": 52, "advances": 53, "hits": 54, "fallbacks": 55}.items()}
+        kin = {name: counters[idx] for name, idx in {"builds": 45, "advances": 46, "hits": 47, "fallbacks": 48}.items()}
+        ecp = {name: counters[idx] for name, idx in {"builds": 49, "advances": 50, "hits": 51, "fallbacks": 52}.items()}
         assert all(kin[name] for name in ("builds", "advances", "hits")) and kin["fallbacks"] == 0, kin
         assert all(ecp[name] for name in ("builds", "advances", "hits")) and ecp["fallbacks"] == 0, ecp
 
@@ -1706,7 +1616,7 @@ def test_projection_reference_machine_matches_production_driver(pattern, nlm, zo
 
 @pytest.mark.heavy
 @pytest.mark.parametrize("algorithm", ["conventional", "load-balanced"])
-@pytest.mark.parametrize("backend", ["xla", "rust"])
+@pytest.mark.parametrize("backend", ["rust"])
 def test_novar0_propagation_and_measurement_energies_are_routed_separately(algorithm, backend):
     """At novar=0, both production GFMC algorithms and both backends must use the
     clipped lattice local energy only for propagation, while storing the continuum

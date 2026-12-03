@@ -1,0 +1,14 @@
+# The modules on which the structure checks run (checks (a) to (e) of the GDD
+# rules), listed under the layer that migrated them. A layer adds its modules
+# here when it is migrated. The layer of a module decides which zones its
+# comparisons measure (the zone owners of ledger/tolerances.toml).
+schema = "jqmc-migrated/1"
+
+[python]
+layer-0 = []
+ao = []
+mo = []
+determinant-and-jastrow = []
+wavefunction = []
+hamiltonian = []
+drivers = []

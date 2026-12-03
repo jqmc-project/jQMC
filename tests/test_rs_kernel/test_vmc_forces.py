@@ -53,14 +53,20 @@ jax.config.update("jax_enable_x64", True)
 
 import jqmc_rs  # noqa: E402
 
-from jqmc._precision import get_tolerance_xla_rust_consistency, is_mixed_precision_enabled  # noqa: E402
+from jqmc._precision import get_tolerance_xla_rust_consistency
 from jqmc._setting import (  # noqa: E402
+    ATOL_FD_VS_ANALYTIC_TIGHT,
     ATOL_FLOOR_MEDIUM,
+    RTOL_FD_VS_ANALYTIC_TIGHT,
     RTOL_FLOOR_MEDIUM,
 )
 from jqmc.derivatives import assemble  # noqa: E402
 from jqmc.jqmc_mcmc import _geminal_inv_batched, _NV_BASE_MESH, Nv_default  # noqa: E402
-from tests.test_rs_kernel._rs_fixtures import build_twist_mo_j3_ham, rs_ham  # noqa: E402
+from tests.test_rs_kernel._rs_fixtures import (  # noqa: E402
+    draw_near_ecp_centre_cfg,
+    rs_ham,
+    with_nonlocal_ecp_power,
+)
 
 pytestmark = [pytest.mark.with_chdir, pytest.mark.light]
 
@@ -247,7 +253,7 @@ _NEAR_NODE_STABILITY_REASON = (
 _NEAR_NODE_STABILITY_CASE = pytest.param(
     1.0e-8, False, marks=pytest.mark.gdd_finiteness_evidence(mode="stability", reason=_NEAR_NODE_STABILITY_REASON)
 )
-_HF_NEAR_NODE_CASES = [(2.0e-3 if is_mixed_precision_enabled() else 1.0e-4, True), _NEAR_NODE_STABILITY_CASE]
+_HF_NEAR_NODE_CASES = [(1.0e-4, True), _NEAR_NODE_STABILITY_CASE]
 
 
 @pytest.mark.parametrize("collapse,check_equal", _HF_NEAR_NODE_CASES)
@@ -282,10 +288,7 @@ def test_vmc_force_reused_inverse_near_node(collapse, check_equal):
 # core reuses the sweep SM ``geminal_inv`` for the determinant Pulay + drift (the Jastrow
 # J1/J2/J3/DTN pieces are inverse-free). The Pulay force is a pure WF derivative with no
 # ECP/mesh dependence, so AE and ECP share this one call; the ECP fixtures still pin that
-# the ECP ham's geminal/jastrow flow the same path. The J3 rows (MO-wrapped production J3)
-# pin that the AO-basis ``grad_j3_wrt_r``/``jastrow_grads`` kernels handle an MO-wrapped
-# J3 with no ``as_raw_ao`` lowering (the HF ``j3_side`` path DID need it; the Pulay path
-# does not).
+# the ECP ham's geminal/jastrow flow the same path.
 # --------------------------------------------------------------------------- #
 def _jax_ref_pulay(ham, ru, rd, ginv):
     from jqmc.derivatives import assemble as _assemble
@@ -339,79 +342,12 @@ def test_vmc_pulay_reused_inverse_near_node(collapse, check_equal):
 
 
 # --------------------------------------------------------------------------- #
-# MO-wrapped (production ``orb_data=mos_data``) J3: the AO-basis Pulay dR kernel
-# ``grad_j3_wrt_r`` mixes MO-value coeffs (``compute``) with raw-AO gradients
-# (``ao_grad``) indexed by MO index, so a ``num_mo != num_ao`` J3 silently corrupts
-# ``dln|Psi|/dR`` (the drift path was already MO-correct). The committed ``rs_ham``
-# J3 fixtures are raw-AO (cart_gto), so this row builds the production MO-wrapped J3
-# explicitly (as the heavy MCMC driver does) and pins that the native VMC Pulay force
-# lowers it to its AO-equivalent (``lower_j3_to_ao``) -- matching the JAX oracle. Also
-# checks the HF force (``vmc_grad_e_L_ae``) on the same MO-wrapped J3.
-# --------------------------------------------------------------------------- #
-def _build_mo_j3_ham(stem):
-    import os
-
-    from jqmc.hamiltonians import Hamiltonian_data
-    from jqmc.jastrow_factor import (
-        Jastrow_data,
-        Jastrow_one_body_data,
-        Jastrow_three_body_data,
-        Jastrow_two_body_data,
-    )
-    from jqmc.trexio_wrapper import read_trexio_file
-    from jqmc.wavefunction import Wavefunction_data
-
-    trexio_dir = os.path.join(os.path.dirname(__file__), "..", "trexio_example_files")
-    sd, _aos, mos, _mos_no, gem_mo, cp = read_trexio_file(trexio_file=os.path.join(trexio_dir, stem), store_tuple=True)
-    n_atom = len(sd.atomic_numbers)
-    j1 = Jastrow_one_body_data.init_jastrow_one_body_data(
-        jastrow_1b_param=1.0, structure_data=sd, core_electrons=core_electrons_of(cp, n_atom), jastrow_1b_type="exp"
-    )
-    j2 = Jastrow_two_body_data.init_jastrow_two_body_data(jastrow_2b_param=1.0, jastrow_2b_type="exp")
-    j3 = Jastrow_three_body_data.init_jastrow_three_body_data(orb_data=mos, random_init=True, random_scale=1.0e-3, seed=123)
-    jas = Jastrow_data(jastrow_one_body_data=j1, jastrow_two_body_data=j2, jastrow_three_body_data=j3)
-    ham = Hamiltonian_data(
-        structure_data=sd,
-        coulomb_potential_data=cp,
-        wavefunction_data=Wavefunction_data(jastrow_data=jas, geminal_data=gem_mo),
-    )
-    ham.sanity_check()
-    return ham
-
-
-@pytest.mark.parametrize("stem", ["H2_ae_ccpvdz_cart.h5", "N_ae_ccpvdz_cart.h5"])
-def test_vmc_pulay_and_hf_mo_wrapped_j3(stem):
-    """Vmc pulay and HF MO wrapped j3."""
-    ham = _build_mo_j3_ham(stem)
-    # the production J3 is genuinely MO-wrapped (num_mo != num_ao) -- else this row is vacuous.
-    j3o = ham.wavefunction_data.jastrow_data.jastrow_three_body_data.orb_data
-    assert getattr(j3o, "mo_coefficients", None) is not None
-    ru, rd = _cfg(ham, seed=0)
-    ginv = _geminv(ham, ru, rd)
-    gd = ham.wavefunction_data.geminal_data
-    jd = ham.wavefunction_data.jastrow_data
-    cp = ham.coulomb_potential_data
-    # Pulay: native vs JAX ``_grad_ln_psi_rR`` (dR is the corrupted axis for MO-J3).
-    dR_j, dru_j, drd_j = _jax_ref_pulay(ham, ru, rd, ginv)
-    nR, nu, nd = jqmc_rs.vmc_grad_ln_psi(gd, jd, ru, rd, ginv)
-    np.testing.assert_allclose(np.asarray(nR), dR_j, atol=_ATOL, rtol=_RTOL, err_msg=f"{stem} MO-J3 dln|Psi|/dR")
-    np.testing.assert_allclose(np.asarray(nu), dru_j, atol=_ATOL, rtol=_RTOL, err_msg=f"{stem} MO-J3 dln|Psi|/dr_up")
-    np.testing.assert_allclose(np.asarray(nd), drd_j, atol=_ATOL, rtol=_RTOL, err_msg=f"{stem} MO-J3 dln|Psi|/dr_dn")
-    # HF force (vmc_diag_grads) on the same MO-wrapped J3.
-    dRh_j, druh_j, drdh_j = _jax_ref(ham, ru, rd, ginv)
-    nRh, nuh, ndh = jqmc_rs.vmc_grad_e_L_ae(gd, jd, cp, ru, rd, ginv)
-    np.testing.assert_allclose(np.asarray(nRh), dRh_j, atol=_ATOL, rtol=_RTOL, err_msg=f"{stem} MO-J3 de_L/dR")
-    np.testing.assert_allclose(np.asarray(nuh), druh_j, atol=_ATOL, rtol=_RTOL, err_msg=f"{stem} MO-J3 de_L/dr_up")
-    np.testing.assert_allclose(np.asarray(ndh), drdh_j, atol=_ATOL, rtol=_RTOL, err_msg=f"{stem} MO-J3 de_L/dr_dn")
-
-
-# --------------------------------------------------------------------------- #
 # RAW-AO SPHERICAL J3: the molecular J3 force/Pulay/stress kernels
 # (``forces::grad_j3_wrt_r``, ``forces::j3_side``, ``stress::j3_grad_wrt_r``)
 # evaluate CARTESIAN AO derivatives via ``ao_cart_deriv`` (empty ``poly_x/y/z`` on a
 # spherical leaf -> panic ``index out of bounds``). The committed ``rs_ham`` sphe
 # fixtures are jnone/agp -- a raw-AO ``sphe_gto`` J3 with a NONZERO ``j_matrix`` was
-# never exercised (the cart H2 row and MO-wrapped rows above are cart-only). This row
+# never exercised (the cart H2 row above is cart-only). This row
 # builds one and pins that the native VMC HF force (``vmc_grad_e_L_ae``) AND Pulay
 # force (``vmc_grad_ln_psi``) lower the spherical J3 to its cartesian AO equivalent
 # (``_aos_sphe_to_cart`` + ``lower_j3_to_ao``, ``j_matrix_cart = T^T M T``) -- the J3
@@ -492,7 +428,14 @@ def test_vmc_hf_and_pulay_raw_sphe_j3(stem):
 # The complex-twist Re-projection (holomorphic Pulay/drift -> Re) is checked
 # directly against the XLA/JAX analytical-autodiff route.
 # =========================================================================== #
-from tests.test_rs_kernel.test_gfmc_forces import _pbc_cfg, _rand_j3  # noqa: E402
+from tests.test_rs_kernel.test_gfmc_forces import (  # noqa: E402
+    _TRICLINIC_PLACEMENTS,
+    _TRICLINIC_SHIFT_DN,
+    _TRICLINIC_SHIFT_UP,
+    _pbc_cfg,
+    _rand_j3,
+    _triclinic_ecp_case,
+)
 from tests._ecp_core_electrons import core_electrons_of
 
 # Periodic / twist force fp floor: the position-derivative of the periodic e_L
@@ -578,36 +521,6 @@ def test_vmc_force_pbc_complex(pattern, seed, far):
     np.testing.assert_allclose(np.asarray(pR), pR_j, atol=_ATOL_PBC, rtol=_RTOL_PBC, err_msg=f"{pattern} Pulay dR")
     np.testing.assert_allclose(np.asarray(pu), pru_j, atol=_ATOL_PBC, rtol=_RTOL_PBC, err_msg=f"{pattern} Pulay dr_up")
     np.testing.assert_allclose(np.asarray(pd), prd_j, atol=_ATOL_PBC, rtol=_RTOL_PBC, err_msg=f"{pattern} Pulay dr_dn")
-
-
-@pytest.mark.parametrize("seed,far", [(0, False), (3, True)], ids=["near", "far3"])
-def test_vmc_force_pbc_complex_mo_wrapped_j3(seed, far):
-    """Genuine complex ``num_mo != num_ao`` J3: HF/Pulay force Rust == XLA.
-
-    This is distinct from the generated identity-MO fixtures: the J3 basis is
-    the committed complex ``(1, 26)`` occupied-MO projection, so a kernel must
-    evaluate ``Re(C @ AO)`` at orbital rank rather than lower it through a real
-    AO-space congruence or drop the MO layer.
-    """
-    ham = build_twist_mo_j3_ham()
-    wf = ham.wavefunction_data
-    gd, jd, cp = wf.geminal_data, wf.jastrow_data, ham.coulomb_potential_data
-    j3_orb = jd.jastrow_three_body_data.orb_data
-    mo = np.asarray(j3_orb.mo_coefficients)
-    assert mo.shape[0] != mo.shape[1] and np.iscomplexobj(mo)
-
-    ru, rd = _pbc_cfg(ham, seed, scale=_FAR_SCALE) if far else _pbc_cfg(ham, seed)
-    ginv = _pbc_geminv(ham, ru, rd, True)
-
-    hf_x = _jax_ref(ham, ru, rd, ginv)
-    hf_r = jqmc_rs.vmc_grad_e_L_pbc_complex(gd, jd, cp, ru, rd, _W, _GP, ginv)
-    for got, ref, tag in zip(hf_r, hf_x, ("dR", "dr_up", "dr_dn")):
-        np.testing.assert_allclose(np.asarray(got), ref, atol=_ATOL_PBC, rtol=_RTOL_PBC, err_msg=f"complex MO-J3 HF {tag}")
-
-    pp_x = _jax_ref_pulay(ham, ru, rd, ginv)
-    pp_r = jqmc_rs.vmc_grad_ln_psi_pbc_complex(gd, jd, ru, rd, ginv)
-    for got, ref, tag in zip(pp_r, pp_x, ("dR", "dr_up", "dr_dn")):
-        np.testing.assert_allclose(np.asarray(got), ref, atol=_ATOL_PBC, rtol=_RTOL_PBC, err_msg=f"complex MO-J3 Pulay {tag}")
 
 
 # --------------------------------------------------------------------------- #
@@ -748,68 +661,194 @@ def test_vmc_force_pbc_h2_multielectron_periodic_j2():
     np.testing.assert_allclose(np.asarray(pd), prd_j, atol=_ATOL_PBC, rtol=_RTOL_PBC, err_msg="H2 periodic-J2 Pulay dr_dn")
 
 
-# =========================================================================== #
-# (b) PERIODIC real-Gamma genuinely-MO-wrapped J3 (num_mo != num_ao) VMC HF + Pulay force
-# Production periodic J3 (e.g. lithium 1<-26) wraps the geminal MOs, so
-# ``j3_pbc_ctx_owned`` lowers it to the exact AO-equivalent (``lower_j3_to_ao``: raw-AO orbital
-# + ``M_ao = C^T M_mo C``) -- else ``j3_pbc_side_w``'s ``jm[.., 0..num_ao]`` slice panicked on
-# the 1x2 MO j_matrix. The committed ``rs_ham`` periodic J3 fixtures are raw-AO (pgto), so this
-# builds the production MO-wrapped J3 explicitly (as the heavy MCMC driver does) and pins that
-# the native HF + Pulay lower it correctly, near AND far-roamed (the far config that exposed the
-# J3 raw-coordinate bug). ``lithium.h5`` is real-Gamma -> real ``mo_coefficients`` (lowerable).
 # --------------------------------------------------------------------------- #
-def _build_pbc_mo_j3_ham(stem):
-    import os
-
-    from jqmc.hamiltonians import Hamiltonian_data
-    from jqmc.jastrow_factor import (
-        Jastrow_data,
-        Jastrow_one_body_data,
-        Jastrow_three_body_data,
-        Jastrow_two_body_data,
-    )
-    from jqmc.trexio_wrapper import read_trexio_file
-    from jqmc.wavefunction import Wavefunction_data
-
-    trexio_dir = os.path.join(os.path.dirname(__file__), "..", "trexio_example_files")
-    sd, _aos, mos, _mos_no, gem_mo, cp = read_trexio_file(trexio_file=os.path.join(trexio_dir, stem), store_tuple=True)
-    n_atom = len(sd.atomic_numbers)
-    j1 = Jastrow_one_body_data.init_jastrow_one_body_data(
-        jastrow_1b_param=1.0, structure_data=sd, core_electrons=core_electrons_of(cp, n_atom), jastrow_1b_type="exp"
-    )
-    j2 = Jastrow_two_body_data.init_jastrow_two_body_data(jastrow_2b_param=1.0, jastrow_2b_type="exp", structure_data=sd)
-    j3 = Jastrow_three_body_data.init_jastrow_three_body_data(orb_data=mos, random_init=True, random_scale=1.0e-3, seed=123)
-    jas = Jastrow_data(jastrow_one_body_data=j1, jastrow_two_body_data=j2, jastrow_three_body_data=j3)
-    ham = Hamiltonian_data(
-        structure_data=sd,
-        coulomb_potential_data=cp,
-        wavefunction_data=Wavefunction_data(jastrow_data=jas, geminal_data=gem_mo),
-    )
-    ham.sanity_check()
-    return ham
+# Non-local ECP radial power n != 2 (issue #1054)
+# --------------------------------------------------------------------------- #
+# The non-local radial factor c r^(n-2) exp(-a r^2) has the radial derivative
+# c [(n-2) r^(n-3) - 2 a r^(n-1)] exp(-a r^2). Every committed ccECP table stores
+# n = 2, where the first term vanishes, so the rows above cannot tell a native
+# kernel that drops it from the correct one. These rows replace every non-local
+# power by n = 1 and n = 3 (local terms unchanged) and draw the electrons near an
+# ECP centre, where the non-local term is O(1).
+_NONLOCAL_POWERS = [1, 3]
 
 
-@pytest.mark.parametrize("seed,far", [(0, False), (3, True), (6, True)], ids=["near", "far3", "far6"])
-def test_vmc_force_pbc_mo_wrapped_j3(seed, far):
-    """Vmc force PBC MO wrapped j3."""
-    ham = _build_pbc_mo_j3_ham("lithium.h5")
-    # the production J3 is genuinely MO-wrapped (num_mo != num_ao) -- else this row is vacuous.
-    j3o = ham.wavefunction_data.jastrow_data.jastrow_three_body_data.orb_data
-    j3mc = np.asarray(j3o.mo_coefficients)
-    assert j3mc.ndim == 2 and j3mc.shape[0] != j3mc.shape[1]
+@pytest.mark.parametrize("power", _NONLOCAL_POWERS)
+def test_vmc_grad_e_l_ecp_nonlocal_radial_power(power):
+    """Molecular VMC HF force dE_L/d(R, r_up, r_dn), native == XLA, non-local ECP power n.
+
+    Water ccECP SD + J1 + J2 with every electron near the oxygen ECP centre;
+    native ``vmc_grad_e_L_ecp`` against ``assemble.compute_grad_e_L`` (wrt R and r).
+    """
+    ham = with_nonlocal_ecp_power(rs_ham("mol_ecp_sphe_j12"), power)
+    ru, rd = draw_near_ecp_centre_cfg(ham, seed=3)
+    ginv = _geminv(ham, ru, rd)
+    dR_j, dru_j, drd_j = _jax_ref(ham, ru, rd, ginv)
+    nR, nu, nd = _native(ham, ru, rd, ginv, ecp=True)
+    for tag, got, ref in (("dR", nR, dR_j), ("dr_up", nu, dru_j), ("dr_dn", nd, drd_j)):
+        assert np.all(np.isfinite(ref)) and np.max(np.abs(ref)) > 0.0, tag
+        np.testing.assert_allclose(np.asarray(got), ref, atol=_ATOL, rtol=_RTOL, err_msg=f"n={power} {tag}")
+
+
+@pytest.mark.parametrize("power", _NONLOCAL_POWERS)
+def test_vmc_force_stress_pbc_nonlocal_radial_power(power):
+    """Periodic real-Gamma VMC HF force and stress, native == XLA, non-local ECP power n.
+
+    bcc Li ccECP + J1 + J2 + DTN (``pbc_gamma_sphepgto_jdtn``), electrons near the
+    ECP centres; native ``vmc_grad_e_L_pbc`` and ``vmc_grad_e_L_eps_pbc`` against
+    ``assemble.compute_grad_e_L`` (wrt R, r and eps).
+    """
+    ham = with_nonlocal_ecp_power(rs_ham("pbc_gamma_sphepgto_jdtn"), power)
     wf = ham.wavefunction_data
     gd, jd, cp = wf.geminal_data, wf.jastrow_data, ham.coulomb_potential_data
-    ru, rd = _pbc_cfg(ham, seed, scale=_FAR_SCALE) if far else _pbc_cfg(ham, seed)
+    ru, rd = _pbc_cfg(ham, 1)
     ginv = _pbc_geminv(ham, ru, rd, False)
-    # HF force (native lowers MO-J3 to AO inside vmc_grad_e_L_pbc)
     dR_j, dru_j, drd_j = _jax_ref(ham, ru, rd, ginv)
+    eps_j = np.asarray(
+        assemble.compute_grad_e_L(ham, jnp.asarray(ru), jnp.asarray(rd), np.eye(3), wrt="eps", geminal_inv=jnp.asarray(ginv))
+    )
     nR, nu, nd = jqmc_rs.vmc_grad_e_L_pbc(gd, jd, cp, ru, rd, _W, _GP, ginv)
-    np.testing.assert_allclose(np.asarray(nR), dR_j, atol=_ATOL_PBC, rtol=_RTOL_PBC, err_msg="MO-J3 HF dR")
-    np.testing.assert_allclose(np.asarray(nu), dru_j, atol=_ATOL_PBC, rtol=_RTOL_PBC, err_msg="MO-J3 HF dr_up")
-    np.testing.assert_allclose(np.asarray(nd), drd_j, atol=_ATOL_PBC, rtol=_RTOL_PBC, err_msg="MO-J3 HF dr_dn")
-    # Pulay force
-    pR_j, pru_j, prd_j = _jax_ref_pulay(ham, ru, rd, ginv)
-    pR, pu, pd = jqmc_rs.vmc_grad_ln_psi_pbc(gd, jd, ru, rd, ginv)
-    np.testing.assert_allclose(np.asarray(pR), pR_j, atol=_ATOL_PBC, rtol=_RTOL_PBC, err_msg="MO-J3 Pulay dR")
-    np.testing.assert_allclose(np.asarray(pu), pru_j, atol=_ATOL_PBC, rtol=_RTOL_PBC, err_msg="MO-J3 Pulay dr_up")
-    np.testing.assert_allclose(np.asarray(pd), prd_j, atol=_ATOL_PBC, rtol=_RTOL_PBC, err_msg="MO-J3 Pulay dr_dn")
+    neps = jqmc_rs.vmc_grad_e_L_eps_pbc(gd, jd, cp, ru, rd, _W, _GP, ginv)
+    for tag, got, ref in (("dR", nR, dR_j), ("dr_up", nu, dru_j), ("dr_dn", nd, drd_j), ("eps", neps, eps_j)):
+        assert np.all(np.isfinite(ref)) and np.max(np.abs(ref)) > 0.0, tag
+        np.testing.assert_allclose(np.asarray(got), ref, atol=_ATOL_PBC, rtol=_RTOL_PBC, err_msg=f"n={power} {tag}")
+
+
+# --------------------------------------------------------------------------- #
+# Non-orthogonal cells: every periodic fixture of the rows above has a diagonal
+# cell, where inv(cell) == inv(cell).T, so the orientation of the cell inverse in
+# the minimum image d - round(d @ inv(cell)) @ cell of the periodic ECP
+# nearest-nucleus selection and non-local mesh of the VMC HF force
+# (gfmc_forces.rs vmc_grad_e_l_pbc / vmc_grad_e_l_pbc_complex) is unobservable
+# there. These rows use the triclinic Li ccECP J1+J2 Gamma cells ``mild`` and
+# ``skew`` of tests/_triclinic_li_ecp.py and the skewed complex-twist H4 with a
+# synthetic ECP (input validity: inv(cell).T differs from inv(cell) beyond the
+# comparison band), electrons in the home cell and translated by whole lattice
+# vectors, through the free kernels and through the observable-context batch
+# methods the MCMC driver calls. The complex-twist rows are heavy and live in
+# test_vmc_forces_twist_exotic.py.
+# --------------------------------------------------------------------------- #
+def _jax_ref_rotated(ham, ru, rd, RT, ginv):
+    """XLA analytic dE_L/d(R, r_up, r_dn) with the ECP quadrature rotation ``RT`` (real part)."""
+    args = (ham, jnp.asarray(ru), jnp.asarray(rd), RT)
+    dR = assemble.compute_grad_e_L(*args, wrt="R", geminal_inv=jnp.asarray(ginv))
+    dru, drd = assemble.compute_grad_e_L(*args, wrt="r", geminal_inv=jnp.asarray(ginv))
+    return tuple(np.real(np.asarray(x)) for x in (dR, dru, drd))
+
+
+def _ctx_walkers(ham, home, seed, scale, cond_max):
+    """Two walkers: ``home`` in the home cell and a second draw (``seed``) translated by whole lattice vectors."""
+    from tests.test_rs_kernel._rs_fixtures import draw_well_conditioned_cfg
+
+    lattice = np.asarray(ham.structure_data.cell, dtype=np.float64)
+    ru, rd = draw_well_conditioned_cfg(ham, seed=seed, scale=scale, cond_max=cond_max)
+    shifted = (ru + _TRICLINIC_SHIFT_UP @ lattice, rd + _TRICLINIC_SHIFT_DN @ lattice)
+    r_up = np.ascontiguousarray(np.stack([home[0], shifted[0]]))
+    r_dn = np.ascontiguousarray(np.stack([home[1], shifted[1]]))
+    return r_up, r_dn
+
+
+@pytest.mark.parametrize("cell", ["mild", "skew"])
+def test_vmc_force_pbc_real_triclinic(cell):
+    """Periodic real-Gamma VMC HF force dE_L/d(R, r_up, r_dn) on a triclinic cell, native == the XLA analytic oracle.
+
+    Li ccECP J1+J2 Gamma Hamiltonian on the non-orthogonal ``mild`` / ``skew`` cell of
+    tests/_triclinic_li_ecp.py, one well-conditioned configuration (cond(G) < 15) in the home
+    cell and the same configuration translated by whole lattice vectors. Native
+    ``vmc_grad_e_L_pbc`` against ``assemble.compute_grad_e_L`` (wrt R and r), every nuclear and
+    electron component, each precision mode at the tolerance of the diagonal-cell periodic rows.
+    """
+    for placement in _TRICLINIC_PLACEMENTS:
+        ham, ru, rd = _triclinic_ecp_case(cell, placement)
+        wf = ham.wavefunction_data
+        gd, jd, cp = wf.geminal_data, wf.jastrow_data, ham.coulomb_potential_data
+        ginv = _pbc_geminv(ham, ru, rd, False)
+        ref = _jax_ref(ham, ru, rd, ginv)
+        got = jqmc_rs.vmc_grad_e_L_pbc(gd, jd, cp, ru, rd, _W, _GP, ginv)
+        for label, actual, reference in zip(("R", "r_up", "r_dn"), got, ref, strict=True):
+            actual, reference = np.asarray(actual), np.asarray(reference)
+            assert np.all(np.isfinite(reference)) and np.any(reference != 0.0), f"vacuous reference {placement} {label}"
+            np.testing.assert_allclose(
+                actual, reference, atol=_ATOL_PBC, rtol=_RTOL_PBC, err_msg=f"triclinic {cell} {placement} HF {label}"
+            )
+
+
+@pytest.mark.parametrize("cell", ["mild", "skew"])
+def test_vmc_force_pbc_ctx_batch_triclinic(cell):
+    """Driver-route periodic real-Gamma VMC HF force on a triclinic cell, native batch == the XLA analytic oracle.
+
+    The observable context ``build_obs_ctx(want_force=True)`` and its ``grad_e_L_pbc_batch``,
+    called as the MCMC driver calls it, on two walkers of the triclinic Li ccECP J1+J2 Gamma
+    Hamiltonian (``mild`` / ``skew``): the home-cell configuration of
+    ``test_vmc_force_pbc_real_triclinic`` and a second draw translated by whole lattice
+    vectors, each with its own random orthogonal ECP quadrature rotation. Every walker against
+    ``assemble.compute_grad_e_L`` (wrt R and r) at the same rotation, every nuclear and
+    electron component, each precision mode at the tolerance of the diagonal-cell periodic rows.
+    """
+
+    ham, ru0, rd0 = _triclinic_ecp_case(cell, "home")
+    r_up, r_dn = _ctx_walkers(ham, (ru0, rd0), seed=2, scale=0.5, cond_max=15.0)
+    RTs = np.stack([np.linalg.qr(np.random.default_rng(seed).standard_normal((3, 3)))[0] for seed in (11, 12)])
+    ginv = np.stack([_pbc_geminv(ham, r_up[w], r_dn[w], False) for w in range(2)])
+    wf = ham.wavefunction_data
+    ctx = jqmc_rs.build_obs_ctx(
+        wf.geminal_data,
+        wf.jastrow_data,
+        ham.coulomb_potential_data,
+        False,
+        True,
+        False,
+        want_force=True,
+    )
+    got = [np.asarray(x) for x in ctx.grad_e_L_pbc_batch(r_up, r_dn, _W, np.ascontiguousarray(_GP @ RTs), ginv)]
+    for w, placement in enumerate(_TRICLINIC_PLACEMENTS):
+        ref = _jax_ref_rotated(ham, r_up[w], r_dn[w], RTs[w], ginv[w])
+        for label, actual, reference in zip(("R", "r_up", "r_dn"), (g[w] for g in got), ref, strict=True):
+            assert np.all(np.isfinite(reference)) and np.any(reference != 0.0), f"vacuous reference {placement} {label}"
+            np.testing.assert_allclose(
+                actual, reference, atol=_ATOL_PBC, rtol=_RTOL_PBC, err_msg=f"triclinic {cell} {placement} ctx HF {label}"
+            )
+
+
+#: Central finite-difference step (bohr) of the electron-coordinate e_L derivative below.
+_E_L_FD_STEP = 1.0e-5
+
+
+def test_vmc_force_pbc_triclinic_matches_electron_fd_of_local_energy():
+    """Periodic real-Gamma VMC HF electron force on a triclinic cell, native == central FD of the XLA e_L.
+
+    Li ccECP J1+J2 Gamma Hamiltonian on the non-orthogonal ``mild`` cell of
+    tests/_triclinic_li_ecp.py, the configurations of ``test_vmc_force_pbc_real_triclinic`` in
+    the home cell and translated by whole lattice vectors. The reference is the central
+    difference (step 1e-5 bohr) of the XLA ``compute_local_energy`` (identity quadrature
+    rotation) over every electron coordinate, independent of both analytic derivative
+    implementations; native ``vmc_grad_e_L_pbc`` dE_L/dr_up and dE_L/dr_dn must agree with it at
+    the central tight FD tolerance. Full precision only: the Rust route computes in fp64 only.
+    """
+    from jqmc.hamiltonians import compute_local_energy
+
+    for placement in _TRICLINIC_PLACEMENTS:
+        ham, ru, rd = _triclinic_ecp_case("mild", placement)
+        wf = ham.wavefunction_data
+        gd, jd, cp = wf.geminal_data, wf.jastrow_data, ham.coulomb_potential_data
+        ginv = _pbc_geminv(ham, ru, rd, False)
+        _, got_up, got_dn = jqmc_rs.vmc_grad_e_L_pbc(gd, jd, cp, ru, rd, _W, _GP, ginv)
+        fd = {"r_up": np.zeros_like(ru), "r_dn": np.zeros_like(rd)}
+        for spin, r in (("r_up", ru), ("r_dn", rd)):
+            for i, k in np.ndindex(r.shape):
+                values = []
+                for sign in (1.0, -1.0):
+                    moved = r.copy()
+                    moved[i, k] += sign * _E_L_FD_STEP
+                    up, dn = (moved, rd) if spin == "r_up" else (ru, moved)
+                    values.append(float(np.real(compute_local_energy(ham, jnp.asarray(up), jnp.asarray(dn), jnp.eye(3)))))
+                fd[spin][i, k] = (values[0] - values[1]) / (2.0 * _E_L_FD_STEP)
+        for label, actual, reference in (("r_up", np.asarray(got_up), fd["r_up"]), ("r_dn", np.asarray(got_dn), fd["r_dn"])):
+            assert np.all(np.isfinite(reference)) and np.any(reference != 0.0), f"vacuous reference {placement} {label}"
+            np.testing.assert_allclose(
+                actual,
+                reference,
+                atol=ATOL_FD_VS_ANALYTIC_TIGHT,
+                rtol=RTOL_FD_VS_ANALYTIC_TIGHT,
+                err_msg=f"triclinic mild {placement} HF {label} vs FD",
+            )

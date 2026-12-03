@@ -80,6 +80,19 @@ from jqmc._twist_average import (
 from tests._test_data_cache import qe_example_files_root
 
 
+def _rows_orthonormal_at_twist(rows, aos_data, k_point):
+    """``rows`` made orthonormal (NumPy Loewdin) in the overlap of the complex pGTO leaf stamped at ``k_point``.
+
+    The per-twist MO rows of a combined input are evaluated on the template
+    leaf re-stamped at that twist, so they are constructed orthonormal there.
+    """
+    from jqmc.atomic_orbital import _promote_pgto_to_complex
+    from tests._orthonormal_fixture_mos import loewdin_rows
+    from tests._pairing_matrix_norm import orbital_gram
+
+    return loewdin_rows(rows, orbital_gram(_promote_pgto_to_complex(aos_data, k_point)))
+
+
 def _file_route_energy_budget() -> tuple[float, float]:
     """``(atol, rtol)`` for the file-route vs in-memory twist-average energy.
 
@@ -468,8 +481,16 @@ class TestTwistAverageInputLayout:
             trexio_file=fixture,
             store_tuple=True,
         )
-        mo_up = np.asarray(tied_sd.orb_data_up_spin.mo_coefficients)
-        mo_dn = np.asarray(tied_sd.orb_data_dn_spin.mo_coefficients) * np.exp(0.2j)
+        # Rows constructed orthonormal at the stored twist (up at +k, dn at -k).
+        k_point = (0.25, 0.0, 0.0)
+        mo_up = _rows_orthonormal_at_twist(
+            np.asarray(tied_sd.orb_data_up_spin.mo_coefficients), tied_sd.orb_data_up_spin.aos_data, k_point
+        )
+        mo_dn = _rows_orthonormal_at_twist(
+            np.asarray(tied_sd.orb_data_dn_spin.mo_coefficients) * np.exp(0.2j),
+            tied_sd.orb_data_dn_spin.aos_data,
+            tuple(-c for c in k_point),
+        )
         independent_sd = tied_sd.replace(
             orb_data_dn_spin=tied_sd.orb_data_dn_spin.replace(
                 mo_coefficients=np.ascontiguousarray(mo_dn),
@@ -490,7 +511,7 @@ class TestTwistAverageInputLayout:
         save_twist_average_input(
             filepath=path,
             template_hamiltonian=template,
-            k_points=[(0.25, 0.0, 0.0)],
+            k_points=[k_point],
             weights=[1.0],
             mo_coefficients_up_per_twist=[mo_up],
             mo_coefficients_dn_per_twist=[mo_dn],
@@ -529,13 +550,16 @@ class TestTwistAverageInputLayout:
         )
         base_up = np.asarray(tied_sd.orb_data_up_spin.mo_coefficients)
         base_dn = np.asarray(tied_sd.orb_data_dn_spin.mo_coefficients)
+        k_points = [(0.25, 0.0, 0.0), (0.125, -0.25, 0.0)]
+        up_aos, dn_aos = tied_sd.orb_data_up_spin.aos_data, tied_sd.orb_data_dn_spin.aos_data
+        # Rows constructed orthonormal at each stored twist (up at +k, dn at -k).
         up_per_twist = [
-            np.ascontiguousarray(base_up * np.exp(0.11j)),
-            np.ascontiguousarray(base_up * np.exp(-0.23j)),
+            np.ascontiguousarray(_rows_orthonormal_at_twist(base_up * np.exp(0.11j), up_aos, k_points[0])),
+            np.ascontiguousarray(_rows_orthonormal_at_twist(base_up * np.exp(-0.23j), up_aos, k_points[1])),
         ]
         dn_per_twist = [
-            np.ascontiguousarray(base_dn * np.exp(0.37j)),
-            np.ascontiguousarray(base_dn * np.exp(-0.41j)),
+            np.ascontiguousarray(_rows_orthonormal_at_twist(base_dn * np.exp(0.37j), dn_aos, tuple(-c for c in k_points[0]))),
+            np.ascontiguousarray(_rows_orthonormal_at_twist(base_dn * np.exp(-0.41j), dn_aos, tuple(-c for c in k_points[1]))),
         ]
         independent_sd = tied_sd.replace(
             orb_data_up_spin=tied_sd.orb_data_up_spin.replace(
@@ -555,7 +579,6 @@ class TestTwistAverageInputLayout:
                 geminal_data=independent_sd,
             ),
         )
-        k_points = [(0.25, 0.0, 0.0), (0.125, -0.25, 0.0)]
         path = str(tmp_path / "independent_complex_sd_multi_twist.h5")
         save_twist_average_input(
             filepath=path,
@@ -1739,14 +1762,12 @@ class TestTwistAverageWriterStreaming:
 
 
 @pytest.mark.light
-def test_twist_averaged_pressure_row_survives_the_production_parser():
+def test_twist_averaged_pressure_rows_are_recorded_with_their_error_bars():
     """The BZ-averaged stress section must publish P_hydro WITH an error bar.
 
     The twist path called ``_log_stress_section`` without ``P_hydro``, so it
-    printed a bare value. ``forces_parser.parse_pressure_table`` requires
-    ``val(err)`` for every component and returns None when one is missing --
-    which drops the ENTIRE pressure record, Px/Py/Pz included, while the run is
-    still recorded as completed. The hydrostatic error bar cannot be recovered
+    printed a bare value, and the pressure record lacked the error bar that
+    every component needs. The hydrostatic error bar cannot be recovered
     from the diagonal error bars by quadrature (the normal stresses are
     correlated), so it must be carried through the BZ combine.
     """
@@ -1754,7 +1775,7 @@ def test_twist_averaged_pressure_row_survives_the_production_parser():
 
     from jqmc._twist_average import TwistAverageEnergy, TwistAverageForce, TwistAverageResult
     from jqmc.jqmc_cli import _log_twist_average_result
-    from jqmc_workflow.forces_parser import parse_pressure_table
+    from tests.test_jqmc_kernel._printed_output import recorded_values
 
     sigma = np.diag([-0.0031, -0.0042, -0.0053])
     sigma_std = np.diag([0.00011, 0.00012, 0.00013])
@@ -1774,7 +1795,7 @@ def test_twist_averaged_pressure_row_survives_the_production_parser():
 
     class _Capture(logging.Handler):
         def emit(self, record):
-            records.append(record.getMessage())
+            records.append(record.msg)
 
     logger = logging.getLogger("jqmc")
     handler = _Capture()
@@ -1787,11 +1808,11 @@ def test_twist_averaged_pressure_row_survives_the_production_parser():
         logger.removeHandler(handler)
         logger.setLevel(prev_level)
 
-    text = "\n".join(records)
-    rows = parse_pressure_table(text)
-    assert rows is not None, f"the BZ-averaged pressure table did not survive the production parser:\n{text}"
+    text = "\n".join(str(record) for record in records)
+    rows = recorded_values(records).get("pressure")
+    assert rows is not None, f"the BZ-averaged pressure table was not recorded:\n{text}"
     for key in ("Px", "Py", "Pz", "P_hydro"):
-        assert key in rows, f"{key} missing from the parsed pressure record"
+        assert key in rows, f"{key} missing from the recorded pressure"
         assert rows[f"{key}_err"] > 0.0, f"{key} was published without a usable error bar"
     # The hydrostatic error bar must be the covariance-aware one, NOT the
     # quadrature of the diagonal bars (which would be larger here).
@@ -1808,3 +1829,77 @@ def test_stress_section_refuses_to_publish_pressure_without_an_error_bar():
     sigma_std = np.diag([1.0e-5, 1.0e-5, 1.0e-5])
     with pytest.raises(ValueError, match="P_hydro replicates are unavailable"):
         _log_stress_section(sigma, sigma_std, -np.diag(sigma), np.diag(sigma_std), None)
+
+
+@pytest.mark.light
+@pytest.mark.parametrize(
+    ("step_unit", "rank0_stopped"),
+    [("measurements", False), ("measurements", True), ("branching steps", False)],
+)
+def test_a_twist_run_without_enough_samples_records_every_stopped_twist(caplog, step_unit, rank0_stopped):
+    """The early return without a BZ average logs each stopped twist with the recorded stop line.
+
+    Two twists, one per rank of a fake two-process world whose ``allgather``
+    returns both ranks' payloads. Twist 1 stopped on max_time with too few
+    samples; twist 0 either completed or stopped on the stop file with enough
+    samples. World rank 0 logs, and its lines record every stopped twist in
+    ``incomplete_twists`` with its steps done and requested and its own stop
+    reason, so a workflow sees a run stopped early and why.
+    """
+    import logging
+
+    from jqmc._output_json import TWIST_STOP_REASONS
+    from jqmc._twist_average import _twist_stop_row, _twists_without_enough_samples
+    from tests.test_jqmc_kernel._printed_output import recorded_values
+
+    class World:
+        def __init__(self, other):
+            self.other = other
+
+        def Get_rank(self):
+            return 0
+
+        def allgather(self, value):
+            return [value, self.other]
+
+    num_steps = 200
+    rank0_stopped_array = np.zeros((2, 2), dtype=np.int64)
+    if rank0_stopped:
+        rank0_stopped_array[0] = _twist_stop_row(0, 150, "stop_flag")
+    # Rank 1's payload of the world collective: its shortfall and its stopped twist (twist, steps done, reason index).
+    rank1_payload = ((1, 51), ((1, 51, TWIST_STOP_REASONS.index("max_time")),))
+    caplog.set_level(logging.WARNING, logger="jqmc._twist_average")
+    shortfall = _twists_without_enough_samples(
+        World(rank1_payload),
+        None,
+        per_twist_stopped=rank0_stopped_array,
+        num_steps=num_steps,
+        step_unit=step_unit,
+        stop_file="external_control_mcmc.toml",
+        num_warmup_steps=40,
+        num_bin_blocks=10,
+        checkpoints_written=True,
+    )
+    assert shortfall is True
+    log = "\n".join(record.getMessage() for record in caplog.records)
+    expected = (
+        [{"twist": 0, "steps": 150, "requested_steps": num_steps, "stopped_by": "stop_flag"}] if rank0_stopped else []
+    ) + [{"twist": 1, "steps": 51, "requested_steps": num_steps, "stopped_by": "max_time"}]
+    assert recorded_values([record.msg for record in caplog.records])["incomplete_twists"] == expected
+    assert f"Twist 1 stopped on max_time after 51 of {num_steps} {step_unit}: " in log
+    assert (
+        f"Twist 0 stopped on stop = true in external_control_mcmc.toml after 150 of {num_steps} {step_unit}: " in log
+    ) is rank0_stopped
+    assert "Twist 1: not enough samples for the final output yet: 51 measurements" in log
+
+
+@pytest.mark.light
+def test_jqmc_exports_the_twist_average_input_readers():
+    """``jqmc`` exports the readers of a twist-averaged input as the objects of ``jqmc._twist_average``."""
+    import jqmc
+    from jqmc import _twist_average
+
+    names = ("TwistInputMeta", "is_twist_average_input", "load_twist", "load_twist_average_input", "normalize_twist_weights")
+    for name in names:
+        assert name in jqmc.__all__, name
+        assert getattr(jqmc, name) is getattr(_twist_average, name), name

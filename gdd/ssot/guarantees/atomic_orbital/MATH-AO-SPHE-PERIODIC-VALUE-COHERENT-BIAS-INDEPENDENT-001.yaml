@@ -14,17 +14,20 @@ plain_language: >-
   at 4096 fixed points uniform in the cell (seed 0), for every s-type AO the coherent relative scale
   kappa = sum v_ref (v - v_ref) / sum v_ref^2 satisfies
   |kappa| <= AO_VALUE_COHERENT_BIAS_EPS_FRACTION * eps(ao_eval) + AO_VALUE_COHERENT_BIAS_FP64_EPS_MULTIPLE * eps(float64),
-  and the standard error relrms / sqrt(4096) is at most a quarter of that bound. Full and mixed are judged separately with
-  the same rule (in mixed the XLA and Rust standalone value routes rounded N_n, N_lm, c and Z to float32
+  and the standard error relrms / sqrt(4096) is at most a quarter of that bound. XLA is judged in full and mixed separately with the same rule, and Rust, which computes in fp64 only, in
+  full (in mixed the XLA standalone value route rounded N_n, N_lm, c and Z to float32
   separately and carried a ~0.9 float32-eps coherent bias (kappa ~ -1.08e-7) on the diffuse s shells against this reference).
 verdict_methods: [VM-MATH-REFERENCE-001]
 required_evidence:
 - verdict_method: VM-MATH-REFERENCE-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_sphe_pgto_value_coherent_bias.py::test_sphe_pgto_value_has_no_coherent_scale_bias_vs_independent_lattice_sum
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {route: rust_compute_AOs_exact}
+    - {route: rust_compute_AOs}
+  - pytest_node: tests/test_jqmc_kernel/test_sphe_pgto_value_coherent_bias_xla.py::test_sphe_pgto_value_has_no_coherent_scale_bias_vs_independent_lattice_sum
     required_precision_modes: [full, mixed]
     required_parameter_cases:
     - {route: xla_compute_AOs}
-    - {route: rust_compute_AOs_exact}
-    - {route: rust_compute_AOs}
     - {route: xla_compute_AOs_value_grad_lap}

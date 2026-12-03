@@ -2,8 +2,7 @@
 
 The production XLA GFMC projection bodies carry the diagonal
 potential across hops (``jqmc.jqmc_gfmc._gfmc_build_interval_pot_state`` /
-``_gfmc_advance_interval_pot_state``, default ON; ``JQMC_GFMC_POT_FULL_RECOMPUTE=1``
-selects the per-sub-step full recompute). For an all-electron periodic
+``_gfmc_advance_interval_pot_state``) on every periodic Hamiltonian. For an all-electron periodic
 Hamiltonian the carry has an ``ei_disc`` row channel (the LRDMC ``alat``-floored
 electron-ion Ewald rows) that the ECP fixtures of the driver-level twins never
 reach.
@@ -14,7 +13,7 @@ ECP, periodic): both spins, ``alat``-sized hops along the axes, hops that
 cross the cell faces, lattice-translated (unwrapped) jumps, and moves that put
 an electron inside the ``alat`` floor of a proton. After EVERY move the carried
 components are compared with a from-scratch recompute at the same
-configuration using the dispatch kernels the full-recompute route calls:
+configuration using the dispatch kernels that recompute the diagonal potential:
 
 * the ee Ewald energy composed from the carried ``(E_real_half, S_re, S_im)``
   vs ``compute_coulomb_potential_ee_dispatch``;
@@ -174,7 +173,7 @@ def _move_schedule(ham):
 
 
 def _full_recompute(ham, r_up, r_dn):
-    """From-scratch components at one configuration: the dispatch calls of the full-recompute route."""
+    """From-scratch components at one configuration: the dispatch calls that recompute the diagonal potential."""
     cp = ham.coulomb_potential_data
     ee = compute_coulomb_potential_ee_dispatch(coulomb_potential_data=cp, r_up_carts=r_up, r_dn_carts=r_dn)
     ei_up, ei_dn = compute_coulomb_potential_ei_dispatch(coulomb_potential_data=cp, r_up_carts=r_up, r_dn_carts=r_dn)

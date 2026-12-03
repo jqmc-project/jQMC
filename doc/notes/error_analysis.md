@@ -75,6 +75,17 @@ or `num_gfmc_bin_blocks`), and the bin width follows from the number of
 retained measurements; how to choose the number of bins and check that they
 are long enough is described in {ref}`sec:error_analysis_bins`.
 
+A long MCMC run stores its history as one row per block of $L$ consecutive
+measurements (see {ref}`sec:restart_size_limit`): the block weight
+$W = \sum w_i$ and, for each quantity, the weighted block mean
+$\sum w_i O_i / W$, per walker. Every estimator of this note uses only sums
+of $w_i$ and $w_i O_i$, and $W$ times the block mean is exactly that sum, so
+bins are formed from whole blocks without loss. The warm-up must then be a
+multiple of $L$ and the number of bins cannot exceed the number of blocks.
+For a warm-up on a block boundary the means are those of the per-step
+history; an error bar can move at the level of its own statistical
+uncertainty, because the bin boundaries sit on block boundaries.
+
 Binning **never** crosses the MPI / walker dimension: each $n$
 is reblocked independently, because the chains are already
 independent and pooling them would not decrease autocorrelation. In

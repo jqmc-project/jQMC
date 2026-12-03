@@ -14,7 +14,7 @@ required_evidence:
 - verdict_method: VM-IMPL-BACKEND-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_ecp_nonlocal_radial_power.py::test_native_nonlocal_value_radial_power_matches_closed_form_and_xla
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {power: 0}
     - {power: 1}
@@ -28,9 +28,8 @@ required_evidence:
         reference: {role: xla-nearest-neighbour-nonlocal-ecp, expression: xla}
         precision:
           full: {policy: CMP-XLA-RUST-STRICT-001, zones: [coulomb, det_ratio, ao_eval]}
-          mixed: {policy: CMP-XLA-RUST-STRICT-001, zones: [coulomb, det_ratio, ao_eval]}
   - pytest_node: tests/test_rs_kernel/test_ecp_nonlocal_radial_power.py::test_native_vmc_local_energy_radial_power_matches_closed_form_and_xla
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {power: 0, fast: true}
     - {power: 0, fast: false}
@@ -48,9 +47,8 @@ required_evidence:
         reference: {role: xla-local-energy, expression: xla}
         precision:
           full: {policy: CMP-XLA-RUST-STRICT-001, zones: [wf_kinetic, ao_eval, det_eval, coulomb, det_ratio]}
-          mixed: {policy: CMP-XLA-RUST-STRICT-001, zones: [wf_kinetic, ao_eval, det_eval, coulomb, det_ratio]}
   - pytest_node: tests/test_rs_kernel/test_ecp_nonlocal_radial_power.py::test_native_lrdmc_mesh_nonlocal_radial_power_matches_closed_form_and_xla
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {power: 0, sign: 1, non_local_move: tmove, fast: true}
     - {power: 0, sign: 1, non_local_move: tmove, fast: false}
@@ -92,7 +90,6 @@ required_evidence:
         reference: {role: xla-projection-e-l, expression: xla_e}
         precision:
           full: {policy: CMP-XLA-RUST-STRICT-001, zones: [ao_eval, wf_kinetic, coulomb, local_energy, det_ratio]}
-          mixed: {policy: CMP-XLA-RUST-STRICT-001, zones: [ao_eval, wf_kinetic, coulomb, local_energy, det_ratio]}
       lrdmc-b-l-xla-parity:
         site: tests/test_rs_kernel/test_ecp_nonlocal_radial_power.py::test_native_lrdmc_mesh_nonlocal_radial_power_matches_closed_form_and_xla#comparison-4
         comparator: numpy.testing.assert_allclose
@@ -100,4 +97,3 @@ required_evidence:
         reference: {role: xla-projection-b-l, expression: xla_b}
         precision:
           full: {policy: CMP-XLA-RUST-STRICT-001, zones: [ao_eval, wf_kinetic, coulomb, local_energy, det_ratio]}
-          mixed: {policy: CMP-XLA-RUST-STRICT-001, zones: [ao_eval, wf_kinetic, coulomb, local_energy, det_ratio]}

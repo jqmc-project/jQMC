@@ -6,7 +6,7 @@ plain_language: >-
   into one contiguous coordinate-by-sample matrix (prepare_local_device_sr_samples_into) and keeps the last block as a
   tail. The in-place block writer equals the per-block preparation; the temporary-free chunked wide and tall CG
   operators on a contiguous head plus a tail equal the direct solves on the same pieces for real and complex samples;
-  the streaming wide and tall SR solutions equal the dense oracle within the C9 SR-update tolerance for a tail-only,
+  the streaming wide and tall SR solutions equal the dense oracle within the SR-update tolerance for a tail-only,
   tall and wide (one- and two-block head) sample count and are bit-identical between two runs; frozen coordinates keep
   the contiguous route. Full and mixed are judged separately.
 verdict_methods: [VM-IMPL-ROUTE-PARITY-001]

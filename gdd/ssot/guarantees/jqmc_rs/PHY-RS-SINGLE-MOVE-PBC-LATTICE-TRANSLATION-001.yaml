@@ -19,7 +19,7 @@ required_evidence:
 - verdict_method: VM-PHY-INVARIANT-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_single_move.py::test_single_move_pbc_lattice_translated_walkers_match_from_scratch_ratios
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {pattern: WF-PATTERN-015}
     - {pattern: pbc_gamma_sphepgto_j123}

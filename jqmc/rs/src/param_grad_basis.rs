@@ -50,7 +50,8 @@ use numpy::Complex64;
 
 use crate::atomic_orbital::{sphe_angular_value_grad, AoKind, AosGtoData};
 use crate::complex_det::{
-    complex_gem_forward_clam, complex_geminal_reverse_clam, ComplexGeminal, ComplexOrb,
+    complex_gem_forward_clam, complex_geminal_reverse_clam, ComplexGeminal, ComplexGtoLeaf,
+    ComplexOrb,
 };
 use crate::data::JastrowData;
 use crate::determinant::{orb_value_grad_lap, GeminalData, OrbData};
@@ -89,20 +90,13 @@ pub(crate) fn wrap_into_cell(r: &ArrayView2<f64>, cell: Option<&ArrayView2<f64>>
     out
 }
 
-/// Slice the GTO child's home-AO rows out of a cotangent that spans the whole
-/// composite AO axis. `bar_ao` is `(ao_count, N)` = `(num_gto_ao + num_extra_ao, N)`
-/// in child order; the GTO block starts at `orb.gto_ao_offset()` and is
-/// `orb.aos.num_ao` rows long. A pure GTO leaf has offset 0 and `num_ao` == the
-/// full row count, so this is a no-op (returns an owned copy).
 #[inline]
-fn pull_gto_rows(orb: &OrbData, bar_ao: &Array2<f64>) -> Array2<f64> {
-    let off = orb.gto_ao_offset();
-    let ng = orb.aos.num_ao;
-    if off == 0 && ng == bar_ao.nrows() {
+fn child_rows(offset: usize, num_ao: usize, bar_ao: &Array2<f64>) -> Array2<f64> {
+    if offset == 0 && num_ao == bar_ao.nrows() {
         return bar_ao.clone();
     }
     bar_ao
-        .slice(numpy::ndarray::s![off..off + ng, ..])
+        .slice(numpy::ndarray::s![offset..offset + num_ao, ..])
         .to_owned()
 }
 
@@ -166,9 +160,48 @@ fn grad_radial_side(
             acc_c += b * sens_c;
         }
         gz[a2s[pp]] += acc_z;
-        gc[a2s[pp]] += acc_c * aos.coefficient_scale(ao);
+        gc[a2s[pp]] += acc_c;
     }
+    // Derivatives of the unit-norm AO: the contraction normalization is part of the AO.
+    aos.radial_chain.apply(&mut gz, &mut gc);
     (gz, gc)
+}
+
+fn grad_radial_orb(
+    orb: &OrbData,
+    a2s: &[usize],
+    n_shell: usize,
+    bar_ao: &Array2<f64>,
+    r: &ArrayView2<f64>,
+) -> (Vec<f64>, Vec<f64>) {
+    let mut exponent = vec![0.0; n_shell];
+    let mut coefficient = vec![0.0; n_shell];
+    let mut primitive_offset = 0usize;
+    let mut shell_offset = 0usize;
+    for (child, aos) in orb.gto_children() {
+        let primitive_count = aos.orbital_indices.len();
+        let child_shell_count = aos.radial_parameter_count();
+        let child_map: Vec<usize> = a2s[primitive_offset..primitive_offset + primitive_count]
+            .iter()
+            .map(|index| index - shell_offset)
+            .collect();
+        let rows = child_rows(child.offset, aos.num_ao, bar_ao);
+        let (child_exponent, child_coefficient) =
+            grad_radial_side(aos, &child_map, child_shell_count, &rows, r);
+        exponent[shell_offset..shell_offset + child_shell_count]
+            .copy_from_slice(&child_exponent[..child_shell_count]);
+        coefficient[shell_offset..shell_offset + child_shell_count]
+            .copy_from_slice(&child_coefficient[..child_shell_count]);
+        primitive_offset += primitive_count;
+        shell_offset += child_shell_count;
+    }
+    assert_eq!(
+        primitive_offset,
+        a2s.len(),
+        "radial map must span every Gaussian child"
+    );
+    assert_eq!(shell_offset, n_shell, "radial parameter count mismatch");
+    (exponent, coefficient)
 }
 
 /// `dln|detG|/dradial.{exp,coeff}` for up/dn cart AO leaves. Returns
@@ -199,10 +232,10 @@ pub fn grad_radial(
                                                                                    // (a no-op for a pure GTO leaf: offset 0, num_ao == full row count). The non-GTO
                                                                                    // rows carry no radial DOF, so this exactly matches Python's `_concat_gto_radial`
                                                                                    // (GTO children only, in child order).
-    let bar_ao_up = pull_gto_rows(&gem.orb_up, &pull_to_ao(&gem.orb_up, &bar_orb_up)); // (num_gto_ao_up, N_up)
-    let bar_ao_dn = pull_gto_rows(&gem.orb_dn, &pull_to_ao(&gem.orb_dn, &bar_orb_dn));
-    let up = grad_radial_side(&gem.orb_up.aos, a2s_up, n_shell_up, &bar_ao_up, r_up);
-    let dn = grad_radial_side(&gem.orb_dn.aos, a2s_dn, n_shell_dn, &bar_ao_dn, r_dn);
+    let bar_ao_up = pull_to_ao(&gem.orb_up, &bar_orb_up);
+    let bar_ao_dn = pull_to_ao(&gem.orb_dn, &bar_orb_dn);
+    let up = grad_radial_orb(&gem.orb_up, a2s_up, n_shell_up, &bar_ao_up, r_up);
+    let dn = grad_radial_orb(&gem.orb_dn, a2s_dn, n_shell_dn, &bar_ao_dn, r_dn);
     (up, dn)
 }
 
@@ -349,9 +382,64 @@ fn grad_radial_kinetic_side(
             }
         }
         gz[a2s[pp]] += acc_z;
-        gc[a2s[pp]] += acc_c * aos.coefficient_scale(ao);
+        gc[a2s[pp]] += acc_c;
     }
+    // Derivatives of the unit-norm AO: the contraction normalization is part of the AO.
+    aos.radial_chain.apply(&mut gz, &mut gc);
     (gz, gc)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn grad_radial_kinetic_orb(
+    orb: &OrbData,
+    a2s: &[usize],
+    n_shell: usize,
+    bar_o: &Array2<f64>,
+    bar_l: &Array2<f64>,
+    bar_g: &[Array2<f64>; 3],
+    r: &ArrayView2<f64>,
+) -> (Vec<f64>, Vec<f64>) {
+    let mut exponent = vec![0.0; n_shell];
+    let mut coefficient = vec![0.0; n_shell];
+    let mut primitive_offset = 0usize;
+    let mut shell_offset = 0usize;
+    for (child, aos) in orb.gto_children() {
+        let primitive_count = aos.orbital_indices.len();
+        let child_shell_count = aos.radial_parameter_count();
+        let child_map: Vec<usize> = a2s[primitive_offset..primitive_offset + primitive_count]
+            .iter()
+            .map(|index| index - shell_offset)
+            .collect();
+        let rows_o = child_rows(child.offset, aos.num_ao, bar_o);
+        let rows_l = child_rows(child.offset, aos.num_ao, bar_l);
+        let rows_g = [
+            child_rows(child.offset, aos.num_ao, &bar_g[0]),
+            child_rows(child.offset, aos.num_ao, &bar_g[1]),
+            child_rows(child.offset, aos.num_ao, &bar_g[2]),
+        ];
+        let (child_exponent, child_coefficient) = grad_radial_kinetic_side(
+            aos,
+            &child_map,
+            child_shell_count,
+            &rows_o,
+            &rows_l,
+            &rows_g,
+            r,
+        );
+        exponent[shell_offset..shell_offset + child_shell_count]
+            .copy_from_slice(&child_exponent[..child_shell_count]);
+        coefficient[shell_offset..shell_offset + child_shell_count]
+            .copy_from_slice(&child_coefficient[..child_shell_count]);
+        primitive_offset += primitive_count;
+        shell_offset += child_shell_count;
+    }
+    assert_eq!(
+        primitive_offset,
+        a2s.len(),
+        "radial map must span every Gaussian child"
+    );
+    assert_eq!(shell_offset, n_shell, "radial parameter count mismatch");
+    (exponent, coefficient)
 }
 
 /// `dT_det/dradial.{exp,coeff}` (jnone kinetic) for up/dn cart AO leaves.
@@ -378,9 +466,7 @@ pub fn grad_radial_kinetic(
     // the SAME wrapped positions as the det reverse (periodic-safe).
     let (gj_up, gj_dn) = jastrow_grads(jastrow, j3_orb, j3_jm, r_up, r_dn);
     let b = geminal_reverse(gem, r_up, r_dn, &gj_up, &gj_dn);
-    // Composite-aware: slice the GTO child's home rows from each pulled cotangent
-    // (see `pull_gto_rows` / `grad_radial`); no-op for a pure GTO leaf.
-    let pg = |orb: &OrbData, bar: &Array2<f64>| pull_gto_rows(orb, &pull_to_ao(orb, bar));
+    let pg = |orb: &OrbData, bar: &Array2<f64>| pull_to_ao(orb, bar);
     let bar_o_up = pg(&gem.orb_up, &b.bar_orb_up);
     let bar_l_up = pg(&gem.orb_up, &b.bar_lap_up);
     let bar_o_dn = pg(&gem.orb_dn, &b.bar_orb_dn);
@@ -395,8 +481,8 @@ pub fn grad_radial_kinetic(
         pg(&gem.orb_dn, &b.bar_godn[1]),
         pg(&gem.orb_dn, &b.bar_godn[2]),
     ];
-    let up = grad_radial_kinetic_side(
-        &gem.orb_up.aos,
+    let up = grad_radial_kinetic_orb(
+        &gem.orb_up,
         a2s_up,
         n_shell_up,
         &bar_o_up,
@@ -404,8 +490,8 @@ pub fn grad_radial_kinetic(
         &bar_g_up,
         r_up,
     );
-    let dn = grad_radial_kinetic_side(
-        &gem.orb_dn.aos,
+    let dn = grad_radial_kinetic_orb(
+        &gem.orb_dn,
         a2s_dn,
         n_shell_dn,
         &bar_o_dn,
@@ -444,55 +530,55 @@ pub fn grad_radial_kinetic(
 /// determinant consumes) and slices the GTO block out of the composite AO axis in
 /// `gto_first` order. A pure complex-pGTO leaf has no extra block -> whole array.
 fn gto_cot_complex(orb: &ComplexOrb, bar: &Array2<Complex64>) -> Array2<Complex64> {
-    let cm = match &orb.mo {
+    match &orb.mo {
         Some(c) => c.t().dot(bar),
         None => bar.clone(),
-    };
-    let num_extra = orb
-        .pw
-        .as_ref()
-        .map(|p| p.num_ao)
-        .or_else(|| orb.bspline.as_ref().map(|b| b.num_ao))
-        .unwrap_or(0);
-    let num_gto = cm.nrows() - num_extra;
-    let gto0 = if orb.gto_first { 0 } else { num_extra };
-    debug_assert_eq!(num_gto, orb.aos.num_ao);
-    cm.slice(numpy::ndarray::s![gto0..gto0 + num_gto, ..])
-        .to_owned()
-}
-
-/// `(r_wrapped, restore)` for the complex GTO block: exactly what `ComplexOrb`'s own
-/// `gto_vgl` applies to the forward AO, so the sensitivity sees the SAME electrons and
-/// the SAME per-electron phase. A wrap-less leaf (molecular / Gamma) is the identity.
-fn wrap_restore_complex(orb: &ComplexOrb, r: &ArrayView2<f64>) -> (Array2<f64>, Vec<Complex64>) {
-    match &orb.wrap {
-        None => (r.to_owned(), vec![Complex64::new(1.0, 0.0); r.nrows()]),
-        Some(w) => w.wrap(r),
     }
 }
 
-/// Complex twin of [`grad_radial_side`]: the det VALUE cotangent contracted with the
-/// Bloch AO's radial sensitivity, HOLOMORPHIC (no `Re`). `bar_ao` is the GTO-child
-/// home-AO cotangent, `r` the RAW electron block (wrapping happens here).
+#[inline]
+fn child_rows_complex(
+    offset: usize,
+    num_ao: usize,
+    bar_ao: &Array2<Complex64>,
+) -> Array2<Complex64> {
+    if offset == 0 && num_ao == bar_ao.nrows() {
+        return bar_ao.clone();
+    }
+    bar_ao
+        .slice(numpy::ndarray::s![offset..offset + num_ao, ..])
+        .to_owned()
+}
+
+fn wrap_restore_complex(
+    gto: &ComplexGtoLeaf,
+    r: &ArrayView2<f64>,
+) -> (Array2<f64>, Vec<Complex64>) {
+    match &gto.wrap {
+        None => (r.to_owned(), vec![Complex64::new(1.0, 0.0); r.nrows()]),
+        Some(wrap) => wrap.wrap(r),
+    }
+}
+
 fn grad_radial_side_complex(
-    orb: &ComplexOrb,
+    gto: &ComplexGtoLeaf,
     a2s: &[usize],
     n_shell: usize,
     bar_ao: &Array2<Complex64>,
     r: &ArrayView2<f64>,
 ) -> (Vec<Complex64>, Vec<Complex64>) {
-    let aos = &orb.aos;
-    let (rw, restore) = wrap_restore_complex(orb, r);
+    let aos = &gto.aos;
+    let (rw, restore) = wrap_restore_complex(gto, r);
     let n = rw.nrows();
     let num_home = bar_ao.nrows();
     let zero = Complex64::new(0.0, 0.0);
     let mut gz = vec![zero; n_shell];
     let mut gc = vec![zero; n_shell];
     for pp in 0..aos.orbital_indices.len() {
-        let ao = aos.orbital_indices[pp]; // KERNEL-rank AO (image-tiled centre)
+        let ao = aos.orbital_indices[pp];
         let home = aos.kernel_to_home[ao];
         debug_assert!(home < num_home && a2s[pp] < n_shell);
-        let ph = orb.image_phase[ao];
+        let ph = gto.image_phase[ao];
         let z = aos.exponents[pp];
         let c = aos.coefficients[pp];
         let nrm = aos.normalizations[pp];
@@ -510,15 +596,53 @@ fn grad_radial_side_complex(
             let ang = angular_value(aos, ao, dx, dy, dz, r2);
             let sens_c = nrm * ang * (-z * r2).exp();
             let sens_z = ((2.0 * l + 3.0) / (4.0 * z) - r2) * (c * sens_c);
-            // Un-fold the home cotangent to this image: phase * bar * restore (all complex).
             let b = ph * bar_ao[[home, k]] * restore[k];
             acc_z += b * sens_z;
             acc_c += b * sens_c;
         }
         gz[a2s[pp]] += acc_z;
-        gc[a2s[pp]] += acc_c * aos.coefficient_scale(ao);
+        gc[a2s[pp]] += acc_c;
     }
+    aos.radial_chain.apply(&mut gz, &mut gc);
     (gz, gc)
+}
+
+fn grad_radial_orb_complex(
+    orb: &ComplexOrb,
+    a2s: &[usize],
+    n_shell: usize,
+    bar_ao: &Array2<Complex64>,
+    r: &ArrayView2<f64>,
+) -> (Vec<Complex64>, Vec<Complex64>) {
+    let zero = Complex64::new(0.0, 0.0);
+    let mut exponent = vec![zero; n_shell];
+    let mut coefficient = vec![zero; n_shell];
+    let mut primitive_offset = 0usize;
+    let mut shell_offset = 0usize;
+    for (child, gto) in orb.gto_children() {
+        let primitive_count = gto.aos.orbital_indices.len();
+        let child_shell_count = gto.aos.radial_parameter_count();
+        let child_map: Vec<usize> = a2s[primitive_offset..primitive_offset + primitive_count]
+            .iter()
+            .map(|index| index - shell_offset)
+            .collect();
+        let rows = child_rows_complex(child.offset, gto.aos.num_ao, bar_ao);
+        let (child_exponent, child_coefficient) =
+            grad_radial_side_complex(gto, &child_map, child_shell_count, &rows, r);
+        exponent[shell_offset..shell_offset + child_shell_count]
+            .copy_from_slice(&child_exponent[..child_shell_count]);
+        coefficient[shell_offset..shell_offset + child_shell_count]
+            .copy_from_slice(&child_coefficient[..child_shell_count]);
+        primitive_offset += primitive_count;
+        shell_offset += child_shell_count;
+    }
+    assert_eq!(
+        primitive_offset,
+        a2s.len(),
+        "radial map must span every Gaussian child"
+    );
+    assert_eq!(shell_offset, n_shell, "radial parameter count mismatch");
+    (exponent, coefficient)
 }
 
 /// `dln det/dradial.{exp,coeff}` for a COMPLEX-twist geminal, HOLOMORPHIC (complex).
@@ -546,36 +670,16 @@ pub fn grad_radial_complex(
     let bar_ao_up = gto_cot_complex(&gem.orb_up, &bar_orb_up);
     let bar_ao_dn = gto_cot_complex(&gem.orb_dn, &bar_orb_dn);
     (
-        grad_radial_side_complex(&gem.orb_up, a2s_up, n_shell_up, &bar_ao_up, r_up),
-        grad_radial_side_complex(&gem.orb_dn, a2s_dn, n_shell_dn, &bar_ao_dn, r_dn),
+        grad_radial_orb_complex(&gem.orb_up, a2s_up, n_shell_up, &bar_ao_up, r_up),
+        grad_radial_orb_complex(&gem.orb_dn, a2s_dn, n_shell_dn, &bar_ao_dn, r_dn),
     )
-}
-
-/// `O_k = dln|det|/dradial = Re(dln det/dradial)` for a complex-twist geminal (the
-/// radial params are REAL DOF, so the energy/log-amplitude gradient is the real part
-/// -- taken LAST, on the finished holomorphic accumulator).
-#[allow(clippy::too_many_arguments)]
-pub fn grad_radial_complex_re(
-    gem: &ComplexGeminal,
-    lam: Option<&ArrayView2<Complex64>>,
-    a2s_up: &[usize],
-    n_shell_up: usize,
-    a2s_dn: &[usize],
-    n_shell_dn: usize,
-    r_up: &ArrayView2<f64>,
-    r_dn: &ArrayView2<f64>,
-) -> RadialGrads {
-    let (up, dn) =
-        grad_radial_complex(gem, lam, a2s_up, n_shell_up, a2s_dn, n_shell_dn, r_up, r_dn);
-    let re = |v: Vec<Complex64>| v.into_iter().map(|x| x.re).collect::<Vec<f64>>();
-    ((re(up.0), re(up.1)), (re(dn.0), re(dn.1)))
 }
 
 /// Complex twin of [`grad_radial_kinetic_side`]: value + Laplacian + orbital-GRADIENT
 /// cotangents on the Bloch AO's radial sensitivities, HOLOMORPHIC (no `Re`).
 #[allow(clippy::too_many_arguments)]
 fn grad_radial_kinetic_side_complex(
-    orb: &ComplexOrb,
+    gto: &ComplexGtoLeaf,
     a2s: &[usize],
     n_shell: usize,
     bar_o: &Array2<Complex64>,
@@ -583,8 +687,8 @@ fn grad_radial_kinetic_side_complex(
     bar_g: &[Array2<Complex64>; 3],
     r: &ArrayView2<f64>,
 ) -> (Vec<Complex64>, Vec<Complex64>) {
-    let aos = &orb.aos;
-    let (rw, restore) = wrap_restore_complex(orb, r);
+    let aos = &gto.aos;
+    let (rw, restore) = wrap_restore_complex(gto, r);
     let n = rw.nrows();
     let num_home = bar_o.nrows();
     let zero = Complex64::new(0.0, 0.0);
@@ -594,7 +698,7 @@ fn grad_radial_kinetic_side_complex(
         let ao = aos.orbital_indices[pp];
         let home = aos.kernel_to_home[ao];
         debug_assert!(home < num_home && a2s[pp] < n_shell);
-        let ph = orb.image_phase[ao];
+        let ph = gto.image_phase[ao];
         let z = aos.exponents[pp];
         let c = aos.coefficients[pp];
         let nrm = aos.normalizations[pp];
@@ -630,9 +734,65 @@ fn grad_radial_kinetic_side_complex(
             }
         }
         gz[a2s[pp]] += acc_z;
-        gc[a2s[pp]] += acc_c * aos.coefficient_scale(ao);
+        gc[a2s[pp]] += acc_c;
     }
+    // Derivatives of the unit-norm AO: the contraction normalization is part of the AO.
+    aos.radial_chain.apply(&mut gz, &mut gc);
     (gz, gc)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn grad_radial_kinetic_orb_complex(
+    orb: &ComplexOrb,
+    a2s: &[usize],
+    n_shell: usize,
+    bar_o: &Array2<Complex64>,
+    bar_l: &Array2<Complex64>,
+    bar_g: &[Array2<Complex64>; 3],
+    r: &ArrayView2<f64>,
+) -> (Vec<Complex64>, Vec<Complex64>) {
+    let zero = Complex64::new(0.0, 0.0);
+    let mut exponent = vec![zero; n_shell];
+    let mut coefficient = vec![zero; n_shell];
+    let mut primitive_offset = 0usize;
+    let mut shell_offset = 0usize;
+    for (child, gto) in orb.gto_children() {
+        let primitive_count = gto.aos.orbital_indices.len();
+        let child_shell_count = gto.aos.radial_parameter_count();
+        let child_map: Vec<usize> = a2s[primitive_offset..primitive_offset + primitive_count]
+            .iter()
+            .map(|index| index - shell_offset)
+            .collect();
+        let rows_o = child_rows_complex(child.offset, gto.aos.num_ao, bar_o);
+        let rows_l = child_rows_complex(child.offset, gto.aos.num_ao, bar_l);
+        let rows_g = [
+            child_rows_complex(child.offset, gto.aos.num_ao, &bar_g[0]),
+            child_rows_complex(child.offset, gto.aos.num_ao, &bar_g[1]),
+            child_rows_complex(child.offset, gto.aos.num_ao, &bar_g[2]),
+        ];
+        let (child_exponent, child_coefficient) = grad_radial_kinetic_side_complex(
+            gto,
+            &child_map,
+            child_shell_count,
+            &rows_o,
+            &rows_l,
+            &rows_g,
+            r,
+        );
+        exponent[shell_offset..shell_offset + child_shell_count]
+            .copy_from_slice(&child_exponent[..child_shell_count]);
+        coefficient[shell_offset..shell_offset + child_shell_count]
+            .copy_from_slice(&child_coefficient[..child_shell_count]);
+        primitive_offset += primitive_count;
+        shell_offset += child_shell_count;
+    }
+    assert_eq!(
+        primitive_offset,
+        a2s.len(),
+        "radial map must span every Gaussian child"
+    );
+    assert_eq!(shell_offset, n_shell, "radial parameter count mismatch");
+    (exponent, coefficient)
 }
 
 /// REAL Jastrow drift `gJ = grad ln J` for a twist: J1/J2/DTN through the shared real
@@ -702,7 +862,7 @@ pub fn grad_radial_kinetic_complex(
         cot(&gem.orb_dn, &b.bar_godn[1]),
         cot(&gem.orb_dn, &b.bar_godn[2]),
     ];
-    let up = grad_radial_kinetic_side_complex(
+    let up = grad_radial_kinetic_orb_complex(
         &gem.orb_up,
         a2s_up,
         n_shell_up,
@@ -711,7 +871,7 @@ pub fn grad_radial_kinetic_complex(
         &bar_g_up,
         r_up,
     );
-    let dn = grad_radial_kinetic_side_complex(
+    let dn = grad_radial_kinetic_orb_complex(
         &gem.orb_dn,
         a2s_dn,
         n_shell_dn,
@@ -821,7 +981,12 @@ fn j3_value_cotangents(
 /// `pull_gto_rows(pull_to_ao(...))`.
 #[inline]
 fn pull_j3(orb: &OrbData, bar: &Array2<f64>) -> Array2<f64> {
-    pull_gto_rows(orb, &pull_to_ao(orb, bar))
+    let pulled = pull_to_ao(orb, bar);
+    let (child, aos) = orb
+        .gto_children()
+        .next()
+        .expect("J3 requires one Gaussian AO child");
+    child_rows(child.offset, aos.num_ao, &pulled)
 }
 
 #[inline]
@@ -863,8 +1028,11 @@ pub fn grad_j3_radial(
     let (bar_up, bar_dn) = j3_value_cotangents(j3_jm, &a_up, &a_dn);
     let bar_ao_up = pull_j3(j3_orb, &bar_up);
     let bar_ao_dn = pull_j3(j3_orb, &bar_dn);
-    let mut out = grad_radial_side(&j3_orb.aos, a2s, n_shell, &bar_ao_up, r_up);
-    let dn = grad_radial_side(&j3_orb.aos, a2s, n_shell, &bar_ao_dn, r_dn);
+    let aos = j3_orb
+        .sole_gto()
+        .expect("J3 requires one Gaussian AO child");
+    let mut out = grad_radial_side(aos, a2s, n_shell, &bar_ao_up, r_up);
+    let dn = grad_radial_side(aos, a2s, n_shell, &bar_ao_dn, r_dn);
     add_into(&mut out, &dn);
     out
 }
@@ -905,7 +1073,17 @@ pub fn grad_j3_radial_kinetic(
         rwu,
         rwd,
     );
-    let (r_up, r_dn) = (rwu, rwd);
+    // The J3 orbital field is evaluated at the J3 leaf's own home-cell wrap, not
+    // the determinant's (a periodic pGTO J3 beside a B-spline / PW determinant, #1282).
+    let (j3w_up, j3w_dn) = (
+        j3_orb
+            .wrap_electrons(r_up)
+            .unwrap_or_else(|| r_up.to_owned()),
+        j3_orb
+            .wrap_electrons(r_dn)
+            .unwrap_or_else(|| r_dn.to_owned()),
+    );
+    let (r_up, r_dn) = (&j3w_up.view(), &j3w_dn.view());
     let (a_up, gxu, gyu, gzu, la_up) = orb_value_grad_lap(j3_orb, r_up);
     let (a_dn, gxd, gyd, gzd, la_dn) = orb_value_grad_lap(j3_orb, r_dn);
     let ga_up = [gxu, gyu, gzu];
@@ -984,7 +1162,17 @@ pub fn grad_j3_radial_kinetic(
             pull_j3(j3_orb, &bar_g[1]),
             pull_j3(j3_orb, &bar_g[2]),
         ];
-        grad_radial_kinetic_side(&j3_orb.aos, a2s, n_shell, &bo, &bl, &bg, r)
+        grad_radial_kinetic_side(
+            j3_orb
+                .sole_gto()
+                .expect("J3 requires one Gaussian AO child"),
+            a2s,
+            n_shell,
+            &bo,
+            &bl,
+            &bg,
+            r,
+        )
     };
     let mut out = side(&bar_o_up, &bar_lap_up, &bar_g_up, r_up);
     let dn = side(&bar_o_dn, &bar_lap_dn, &bar_g_dn, r_dn);
@@ -1011,8 +1199,8 @@ pub fn grad_j3_radial_complex(
     let lift = |m: &Array2<f64>| m.mapv(|x| Complex64::new(x, 0.0));
     let bu = gto_cot_complex(j3_orb, &lift(&bar_up));
     let bd = gto_cot_complex(j3_orb, &lift(&bar_dn));
-    let mut up = grad_radial_side_complex(j3_orb, a2s, n_shell, &bu, r_up);
-    let dn = grad_radial_side_complex(j3_orb, a2s, n_shell, &bd, r_dn);
+    let mut up = grad_radial_orb_complex(j3_orb, a2s, n_shell, &bu, r_up);
+    let dn = grad_radial_orb_complex(j3_orb, a2s, n_shell, &bd, r_dn);
     for (d, v) in up.0.iter_mut().zip(dn.0.iter()) {
         *d += *v;
     }
@@ -1040,83 +1228,192 @@ pub fn grad_j3_radial_kinetic_complex(
     r_up: &ArrayView2<f64>,
     r_dn: &ArrayView2<f64>,
 ) -> (Vec<f64>, Vec<f64>) {
-    let re = |m: &Array2<Complex64>| m.mapv(|z| z.re);
-    let vgl_re = |r: &ArrayView2<f64>| {
-        let (v, g, l) = j3_orb.value_grad_lap(r);
-        (re(&v), [re(&g[0]), re(&g[1]), re(&g[2])], re(&l))
-    };
-    let (a_up, ga_up, la_up) = vgl_re(r_up);
-    let (a_dn, ga_dn, la_dn) = vgl_re(r_dn);
-    let orb = a_up.nrows();
-    let (m, _j1) = j3_split(j3_jm, orb);
-    let mt = m.t().to_owned();
-    let (coef_up, coef_dn) = j3_value_cotangents(j3_jm, &a_up, &a_dn);
+    let fields = J3RadialKineticFields::new(j3_orb, j3_jm, r_up, r_dn);
     let (drift_up, drift_dn) =
         crate::param_grad_twist::twist_drift(gem, jastrow, Some(j3_orb), Some(j3_jm), r_up, r_dn);
+    fields.contract(j3_orb, a2s, n_shell, r_up, r_dn, &drift_up, &drift_dn, true)
+}
 
-    let bca = |la: &Array2<f64>, ga: &[Array2<f64>; 3], cot: &Array2<f64>| -> Array2<f64> {
-        let mut out = Array2::<f64>::zeros(la.dim());
-        for a in 0..la.nrows() {
-            for k in 0..la.ncols() {
-                out[[a, k]] =
-                    -0.5 * la[[a, k]] - (0..3).map(|d| cot[[k, d]] * ga[d][[a, k]]).sum::<f64>();
-            }
-        }
-        out
-    };
-    let bca_up = bca(&la_up, &ga_up, &drift_up);
-    let bca_dn = bca(&la_dn, &ga_dn, &drift_dn);
-    let bar_g = |cot: &Array2<f64>, coef: &Array2<f64>| -> [Array2<f64>; 3] {
-        std::array::from_fn(|d| {
-            let mut out = Array2::<f64>::zeros(coef.dim());
-            for a in 0..coef.nrows() {
-                for k in 0..coef.ncols() {
-                    out[[a, k]] = -cot[[k, d]] * coef[[a, k]];
-                }
-            }
-            out
-        })
-    };
-    let bg_up = bar_g(&drift_up, &coef_up);
-    let bg_dn = bar_g(&drift_dn, &coef_dn);
-    let bl_up = -0.5 * &coef_up;
-    let bl_dn = -0.5 * &coef_dn;
-    let bar_orb = |bc_self: &Array2<f64>, bc_other: &Array2<f64>, cross: &Array2<f64>| {
-        let mut out = prefix_cols(&mt.dot(bc_self)) + suffix_cols(&m.dot(bc_self));
-        let v = cross.dot(&bc_other.sum_axis(Axis(1)));
-        for a in 0..out.nrows() {
-            for k in 0..out.ncols() {
-                out[[a, k]] += v[a];
-            }
-        }
-        out
-    };
-    let bo_up = bar_orb(&bca_up, &bca_dn, &m);
-    let bo_dn = bar_orb(&bca_dn, &bca_up, &mt);
-
-    let lift_pull = |x: &Array2<f64>| gto_cot_complex(j3_orb, &x.mapv(|v| Complex64::new(v, 0.0)));
-    let side = |bo: &Array2<f64>, bl: &Array2<f64>, bg: &[Array2<f64>; 3], r: &ArrayView2<f64>| {
-        let bgc = [lift_pull(&bg[0]), lift_pull(&bg[1]), lift_pull(&bg[2])];
-        grad_radial_kinetic_side_complex(
+/// Source form of [`grad_j3_radial_kinetic_complex`] (issue #1421): the complete
+/// complex `dT/d(J3 radial)` of the real radial parameters. `dT/dc` is affine in the
+/// drift `gJ + gD` with real J3 fields, so the real part is the `gJ + Re(gD)`
+/// contraction above and the imaginary part the drift-linear term with `Im(gD)`.
+#[allow(clippy::too_many_arguments)]
+pub fn grad_j3_radial_kinetic_complex_source(
+    gem: &ComplexGeminal,
+    jastrow: &JastrowData,
+    j3_orb: &ComplexOrb,
+    j3_jm: &ArrayView2<f64>,
+    a2s: &[usize],
+    n_shell: usize,
+    r_up: &ArrayView2<f64>,
+    r_dn: &ArrayView2<f64>,
+) -> (Vec<Complex64>, Vec<Complex64>) {
+    let fields = J3RadialKineticFields::new(j3_orb, j3_jm, r_up, r_dn);
+    let (du, dd) = crate::param_grad_twist::twist_drift_complex(
+        gem,
+        jastrow,
+        Some(j3_orb),
+        Some(j3_jm),
+        r_up,
+        r_dn,
+    );
+    let part = |pick: fn(&Complex64) -> f64, with_lap: bool| {
+        fields.contract(
             j3_orb,
             a2s,
             n_shell,
-            &lift_pull(bo),
-            &lift_pull(bl),
-            &bgc,
-            r,
+            r_up,
+            r_dn,
+            &du.map(pick),
+            &dd.map(pick),
+            with_lap,
         )
     };
-    let mut up = side(&bo_up, &bl_up, &bg_up, r_up);
-    let dn = side(&bo_dn, &bl_dn, &bg_dn, r_dn);
-    for (d, v) in up.0.iter_mut().zip(dn.0.iter()) {
-        *d += *v;
+    let (re_z, re_c) = part(|z| z.re, true);
+    let (im_z, im_c) = part(|z| z.im, false);
+    let zip = |a: Vec<f64>, b: Vec<f64>| {
+        a.into_iter()
+            .zip(b)
+            .map(|(x, y)| Complex64::new(x, y))
+            .collect::<Vec<_>>()
+    };
+    (zip(re_z, im_z), zip(re_c, im_c))
+}
+
+/// Real J3 fields (`Re` of the complex orbital) and value cotangents shared by the
+/// real and source forms of the complex-Bloch J3 radial kinetic derivative.
+struct J3RadialKineticFields {
+    ga_up: [Array2<f64>; 3],
+    la_up: Array2<f64>,
+    ga_dn: [Array2<f64>; 3],
+    la_dn: Array2<f64>,
+    m: Array2<f64>,
+    coef_up: Array2<f64>,
+    coef_dn: Array2<f64>,
+}
+
+impl J3RadialKineticFields {
+    fn new(
+        j3_orb: &ComplexOrb,
+        j3_jm: &ArrayView2<f64>,
+        r_up: &ArrayView2<f64>,
+        r_dn: &ArrayView2<f64>,
+    ) -> Self {
+        let re = |m: &Array2<Complex64>| m.mapv(|z| z.re);
+        let vgl_re = |r: &ArrayView2<f64>| {
+            let (v, g, l) = j3_orb.value_grad_lap(r);
+            (re(&v), [re(&g[0]), re(&g[1]), re(&g[2])], re(&l))
+        };
+        let (a_up, ga_up, la_up) = vgl_re(r_up);
+        let (a_dn, ga_dn, la_dn) = vgl_re(r_dn);
+        let orb = a_up.nrows();
+        let (m, _j1) = j3_split(j3_jm, orb);
+        let (coef_up, coef_dn) = j3_value_cotangents(j3_jm, &a_up, &a_dn);
+        Self {
+            ga_up,
+            la_up,
+            ga_dn,
+            la_dn,
+            m,
+            coef_up,
+            coef_dn,
+        }
     }
-    for (d, v) in up.1.iter_mut().zip(dn.1.iter()) {
-        *d += *v;
+
+    /// Contract the fields with a real drift; `with_lap = false` drops the
+    /// drift-independent Laplacian terms (the imaginary part of the source).
+    #[allow(clippy::too_many_arguments)]
+    fn contract(
+        &self,
+        j3_orb: &ComplexOrb,
+        a2s: &[usize],
+        n_shell: usize,
+        r_up: &ArrayView2<f64>,
+        r_dn: &ArrayView2<f64>,
+        drift_up: &Array2<f64>,
+        drift_dn: &Array2<f64>,
+        with_lap: bool,
+    ) -> (Vec<f64>, Vec<f64>) {
+        let m = &self.m;
+        let mt = m.t().to_owned();
+        let bca = |la: &Array2<f64>, ga: &[Array2<f64>; 3], cot: &Array2<f64>| -> Array2<f64> {
+            let mut out = Array2::<f64>::zeros(la.dim());
+            for a in 0..la.nrows() {
+                for k in 0..la.ncols() {
+                    let drift_term = (0..3).map(|d| cot[[k, d]] * ga[d][[a, k]]).sum::<f64>();
+                    out[[a, k]] = if with_lap {
+                        -0.5 * la[[a, k]] - drift_term
+                    } else {
+                        -drift_term
+                    };
+                }
+            }
+            out
+        };
+        let bca_up = bca(&self.la_up, &self.ga_up, drift_up);
+        let bca_dn = bca(&self.la_dn, &self.ga_dn, drift_dn);
+        let bar_g = |cot: &Array2<f64>, coef: &Array2<f64>| -> [Array2<f64>; 3] {
+            std::array::from_fn(|d| {
+                let mut out = Array2::<f64>::zeros(coef.dim());
+                for a in 0..coef.nrows() {
+                    for k in 0..coef.ncols() {
+                        out[[a, k]] = -cot[[k, d]] * coef[[a, k]];
+                    }
+                }
+                out
+            })
+        };
+        let bg_up = bar_g(drift_up, &self.coef_up);
+        let bg_dn = bar_g(drift_dn, &self.coef_dn);
+        let lap_bar = |coef: &Array2<f64>| {
+            if with_lap {
+                -0.5 * coef
+            } else {
+                Array2::<f64>::zeros(coef.dim())
+            }
+        };
+        let bl_up = lap_bar(&self.coef_up);
+        let bl_dn = lap_bar(&self.coef_dn);
+        let bar_orb = |bc_self: &Array2<f64>, bc_other: &Array2<f64>, cross: &Array2<f64>| {
+            let mut out = prefix_cols(&mt.dot(bc_self)) + suffix_cols(&m.dot(bc_self));
+            let v = cross.dot(&bc_other.sum_axis(Axis(1)));
+            for a in 0..out.nrows() {
+                for k in 0..out.ncols() {
+                    out[[a, k]] += v[a];
+                }
+            }
+            out
+        };
+        let bo_up = bar_orb(&bca_up, &bca_dn, m);
+        let bo_dn = bar_orb(&bca_dn, &bca_up, &mt);
+
+        let lift_pull =
+            |x: &Array2<f64>| gto_cot_complex(j3_orb, &x.mapv(|v| Complex64::new(v, 0.0)));
+        let side =
+            |bo: &Array2<f64>, bl: &Array2<f64>, bg: &[Array2<f64>; 3], r: &ArrayView2<f64>| {
+                let bgc = [lift_pull(&bg[0]), lift_pull(&bg[1]), lift_pull(&bg[2])];
+                grad_radial_kinetic_orb_complex(
+                    j3_orb,
+                    a2s,
+                    n_shell,
+                    &lift_pull(bo),
+                    &lift_pull(bl),
+                    &bgc,
+                    r,
+                )
+            };
+        let mut up = side(&bo_up, &bl_up, &bg_up, r_up);
+        let dn = side(&bo_dn, &bl_dn, &bg_dn, r_dn);
+        for (d, v) in up.0.iter_mut().zip(dn.0.iter()) {
+            *d += *v;
+        }
+        for (d, v) in up.1.iter_mut().zip(dn.1.iter()) {
+            *d += *v;
+        }
+        (
+            up.0.into_iter().map(|z| z.re).collect(),
+            up.1.into_iter().map(|z| z.re).collect(),
+        )
     }
-    (
-        up.0.into_iter().map(|z| z.re).collect(),
-        up.1.into_iter().map(|z| z.re).collect(),
-    )
 }

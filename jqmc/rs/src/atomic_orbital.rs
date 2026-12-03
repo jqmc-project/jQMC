@@ -91,6 +91,108 @@ pub(crate) use crate::setting_consts::NATIVE_AO_SCREEN_EXPONENT as LEPSBAS; // =
 /// e_L error of median 4e-7 Ha per walker; with 1e-12 it is ~1e-9.
 pub(crate) use crate::setting_consts::FAST_AO_SCREEN_ABS_BOUND as FAST_SCREEN_ABS_BOUND;
 
+/// Contraction normalization chain of one GTO radial leaf at its stored parameters.
+///
+/// The AO kernels evaluate the unit-norm contraction `u = N c` with
+/// `N = (c^T S_l c)^{-1/2}` and `S_pq = (2 sqrt(a_p a_q) / (a_p + a_q))^(l + 3/2)`.
+/// The radial kernels differentiate at fixed `u`; [`RadialChain::apply`] maps
+/// those derivatives to the stored exponents and coefficients:
+/// `g_c' = N [g_u - (S u) (u^T g_u)]` and `g_a' = g_a - (u^T g_u) h` with
+/// `h_q = u_q sum_r u_r dS_qr/da_q`, per shell. It mirrors the XLA
+/// `jqmc.atomic_orbital._normalized_radial_gradient` (fp64), so the native
+/// basis blocks equal the XLA analytic blocks.
+#[derive(Clone, Debug)]
+pub struct RadialChain {
+    shell: Vec<usize>,
+    n_shell: usize,
+    factor: Vec<f64>,
+    unit: Vec<f64>,
+    s_unit: Vec<f64>,
+    h: Vec<f64>,
+}
+
+impl RadialChain {
+    pub fn new(exps: &[f64], coefs: &[f64], shell_of: &[usize], angular: &[i64]) -> Self {
+        let n = exps.len();
+        let n_shell = angular.len();
+        let mut members: Vec<Vec<usize>> = vec![Vec::new(); n_shell];
+        for (p, &s) in shell_of.iter().enumerate() {
+            members[s].push(p);
+        }
+        let (mut factor, mut unit, mut s_unit, mut h) =
+            (vec![0.0; n], vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+        for (s, idx) in members.iter().enumerate() {
+            let power = angular[s] as f64 + 1.5;
+            let overlap = |p: usize, q: usize| {
+                (2.0 * (exps[p] * exps[q]).sqrt() / (exps[p] + exps[q])).powf(power)
+            };
+            let mut norm_sq = 0.0;
+            for &p in idx {
+                for &q in idx {
+                    norm_sq += coefs[p] * overlap(p, q) * coefs[q];
+                }
+            }
+            let n_s = 1.0 / norm_sq.sqrt();
+            for &p in idx {
+                factor[p] = n_s;
+                unit[p] = coefs[p] * n_s;
+            }
+            for &p in idx {
+                let (mut su, mut du) = (0.0, 0.0);
+                for &q in idx {
+                    let s_pq = overlap(p, q);
+                    su += s_pq * unit[q];
+                    // d S_pq / d a_p = S_pq (l + 3/2) (a_q - a_p) / (2 a_p (a_p + a_q))
+                    du += s_pq * power * (exps[q] - exps[p])
+                        / (2.0 * exps[p] * (exps[p] + exps[q]))
+                        * unit[q];
+                }
+                s_unit[p] = su;
+                h[p] = unit[p] * du;
+            }
+        }
+        Self {
+            shell: shell_of.to_vec(),
+            n_shell,
+            factor,
+            unit,
+            s_unit,
+            h,
+        }
+    }
+
+    /// The chain of a leaf without Gaussian contractions (placeholder leaves).
+    pub(crate) fn empty() -> Self {
+        Self::new(&[], &[], &[], &[])
+    }
+
+    /// The evaluated (unit-norm) contraction `u = N c`, per shell-primitive.
+    pub(crate) fn unit(&self) -> &[f64] {
+        &self.unit
+    }
+
+    /// Turn derivatives taken with the evaluated contraction `u` held fixed
+    /// into derivatives of the unit-norm AO with respect to the stored
+    /// exponents and coefficients, in place (real or complex accumulators).
+    pub(crate) fn apply<T>(&self, g_exp: &mut [T], g_coef: &mut [T])
+    where
+        T: Copy
+            + std::ops::Add<Output = T>
+            + std::ops::Sub<Output = T>
+            + std::ops::Mul<f64, Output = T>
+            + Default,
+    {
+        let mut weight = vec![T::default(); self.n_shell];
+        for (p, &s) in self.shell.iter().enumerate() {
+            weight[s] = weight[s] + g_coef[p] * self.unit[p];
+        }
+        for (p, &s) in self.shell.iter().enumerate() {
+            g_exp[p] = g_exp[p] - weight[s] * self.h[p];
+            g_coef[p] = (g_coef[p] - weight[s] * self.s_unit[p]) * self.factor[p];
+        }
+    }
+}
+
 /// Kernel-rank GTO AO data (1:1 with `AOs_{cart,sphe}_gto_data` fields used by
 /// the value evaluator).
 #[derive(Clone)]
@@ -103,27 +205,19 @@ pub struct AosGtoData {
     pub num_ao: usize,
     /// Number of lattice images summed (1 for molecular).
     pub n_image: usize,
-    /// Boundary metadata for spherical prefactors, independent of precision policy.
+    /// Boundary metadata for spherical prefactors.
     pub molecular_sphe: bool,
-    /// Arithmetic policy captured when this leaf was built: the
-    /// owning `NativeObsCtx` policy inside `build_obs_ctx`, or the explicitly
-    /// configured standalone policy for a free `jqmc_rs` kernel.  Every value
-    /// kernel reads its `value_zone` from HERE, never from the process-wide
-    /// standalone setting, so a context's routes cannot depend on whether
-    /// `configure_native_precision` was ever called.
-    pub(crate) precision_policy: crate::PrecisionPolicy,
-    /// AO-owned value zone, including guarded complex Bloch GTO values.
-    pub(crate) value_zone: &'static str,
     /// AO centers, shape `(num_ao_kernel, 3)` (= `_atomic_center_carts_np`).
     pub centers: Array2<f64>,
     pub angular_momentums: Vec<i64>,
     /// Per-primitive AO index (`orbital_indices`), length `num_prim`.
     pub orbital_indices: Vec<usize>,
     pub exponents: Vec<f64>,
+    /// Evaluated (unit-norm) contraction coefficient of every per-AO primitive.
     pub coefficients: Vec<f64>,
-    /// Per-AO multiplier from a shared radial coefficient to the effective
-    /// component coefficient. An empty vector denotes the legacy unit scale.
-    pub ao_coefficient_scales: Vec<f64>,
+    /// Contraction normalization of the stored radial leaf; the radial
+    /// derivative kernels return derivatives of the unit-norm AO through it.
+    pub(crate) radial_chain: RadialChain,
     // Cartesian-only: polynomial orders per AO.
     pub poly_x: Vec<i64>,
     pub poly_y: Vec<i64>,
@@ -181,7 +275,7 @@ pub struct AosGtoData {
     pub kernel_to_home: Vec<usize>,
     /// Inverse of `kernel_to_home` in CSR form, built in `finalize`: the kernel AOs
     /// of home AO `h` are `home_kernel[home_kernel_off[h]..home_kernel_off[h + 1]]`,
-    /// in ascending kernel order (the term order of the fp32 adjacent-tree image
+    /// in ascending kernel order (the term order of the image
     /// fold). Empty for un-finalized data.
     pub(crate) home_kernel_off: Vec<usize>,
     pub(crate) home_kernel: Vec<usize>,
@@ -212,39 +306,6 @@ pub struct AosGtoData {
     /// `inv(wrap_cell)`; `r_frac = r @ wrap_inv`. Meaningful only when `wrap_cell`
     /// is `Some`.
     pub wrap_inv: [[f64; 3]; 3],
-    /// Cartesian shell families (images/atoms of one radial shell type), built
-    /// in `finalize`; empty for sphe. See [`CartFamily`].
-    pub cart_fam: Vec<CartFamily>,
-    /// Per-primitive Cartesian fp64 normalization
-    /// `primitive_normalization_cart_fused_f64(p, ao(p))`, built in `finalize`
-    /// (empty for sphe / un-finalized data, which then compute it on the fly).
-    /// The molecular `ao_eval` kernel rounds it once to fp32; the periodic one
-    /// keeps it at storage precision (issue #718).
-    pub(crate) cart_norm_fused_f64: Vec<f64>,
-}
-
-/// Cartesian shells that share `l`, exponents, per-component `norm*coef`,
-/// polynomial orders and value-screen exponent, differing only by center (the
-/// periodic images and equivalent atoms of one basis shell). Kernels loop over
-/// the members, which gives long uniform loops instead of one short loop per
-/// shell.
-#[derive(Clone, Default)]
-pub struct CartFamily {
-    pub prim_z: Vec<f64>,
-    /// `norm*coef`, component-major: `nc[j * nprim + q]`.
-    pub nc: Vec<f64>,
-    /// Polynomial orders per component.
-    pub poly: Vec<[usize; 3]>,
-    pub pz_val: f64,
-    /// Per-primitive value-screen exponents ([`Shell::prim_val`]; equal for all
-    /// members, which share exponents and coefficients).
-    pub prim_val: Vec<f64>,
-    /// Member centers (SoA).
-    pub cx: Vec<f64>,
-    pub cy: Vec<f64>,
-    pub cz: Vec<f64>,
-    /// Home AO of component `j` of member `m`: `home[j * n_member + m]`.
-    pub home: Vec<u32>,
 }
 
 /// A shell of spherical AOs sharing the same center and radial part. The radial
@@ -569,27 +630,12 @@ impl SpheAngular {
         }
         lam * m_val
     }
-
-    /// Same polynomial as [`Self::eval`], with every operand and accumulation
-    /// performed in f32. Inputs are coordinate differences already formed in
-    /// walker/storage precision, matching the Python ao_eval boundary.
-    #[inline]
-    fn eval_f32(&self, x: f32, y: f32, z: f32, r2: f32) -> f32 {
-        let mut m_val = 0.0_f32;
-        for (p, &c) in self.m_coeffs.iter().enumerate() {
-            m_val += (c as f32) * x.powi(p as i32) * y.powi((self.m_abs - p as i64) as i32);
-        }
-        let mut lam = 0.0_f32;
-        for &(c, k, ez) in &self.lambda_terms {
-            lam += (c as f32) * r2.powi(k) * z.powi(ez);
-        }
-        lam * m_val
-    }
 }
 
 impl AosGtoData {
-    pub(crate) fn coefficient_scale(&self, ao: usize) -> f64 {
-        self.ao_coefficient_scales.get(ao).copied().unwrap_or(1.0)
+    /// Number of stored radial exponent/coefficient parameters for this leaf.
+    pub(crate) fn radial_parameter_count(&self) -> usize {
+        self.radial_chain.unit.len()
     }
 
     /// Zero-AO placeholder, used as the `OrbData.aos` field when the orbital is a
@@ -602,14 +648,12 @@ impl AosGtoData {
             num_ao: 0,
             n_image: 1,
             molecular_sphe: false,
-            precision_policy: crate::construction_precision_policy(),
-            value_zone: "ao_eval",
             centers: Array2::<f64>::zeros((0, 3)),
             angular_momentums: Vec::new(),
             orbital_indices: Vec::new(),
             exponents: Vec::new(),
             coefficients: Vec::new(),
-            ao_coefficient_scales: Vec::new(),
+            radial_chain: RadialChain::empty(),
             poly_x: Vec::new(),
             poly_y: Vec::new(),
             poly_z: Vec::new(),
@@ -642,8 +686,6 @@ impl AosGtoData {
             ang_lam_ez: Vec::new(),
             wrap_cell: None,
             wrap_inv: [[0.0; 3]; 3],
-            cart_fam: Vec::new(),
-            cart_norm_fused_f64: Vec::new(),
             home_kernel_off: Vec::new(),
             home_kernel: Vec::new(),
         }
@@ -830,21 +872,6 @@ impl AosGtoData {
             self.sh_ao_home = sh_ao_home;
             self.shells = shells;
         }
-        // Families pay off only when they are long (periodic images): A64FX Si
-        // (~270 members/family) wdot 0.93 -> 0.67 ms, but open water (1-2
-        // members) 0.038 -> 0.142 ms. Keep them only above a mean of
-        // CART_FAM_MIN_MEMBERS members.
-        self.cart_norm_fused_f64 = if self.kind == AoKind::Cart {
-            let mut v = vec![0.0_f64; self.exponents.len()];
-            for ao in 0..self.num_ao_kernel {
-                for &p in &self.prim_groups[ao] {
-                    v[p] = primitive_normalization_cart_fused_f64(&self, p, ao);
-                }
-            }
-            v
-        } else {
-            Vec::new()
-        };
         {
             let mut off = vec![0_usize; self.num_ao + 1];
             for &h in &self.kernel_to_home {
@@ -862,16 +889,6 @@ impl AosGtoData {
             self.home_kernel_off = off;
             self.home_kernel = ker;
         }
-        self.cart_fam = if self.kind == AoKind::Cart {
-            let fams = build_cart_families(&self);
-            if !fams.is_empty() && self.shells.len() >= CART_FAM_MIN_MEMBERS * fams.len() {
-                fams
-            } else {
-                Vec::new()
-            }
-        } else {
-            Vec::new()
-        };
         self
     }
 
@@ -890,15 +907,12 @@ impl AosGtoData {
         // `n_image == 1` but is still periodic (jqmc wraps it in
         // `_wrap_into_cell_if_pbc` exactly like a multi-image leaf).
         let periodic = n_image > 1 || leaf_pbc_flag(obj)?;
-        // A one-image periodic leaf is not molecular. Store the actual boundary
-        // independently of the policy used now: explicit-policy consumers may
-        // reuse this model later.
+        // A one-image periodic leaf is not molecular. Store the actual boundary.
         let molecular_sphe = kind == AoKind::Sphe && !periodic;
         // Per-kernel-AO centers.  Read the JAX property through numpy so the
         // periodic `image_index @ cell` contraction is the same one used by the
         // XLA AO kernel.  The numpy property uses a separate BLAS reduction and
-        // can differ by an fp64 ulp; after `r - R` is cast to fp32 at a cell seam
-        // that becomes a several-ulp AO discrepancy.
+        // can differ by an fp64 ulp.
         let np = obj.py().import("numpy")?;
         let centers_arr: numpy::PyReadonlyArray2<f64> = np
             .call_method1("asarray", (obj.getattr("_atomic_center_carts_jnp")?,))?
@@ -918,39 +932,38 @@ impl AosGtoData {
         // The canonical radial basis is the per-shell-primitive
         // `AO_radial_shell_data`, with
         // `ao_prim_to_shell_prim` mapping each full per-AO-primitive to its shell-prim.
-        // Expand to the full per-AO-primitive arrays ONCE here (the kernel entry), so
-        // the value kernels read contiguous `Vec<f64>` (no per-call gather).
-        // `aos.exponents`/`aos.coefficients` are @property doing exactly this take.
+        // Expand the exponents to the full per-AO-primitive array ONCE here (the
+        // kernel entry), so the value kernels read contiguous `Vec<f64>` (no
+        // per-call gather). The coefficients are read from the leaf's
+        // `coefficients` property: the stored contractions times their
+        // normalization (c^T S_l c)^{-1/2}, computed in fp64 whenever the basis
+        // changes -- every AO has unit norm for any stored contraction.
         let radial = obj.getattr("radial")?;
         let radial_exponents: Vec<f64> = pyarray_or_seq_f64(&radial.getattr("exponents")?)?;
-        let radial_coefficients: Vec<f64> = pyarray_or_seq_f64(&radial.getattr("coefficients")?)?;
         let ao_prim_to_shell_prim: Vec<usize> =
             extract_usize_vec(&obj.getattr("ao_prim_to_shell_prim")?)?;
         let exponents: Vec<f64> = ao_prim_to_shell_prim
             .iter()
             .map(|&s| radial_exponents[s])
             .collect();
-        let mut coefficients: Vec<f64> = ao_prim_to_shell_prim
-            .iter()
-            .map(|&s| radial_coefficients[s])
+        // The stored contractions and their shells; the AO is the unit-norm
+        // contraction u = N c, N = (c^T S_l c)^{-1/2} (see `RadialChain`).
+        let radial_coefficients: Vec<f64> = pyarray_or_seq_f64(&radial.getattr("coefficients")?)?;
+        let shell_of_prim: Vec<usize> = extract_usize_vec(&radial.getattr("shell_prim_to_shell")?)?;
+        let shell_angular: Vec<i64> = extract_usize_vec(&radial.getattr("angular_momentum")?)?
+            .into_iter()
+            .map(|l| l as i64)
             .collect();
-        let ao_coefficient_scales: Vec<f64> = if obj.hasattr("ao_coefficient_scales")? {
-            pyarray_or_seq_f64(&obj.getattr("ao_coefficient_scales")?)?
-        } else {
-            Vec::new()
-        };
-        if !ao_coefficient_scales.is_empty() {
-            if ao_coefficient_scales.len() != num_ao_kernel
-                || ao_coefficient_scales.iter().any(|scale| !scale.is_finite())
-            {
-                return Err(pyo3::exceptions::PyValueError::new_err(
-                    "GTO coefficient scales must contain one finite value per kernel AO",
-                ));
-            }
-            for (coefficient, &ao) in coefficients.iter_mut().zip(&orbital_indices) {
-                *coefficient *= ao_coefficient_scales[ao];
-            }
-        }
+        let radial_chain = RadialChain::new(
+            &radial_exponents,
+            &radial_coefficients,
+            &shell_of_prim,
+            &shell_angular,
+        );
+        let coefficients: Vec<f64> = ao_prim_to_shell_prim
+            .iter()
+            .map(|&s| radial_chain.unit()[s])
+            .collect();
 
         // Periodicity guarantor (real-Gamma pGTO): read the home cell so the eval
         // entry points can wrap electron coordinates into it, matching jqmc's
@@ -975,12 +988,11 @@ impl AosGtoData {
         };
 
         let (poly_x, poly_y, poly_z, magnetic) = if is_cart {
-            (
-                obj.getattr("polynominal_order_x")?.extract()?,
-                obj.getattr("polynominal_order_y")?.extract()?,
-                obj.getattr("polynominal_order_z")?.extract()?,
-                Vec::new(),
-            )
+            let poly_x: Vec<i64> = obj.getattr("polynominal_order_x")?.extract()?;
+            let poly_y: Vec<i64> = obj.getattr("polynominal_order_y")?.extract()?;
+            let poly_z: Vec<i64> = obj.getattr("polynominal_order_z")?.extract()?;
+            check_cart_factorial_ratios(&poly_x, &poly_y, &poly_z)?;
+            (poly_x, poly_y, poly_z, Vec::new())
         } else {
             (
                 Vec::new(),
@@ -996,19 +1008,13 @@ impl AosGtoData {
             num_ao,
             n_image,
             molecular_sphe,
-            precision_policy: crate::construction_precision_policy(),
-            value_zone: if obj.hasattr("_image_phase_factors")? {
-                "ao_bloch_eval"
-            } else {
-                "ao_eval"
-            },
             centers,
             kernel_to_home,
             angular_momentums,
             orbital_indices,
             exponents,
             coefficients,
-            ao_coefficient_scales,
+            radial_chain,
             poly_x,
             poly_y,
             poly_z,
@@ -1040,8 +1046,6 @@ impl AosGtoData {
             ang_lam_ez: Vec::new(),
             wrap_cell,
             wrap_inv,
-            cart_fam: Vec::new(),
-            cart_norm_fused_f64: Vec::new(),
             home_kernel_off: Vec::new(),
             home_kernel: Vec::new(),
         }
@@ -1079,16 +1083,13 @@ fn primitive_normalizations(data: &AosGtoData) -> Vec<f64> {
         let z = data.exponents[p];
         norms[p] = match data.kind {
             AoKind::Cart => {
-                let nx = data.poly_x[ao];
-                let ny = data.poly_y[ao];
-                let nz = data.poly_z[ao];
-                ((2.0 * z / std::f64::consts::PI).powf(1.5)
-                    * (8.0 * z).powi(l as i32)
-                    * factorial(nx)
-                    * factorial(ny)
-                    * factorial(nz)
-                    / (factorial(2 * nx) * factorial(2 * ny) * factorial(2 * nz)))
-                .sqrt()
+                let ratio = cart_factorial_ratio_validated(
+                    data.poly_x[ao],
+                    data.poly_y[ao],
+                    data.poly_z[ao],
+                );
+                ((2.0 * z / std::f64::consts::PI).powf(1.5) * (8.0 * z).powi(l as i32) * ratio)
+                    .sqrt()
             }
             AoKind::Sphe => ((2.0_f64.powi((2 * l + 3) as i32)
                 * factorial(l + 1)
@@ -1098,6 +1099,86 @@ fn primitive_normalizations(data: &AosGtoData) -> Vec<f64> {
         };
     }
     norms
+}
+
+/// `2^k` for `-1022 <= k <= 1023` (a normal f64, so scaling by it is exact).
+#[inline]
+fn pow2_normal(k: i64) -> f64 {
+    debug_assert!((-1022..=1023).contains(&k));
+    f64::from_bits(((k + 1023) as u64) << 52)
+}
+
+/// Cartesian normalization factor `prod_i n_i! / (2 n_i)!` of the power triple
+/// `(nx, ny, nz)`, or `Err` (with the reason) when that factor is not a normal
+/// f64.
+///
+/// The factor is `1 / D` with the integer `D = prod_i prod_{k=n_i+1}^{2 n_i} k`.
+/// `D` is accumulated exactly in `u128` chunks and folded into an extended
+/// range float `m * 2^e` (`1 <= m < 2`), so no factorial or partial product is
+/// ever formed in f64: an f64 `(2nx)! (2ny)! (2nz)!` overflows to `inf` once
+/// `sum_i ln (2 n_i)! > 709` (e.g. (50,50,0)) and silently turned the
+/// normalization into 0 or NaN. Whenever `D < 2^53` (every power triple of a
+/// real basis set) `m` is exact and the result is the correctly rounded
+/// `1 / D`, i.e. bitwise the exact-integer-then-round value of
+/// `AOs_cart_gto_data._normalization_factorial_ratio_prim_jnp`; for larger
+/// `D` it agrees with that value to round-off (a few f64 ulps per u128
+/// chunk). A factor below `f64::MIN_POSITIVE` (zero or subnormal) is refused
+/// here exactly as on the XLA route.
+fn cart_factorial_ratio(nx: i64, ny: i64, nz: i64) -> Result<f64, String> {
+    let mut mant = 1.0_f64;
+    let mut exp2: i64 = 0;
+    let fold = |chunk: u128, mant: &mut f64, exp2: &mut i64| {
+        // `chunk < 2^128` and `1 <= mant < 2`: the product stays finite.
+        *mant *= chunk as f64;
+        let e = ((mant.to_bits() >> 52) & 0x7ff) as i64 - 1023;
+        *mant *= pow2_normal(-e);
+        *exp2 += e;
+    };
+    let mut chunk: u128 = 1;
+    for n in [nx, ny, nz] {
+        for k in (n + 1)..=(2 * n) {
+            let k = k as u128;
+            match chunk.checked_mul(k) {
+                Some(v) => chunk = v,
+                None => {
+                    fold(chunk, &mut mant, &mut exp2);
+                    chunk = k;
+                }
+            }
+        }
+    }
+    fold(chunk, &mut mant, &mut exp2);
+    // ratio = (1 / mant) * 2^-exp2 with 1/mant in (1/2, 1].
+    let ratio = if exp2 <= 1022 {
+        (1.0 / mant) * pow2_normal(-exp2)
+    } else {
+        0.0
+    };
+    if ratio >= f64::MIN_POSITIVE {
+        Ok(ratio)
+    } else {
+        Err(format!(
+            "Cartesian GTO normalization factor prod_i n_i!/(2 n_i)! of the powers \
+             (nx, ny, nz) = ({nx}, {ny}, {nz}) is below the smallest normal float64; \
+             this component cannot be normalized in float64"
+        ))
+    }
+}
+
+/// [`cart_factorial_ratio`] of a power triple that `AosGtoData::from_py`
+/// (via [`check_cart_factorial_ratios`]) has already accepted.
+#[inline]
+fn cart_factorial_ratio_validated(nx: i64, ny: i64, nz: i64) -> f64 {
+    cart_factorial_ratio(nx, ny, nz).unwrap_or_else(|msg| panic!("{msg}"))
+}
+
+/// Refuse a Cartesian leaf whose normalization factor of any component is not
+/// a normal f64 (the XLA route raises the same `ValueError`).
+fn check_cart_factorial_ratios(poly_x: &[i64], poly_y: &[i64], poly_z: &[i64]) -> PyResult<()> {
+    for ((&nx, &ny), &nz) in poly_x.iter().zip(poly_y).zip(poly_z) {
+        cart_factorial_ratio(nx, ny, nz).map_err(pyo3::exceptions::PyValueError::new_err)?;
+    }
+    Ok(())
 }
 
 #[inline]
@@ -1120,6 +1201,7 @@ fn binom(n: i64, k: i64) -> f64 {
 }
 
 /// Real regular solid harmonic `S_{l,m}` value only.
+#[cfg(test)]
 fn compute_s_l_m(l: i64, m: i64, x: f64, y: f64, z: f64, r_norm: f64) -> f64 {
     s_l_m_value_and_grad(l, m, x, y, z, r_norm).0
 }
@@ -1491,35 +1573,12 @@ pub fn compute_aos(data: &AosGtoData, r_carts: &ArrayView2<f64>) -> Array2<f64> 
     // XLA fixes the periodic image set at build time and evaluates every retained
     // image. Default Rust entry points follow that exact convention; approximate
     // cutoffs are confined to explicitly named fast/cutoff kernels.
-    compute_aos_with_policy(data, r_carts, data.precision_policy.is_f32(data.value_zone))
+    fold_image_axis(data, compute_aos_kernel_screened(data, r_carts, false))
 }
 
-pub(crate) fn compute_aos_with_policy(
-    data: &AosGtoData,
-    r_carts: &ArrayView2<f64>,
-    f32_arithmetic: bool,
-) -> Array2<f64> {
-    if f32_arithmetic {
-        fold_image_axis_f32(data, compute_aos_kernel_screened_f32(data, r_carts, false))
-    } else {
-        fold_image_axis(data, compute_aos_kernel_screened(data, r_carts, false))
-    }
-}
-
-/// AO value emitted by jqmc's fused value/grad/laplacian API.  In mixed
-/// precision its shared analytic body is evaluated in the fp64
-/// `ao_grad_lap` zone and only the completed AO value is rounded to fp32.
-/// This is intentionally distinct from [`compute_aos_with_policy`], whose
-/// standalone value kernel performs its zone-local arithmetic in fp32.
+/// AO value emitted by jqmc's fused value/grad/laplacian API.
 pub(crate) fn compute_aos_fused_value(data: &AosGtoData, r_carts: &ArrayView2<f64>) -> Array2<f64> {
-    if data.precision_policy.is_f32(data.value_zone) {
-        fold_image_axis_f32(
-            data,
-            compute_aos_kernel_fused_value_f32(data, r_carts, false),
-        )
-    } else {
-        fold_image_axis(data, compute_aos_kernel_screened(data, r_carts, false))
-    }
+    fold_image_axis(data, compute_aos_kernel_screened(data, r_carts, false))
 }
 
 /// EXACT (un-screened) sibling of [`compute_aos`]: evaluates EVERY kernel AO of the
@@ -1537,11 +1596,7 @@ pub(crate) fn compute_aos_fused_value(data: &AosGtoData, r_carts: &ArrayView2<f6
 /// the MCMC per-move sweep, whose accept/reject contract is a separate question.
 pub fn compute_aos_exact(data: &AosGtoData, r_carts: &ArrayView2<f64>) -> Array2<f64> {
     let wrapped = wrap_r(data, r_carts);
-    compute_aos_with_policy(
-        data,
-        &wrapped.view(),
-        data.precision_policy.is_f32(data.value_zone),
-    )
+    compute_aos(data, &wrapped.view())
 }
 
 /// Pre-fold per-kernel-AO values `(num_ao_kernel, N)` -- the body of
@@ -1559,567 +1614,8 @@ pub fn compute_aos_exact(data: &AosGtoData, r_carts: &ArrayView2<f64>) -> Array2
 /// MCMC sweep's hot loop uses the single-position kernels (`compute_aos_single*`,
 /// their own truncation), not this batch fold, so exact evaluation here does not
 /// perturb accept/reject.
-#[cfg(test)]
 pub(crate) fn compute_aos_kernel(data: &AosGtoData, r_carts: &ArrayView2<f64>) -> Array2<f64> {
-    compute_aos_kernel_with_policy(data, r_carts, data.precision_policy.is_f32(data.value_zone))
-}
-
-pub(crate) fn compute_aos_kernel_with_policy(
-    data: &AosGtoData,
-    r_carts: &ArrayView2<f64>,
-    f32_arithmetic: bool,
-) -> Array2<f64> {
-    if f32_arithmetic {
-        compute_aos_kernel_screened_f32(data, r_carts, false)
-    } else {
-        compute_aos_kernel_screened(data, r_carts, false)
-    }
-}
-
-fn compute_aos_kernel_fused_value_f32(
-    data: &AosGtoData,
-    r_carts: &ArrayView2<f64>,
-    screen: bool,
-) -> Array2<f64> {
-    if data.kind == AoKind::Cart {
-        // XLA's fused Cartesian value/grad/lap kernel owns its shared radial
-        // and polynomial body in the fp64 `ao_grad_lap` zone, then casts the
-        // completed per-AO value to `ao_eval` immediately before the value is
-        // consumed.  The Rust force path likewise shares the cart-lowered AO
-        // leaf with fp64 derivatives, so putting the f32 boundary inside the
-        // primitive algebra changes the forward cotangents by several ulps.
-        // Keep the boundary at the same completed-value site as XLA.
-        let n_elec = r_carts.nrows();
-        let mut out = Array2::<f64>::zeros((data.num_ao_kernel, n_elec));
-        let periodic = screen && data.n_image > 1;
-        // Electron-independent `N_p * c_p` (formed once per AO, not per point) and
-        // one reused term buffer for the adjacent-tree primitive sum.
-        let mut nc: Vec<f64> = Vec::new();
-        let mut terms: Vec<f64> = Vec::new();
-        for ao in 0..data.num_ao_kernel {
-            let prims = &data.prim_groups[ao];
-            nc.clear();
-            nc.extend(prims.iter().map(|&p| {
-                primitive_normalization_cart_fused_f64(data, p, ao) * data.coefficients[p]
-            }));
-            let min_exp = if periodic {
-                prims
-                    .iter()
-                    .map(|&p| data.exponents[p])
-                    .fold(f64::INFINITY, f64::min)
-            } else {
-                0.0
-            };
-            for e in 0..n_elec {
-                let x = r_carts[[e, 0]] - data.centers[[ao, 0]];
-                let y = r_carts[[e, 1]] - data.centers[[ao, 1]];
-                let z = r_carts[[e, 2]] - data.centers[[ao, 2]];
-                let r2 = x * x + y * y + z * z;
-                if periodic && min_exp * r2 > LEPSBAS {
-                    continue;
-                }
-                terms.clear();
-                terms.extend(
-                    prims
-                        .iter()
-                        .zip(&nc)
-                        .map(|(&p, &ncp)| ncp * (-data.exponents[p] * r2).exp()),
-                );
-                let radial = reduce_sum_f64_in_place(&mut terms);
-                let pow = |base: f64, exponent: i64| -> f64 {
-                    let mut value = 1.0_f64;
-                    for _ in 0..exponent {
-                        value *= base;
-                    }
-                    value
-                };
-                let angular =
-                    (pow(x, data.poly_x[ao]) * pow(y, data.poly_y[ao])) * pow(z, data.poly_z[ao]);
-                out[[ao, e]] = f64::from((radial * angular) as f32);
-            }
-        }
-        return out;
-    }
-
-    // The spherical fused kernel likewise owns its common radial/angular body
-    // in ao_grad_lap (fp64) and rounds only the completed value output.
-    compute_aos_kernel_screened(data, r_carts, screen).mapv(|v| f64::from(v as f32))
-}
-
-/// Point-major fp32 scratch of [`compute_aos_kernel_screened_f32`].
-struct F32Points {
-    x: Vec<f32>,
-    y: Vec<f32>,
-    z: Vec<f32>,
-    r2: Vec<f32>,
-    arg: Vec<f32>,
-    ev: Vec<f32>,
-    rad: Vec<f32>,
-    dead: Vec<bool>,
-}
-
-impl F32Points {
-    fn new(n: usize) -> Self {
-        F32Points {
-            x: vec![0.0; n],
-            y: vec![0.0; n],
-            z: vec![0.0; n],
-            r2: vec![0.0; n],
-            arg: vec![0.0; n],
-            ev: vec![0.0; n],
-            rad: vec![0.0; n],
-            dead: vec![false; n],
-        }
-    }
-
-    /// `r - c` formed in fp64, then cast (the zone-local operands), `r2` in fp32,
-    /// and the periodic image screen `min_exp * r2 > LEPSBAS` in fp32.
-    fn load(&mut self, r: &[Vec<f64>; 3], c: [f64; 3], screen_exp: Option<f32>) {
-        let [rx, ry, rz] = r;
-        for e in 0..self.x.len() {
-            let x = (rx[e] - c[0]) as f32;
-            let y = (ry[e] - c[1]) as f32;
-            let z = (rz[e] - c[2]) as f32;
-            self.x[e] = x;
-            self.y[e] = y;
-            self.z[e] = z;
-            self.r2[e] = x * x + y * y + z * z;
-        }
-        match screen_exp {
-            Some(m) => {
-                for e in 0..self.x.len() {
-                    self.dead[e] = m * self.r2[e] > LEPSBAS as f32;
-                }
-            }
-            None => self.dead.fill(false),
-        }
-    }
-
-    /// `ev[e] = exp(neg_z * r2[e])` over all points (one vector stream).
-    fn exp_scaled(&mut self, neg_z: f32) {
-        for e in 0..self.r2.len() {
-            self.arg[e] = neg_z * self.r2[e];
-        }
-        crate::fastmath::exp_f32_into(&self.arg, &mut self.ev);
-    }
-
-    /// `ev[e] = exp(fl32(-z * r2[e]))` with the storage-precision exponent `z`:
-    /// the product is formed in f64 and rounded ONCE to the f32 argument, as the
-    /// periodic XLA kernels do with `(-Z_storage * r^2).astype(ao_eval)`.
-    fn exp_scaled_storage(&mut self, z: f64) {
-        for e in 0..self.r2.len() {
-            self.arg[e] = (-z * f64::from(self.r2[e])) as f32;
-        }
-        crate::fastmath::exp_f32_into(&self.arg, &mut self.ev);
-    }
-}
-
-/// Completed fp32 AO value `radial * angular` (the undefined `0 * non-finite`
-/// tail product of a range-validated basis is replaced by 0).
-#[inline(always)]
-fn f32_ao_value(radial: f32, angular: f32) -> f64 {
-    if radial == 0.0 && !angular.is_finite() {
-        0.0
-    } else {
-        (radial * angular) as f64
-    }
-}
-
-/// fp32 `ao_eval` kernel of the mixed zone (IMPL-RS-F32-AO-EVAL-SIMD-001): XLA's
-/// zone-local fp32 AO value arithmetic, with every product, cast and reduction in
-/// the operand order of a scalar per-point loop. The loops run over the points of a
-/// shell (or AO), so the only transcendental -- fp32 `exp`, the vectorizable
-/// [`crate::fastmath::exp_f32`] (XLA likewise uses its own polynomial, not libm)
-/// -- streams over all points at once, and each exponential of a Cartesian shell
-/// is shared by its components.
-fn compute_aos_kernel_screened_f32(
-    data: &AosGtoData,
-    r_carts: &ArrayView2<f64>,
-    screen: bool,
-) -> Array2<f64> {
-    let n_elec = r_carts.nrows();
-    let mut out = Array2::<f64>::zeros((data.num_ao_kernel, n_elec));
-    let periodic = screen && data.n_image > 1;
-    let mut g = F32Points::new(n_elec);
-    let rc: [Vec<f64>; 3] = [
-        r_carts.column(0).to_vec(),
-        r_carts.column(1).to_vec(),
-        r_carts.column(2).to_vec(),
-    ];
-
-    if data.kind == AoKind::Sphe && !data.shells.is_empty() {
-        for shell in &data.shells {
-            // Molecular XLA forms the electron-independent N*N_lm*c in storage
-            // precision, then rounds once to the AO zone. Reuse the already
-            // hoisted f64 primitive normalization.
-            let molecular = data.molecular_sphe;
-            let nlm64 = (((2 * shell.l + 1) as f64) / (4.0 * std::f64::consts::PI)).sqrt();
-            let prims = &data.prim_groups[shell.aos[0]];
-            g.load(&rc, shell.center, periodic.then_some(shell.pz_min as f32));
-            g.rad.fill(0.0);
-            for (i, &p) in prims.iter().enumerate() {
-                if molecular {
-                    let pn = ((data.normalizations[p] * nlm64) * data.coefficients[p]) as f32;
-                    g.exp_scaled(-(shell.prim_z[i] as f32));
-                    for e in 0..n_elec {
-                        g.rad[e] = pn.mul_add(g.ev[e], g.rad[e]);
-                    }
-                } else {
-                    // Periodic XLA (`AOs_sphe_gto_data._compute_AOs`, non-guarded
-                    // branch) keeps the whole electron-independent radial factor at
-                    // storage precision -- N_n N_lm, c and Z; only r^2 and exp of the
-                    // once-rounded exponent are f32, and N_n N_lm (c exp(-Z r^2)) is
-                    // rounded ONCE to f32 (issue #145).
-                    let z = shell.prim_z[i];
-                    for e in 0..n_elec {
-                        g.arg[e] = (-z * f64::from(g.r2[e])) as f32;
-                    }
-                    crate::fastmath::exp_f32_into(&g.arg, &mut g.ev);
-                    let (c, nl) = (shell.prim_c[i], data.normalizations[p] * nlm64);
-                    for e in 0..n_elec {
-                        g.rad[e] += (nl * (c * f64::from(g.ev[e]))) as f32;
-                    }
-                }
-            }
-            for &ao in &shell.aos {
-                let m = data.magnetic[ao];
-                let mut row = out.row_mut(ao);
-                for e in 0..n_elec {
-                    if !g.dead[e] {
-                        let angular = sphe_s_xla_f32(shell.l, m, g.x[e], g.y[e], g.z[e], g.r2[e]);
-                        row[e] = f32_ao_value(g.rad[e], angular);
-                    }
-                }
-            }
-        }
-        return out;
-    }
-
-    // Periodic XLA (`AOs_cart_gto_data._compute_AOs`, `pbc_flag` branch) keeps
-    // the whole electron-independent radial factor at storage precision -- N, c
-    // and Z; only r^2 and exp of the once-rounded exponent are f32, and
-    // N (c exp(-Z r^2)) is rounded ONCE to f32 (issue #718, the convention of
-    // the periodic spherical branch above, issue #145). Molecular Cartesian
-    // leaves keep the f32 N, c and Z of the molecular XLA kernel.
-    let cart_storage_radial = data.kind == AoKind::Cart && data.wrap_cell.is_some();
-
-    if data.kind == AoKind::Cart && cart_f32_shells_tile(data) {
-        let mut evs = Vec::<f32>::new();
-        let (mut ax, mut ay, mut az) = (
-            vec![0.0_f32; n_elec],
-            vec![0.0_f32; n_elec],
-            vec![0.0_f32; n_elec],
-        );
-        for shell in &data.shells {
-            let nq = shell.prim_z.len();
-            let min_exp = shell
-                .prim_z
-                .iter()
-                .map(|&z| z as f32)
-                .fold(f32::INFINITY, f32::min);
-            g.load(&rc, shell.center, periodic.then_some(min_exp));
-            evs.resize(nq * n_elec, 0.0);
-            for q in 0..nq {
-                if cart_storage_radial {
-                    g.exp_scaled_storage(shell.prim_z[q]);
-                } else {
-                    g.exp_scaled(-(shell.prim_z[q] as f32));
-                }
-                evs[q * n_elec..(q + 1) * n_elec].copy_from_slice(&g.ev);
-            }
-            // The XLA CPU Cartesian bucket path casts AO centers to the zone dtype
-            // before reconstructing its polynomial coordinates (the radial path
-            // above intentionally casts after r-R).
-            let c = shell.center;
-            let c32 = [
-                (c[0] as f32) as f64,
-                (c[1] as f32) as f64,
-                (c[2] as f32) as f64,
-            ];
-            for e in 0..n_elec {
-                ax[e] = (rc[0][e] - c32[0]) as f32;
-                ay[e] = (rc[1][e] - c32[1]) as f32;
-                az[e] = (rc[2][e] - c32[2]) as f32;
-            }
-            for &ao in &shell.aos {
-                g.rad.fill(0.0);
-                for (q, &p) in data.prim_groups[ao].iter().enumerate() {
-                    let ev = &evs[q * n_elec..(q + 1) * n_elec];
-                    if cart_storage_radial {
-                        let (pn, c) = (cart_norm_fused_f64_of(data, p, ao), data.coefficients[p]);
-                        for (e, ev_e) in ev[..n_elec].iter().enumerate() {
-                            g.rad[e] += (pn * (c * f64::from(*ev_e))) as f32;
-                        }
-                        continue;
-                    }
-                    let pn = cart_norm_f32_of(data, p, ao);
-                    let cf = data.coefficients[p] as f32;
-                    for (e, ev_e) in ev[..n_elec].iter().enumerate() {
-                        g.rad[e] = pn.mul_add(cf * *ev_e, g.rad[e]);
-                    }
-                }
-                let (px, py, pz) = (
-                    data.poly_x[ao] as i32,
-                    data.poly_y[ao] as i32,
-                    data.poly_z[ao] as i32,
-                );
-                let mut row = out.row_mut(ao);
-                for e in 0..n_elec {
-                    if !g.dead[e] {
-                        let angular = ax[e].powi(px) * ay[e].powi(py) * az[e].powi(pz);
-                        row[e] = f32_ao_value(g.rad[e], angular);
-                    }
-                }
-            }
-        }
-        return out;
-    }
-
-    for ao in 0..data.num_ao_kernel {
-        let prims = &data.prim_groups[ao];
-        let min_exp = prims
-            .iter()
-            .map(|&p| data.exponents[p] as f32)
-            .fold(f32::INFINITY, f32::min);
-        let c = [
-            data.centers[[ao, 0]],
-            data.centers[[ao, 1]],
-            data.centers[[ao, 2]],
-        ];
-        g.load(&rc, c, periodic.then_some(min_exp));
-        // Match the CPU XLA fusion of the dense primitive reduction:
-        // `R = c*exp(...)`, followed by `radial = fma(N, R, radial)`.
-        g.rad.fill(0.0);
-        for &p in prims {
-            if cart_storage_radial {
-                g.exp_scaled_storage(data.exponents[p]);
-                let (pn, c) = (cart_norm_fused_f64_of(data, p, ao), data.coefficients[p]);
-                for e in 0..n_elec {
-                    g.rad[e] += (pn * (c * f64::from(g.ev[e]))) as f32;
-                }
-                continue;
-            }
-            // Static AO normalization is hoisted exactly as XLA constant-folds it.
-            let pn = cart_norm_f32_of(data, p, ao);
-            let cf = data.coefficients[p] as f32;
-            g.exp_scaled(-(data.exponents[p] as f32));
-            for e in 0..n_elec {
-                g.rad[e] = pn.mul_add(cf * g.ev[e], g.rad[e]);
-            }
-        }
-        let c32 = [
-            (c[0] as f32) as f64,
-            (c[1] as f32) as f64,
-            (c[2] as f32) as f64,
-        ];
-        let mut row = out.row_mut(ao);
-        for e in 0..n_elec {
-            if g.dead[e] {
-                continue;
-            }
-            let angular = match data.kind {
-                AoKind::Cart => {
-                    let ax = (r_carts[[e, 0]] - c32[0]) as f32;
-                    let ay = (r_carts[[e, 1]] - c32[1]) as f32;
-                    let az = (r_carts[[e, 2]] - c32[2]) as f32;
-                    ax.powi(data.poly_x[ao] as i32)
-                        * ay.powi(data.poly_y[ao] as i32)
-                        * az.powi(data.poly_z[ao] as i32)
-                }
-                AoKind::Sphe => data.sphe_angular[ao].eval_f32(g.x[e], g.y[e], g.z[e], g.r2[e]),
-            };
-            row[e] = f32_ao_value(g.rad[e], angular);
-        }
-    }
-    out
-}
-
-/// Whether the Cartesian shells tile the kernel AOs exactly (each AO once, with
-/// its shell's center bits and exponent bits in the same order), so the shared
-/// per-shell exponentials of [`compute_aos_kernel_screened_f32`] are the per-AO
-/// ones.
-fn cart_f32_shells_tile(data: &AosGtoData) -> bool {
-    if data.shells.is_empty() {
-        return false;
-    }
-    let mut seen = vec![false; data.num_ao_kernel];
-    for shell in &data.shells {
-        for &ao in &shell.aos {
-            if ao >= data.num_ao_kernel || seen[ao] {
-                return false;
-            }
-            seen[ao] = true;
-            let prims = &data.prim_groups[ao];
-            if prims.len() != shell.prim_z.len()
-                || (0..3).any(|c| data.centers[[ao, c]].to_bits() != shell.center[c].to_bits())
-                || prims
-                    .iter()
-                    .zip(&shell.prim_z)
-                    .any(|(&p, &z)| data.exponents[p].to_bits() != z.to_bits())
-            {
-                return false;
-            }
-        }
-    }
-    seen.iter().all(|&s| s)
-}
-
-/// Cartesian primitive normalization for the molecular `ao_eval` zone (mixed:
-/// f32). This mirrors `AOs_cart_gto_data._compute_AOs`: the electron-independent
-/// normalization is formed from the f64 storage values with the same
-/// expression as the fused kernel and rounded once to f32. Building it from
-/// f32 pieces overflowed `(8 Z)^l` or underflowed the factorial ratio although
-/// the normalization itself is representable in f32 (issue #111).
-#[inline(always)]
-fn cart_norm_f32_of(data: &AosGtoData, p: usize, ao: usize) -> f32 {
-    cart_norm_fused_f64_of(data, p, ao) as f32
-}
-
-/// Cached [`primitive_normalization_cart_fused_f64`] (bit-identical: the same
-/// value formed once in `finalize`).
-#[inline(always)]
-fn cart_norm_fused_f64_of(data: &AosGtoData, p: usize, ao: usize) -> f64 {
-    match data.cart_norm_fused_f64.get(p) {
-        Some(&v) if data.cart_norm_fused_f64.len() == data.exponents.len() => v,
-        _ => primitive_normalization_cart_fused_f64(data, p, ao),
-    }
-}
-
-/// Cartesian normalization expression used by XLA's fused value/grad/lap
-/// kernel.  In particular, `(8 Z)^l` is a static left-to-right multiply
-/// chain, not the dynamic integer-power lowering used by the standalone AO
-/// value kernel.
-#[inline]
-fn primitive_normalization_cart_fused_f64(data: &AosGtoData, p: usize, ao: usize) -> f64 {
-    let nx = data.poly_x[ao];
-    let ny = data.poly_y[ao];
-    let nz = data.poly_z[ao];
-    let factorial_ratio = (factorial(nx) * factorial(ny) * factorial(nz))
-        / (factorial(2 * nx) * factorial(2 * ny) * factorial(2 * nz));
-    let z = data.exponents[p];
-    let base = 8.0 * z;
-    let mut z_l = 1.0_f64;
-    for _ in 0..data.angular_momentums[ao] {
-        z_l *= base;
-    }
-    let n_z = (2.0 * z / std::f64::consts::PI).powf(1.5) * z_l;
-    (n_z * factorial_ratio).sqrt()
-}
-
-/// Value-only regular solid harmonics with the same explicit expression tree
-/// as `_compute_S_l_m`.  The XLA value kernel uses these named polynomials,
-/// whereas Rust's generic factorial expansion is only algebraically equal and
-/// differs by fp32 ulps after reassociation.
-#[inline]
-fn sphe_s_xla_f32(l: i64, m: i64, x: f32, y: f32, z: f32, r2: f32) -> f32 {
-    let pi = std::f32::consts::PI;
-    let rn = if r2 > 0.0 { r2.sqrt() } else { 0.0 };
-    let lnorm = |ll: i64| (4.0_f32 * pi / (2 * ll + 1) as f32).sqrt();
-    // XLA's CPU lowering contracts the multiply-subtract polynomials below
-    // into FMA instructions.  `mul_add` makes that rounding point explicit;
-    // spelling these as separate `a*b-c` operations is one fp32 ULP away for
-    // common f-shell coordinates and is amplified by the ECP mesh ratio.
-    let sq_diff = |a: f32, b: f32| (-b).mul_add(b, a * a);
-    let scaled_sq_diff = |scale: f32, a: f32, b2: f32| scale.mul_add(a * a, -b2);
-    match (l, m) {
-        (0, 0) => lnorm(0) * 0.5_f32 * (1.0_f32 / pi).sqrt() * rn.powf(0.0),
-        (1, -1) => lnorm(1) * (3.0_f32 / (4.0_f32 * pi)).sqrt() * y,
-        (1, 0) => lnorm(1) * (3.0_f32 / (4.0_f32 * pi)).sqrt() * z,
-        (1, 1) => lnorm(1) * (3.0_f32 / (4.0_f32 * pi)).sqrt() * x,
-        (2, -2) => lnorm(2) * 0.5_f32 * (15.0_f32 / pi).sqrt() * x * y,
-        (2, -1) => lnorm(2) * 0.5_f32 * (15.0_f32 / pi).sqrt() * y * z,
-        (2, 0) => lnorm(2) * 0.25_f32 * (5.0_f32 / pi).sqrt() * scaled_sq_diff(3.0, z, r2),
-        (2, 1) => lnorm(2) * 0.5_f32 * (15.0_f32 / pi).sqrt() * x * z,
-        (2, 2) => lnorm(2) * 0.25_f32 * (15.0_f32 / pi).sqrt() * sq_diff(x, y),
-        (3, -3) => {
-            lnorm(3)
-                * 0.25_f32
-                * (35.0_f32 / (2.0_f32 * pi)).sqrt()
-                * y
-                * scaled_sq_diff(3.0, x, y * y)
-        }
-        (3, -2) => lnorm(3) * 0.5_f32 * (105.0_f32 / pi).sqrt() * x * y * z,
-        (3, -1) => {
-            lnorm(3)
-                * 0.25_f32
-                * (21.0_f32 / (2.0_f32 * pi)).sqrt()
-                * y
-                * scaled_sq_diff(5.0, z, r2)
-        }
-        (3, 0) => {
-            lnorm(3) * 0.25_f32 * (7.0_f32 / pi).sqrt() * z * 5.0_f32.mul_add(z * z, -3.0_f32 * r2)
-        }
-        (3, 1) => {
-            lnorm(3)
-                * 0.25_f32
-                * (21.0_f32 / (2.0_f32 * pi)).sqrt()
-                * x
-                * scaled_sq_diff(5.0, z, r2)
-        }
-        (3, 2) => lnorm(3) * 0.25_f32 * (105.0_f32 / pi).sqrt() * sq_diff(x, y) * z,
-        (3, 3) => {
-            lnorm(3)
-                * 0.25_f32
-                * (35.0_f32 / (2.0_f32 * pi)).sqrt()
-                * x
-                * (-3.0_f32).mul_add(y * y, x * x)
-        }
-        (4, -4) => lnorm(4) * 0.75_f32 * (35.0_f32 / pi).sqrt() * x * y * (x.powi(2) - y.powi(2)),
-        (4, -3) => {
-            lnorm(4)
-                * 0.75_f32
-                * (35.0_f32 / (2.0_f32 * pi)).sqrt()
-                * y
-                * z
-                * (3.0_f32 * x.powi(2) - y.powi(2))
-        }
-        (4, -2) => {
-            lnorm(4) * 0.75_f32 * (5.0_f32 / pi).sqrt() * x * y * (7.0_f32 * z.powi(2) - rn.powi(2))
-        }
-        (4, -1) => {
-            lnorm(4)
-                * 0.75_f32
-                * (5.0_f32 / (2.0_f32 * pi)).sqrt()
-                * y
-                * (7.0_f32 * z.powi(3) - 3.0_f32 * z * rn.powi(2))
-        }
-        (4, 0) => {
-            lnorm(4)
-                * (3.0_f32 / 16.0_f32)
-                * (1.0_f32 / pi).sqrt()
-                * (35.0_f32 * z.powi(4) - 30.0_f32 * z.powi(2) * rn.powi(2) + 3.0_f32 * rn.powi(4))
-        }
-        (4, 1) => {
-            lnorm(4)
-                * 0.75_f32
-                * (5.0_f32 / (2.0_f32 * pi)).sqrt()
-                * x
-                * (7.0_f32 * z.powi(3) - 3.0_f32 * z * rn.powi(2))
-        }
-        (4, 2) => {
-            lnorm(4)
-                * (3.0_f32 / 8.0_f32)
-                * (5.0_f32 / pi).sqrt()
-                * (x.powi(2) - y.powi(2))
-                * (7.0_f32 * z.powi(2) - rn.powi(2))
-        }
-        (4, 3) => {
-            lnorm(4)
-                * (0.75_f32
-                    * (35.0_f32 / (2.0_f32 * pi)).sqrt()
-                    * x
-                    * z
-                    * (x.powi(2) - 3.0_f32 * y.powi(2)))
-        }
-        (4, 4) => {
-            lnorm(4)
-                * (3.0_f32 / 16.0_f32)
-                * (35.0_f32 / pi).sqrt()
-                * (x.powi(2) * (x.powi(2) - 3.0_f32 * y.powi(2))
-                    - y.powi(2) * (3.0_f32 * x.powi(2) - y.powi(2)))
-        }
-        _ => compute_s_l_m(l, m, x as f64, y as f64, z as f64, rn as f64) as f32,
-    }
+    compute_aos_kernel_screened(data, r_carts, false)
 }
 
 /// [`compute_aos_kernel`] with the runtime LEPSBAS distance screen switchable.
@@ -2471,9 +1967,6 @@ fn kernel_cart_soa_ok(data: &AosGtoData) -> bool {
 /// no `Array2` allocation, eliminating the ndarray bounds-check + 2D-index
 /// overhead that dominated `orb_eval` (~85% of the move) in the batch path.
 pub fn compute_aos_single(data: &AosGtoData, pos: [f64; 3]) -> Vec<f64> {
-    if data.precision_policy.is_f32(data.value_zone) {
-        return compute_aos_single_f32(data, pos);
-    }
     // No home-cell wrap here. This is a per-move sweep value path; the native
     // sweep reproduces JAX's accept/reject calculation, and wrapping
     // perturbs the Metropolis ratio enough to flip a decision (walker drift ->
@@ -2572,198 +2065,13 @@ pub fn compute_aos_single(data: &AosGtoData, pos: [f64; 3]) -> Vec<f64> {
     fold_single(data, out)
 }
 
-pub(crate) fn compute_aos_single_with_policy(
-    data: &AosGtoData,
-    pos: [f64; 3],
-    f32_arithmetic: bool,
-) -> Vec<f64> {
-    if f32_arithmetic {
-        compute_aos_single_f32(data, pos)
-    } else {
-        // Avoid consulting the standalone policy on a context-owned path.
-        let out = compute_aos_kernel_screened(
-            data,
-            &Array2::from_shape_vec((1, 3), pos.to_vec()).unwrap().view(),
-            false,
-        );
-        fold_single(data, out.column(0).to_vec())
-    }
-}
-
-fn compute_aos_single_f32(data: &AosGtoData, pos: [f64; 3]) -> Vec<f64> {
-    let mut out = vec![0.0_f64; data.num_ao];
-    compute_aos_single_f32_into(data, pos, false, &mut out);
-    out
-}
-
-/// Single-position fp32 `ao_eval` value kernel into `out` (length `num_ao`,
-/// image-folded), without the per-call batch scratch of
-/// [`compute_aos_kernel_screened_f32`].
-///
-/// `screen == false`: every value is bit-identical to the one-point batch
-/// `fold_image_axis_f32(compute_aos_kernel_screened_f32(data, pos, false))`, i.e.
-/// to [`compute_aos_with_policy`]`(.., true)`: the same zone-local operands, casts,
-/// fused multiply-adds and products per point, and the same adjacent-tree fp32
-/// image fold over the kernel AOs of each home AO in ascending order.
-///
-/// `screen == true` is the FAST per-move variant: a shell with
-/// `pz_val * r^2 > LEPSBAS` (r^2 formed in fp64, as in the fp64 FAST kernels) is
-/// skipped, so its kernel AOs contribute 0. Every value of a skipped shell is below
-/// `FAST_SCREEN_ABS_BOUND = 1e-12` in absolute AO units ([`Shell::pz_val`], issue
-/// #100); the kept shells keep the `screen == false` arithmetic.
-pub(crate) fn compute_aos_single_f32_into(
-    data: &AosGtoData,
-    pos: [f64; 3],
-    screen: bool,
-    out: &mut [f64],
-) {
-    debug_assert_eq!(out.len(), data.num_ao);
-    if data.shells.is_empty() {
-        // Un-finalized data (`finalize` builds the shells and the home-kernel
-        // CSR together): the batch kernel itself (its per-AO fallback).
-        let r = Array2::from_shape_vec((1, 3), pos.to_vec()).unwrap();
-        let folded = fold_image_axis_f32(
-            data,
-            compute_aos_kernel_screened_f32(data, &r.view(), false),
-        );
-        for (dst, src) in out.iter_mut().zip(folded.column(0)) {
-            *dst = *src;
-        }
-        return;
-    }
-    if data.n_image == 1 {
-        single_kernel_f32_into(data, pos, screen, out);
-        return;
-    }
-    let mut ker = vec![0.0_f64; data.num_ao_kernel];
-    single_kernel_f32_into(data, pos, screen, &mut ker);
-    let mut buf = Vec::<f32>::new();
-    for (h, dst) in out.iter_mut().enumerate() {
-        let ks = &data.home_kernel[data.home_kernel_off[h]..data.home_kernel_off[h + 1]];
-        if ks.is_empty() {
-            *dst = 0.0;
-            continue;
-        }
-        buf.clear();
-        buf.extend(ks.iter().map(|&k| ker[k] as f32));
-        // `reduce_sum_f32` / `fold_image_axis_f32`: adjacent binary tree,
-        // pair i <- (2i, 2i+1), odd tail carried.
-        let mut len = buf.len();
-        while len > 1 {
-            let pairs = len / 2;
-            for i in 0..pairs {
-                buf[i] = buf[2 * i] + buf[2 * i + 1];
-            }
-            if len % 2 == 1 {
-                buf[pairs] = buf[len - 1];
-            }
-            len = pairs + len % 2;
-        }
-        *dst = f64::from(buf[0]);
-    }
-}
-
-/// Kernel-rank (pre-fold) body of [`compute_aos_single_f32_into`] for finalized
-/// data (`shells` non-empty). `ker` has `num_ao_kernel` entries.
-fn single_kernel_f32_into(data: &AosGtoData, pos: [f64; 3], screen: bool, ker: &mut [f64]) {
-    ker.fill(0.0);
-    let skip = |shell: &Shell| -> bool {
-        if !screen {
-            return false;
-        }
-        let dx = pos[0] - shell.center[0];
-        let dy = pos[1] - shell.center[1];
-        let dz = pos[2] - shell.center[2];
-        shell.pz_val * (dx * dx + dy * dy + dz * dz) > LEPSBAS
-    };
-    match data.kind {
-        AoKind::Sphe => {
-            for shell in &data.shells {
-                if skip(shell) {
-                    continue;
-                }
-                let c = shell.center;
-                let x = (pos[0] - c[0]) as f32;
-                let y = (pos[1] - c[1]) as f32;
-                let z = (pos[2] - c[2]) as f32;
-                let r2 = x * x + y * y + z * z;
-                let nlm64 = (((2 * shell.l + 1) as f64) / (4.0 * std::f64::consts::PI)).sqrt();
-                let prims = &data.prim_groups[shell.aos[0]];
-                let mut rad = 0.0_f32;
-                for (i, &p) in prims.iter().enumerate() {
-                    if data.molecular_sphe {
-                        let pn = ((data.normalizations[p] * nlm64) * data.coefficients[p]) as f32;
-                        let ev = crate::fastmath::exp_f32(-(shell.prim_z[i] as f32) * r2);
-                        rad = pn.mul_add(ev, rad);
-                    } else {
-                        let ev =
-                            crate::fastmath::exp_f32((-shell.prim_z[i] * f64::from(r2)) as f32);
-                        let (cf, nl) = (shell.prim_c[i], data.normalizations[p] * nlm64);
-                        rad += (nl * (cf * f64::from(ev))) as f32;
-                    }
-                }
-                for &ao in &shell.aos {
-                    let angular = sphe_s_xla_f32(shell.l, data.magnetic[ao], x, y, z, r2);
-                    ker[ao] = f32_ao_value(rad, angular);
-                }
-            }
-        }
-        AoKind::Cart => {
-            // Finalized Cartesian shells tile the kernel AOs (one shell per
-            // (center, l, exponent/coefficient) signature), which is the
-            // `cart_f32_shells_tile` condition of the batch shell-reuse path.
-            let cart_storage_radial = data.wrap_cell.is_some();
-            for shell in &data.shells {
-                if skip(shell) {
-                    continue;
-                }
-                let c = shell.center;
-                let x = (pos[0] - c[0]) as f32;
-                let y = (pos[1] - c[1]) as f32;
-                let z = (pos[2] - c[2]) as f32;
-                let r2 = x * x + y * y + z * z;
-                // The radial sums live in `ker` as exact f32 values until the product.
-                // Periodic leaves keep N, c and Z at storage precision and round
-                // N (c exp(-Z r^2)) once, as the batch kernel (issue #718).
-                for (q, &zq) in shell.prim_z.iter().enumerate() {
-                    if cart_storage_radial {
-                        let ev = crate::fastmath::exp_f32((-zq * f64::from(r2)) as f32);
-                        for &ao in &shell.aos {
-                            let p = data.prim_groups[ao][q];
-                            let (pn, c) =
-                                (cart_norm_fused_f64_of(data, p, ao), data.coefficients[p]);
-                            ker[ao] = f64::from(ker[ao] as f32 + (pn * (c * f64::from(ev))) as f32);
-                        }
-                        continue;
-                    }
-                    let ev = crate::fastmath::exp_f32(-(zq as f32) * r2);
-                    for &ao in &shell.aos {
-                        let p = data.prim_groups[ao][q];
-                        let pn = cart_norm_f32_of(data, p, ao);
-                        let cf = data.coefficients[p] as f32;
-                        ker[ao] = f64::from(pn.mul_add(cf * ev, ker[ao] as f32));
-                    }
-                }
-                let c32 = [
-                    (c[0] as f32) as f64,
-                    (c[1] as f32) as f64,
-                    (c[2] as f32) as f64,
-                ];
-                let ax = (pos[0] - c32[0]) as f32;
-                let ay = (pos[1] - c32[1]) as f32;
-                let az = (pos[2] - c32[2]) as f32;
-                for &ao in &shell.aos {
-                    let (px, py, pz) = (
-                        data.poly_x[ao] as i32,
-                        data.poly_y[ao] as i32,
-                        data.poly_z[ao] as i32,
-                    );
-                    let angular = ax.powi(px) * ay.powi(py) * az.powi(pz);
-                    ker[ao] = f32_ao_value(ker[ao] as f32, angular);
-                }
-            }
-        }
-    }
+pub(crate) fn compute_aos_single_with_policy(data: &AosGtoData, pos: [f64; 3]) -> Vec<f64> {
+    let out = compute_aos_kernel_screened(
+        data,
+        &Array2::from_shape_vec((1, 3), pos.to_vec()).unwrap().view(),
+        false,
+    );
+    fold_single(data, out.column(0).to_vec())
 }
 
 /// Vectorized fp64 `exp` over a flat buffer (`dst[i] = exp(src[i])`).
@@ -2861,96 +2169,6 @@ pub fn sincos_pd_into(src: &[f64], sin_dst: &mut [f64], cos_dst: &mut [f64]) {
 #[inline(always)]
 fn sincos_core(x: f64) -> (f64, f64) {
     crate::fastmath::sincos(x)
-}
-
-/// No-alloc vectorized single-position AO eval (sphe molecular). Fills `out`
-/// (`num_ao`). `arg`/`expv` are scratch of length >= total shell primitives,
-/// `sh_geo` of length >= nshell. The 2060 primitive `exp`s are batched into one
-/// AVX-512 pass (vs scalar libm exp per primitive). Retained for reference;
-/// see [`exp_pd_into`] note -- the fused scalar path is faster in the hot loop.
-#[allow(dead_code)]
-pub fn compute_aos_single_fast(
-    data: &AosGtoData,
-    pos: [f64; 3],
-    arg: &mut [f64],
-    expv: &mut [f64],
-    sh_geo: &mut [[f64; 4]],
-    out: &mut [f64],
-) {
-    let nshell = data.shells.len();
-    // pass 1: per-shell geometry + fill exp arguments (-Z*r^2).
-    for (s, sh_geo_s) in sh_geo[..nshell].iter_mut().enumerate() {
-        let dx = pos[0] - data.sh_center[s * 3];
-        let dy = pos[1] - data.sh_center[s * 3 + 1];
-        let dz = pos[2] - data.sh_center[s * 3 + 2];
-        let r2 = dx * dx + dy * dy + dz * dz;
-        *sh_geo_s = [dx, dy, dz, r2];
-        let (a, b) = (data.sh_off[s] as usize, data.sh_off[s + 1] as usize);
-        for (p, arg_p) in arg[..b].iter_mut().enumerate().skip(a) {
-            *arg_p = data.sh_neg_pz[p] * r2;
-        }
-    }
-    let total = data.sh_neg_pz.len();
-    // pass 2: one vectorized exp over all primitives.
-    exp_pd_into(&arg[..total], &mut expv[..total]);
-    // pass 3: per-shell radial sum x each AO's angular part.
-    for (s, sh_geo_s) in sh_geo[..nshell].iter().enumerate() {
-        let (a, b) = (data.sh_off[s] as usize, data.sh_off[s + 1] as usize);
-        let mut rad = 0.0_f64;
-        for (p, expv_p) in expv[..b].iter().enumerate().skip(a) {
-            rad += data.sh_pnc[p] * *expv_p;
-        }
-        let [dx, dy, dz, r2] = *sh_geo_s;
-        for &ao in &data.shells[s].aos {
-            out[ao] = rad * data.sphe_angular[ao].eval(dx, dy, dz, r2);
-        }
-    }
-}
-
-/// Cartesian molecular sibling of [`compute_aos_single_fast`]. All shell
-/// primitive exponentials are gathered into caller-owned scratch and evaluated
-/// in one AVX2/AVX-512 pass; AO-specific normalized coefficients are applied in
-/// the reduction because Cartesian component normalizations differ.
-pub fn compute_aos_single_cart_fast(
-    data: &AosGtoData,
-    pos: [f64; 3],
-    arg: &mut [f64],
-    expv: &mut [f64],
-    sh_geo: &mut [[f64; 4]],
-    out: &mut [f64],
-) {
-    debug_assert!(data.kind == AoKind::Cart);
-    debug_assert_eq!(data.n_image, 1);
-    let nshell = data.shells.len();
-    for (s, sh_geo_s) in sh_geo[..nshell].iter_mut().enumerate() {
-        let shell = &data.shells[s];
-        let x = pos[0] - shell.center[0];
-        let y = pos[1] - shell.center[1];
-        let z = pos[2] - shell.center[2];
-        let r2 = x * x + y * y + z * z;
-        *sh_geo_s = [x, y, z, r2];
-        let base = data.sh_off[s] as usize;
-        for q in 0..shell.prim_z.len() {
-            arg[base + q] = -shell.prim_z[q] * r2;
-        }
-    }
-    let total = data.sh_neg_pz.len();
-    exp_pd_into(&arg[..total], &mut expv[..total]);
-    for (s, sh_geo_s) in sh_geo[..nshell].iter().enumerate() {
-        let shell = &data.shells[s];
-        let [x, y, z, _] = *sh_geo_s;
-        let base = data.sh_off[s] as usize;
-        for &ao in &shell.aos {
-            let mut radial = 0.0_f64;
-            for q in 0..shell.prim_z.len() {
-                radial += data.flat_nc[data.ao_prim_offset[ao] + q] * expv[base + q];
-            }
-            out[ao] = radial
-                * x.powi(data.poly_x[ao] as i32)
-                * y.powi(data.poly_y[ao] as i32)
-                * z.powi(data.poly_z[ao] as i32);
-        }
-    }
 }
 
 /// No-alloc periodic single-position AO eval (static image tiling, no truncation).
@@ -3517,9 +2735,7 @@ pub fn dot_aos_multi_cutoff_cart(
     // here meant O(10^5) allocator operations per MCMC run. Keep the common
     // shape entirely on the thread stack; retain a heap fallback for exotic
     // quadratures/high-l bases.
-    if !data.cart_fam.is_empty() && max_shell_aos <= 16 && cart_fam_enabled() {
-        dot_aos_multi_cutoff_cart_fam(data, pts, w, out);
-    } else if nv <= FAST_POINTS
+    if nv <= FAST_POINTS
         && max_shell_aos <= STACK_SHELL_AOS
         && data
             .poly_x
@@ -3574,166 +2790,6 @@ const FAST_POINTS: usize = 32;
 /// runs over the mesh points without branches or per-point table copies. A shell
 /// dead at all points costs only the distance loop; points dead in a live shell get
 /// weight 0, which adds exactly nothing.
-const CART_FAM_MIN_MEMBERS: usize = 16;
-
-fn build_cart_families(d: &AosGtoData) -> Vec<CartFamily> {
-    use std::collections::HashMap;
-    let mut index: HashMap<Vec<u64>, usize> = HashMap::new();
-    let mut fams: Vec<CartFamily> = Vec::new();
-    let mut members: Vec<Vec<usize>> = Vec::new();
-    for (si, sh) in d.shells.iter().enumerate() {
-        let np = sh.prim_z.len();
-        let mut key: Vec<u64> = vec![np as u64, sh.aos.len() as u64, sh.pz_val.to_bits()];
-        key.extend(sh.prim_z.iter().map(|z| z.to_bits()));
-        for &ao in &sh.aos {
-            if d.poly_x[ao] < 0 || d.poly_y[ao] < 0 || d.poly_z[ao] < 0 {
-                return Vec::new();
-            }
-            key.extend([
-                d.poly_x[ao] as u64,
-                d.poly_y[ao] as u64,
-                d.poly_z[ao] as u64,
-            ]);
-            let off = d.ao_prim_offset[ao];
-            key.extend(d.flat_nc[off..off + np].iter().map(|c| c.to_bits()));
-        }
-        let fi = *index.entry(key).or_insert_with(|| {
-            let mut nc = Vec::with_capacity(np * sh.aos.len());
-            let mut poly = Vec::with_capacity(sh.aos.len());
-            for &ao in &sh.aos {
-                let off = d.ao_prim_offset[ao];
-                nc.extend_from_slice(&d.flat_nc[off..off + np]);
-                poly.push([
-                    d.poly_x[ao] as usize,
-                    d.poly_y[ao] as usize,
-                    d.poly_z[ao] as usize,
-                ]);
-            }
-            fams.push(CartFamily {
-                prim_z: sh.prim_z.clone(),
-                nc,
-                poly,
-                pz_val: sh.pz_val,
-                prim_val: sh.prim_val.clone(),
-                ..Default::default()
-            });
-            members.push(Vec::new());
-            fams.len() - 1
-        });
-        members[fi].push(si);
-    }
-    for (f, mem) in fams.iter_mut().zip(&members) {
-        let nm = mem.len();
-        let ncomp = f.poly.len();
-        f.home = vec![0; ncomp * nm];
-        for (m, &si) in mem.iter().enumerate() {
-            let sh = &d.shells[si];
-            f.cx.push(sh.center[0]);
-            f.cy.push(sh.center[1]);
-            f.cz.push(sh.center[2]);
-            for (j, &ao) in sh.aos.iter().enumerate() {
-                f.home[j * nm + m] = d.kernel_to_home[ao] as u32;
-            }
-        }
-    }
-    fams
-}
-
-/// Whether the Cartesian ECP contraction uses the family kernel. Default: on for
-/// aarch64 (A64FX: Si wdot 0.93 -> 0.67 ms/call), off elsewhere (x86: 0.13 -> 0.16,
-/// slower). `JQMC_RS_CART_FAM=1|0` overrides.
-fn cart_fam_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("JQMC_RS_CART_FAM").as_deref() {
-        Ok("1") => true,
-        Ok("0") => false,
-        _ => cfg!(target_arch = "aarch64"),
-    })
-}
-
-/// `d^n` for a loop-invariant small `n` (vectorizes over the caller's lanes).
-#[inline(always)]
-fn ipow(d: f64, n: usize) -> f64 {
-    let mut p = 1.0;
-    for _ in 0..n {
-        p *= d;
-    }
-    p
-}
-
-/// Family form of [`dot_aos_multi_cutoff_cart_soa`]: for each mesh point, every
-/// family is swept over its members in fixed-size chunks (lanes = members), so
-/// the exp, polynomial and contraction loops are long and branch-free. Members
-/// outside the value screen get weight 0 (adds exactly nothing). Same terms as
-/// the shell form; only the summation order differs.
-fn dot_aos_multi_cutoff_cart_fam(
-    data: &AosGtoData,
-    pts: &ArrayView2<f64>,
-    w: &[f64],
-    out: &mut [f64],
-) {
-    const CH: usize = 64;
-    const NA: usize = 16;
-    let nv = pts.nrows();
-    let (mut dx, mut dy, mut dz) = ([0.0_f64; CH], [0.0_f64; CH], [0.0_f64; CH]);
-    let mut r2 = [0.0_f64; CH];
-    let mut ev = [0.0_f64; CH];
-    let mut acc = [0.0_f64; CH];
-    let mut rad = [[0.0_f64; CH]; NA];
-    for v in 0..nv {
-        let (x, y, z) = (pts[[v, 0]], pts[[v, 1]], pts[[v, 2]]);
-        acc.fill(0.0);
-        for f in &data.cart_fam {
-            let nm = f.cx.len();
-            let np = f.prim_z.len();
-            let ncomp = f.poly.len();
-            let pzv = f.pz_val;
-            let mut m0 = 0;
-            while m0 < nm {
-                let n = (nm - m0).min(CH);
-                let (cx, cy, cz) = (&f.cx[m0..m0 + n], &f.cy[m0..m0 + n], &f.cz[m0..m0 + n]);
-                for i in 0..n {
-                    dx[i] = x - cx[i];
-                    dy[i] = y - cy[i];
-                    dz[i] = z - cz[i];
-                    r2[i] = dx[i] * dx[i] + dy[i] * dy[i] + dz[i] * dz[i];
-                }
-                for row in rad.iter_mut().take(ncomp) {
-                    row[..n].fill(0.0);
-                }
-                for q in 0..np {
-                    let zq = f.prim_z[q];
-                    let pzq = f.prim_val[q];
-                    for i in 0..n {
-                        let e = crate::fastmath::exp_neg(-zq * r2[i]);
-                        // Primitive value screen (Shell::prim_val): adds exactly 0.
-                        ev[i] = if pzq * r2[i] <= LEPSBAS { e } else { 0.0 };
-                    }
-                    for (j, rad_j) in rad[..ncomp].iter_mut().enumerate() {
-                        let c = f.nc[j * np + q];
-                        let row = rad_j;
-                        for i in 0..n {
-                            row[i] += c * ev[i];
-                        }
-                    }
-                }
-                for (j, rad_j) in rad[..ncomp].iter().enumerate() {
-                    let [nx, ny, nz] = f.poly[j];
-                    let home = &f.home[j * nm + m0..j * nm + m0 + n];
-                    let row = rad_j;
-                    for i in 0..n {
-                        let live = if pzv * r2[i] <= LEPSBAS { 1.0 } else { 0.0 };
-                        let ang = ipow(dx[i], nx) * ipow(dy[i], ny) * ipow(dz[i], nz);
-                        acc[i] += row[i] * ang * (w[home[i] as usize] * live);
-                    }
-                }
-                m0 += n;
-            }
-        }
-        out[v] = crate::fastmath::sum_lanes(&acc);
-    }
-}
-
 fn dot_aos_multi_cutoff_cart_soa(
     data: &AosGtoData,
     pts: &ArrayView2<f64>,
@@ -4558,21 +3614,6 @@ fn fold_single(data: &AosGtoData, out: Vec<f64>) -> Vec<f64> {
     }
 }
 
-fn fold_single_f32(data: &AosGtoData, out: Vec<f64>) -> Vec<f64> {
-    if data.n_image == 1 {
-        out
-    } else {
-        let mut terms = vec![Vec::<f32>::new(); data.num_ao];
-        for k in 0..data.num_ao_kernel {
-            terms[data.kernel_to_home[k]].push(out[k] as f32);
-        }
-        terms
-            .into_iter()
-            .map(|values| f64::from(reduce_sum_f32(values)))
-            .collect()
-    }
-}
-
 /// Collapse the kernel-rank image axis: `(n_image*num_ao, n_elec) -> (num_ao, n_elec)`,
 /// summing over images. 1:1 with `_fold_image_axis` (image-major layout:
 /// `reshape(n_image, num_ao, -1).sum(axis=0)`). No-op when `n_image == 1`.
@@ -4593,97 +3634,6 @@ fn fold_image_axis(data: &AosGtoData, kernel: Array2<f64>) -> Array2<f64> {
         }
     }
     out
-}
-
-fn fold_image_axis_f32(data: &AosGtoData, kernel: Array2<f64>) -> Array2<f64> {
-    if data.n_image == 1 {
-        return kernel;
-    }
-    // Point-vectorized form of `reduce_sum_f32` per (home AO, electron): the
-    // terms of a home AO are its kernel AOs in ascending order, reduced by the
-    // same adjacent binary tree (pair i <- 2i + 2i+1, odd tail carried), one
-    // contiguous row of electrons at a time -- the same additions in the same
-    // order, hence the same bits.
-    let n = kernel.ncols();
-    let mut groups: Vec<Vec<usize>> = vec![Vec::new(); data.num_ao];
-    for k in 0..data.num_ao_kernel {
-        groups[data.kernel_to_home[k]].push(k);
-    }
-    let mut out = Array2::<f64>::zeros((data.num_ao, n));
-    let mut buf = Vec::<f32>::new();
-    for (home, ks) in groups.iter().enumerate() {
-        if ks.is_empty() {
-            continue;
-        }
-        buf.resize(ks.len() * n, 0.0);
-        for (j, &k) in ks.iter().enumerate() {
-            let row = kernel.row(k);
-            for e in 0..n {
-                buf[j * n + e] = row[e] as f32;
-            }
-        }
-        let mut len = ks.len();
-        while len > 1 {
-            let pairs = len / 2;
-            for i in 0..pairs {
-                for e in 0..n {
-                    buf[i * n + e] = buf[2 * i * n + e] + buf[(2 * i + 1) * n + e];
-                }
-            }
-            if len % 2 == 1 {
-                buf.copy_within((len - 1) * n..len * n, pairs * n);
-            }
-            len = pairs + len % 2;
-        }
-        let mut orow = out.row_mut(home);
-        for e in 0..n {
-            orow[e] = f64::from(buf[e]);
-        }
-    }
-    out
-}
-
-/// XLA lowers `reduce_sum` as an adjacent binary tree.  Reproduce that
-/// reassociation for fp32 primitive contraction and periodic image folds; a
-/// sequential scatter accumulation differs by several ulps on large slabs.
-#[inline]
-fn reduce_sum_f32(mut values: Vec<f32>) -> f32 {
-    if values.is_empty() {
-        return 0.0;
-    }
-    while values.len() > 1 {
-        let old_len = values.len();
-        let pairs = old_len / 2;
-        for i in 0..pairs {
-            values[i] = values[2 * i] + values[2 * i + 1];
-        }
-        if old_len % 2 == 1 {
-            values[pairs] = values[old_len - 1];
-        }
-        values.truncate(pairs + old_len % 2);
-    }
-    values[0]
-}
-
-#[inline]
-/// XLA's adjacent-tree `reduce_sum` (as [`reduce_sum_f32`]) in fp64 on a
-/// caller-owned buffer; `values` is clobbered.
-fn reduce_sum_f64_in_place(values: &mut [f64]) -> f64 {
-    let mut len = values.len();
-    if len == 0 {
-        return 0.0;
-    }
-    while len > 1 {
-        let pairs = len / 2;
-        for i in 0..pairs {
-            values[i] = values[2 * i] + values[2 * i + 1];
-        }
-        if len % 2 == 1 {
-            values[pairs] = values[len - 1];
-        }
-        len = pairs + len % 2;
-    }
-    values[0]
 }
 
 /// Analytic AO gradient. Returns `(grad_x, grad_y, grad_z)`, each
@@ -5636,144 +4586,26 @@ pub fn compute_aos_single_value_grad_lap_fast_cut_into(
     unreachable!("AO kind is Cartesian or spherical")
 }
 
-/// Image-folded, FAST-mode AO VALUE at ONE position into a caller buffer of
-/// HOME rank (`num_ao`) -- the periodic-capable value sibling of gfmc's
-/// molecular candidate batch (which asserts `n_image == 1` and can therefore
-/// ASSIGN through `kernel_to_home`; here several kernel AOs fold onto one home
-/// AO, so the fold ACCUMULATES).
+/// fp64 candidate VALUE rows `(npoint, num_ao)` (row-major, home rank) of a GTO /
+/// pGTO leaf: the unscreened fp64 value kernel of the carried seed and hop rows
+/// ([`compute_aos_single_with_policy`], the GTO block of
+/// `OrbData::compute_single_fused`), evaluated for all points in one pass and folded
+/// over every image of the static tiling. No runtime image screen: a relative
+/// `pz_min * r^2 > LEPSBAS` cut drops values far above the absolute bound of the
+/// FAST screens (a normalized exponent-6 s image at `pz_min r^2 = 21` is about
+/// 2e-9), so candidate rows and carried rows would describe two orbitals.
 ///
-/// Contract (home-cell wrap): under PBC (`n_image > 1`) `pos` MUST already be
-/// wrapped into the home cell by the caller. The static image tiling is
-/// enumerated relative to the home cell (see [`AosGtoData::wrap_cell`]); a raw
-/// coordinate several lattice vectors out falls beyond the tiling and the
-/// image sum silently loses its dominant terms. Wrapping is NOT done here so
-/// the caller controls exactly one wrap site per hop (candidates are wrapped
-/// once, then every kernel sees the same bits).
-///
-/// Screen: the TurboRVB-style per-(shell, point) radial screen
-/// `shell.pz_min * r2 > LEPSBAS -> skip` is applied ONLY when periodic
-/// (`n_image > 1`), matching [`compute_aos_kernel_screened`]'s
-/// `periodic = screen && n_image > 1` rule -- so for a molecular leaf this
-/// value is bit-identical to the unscreened molecular candidate convention.
-///
-/// Floating-point conventions:
-/// - kernel phase: shell-major, radial contraction in the per-AO `flat_nc`
-///   primitive order (the [`compute_aos_single_value_grad_lap_fast_cut_into`]
-///   convention) -- on Cart the value here is bit-identical to that kernel's
-///   value; on Sphe the angular part uses the value-only
-///   [`eval_angular_flat`] replay (the molecular candidate-batch convention),
-///   which may differ from the derivative kernel's `sphe_angular_value_grad`
-///   replay at the ULP level, exactly as in the existing molecular chain.
-/// - fold phase: kernel-AO ASCENDING order, identical to
-///   [`fold_single`] / [`fold_image_axis`].
-///   `kernel_scratch` is resized to `num_ao_kernel` (allocation-free in steady
-///   state). Scalar `exp` (an AVX `exp_pd_into` batch variant would slot into the
-///   kernel phase, as in gfmc's molecular candidate batch).
-// Used by the GFMC fixed-mesh candidate and derivative routes.
-pub(crate) fn compute_aos_single_value_fast_cut_folded_into(
-    data: &AosGtoData,
-    pos: [f64; 3],
-    kernel_scratch: &mut Vec<f64>,
-    out: &mut [f64],
-) {
-    debug_assert!(!data.shells.is_empty());
-    debug_assert_eq!(out.len(), data.num_ao);
-    let nk = data.num_ao_kernel;
-    kernel_scratch.clear();
-    kernel_scratch.resize(nk, 0.0);
-    let kv = kernel_scratch.as_mut_slice();
-    let periodic = data.n_image > 1;
-    match data.kind {
-        AoKind::Cart => {
-            let powm = |v: f64, tab: &[f64; 8], n: i64| -> f64 {
-                if n < 0 {
-                    0.0
-                } else if n < 8 {
-                    tab[n as usize]
-                } else {
-                    v.powi(n as i32)
-                }
-            };
-            for shell in &data.shells {
-                let x = pos[0] - shell.center[0];
-                let y = pos[1] - shell.center[1];
-                let z = pos[2] - shell.center[2];
-                let r2 = x * x + y * y + z * z;
-                if periodic && shell.pz_min * r2 > LEPSBAS {
-                    continue; // negligible image: home rows keep the other images' sum
-                }
-                for q in 0..shell.prim_z.len() {
-                    let ev = exp_neg_fast_scalar(-shell.prim_z[q] * r2);
-                    for &ao in &shell.aos {
-                        let p = data.ao_prim_offset[ao] + q;
-                        kv[ao] += data.flat_nc[p] * ev;
-                    }
-                }
-                let (xp, yp, zp) = cart_power_tables(x, y, z, 7);
-                for &ao in &shell.aos {
-                    kv[ao] *= powm(x, &xp, data.poly_x[ao])
-                        * powm(y, &yp, data.poly_y[ao])
-                        * powm(z, &zp, data.poly_z[ao]);
-                }
-            }
-        }
-        AoKind::Sphe => {
-            for shell in &data.shells {
-                let x = pos[0] - shell.center[0];
-                let y = pos[1] - shell.center[1];
-                let z = pos[2] - shell.center[2];
-                let r2 = x * x + y * y + z * z;
-                if periodic && shell.pz_min * r2 > LEPSBAS {
-                    continue;
-                }
-                let mut rad = 0.0_f64;
-                for q in 0..shell.prim_z.len() {
-                    rad += shell.prim_nc[q] * exp_neg_fast_scalar(-shell.prim_z[q] * r2);
-                }
-                for &ao in &shell.aos {
-                    kv[ao] = rad * eval_angular_flat(data, ao, x, y, z, r2);
-                }
-            }
-        }
-    }
-    if data.n_image == 1 {
-        out.copy_from_slice(kv);
-        return;
-    }
-    for o in out.iter_mut() {
-        *o = 0.0;
-    }
-    for k in 0..nk {
-        out[data.kernel_to_home[k]] += kv[k];
-    }
-}
-
-/// Candidate-batch VALUE rows `(npoint, num_ao)` (row-major, home rank) for a
-/// periodic pGTO leaf -- the `n_image > 1`-capable counterpart of gfmc's
-/// `molecular_aos_candidate_batch`. Thin loop over
-/// [`compute_aos_single_value_fast_cut_folded_into`]; see that kernel's doc for
-/// the wrap contract (positions pre-wrapped under PBC), the periodic-only
-/// LEPSBAS screen and the kernel-AO-ascending fold order.
-// Used by the GFMC fixed-mesh candidate and derivative routes.
-pub(crate) fn compute_aos_candidate_batch_folded(
+/// Contract (home-cell wrap): under PBC the caller passes positions already
+/// wrapped into the home cell (the static tiling is enumerated relative to it).
+pub(crate) fn compute_aos_candidate_rows_f64(
     data: &AosGtoData,
     positions: &[[f64; 3]],
 ) -> Array2<f64> {
-    // All candidate points of a call in one point-vectorized pass of the
-    // screened shell kernel (`kernel_*_soa`: the same per-shell image screen,
-    // flat radial moments and fast exp as the single-point kernel), then the
-    // ascending kernel->home fold. Equal to the per-point
-    // `compute_aos_single_value_fast_cut_folded_into` up to the multiplication
-    // order of Cartesian powers >= 4 (an ulp class inside the FAST screen bound).
-    let n = positions.len();
-    let mut r = Array2::<f64>::zeros((n, 3));
-    for (v, p) in positions.iter().enumerate() {
-        r[[v, 0]] = p[0];
-        r[[v, 1]] = p[1];
-        r[[v, 2]] = p[2];
-    }
-    let folded = fold_image_axis(data, compute_aos_kernel_screened(data, &r.view(), true));
-    folded.t().as_standard_layout().into_owned()
+    let r = Array2::from_shape_fn((positions.len(), 3), |(v, c)| positions[v][c]);
+    compute_aos(data, &r.view())
+        .t()
+        .as_standard_layout()
+        .into_owned()
 }
 
 /// Image-FOLDED sibling of [`compute_aos_single_value_grad_lap_fast_cut_into`]:
@@ -5782,8 +4614,9 @@ pub(crate) fn compute_aos_candidate_batch_folded(
 /// asserts `n_image == 1` and writes `num_ao_kernel` buffers with no fold.
 ///
 /// Contract (home-cell wrap): under PBC `pos` MUST already be wrapped into the
-/// home cell by the caller (same contract as
-/// [`compute_aos_single_value_fast_cut_folded_into`]).
+/// home cell by the caller: the static image tiling is enumerated relative to the
+/// home cell (see [`AosGtoData::wrap_cell`]), so a raw coordinate several lattice
+/// vectors out falls beyond the tiling.
 ///
 /// fp-consistency with the batch init: evaluation is TWO-PHASE -- the kernel
 /// phase fills kernel-rank scratch shell-by-shell with EXACTLY the kernel-rank
@@ -5799,15 +4632,15 @@ pub(crate) fn compute_aos_candidate_batch_folded(
 /// both ULP class).
 ///
 /// Screens:
-/// - VALUE: periodic-only shell skip (`n_image > 1 && pz_min*r2 > LEPSBAS`),
-///   matching the folded candidate value batch it shares tables with. For
-///   `n_image == 1` this makes the whole kernel bit-identical to the
-///   kernel-rank sibling (unscreened value, identity fold).
+/// - VALUE: none. Every image of the static tiling contributes, as in the value
+///   kernel of the carried rows ([`compute_aos_single_with_policy`]); a relative
+///   `pz_min` image cut would drop values far above the absolute bound (a
+///   normalized exponent-6 s image at `pz_min r^2 = 21` is about 2e-9). For
+///   `n_image == 1` the whole kernel is bit-identical to the kernel-rank sibling.
 /// - GRAD/LAP: the FAST-mode `derivative_alive = pz_deriv*r2 <= LEPSBAS`
 ///   zeroing (dropped derivatives `< FAST_SCREEN_ABS_BOUND = 1e-12` in absolute AO units, see
 ///   [`Shell::pz_deriv`]), applied for molecular AND periodic alike -- the
-///   [`compute_aos_grad_lap_fast_cut`] rule. A periodic image whose value is
-///   screened but whose derivatives are not keeps its derivative terms.
+///   [`compute_aos_grad_lap_fast_cut`] rule.
 ///
 /// `kernel_scratch` is resized to `5 * num_ao_kernel` (allocation-free in
 /// steady state). This scalar implementation does not use AVX; an
@@ -5841,7 +4674,6 @@ pub(crate) fn compute_aos_single_value_grad_lap_fast_cut_folded_into(
     let (kgx, rest) = rest.split_at_mut(nk);
     let (kgy, rest) = rest.split_at_mut(nk);
     let (kgz, klap) = rest.split_at_mut(nk);
-    let periodic = data.n_image > 1;
 
     if data.kind == AoKind::Cart {
         let powm = |v: f64, tab: &[f64; 8], n: i64| -> f64 {
@@ -5858,16 +4690,9 @@ pub(crate) fn compute_aos_single_value_grad_lap_fast_cut_folded_into(
             let y = pos[1] - shell.center[1];
             let z = pos[2] - shell.center[2];
             let r2 = x * x + y * y + z * z;
-            // Periodic image screen on the VALUE (pz_min, shared with the folded
-            // candidate value batch); the derivatives keep their own
-            // AO-magnitude-aware `pz_deriv` cut, as in the batch
-            // `compute_aos_grad_lap_fast_cut`. `pz_deriv <= pz_min`, so an image
-            // whose derivatives are screened has its value screened too.
+            // Unscreened value; the derivatives keep the AO-magnitude-aware
+            // `pz_deriv` cut, as in the batch `compute_aos_grad_lap_fast_cut`.
             let derivative_alive = shell.pz_deriv * r2 <= LEPSBAS;
-            if periodic && !derivative_alive {
-                continue; // negligible image (value AND derivatives)
-            }
-            let value_alive = !periodic || shell.pz_min * r2 <= LEPSBAS;
             // Temporarily use kgx/kgy/kgz as the radial moments
             // Sum(c exp), Sum(zeta c exp), Sum(zeta^2 c exp) -- exactly the
             // kernel-rank sibling's buffer reuse.
@@ -5893,7 +4718,7 @@ pub(crate) fn compute_aos_single_value_grad_lap_fast_cut_folded_into(
                 let yy = powm(y, &yp, ny);
                 let zz = powm(z, &zp, nz);
                 let pp = xx * yy * zz;
-                kv[ao] = if value_alive { kv[ao] * pp } else { 0.0 };
+                kv[ao] *= pp;
                 if !derivative_alive {
                     kgx[ao] = 0.0;
                     kgy[ao] = 0.0;
@@ -5922,10 +4747,6 @@ pub(crate) fn compute_aos_single_value_grad_lap_fast_cut_folded_into(
             let r2 = x * x + y * y + z * z;
             // Value / derivative screens as in the Cartesian branch above.
             let derivative_alive = shell.pz_deriv * r2 <= LEPSBAS;
-            if periodic && !derivative_alive {
-                continue;
-            }
-            let value_alive = !periodic || shell.pz_min * r2 <= LEPSBAS;
             let (mut nr, mut znr, mut z2nr) = (0.0_f64, 0.0_f64, 0.0_f64);
             for q in 0..shell.prim_z.len() {
                 let ze = shell.prim_z[q];
@@ -5937,9 +4758,7 @@ pub(crate) fn compute_aos_single_value_grad_lap_fast_cut_folded_into(
             let radial_lap_c = 4.0 * r2 * z2nr - 6.0 * znr;
             for &ao in &shell.aos {
                 let (pp, dpx, dpy, dpz) = sphe_angular_value_grad(data, ao, x, y, z, r2);
-                if value_alive {
-                    kv[ao] = nr * pp;
-                }
+                kv[ao] = nr * pp;
                 if !derivative_alive {
                     continue;
                 }
@@ -5993,19 +4812,6 @@ pub fn compute_aos_single_value_grad_lap(
     data: &AosGtoData,
     pos: [f64; 3],
 ) -> ValueGradLap<Vec<f64>> {
-    compute_aos_single_value_grad_lap_with_policy(data, pos, false)
-}
-
-/// [`compute_aos_single_value_grad_lap`] with the fused `ao_eval` value cast of
-/// jqmc's `compute_AOs_value_grad_lap`: when `value_f32`, each
-/// kernel-image value is rounded to fp32 and the image fold of the VALUE runs
-/// in fp32 (`_fold_image_axis(val, "ao_eval")` preserves the value dtype);
-/// gradients and Laplacians stay fp64.
-pub(crate) fn compute_aos_single_value_grad_lap_with_policy(
-    data: &AosGtoData,
-    pos: [f64; 3],
-    value_f32: bool,
-) -> ValueGradLap<Vec<f64>> {
     let nk = data.num_ao_kernel;
     let mut val = vec![0.0_f64; nk];
     let mut gx = vec![0.0_f64; nk];
@@ -6017,11 +4823,7 @@ pub(crate) fn compute_aos_single_value_grad_lap_with_policy(
     } else {
         single_vgl_per_shell(data, pos, &mut val, &mut gx, &mut gy, &mut gz, &mut lap);
     }
-    let val = if value_f32 {
-        fold_single_f32(data, val)
-    } else {
-        fold_single(data, val)
-    };
+    let val = fold_single(data, val);
     (
         val,
         fold_single(data, gx),
@@ -6192,9 +4994,7 @@ pub fn compute_aos_laplacian(data: &AosGtoData, r_carts: &ArrayView2<f64>) -> Ar
 // Real Gamma-point basis: phi_k(r) = cos(G_k*r - phase_k), phase_k = is_sin_k*pi/2
 // (cos-basis -> cos(G*r), sin-basis -> sin(G*r)). G_k = m_k @ (2pi*inv(cell)T),
 // precomputed Cartesian. grad = -sin(G*r-phase)*G, lap = -|G|^2*value. In exact
-// arithmetic cos/sin are wrap-invariant, but under mixed precision evaluating an
-// unwrapped coordinate changes the f32 argument reduction. jqmc wraps in fp64
-// before entering the ao_eval zone, so the Rust f32 path must do the same.
+// arithmetic cos/sin are wrap-invariant.
 // ============================================================================
 #[derive(Clone)]
 pub struct AosPwData {
@@ -6205,12 +5005,8 @@ pub struct AosPwData {
     pub g2: Vec<f64>,    // |G|^2
     pub num_ao: usize,
     pub g_mat: Array2<f64>, // (num_ao, 3) Cartesian G rows (for the theta = G @ r^T GEMM)
-    pub g_mat_f32: Array2<f32>,
-    pub phase_f32: Vec<f32>,
     pub wrap_cell: [[f64; 3]; 3],
     pub wrap_inv: [[f64; 3]; 3],
-    /// Construction-time arithmetic policy (see `AosGtoData::precision_policy`).
-    pub(crate) precision_policy: crate::PrecisionPolicy,
 }
 
 impl AosPwData {
@@ -6239,11 +5035,8 @@ impl AosPwData {
             g2: Vec::with_capacity(num_ao),
             num_ao,
             g_mat: g.to_owned(),
-            g_mat_f32: g.mapv(|value| value as f32),
-            phase_f32: Vec::with_capacity(num_ao),
             wrap_cell,
             wrap_inv,
-            precision_policy: crate::construction_precision_policy(),
         };
         for k in 0..num_ao {
             let (a, b, c) = (g[[k, 0]], g[[k, 1]], g[[k, 2]]);
@@ -6251,7 +5044,6 @@ impl AosPwData {
             d.gy.push(b);
             d.gz.push(c);
             d.phase.push(is_sin[k] * half_pi);
-            d.phase_f32.push((is_sin[k] * half_pi) as f32);
             d.g2.push(a * a + b * b + c * c);
         }
         Ok(d)
@@ -6274,9 +5066,6 @@ fn flat_r(r: &ArrayView2<f64>) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
 
 /// PW values `(num_ao, n_elec)`: `out[k,e] = cos(G_k*r_e - phase_k)`.
 pub fn compute_pw(data: &AosPwData, r: &ArrayView2<f64>) -> Array2<f64> {
-    if data.precision_policy.is_f32("ao_eval") {
-        return compute_pw_f32(data, r);
-    }
     let n_elec = r.nrows();
     let (rx, ry, rz) = flat_r(r);
     // theta = G @ r^T (BLAS gemv/gemm over the num_ao axis), minus the sin-phase,
@@ -6303,60 +5092,15 @@ pub fn compute_pw(data: &AosPwData, r: &ArrayView2<f64>) -> Array2<f64> {
     out
 }
 
-pub(crate) fn compute_pw_with_policy(
-    data: &AosPwData,
-    r: &ArrayView2<f64>,
-    f32_arithmetic: bool,
-) -> Array2<f64> {
-    if f32_arithmetic {
-        compute_pw_f32(data, r)
-    } else {
-        // Inline fp64 scalar form to keep context execution independent of the
-        // standalone session policy.
-        let mut out = Array2::<f64>::zeros((data.num_ao, r.nrows()));
-        for k in 0..data.num_ao {
-            for e in 0..r.nrows() {
-                out[[k, e]] =
-                    (data.gx[k] * r[[e, 0]] + data.gy[k] * r[[e, 1]] + data.gz[k] * r[[e, 2]]
-                        - data.phase[k])
-                        .cos();
-            }
-        }
-        out
-    }
-}
-
-fn compute_pw_f32(data: &AosPwData, r: &ArrayView2<f64>) -> Array2<f64> {
-    let wrapped: Vec<[f32; 3]> = (0..r.nrows())
-        .map(|e| {
-            let p = wrap_pw_position(data, [r[[e, 0]], r[[e, 1]], r[[e, 2]]]);
-            [p[0] as f32, p[1] as f32, p[2] as f32]
-        })
-        .collect();
-    let mut rmat = Array2::<f32>::zeros((3, r.nrows()));
-    for e in 0..r.nrows() {
-        rmat[[0, e]] = wrapped[e][0];
-        rmat[[1, e]] = wrapped[e][1];
-        rmat[[2, e]] = wrapped[e][2];
-    }
-    // Match XLA's `jnp.dot(rc, g.T)` reduction rather than a scalar three-term
-    // expression. The two are algebraically identical, but their f32 FMA /
-    // reassociation differs by several ulps and is amplified by determinant
-    // inverses in parameter derivatives.
-    let theta = data.g_mat_f32.dot(&rmat);
+pub(crate) fn compute_pw_with_policy(data: &AosPwData, r: &ArrayView2<f64>) -> Array2<f64> {
+    // Inline fp64 scalar form.
     let mut out = Array2::<f64>::zeros((data.num_ao, r.nrows()));
-    // fp32 cos of the zone-local argument with the vectorizable
-    // `fastmath::sincos_f32` (IMPL-RS-F32-AO-EVAL-SIMD-001).
-    let n = r.nrows();
-    let mut arg = vec![0.0_f32; n];
     for k in 0..data.num_ao {
-        let ph = data.phase_f32[k];
-        for e in 0..n {
-            arg[e] = theta[[k, e]] - ph;
-        }
-        let mut row = out.row_mut(k);
-        for e in 0..n {
-            row[e] = crate::fastmath::sincos_f32(arg[e]).1 as f64;
+        for e in 0..r.nrows() {
+            out[[k, e]] =
+                (data.gx[k] * r[[e, 0]] + data.gy[k] * r[[e, 1]] + data.gz[k] * r[[e, 2]]
+                    - data.phase[k])
+                    .cos();
         }
     }
     out
@@ -6429,7 +5173,6 @@ pub fn compute_pw_value_grad_lap(data: &AosPwData, r: &ArrayView2<f64>) -> Value
     let mut theta = vec![0.0_f64; n_elec];
     let mut sbuf = vec![0.0_f64; n_elec];
     let mut cbuf = vec![0.0_f64; n_elec];
-    let value_is_f32 = data.precision_policy.is_f32("ao_eval");
     for k in 0..m {
         let (gxk, gyk, gzk, phk, g2k) = (
             data.gx[k],
@@ -6445,10 +5188,7 @@ pub fn compute_pw_value_grad_lap(data: &AosPwData, r: &ArrayView2<f64>) -> Value
         sincos_pd_into(&theta, &mut sbuf, &mut cbuf); // 8-lane sin_cos (~1 ULP)
         for e in 0..n_elec {
             let (s, c) = (sbuf[e], cbuf[e]);
-            // XLA's fused kernel owns the shared trigonometric body in the
-            // fp64 ao_grad_lap zone, then rounds only the completed value to
-            // ao_eval. Gradients and laplacian keep the original fp64 `c`.
-            vd[base + e] = if value_is_f32 { (c as f32) as f64 } else { c };
+            vd[base + e] = c;
             gxd[base + e] = -s * gxk;
             gyd[base + e] = -s * gyk;
             gzd[base + e] = -s * gzk;
@@ -6467,8 +5207,7 @@ pub fn compute_pw_value_grad_lap(data: &AosPwData, r: &ArrayView2<f64>) -> Value
 /// candidate position -- the batch sibling wraps internally, so batch/single
 /// agree for home-cell positions (the cos/sin are wrap-invariant only in exact
 /// math). Scalar libm sin/cos; the batch's 8-lane `sincos_pd` (~1 ULP) is where
-/// a vector variant would slot in. This kernel is f64-only and has no `ao_eval` f32
-/// value rounding (the batch applies it under the mixed policy).
+/// a vector variant would slot in.
 // Used by the GFMC fixed-mesh candidate and derivative routes.
 pub(crate) fn compute_pw_single_value_grad_lap_into(
     data: &AosPwData,
@@ -6510,15 +5249,13 @@ pub(crate) mod tests {
             num_ao: 1,
             n_image: 1,
             molecular_sphe: true,
-            precision_policy: crate::PrecisionPolicy::full(),
-            value_zone: "ao_eval",
             centers: Array2::zeros((1, 3)),
             angular_momentums: vec![0],
             orbital_indices: vec![0],
             kernel_to_home: vec![0],
             exponents: vec![1.0],
             coefficients: vec![1.0],
-            ao_coefficient_scales: Vec::new(),
+            radial_chain: RadialChain::empty(),
             poly_x: vec![],
             poly_y: vec![],
             poly_z: vec![],
@@ -6550,8 +5287,6 @@ pub(crate) mod tests {
             ang_lam_ez: vec![],
             wrap_cell: None,
             wrap_inv: [[0.0; 3]; 3],
-            cart_fam: Vec::new(),
-            cart_norm_fused_f64: Vec::new(),
             home_kernel_off: Vec::new(),
             home_kernel: Vec::new(),
         }
@@ -6638,174 +5373,8 @@ pub(crate) mod tests {
         d.n_image = n_image;
         d.num_ao_kernel = na * n_image;
         d.molecular_sphe = kind == AoKind::Sphe && n_image == 1;
-        d.precision_policy = crate::PrecisionPolicy::full();
         d.centers = Array2::from_shape_vec((na * n_image, 3), centers).unwrap();
         d.finalize()
-    }
-
-    #[test]
-    fn fold_image_axis_f32_rows_is_bitwise_per_element_tree() {
-        // The point-vectorized image fold must reproduce the per-(AO, electron)
-        // adjacent-tree reduction bit for bit, signed zeros included.
-        for n_image in [2, 5, 6, 7] {
-            let d = vgl_test_data(AoKind::Cart, n_image, 9.0);
-            let n = 5;
-            let kernel = Array2::from_shape_fn((d.num_ao_kernel, n), |(k, e)| {
-                let t = ((k * 7 + e * 13) % 29) as f64;
-                if (k + e) % 11 == 0 {
-                    -0.0
-                } else {
-                    (t - 14.0) * 0.371 * 10f64.powi((k % 9) as i32 - 4)
-                }
-            });
-            let got = fold_image_axis_f32(&d, kernel.clone());
-            for home in 0..d.num_ao {
-                for e in 0..n {
-                    let terms: Vec<f32> = (0..d.num_ao_kernel)
-                        .filter(|&k| d.kernel_to_home[k] == home)
-                        .map(|k| kernel[[k, e]] as f32)
-                        .collect();
-                    let want = f64::from(reduce_sum_f32(terms));
-                    assert_eq!(
-                        got[[home, e]].to_bits(),
-                        want.to_bits(),
-                        "n_image={n_image} home={home} e={e}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn cart_f32_shell_reuse_is_bitwise_per_ao() {
-        // The mixed Cartesian value kernel with the shared per-shell exp must
-        // reproduce the per-AO f32 loop (shells removed) bit for bit.
-        // `periodic` marks the leaf periodic (`wrap_cell`), which selects the
-        // storage-precision radial factor of issue #718.
-        for (n_image, a, periodic) in [
-            (1, 0.0, false),
-            (6, 9.0, false),
-            (6, 20.0, false),
-            (6, 9.0, true),
-            (6, 20.0, true),
-        ] {
-            for high_l in [false, true] {
-                let mut d = vgl_test_data_l(AoKind::Cart, n_image, a, high_l);
-                if periodic {
-                    d.wrap_cell = Some([[a, 0.0, 0.0], [0.0, a, 0.0], [0.0, 0.0, a]]);
-                }
-                assert!(!d.shells.is_empty());
-                let mut per_ao = d.clone();
-                per_ao.shells.clear();
-                let pts = array![
-                    [0.0, 0.0, 0.0],
-                    [0.7, -0.3, 0.2],
-                    [2.5, 1.1, -1.9],
-                    [0.1, -0.2, 0.3],
-                    [9.4, 0.8, -0.6],
-                    [31.0, -4.0, 2.0]
-                ];
-                for screen in [false, true] {
-                    let s = compute_aos_kernel_screened_f32(&d, &pts.view(), screen);
-                    let p = compute_aos_kernel_screened_f32(&per_ao, &pts.view(), screen);
-                    assert_eq!(s.shape(), p.shape());
-                    for (x, y) in s.iter().zip(p.iter()) {
-                        assert_eq!(
-                            x.to_bits(),
-                            y.to_bits(),
-                            "n_image={n_image} periodic={periodic} high_l={high_l} screen={screen}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn single_f32_value_is_bitwise_one_point_batch() {
-        // The single-position fp32 ao_eval kernel (per-move MCMC route) must give
-        // the one-point batch value (kernel + adjacent-tree image fold) bit for bit,
-        // molecular and periodic, Sphe and Cart, low and high l.
-        let pts = [
-            [0.0, 0.0, 0.0],
-            [0.7, -0.3, 0.2],
-            [2.5, 1.1, -1.9],
-            [0.1, -0.2, 0.3],
-            [9.4, 0.8, -0.6],
-            [31.0, -4.0, 2.0],
-        ];
-        for kind in [AoKind::Cart, AoKind::Sphe] {
-            for (n_image, a, periodic) in [
-                (1, 0.0, false),
-                (6, 9.0, false),
-                (6, 20.0, false),
-                (6, 9.0, true),
-                (6, 20.0, true),
-            ] {
-                for high_l in [false, true] {
-                    let mut d = vgl_test_data_l(kind, n_image, a, high_l);
-                    if periodic {
-                        // Periodic leaf (`wrap_cell`): the Cartesian storage-precision
-                        // radial factor of issue #718.
-                        d.wrap_cell = Some([[a, 0.0, 0.0], [0.0, a, 0.0], [0.0, 0.0, a]]);
-                    }
-                    for pos in pts {
-                        let r = Array2::from_shape_vec((1, 3), pos.to_vec()).unwrap();
-                        let want = fold_image_axis_f32(
-                            &d,
-                            compute_aos_kernel_screened_f32(&d, &r.view(), false),
-                        );
-                        let mut got = vec![f64::NAN; d.num_ao];
-                        compute_aos_single_f32_into(&d, pos, false, &mut got);
-                        for (h, (g, w)) in got.iter().zip(want.column(0)).enumerate() {
-                            assert_eq!(
-                                g.to_bits(),
-                                w.to_bits(),
-                                "cart={} n_image={n_image} periodic={periodic} high_l={high_l} pos={pos:?} ao={h}: {g} vs {w}", kind == AoKind::Cart
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn single_f32_fast_screen_drops_only_bounded_values() {
-        // FAST variant (molecular): every AO is either the unscreened fp32 value
-        // bit for bit, or a dropped value below FAST_SCREEN_ABS_BOUND.
-        for kind in [AoKind::Cart, AoKind::Sphe] {
-            for high_l in [false, true] {
-                let d = vgl_test_data_l(kind, 1, 0.0, high_l);
-                let mut dropped = 0;
-                for pos in [
-                    [0.7, -0.3, 0.2],
-                    [4.0, 1.1, -1.9],
-                    [7.5, 0.8, -0.6],
-                    [12.0, -4.0, 2.0],
-                ] {
-                    let mut exact = vec![0.0; d.num_ao];
-                    let mut fast = vec![0.0; d.num_ao];
-                    compute_aos_single_f32_into(&d, pos, false, &mut exact);
-                    compute_aos_single_f32_into(&d, pos, true, &mut fast);
-                    for (h, (f, e)) in fast.iter().zip(&exact).enumerate() {
-                        if f.to_bits() != e.to_bits() {
-                            dropped += 1;
-                            assert!(
-                                *f == 0.0 && e.abs() < FAST_SCREEN_ABS_BOUND,
-                                "cart={} high_l={high_l} pos={pos:?} ao={h}: fast {f} exact {e}",
-                                kind == AoKind::Cart
-                            );
-                        }
-                    }
-                }
-                assert!(
-                    dropped > 0,
-                    "cart={} high_l={high_l}: the screen never dropped a non-zero value",
-                    kind == AoKind::Cart
-                );
-            }
-        }
     }
 
     #[test]
@@ -6849,41 +5418,6 @@ pub(crate) mod tests {
                         }
                     }
                 }
-            }
-        }
-    }
-
-    #[test]
-    fn wdot_family_matches_shell_kernel() {
-        // Same terms, family vs shell summation order: reduction-order class.
-        let atol = crate::central_setting_f64("ATOL_REDUCTION_ORDER");
-        let rtol = crate::central_setting_f64("RTOL_REDUCTION_ORDER");
-        for (n_image, a) in [(1, 0.0), (6, 9.0), (6, 20.0)] {
-            let mut d = vgl_test_data(AoKind::Cart, n_image, a);
-            d.cart_fam = build_cart_families(&d);
-            assert!(!d.cart_fam.is_empty());
-            let nfam_members: usize = d.cart_fam.iter().map(|f| f.cx.len()).sum();
-            assert_eq!(nfam_members, d.shells.len());
-            let w: Vec<f64> = (0..d.num_ao)
-                .map(|k| ((k * 37 % 11) as f64 - 5.0) * 0.13)
-                .collect();
-            let mut pts = Array2::<f64>::zeros((12, 3));
-            for v in 0..12 {
-                let t = v as f64 * 0.7;
-                pts[[v, 0]] = 0.4 + 2.0 * t.cos() + 3.0 * (v % 3) as f64;
-                pts[[v, 1]] = -0.3 + 1.5 * t.sin();
-                pts[[v, 2]] = 0.2 + 0.4 * t;
-            }
-            let (mut o1, mut o2) = (vec![0.0; 12], vec![0.0; 12]);
-            dot_aos_multi_cutoff_cart_soa(&d, &pts.view(), &w, &mut o1);
-            dot_aos_multi_cutoff_cart_fam(&d, &pts.view(), &w, &mut o2);
-            for v in 0..12 {
-                assert!(
-                    (o1[v] - o2[v]).abs() <= atol + rtol * o1[v].abs(),
-                    "img={n_image} v={v}: {} vs {}",
-                    o1[v],
-                    o2[v]
-                );
             }
         }
     }

@@ -1,15 +1,23 @@
 id: IMPL-RS-PARAM-DERIV-001
+native_evidence:
+- jqmc_rs::param_grad_ecp::sm_guard_tests::sm_ratio_ok_splits_at_the_conditioning_upper_guard
 kind: implementation
 name: Rust/XLA parity of parameter derivatives outside the derivative universe
 plain_language: The Rust parameter-gradient kernels (ln psi and e_L), ragged-basis derivatives, and the staged ungate families
   reproduce the XLA evaluators; the reviewed derivative-universe closure itself is owned by the derivative ledger.
+  At a twist with a real periodic J3 leaf, the source-mode complex J3 j_matrix and radial e_L sources (kinetic plus
+  ECP) equal the XLA e_L c-source in real and imaginary parts.
+  On a time-reversal open shell (N, 5 up and 2 down; an SD whose tied down-spin MO block has fewer rows than the
+  up-spin block, and its common-rank AGPn) the tied mo_coefficients_up derivative of ln psi and e_L, as the folded
+  block and as the exact (d_p, d_pbar) sources, equals XLA, and a one-step MO optimization of that SD on the Rust
+  route completes and moves the MO coefficients.
 verdict_methods:
 - VM-IMPL-BACKEND-PARITY-001
 required_evidence:
 - verdict_method: VM-IMPL-BACKEND-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_agpn_gamma_ecp_sources.py::test_native_agpn_gamma_ecp_lambda_source
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {fixture_path: tests/qe_example_files/O-lsda_gamma/out/o.save, leaf: lambda_diag}
     - {fixture_path: tests/qe_example_files/O-lsda_gamma/out/o.save, leaf: lambda_unpaired}
@@ -21,10 +29,9 @@ required_evidence:
         reference: {role: independently-anchored-xla-total-energy-source, expression: reference}
         precision:
           full: {policy: CMP-XLA-RUST-MEDIUM-001, zones: [ao_eval, mo_eval, mo_grad, mo_lap, det_grad_lap, wf_kinetic, jastrow_grad_lap, coulomb]}
-          mixed: {policy: CMP-XLA-RUST-MEDIUM-001, zones: [ao_eval, mo_eval, mo_grad, mo_lap, det_grad_lap, wf_kinetic, jastrow_grad_lap, coulomb]}
   - pytest_node: tests/test_rs_kernel/test_param_grad.py::test_grad_ln_det_lambda
     executable_checks:
-      d8-h-161-1:
+      pair-h-161-1:
         site: tests/test_rs_kernel/test_param_grad.py::test_grad_ln_det_lambda#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -39,14 +46,9 @@ required_evidence:
             zones:
             - ao_eval
             - det_eval
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - det_eval
   - pytest_node: tests/test_rs_kernel/test_param_grad.py::test_grad_ln_det_mo
     executable_checks:
-      d8-h-162-1:
+      pair-h-162-1:
         site: tests/test_rs_kernel/test_param_grad.py::test_grad_ln_det_mo#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -61,12 +63,7 @@ required_evidence:
             zones:
             - ao_eval
             - det_eval
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - det_eval
-      d8-h-162-2:
+      pair-h-162-2:
         site: tests/test_rs_kernel/test_param_grad.py::test_grad_ln_det_mo#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -81,14 +78,9 @@ required_evidence:
             zones:
             - ao_eval
             - det_eval
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - det_eval
   - pytest_node: tests/test_rs_kernel/test_param_grad.py::test_grad_ln_det_lambda_diag
     executable_checks:
-      d8-h-163-1:
+      pair-h-163-1:
         site: tests/test_rs_kernel/test_param_grad.py::test_grad_ln_det_lambda_diag#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -103,12 +95,7 @@ required_evidence:
             zones:
             - ao_eval
             - det_eval
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - det_eval
-      d8-h-163-2:
+      pair-h-163-2:
         site: tests/test_rs_kernel/test_param_grad.py::test_grad_ln_det_lambda_diag#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -123,14 +110,9 @@ required_evidence:
             zones:
             - ao_eval
             - det_eval
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - det_eval
   - pytest_node: tests/test_rs_kernel/test_param_grad.py::test_grad_ln_det_mo_pw_composite
     executable_checks:
-      d8-h-164-1:
+      pair-h-164-1:
         site: tests/test_rs_kernel/test_param_grad.py::test_grad_ln_det_mo_pw_composite#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -145,12 +127,7 @@ required_evidence:
             zones:
             - ao_eval
             - det_eval
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - det_eval
-      d8-h-164-2:
+      pair-h-164-2:
         site: tests/test_rs_kernel/test_param_grad.py::test_grad_ln_det_mo_pw_composite#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -165,14 +142,9 @@ required_evidence:
             zones:
             - ao_eval
             - det_eval
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - det_eval
   - pytest_node: tests/test_rs_kernel/test_param_grad.py::test_grad_jastrow_12_param
     executable_checks:
-      d8-h-165-1:
+      pair-h-165-1:
         site: tests/test_rs_kernel/test_param_grad.py::test_grad_jastrow_12_param#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -186,11 +158,7 @@ required_evidence:
             policy: CMP-XLA-RUST-MEDIUM-001
             zones:
             - jastrow_eval
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - jastrow_eval
-      d8-h-165-2:
+      pair-h-165-2:
         site: tests/test_rs_kernel/test_param_grad.py::test_grad_jastrow_12_param#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -204,13 +172,9 @@ required_evidence:
             policy: CMP-XLA-RUST-MEDIUM-001
             zones:
             - jastrow_eval
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - jastrow_eval
   - pytest_node: tests/test_rs_kernel/test_param_grad.py::test_grad_j3_jmatrix
     executable_checks:
-      d8-h-166-1:
+      pair-h-166-1:
         site: tests/test_rs_kernel/test_param_grad.py::test_grad_j3_jmatrix#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -224,13 +188,9 @@ required_evidence:
             policy: CMP-XLA-RUST-MEDIUM-001
             zones:
             - jastrow_eval
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - jastrow_eval
   - pytest_node: tests/test_rs_kernel/test_param_grad.py::test_grad_dtn_params
     executable_checks:
-      d8-h-167-1:
+      pair-h-167-1:
         site: tests/test_rs_kernel/test_param_grad.py::test_grad_dtn_params#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -244,11 +204,7 @@ required_evidence:
             policy: CMP-XLA-RUST-MEDIUM-001
             zones:
             - jastrow_eval
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - jastrow_eval
-      d8-h-167-2:
+      pair-h-167-2:
         site: tests/test_rs_kernel/test_param_grad.py::test_grad_dtn_params#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -262,11 +218,7 @@ required_evidence:
             policy: CMP-XLA-RUST-MEDIUM-001
             zones:
             - jastrow_eval
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - jastrow_eval
-      d8-h-167-3:
+      pair-h-167-3:
         site: tests/test_rs_kernel/test_param_grad.py::test_grad_dtn_params#comparison-3
         comparator: numpy.testing.assert_allclose
         actual:
@@ -280,13 +232,9 @@ required_evidence:
             policy: CMP-XLA-RUST-MEDIUM-001
             zones:
             - jastrow_eval
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - jastrow_eval
   - pytest_node: tests/test_rs_kernel/test_param_grad.py::test_grad_dtn_params_twist
     executable_checks:
-      d8-h-168-1:
+      pair-h-168-1:
         site: tests/test_rs_kernel/test_param_grad.py::test_grad_dtn_params_twist#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -300,11 +248,7 @@ required_evidence:
             policy: CMP-XLA-RUST-MEDIUM-001
             zones:
             - jastrow_eval
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - jastrow_eval
-      d8-h-168-2:
+      pair-h-168-2:
         site: tests/test_rs_kernel/test_param_grad.py::test_grad_dtn_params_twist#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -318,11 +262,7 @@ required_evidence:
             policy: CMP-XLA-RUST-MEDIUM-001
             zones:
             - jastrow_eval
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - jastrow_eval
-      d8-h-168-3:
+      pair-h-168-3:
         site: tests/test_rs_kernel/test_param_grad.py::test_grad_dtn_params_twist#comparison-3
         comparator: numpy.testing.assert_allclose
         actual:
@@ -336,13 +276,9 @@ required_evidence:
             policy: CMP-XLA-RUST-MEDIUM-001
             zones:
             - jastrow_eval
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - jastrow_eval
   - pytest_node: tests/test_rs_kernel/test_param_grad.py::test_grad_radial_basis
     executable_checks:
-      d8-h-169-1:
+      pair-h-169-1:
         site: tests/test_rs_kernel/test_param_grad.py::test_grad_radial_basis#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -357,11 +293,6 @@ required_evidence:
             zones:
             - ao_eval
             - det_eval
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - det_eval
         iterations:
           variable: comparison_label
           required_values:
@@ -369,7 +300,7 @@ required_evidence:
           - 0:orb_data_dn_spin
           - 1:orb_data_up_spin
           - 1:orb_data_dn_spin
-      d8-h-169-2:
+      pair-h-169-2:
         site: tests/test_rs_kernel/test_param_grad.py::test_grad_radial_basis#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -384,11 +315,6 @@ required_evidence:
             zones:
             - ao_eval
             - det_eval
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - det_eval
         iterations:
           variable: comparison_label
           required_values:
@@ -398,7 +324,7 @@ required_evidence:
           - 1:orb_data_dn_spin
   - pytest_node: tests/test_rs_kernel/test_param_grad.py::test_grad_radial_basis_periodic
     executable_checks:
-      d8-h-170-1:
+      pair-h-170-1:
         site: tests/test_rs_kernel/test_param_grad.py::test_grad_radial_basis_periodic#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -413,11 +339,6 @@ required_evidence:
             zones:
             - ao_eval
             - det_eval
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - det_eval
         iterations:
           variable: comparison_label
           required_values:
@@ -425,7 +346,7 @@ required_evidence:
           - 0:orb_data_dn_spin
           - 1:orb_data_up_spin
           - 1:orb_data_dn_spin
-      d8-h-170-2:
+      pair-h-170-2:
         site: tests/test_rs_kernel/test_param_grad.py::test_grad_radial_basis_periodic#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -440,11 +361,6 @@ required_evidence:
             zones:
             - ao_eval
             - det_eval
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - det_eval
         iterations:
           variable: comparison_label
           required_values:
@@ -454,7 +370,7 @@ required_evidence:
           - 1:orb_data_dn_spin
   - pytest_node: tests/test_rs_kernel/test_param_grad.py::test_grad_radial_kinetic
     executable_checks:
-      d8-h-171-1:
+      pair-h-171-1:
         site: tests/test_rs_kernel/test_param_grad.py::test_grad_radial_kinetic#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -473,15 +389,6 @@ required_evidence:
             - mo_lap
             - det_grad_lap
             - wf_kinetic
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
         iterations:
           variable: comparison_label
           required_values:
@@ -489,7 +396,7 @@ required_evidence:
           - 0:orb_data_dn_spin
           - 1:orb_data_up_spin
           - 1:orb_data_dn_spin
-      d8-h-171-2:
+      pair-h-171-2:
         site: tests/test_rs_kernel/test_param_grad.py::test_grad_radial_kinetic#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -508,15 +415,6 @@ required_evidence:
             - mo_lap
             - det_grad_lap
             - wf_kinetic
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
         iterations:
           variable: comparison_label
           required_values:
@@ -526,7 +424,7 @@ required_evidence:
           - 1:orb_data_dn_spin
   - pytest_node: tests/test_rs_kernel/test_param_grad.py::test_grad_radial_kinetic_periodic
     executable_checks:
-      d8-h-172-1:
+      pair-h-172-1:
         site: tests/test_rs_kernel/test_param_grad.py::test_grad_radial_kinetic_periodic#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -545,15 +443,6 @@ required_evidence:
             - mo_lap
             - det_grad_lap
             - wf_kinetic
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
         iterations:
           variable: comparison_label
           required_values:
@@ -561,7 +450,7 @@ required_evidence:
           - 0:orb_data_dn_spin
           - 1:orb_data_up_spin
           - 1:orb_data_dn_spin
-      d8-h-172-2:
+      pair-h-172-2:
         site: tests/test_rs_kernel/test_param_grad.py::test_grad_radial_kinetic_periodic#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -580,15 +469,6 @@ required_evidence:
             - mo_lap
             - det_grad_lap
             - wf_kinetic
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
         iterations:
           variable: comparison_label
           required_values:
@@ -598,7 +478,7 @@ required_evidence:
           - 1:orb_data_dn_spin
   - pytest_node: tests/test_rs_kernel/test_param_grad_el.py::test_grad_el_lambda
     executable_checks:
-      d8-h-173-1:
+      pair-h-173-1:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_el_lambda#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -618,19 +498,9 @@ required_evidence:
             - det_grad_lap
             - wf_kinetic
             - jastrow_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
-            - jastrow_grad_lap
   - pytest_node: tests/test_rs_kernel/test_param_grad_el.py::test_grad_el_mo
     executable_checks:
-      d8-h-174-1:
+      pair-h-174-1:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_el_mo#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -650,17 +520,7 @@ required_evidence:
             - det_grad_lap
             - wf_kinetic
             - jastrow_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
-            - jastrow_grad_lap
-      d8-h-174-2:
+      pair-h-174-2:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_el_mo#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -680,19 +540,9 @@ required_evidence:
             - det_grad_lap
             - wf_kinetic
             - jastrow_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
-            - jastrow_grad_lap
   - pytest_node: tests/test_rs_kernel/test_param_grad_el.py::test_grad_el_mo_consumes_supplied_geminal_inverse
     executable_checks:
-      d8-h-175-1:
+      pair-h-175-1:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_el_mo_consumes_supplied_geminal_inverse#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -712,16 +562,6 @@ required_evidence:
             - det_grad_lap
             - wf_kinetic
             - jastrow_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
-            - jastrow_grad_lap
         iterations:
           variable: spin
           required_values:
@@ -729,7 +569,7 @@ required_evidence:
           - dn
   - pytest_node: tests/test_rs_kernel/test_param_grad_el.py::test_grad_el_lambda_diag
     executable_checks:
-      d8-h-176-1:
+      pair-h-176-1:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_el_lambda_diag#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -749,17 +589,7 @@ required_evidence:
             - det_grad_lap
             - wf_kinetic
             - jastrow_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
-            - jastrow_grad_lap
-      d8-h-176-2:
+      pair-h-176-2:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_el_lambda_diag#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -779,19 +609,9 @@ required_evidence:
             - det_grad_lap
             - wf_kinetic
             - jastrow_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
-            - jastrow_grad_lap
   - pytest_node: tests/test_rs_kernel/test_param_grad_el.py::test_grad_el_lambda_diag_non_full_rank_does_not_take_structural_zero_branch
     executable_checks:
-      d8-h-177-1:
+      pair-h-177-1:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_el_lambda_diag_non_full_rank_does_not_take_structural_zero_branch#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -811,19 +631,14 @@ required_evidence:
             - det_grad_lap
             - wf_kinetic
             - jastrow_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
-            - jastrow_grad_lap
   - pytest_node: tests/test_rs_kernel/test_param_grad_el.py::test_grad_el_mo_pw_composite
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {pattern: pw_gamma_jnone}
+    - {pattern: pbc_composite_jnone}
+    - {pattern: pgto_bspline_gamma_jnone}
     executable_checks:
-      d8-h-178-1:
+      pair-h-178-1:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_el_mo_pw_composite#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -843,17 +658,7 @@ required_evidence:
             - det_grad_lap
             - wf_kinetic
             - jastrow_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
-            - jastrow_grad_lap
-      d8-h-178-2:
+      pair-h-178-2:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_el_mo_pw_composite#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -873,7 +678,37 @@ required_evidence:
             - det_grad_lap
             - wf_kinetic
             - jastrow_grad_lap
-          mixed:
+      pair-h-178-3:
+        site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_el_mo_pw_composite#comparison-3
+        comparator: numpy.testing.assert_allclose
+        actual:
+          role: native-same-input
+          expression: comparison_actual_3
+        reference:
+          role: xla-same-precision
+          expression: comparison_reference_3
+        precision:
+          full:
+            policy: CMP-XLA-RUST-MEDIUM-001
+            zones:
+            - ao_eval
+            - mo_eval
+            - mo_grad
+            - mo_lap
+            - det_grad_lap
+            - wf_kinetic
+            - jastrow_grad_lap
+      pair-h-178-4:
+        site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_el_mo_pw_composite#comparison-4
+        comparator: numpy.testing.assert_allclose
+        actual:
+          role: native-same-input
+          expression: comparison_actual_4
+        reference:
+          role: xla-same-precision
+          expression: comparison_reference_4
+        precision:
+          full:
             policy: CMP-XLA-RUST-MEDIUM-001
             zones:
             - ao_eval
@@ -885,7 +720,7 @@ required_evidence:
             - jastrow_grad_lap
   - pytest_node: tests/test_rs_kernel/test_param_grad_el.py::test_grad_el_jastrow_12
     executable_checks:
-      d8-h-179-1:
+      pair-h-179-1:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_el_jastrow_12#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -905,17 +740,7 @@ required_evidence:
             - det_grad_lap
             - wf_kinetic
             - jastrow_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
-            - jastrow_grad_lap
-      d8-h-179-2:
+      pair-h-179-2:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_el_jastrow_12#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -935,19 +760,9 @@ required_evidence:
             - det_grad_lap
             - wf_kinetic
             - jastrow_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
-            - jastrow_grad_lap
   - pytest_node: tests/test_rs_kernel/test_param_grad_el.py::test_grad_el_j3
     executable_checks:
-      d8-h-180-1:
+      pair-h-180-1:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_el_j3#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -967,19 +782,9 @@ required_evidence:
             - det_grad_lap
             - wf_kinetic
             - jastrow_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
-            - jastrow_grad_lap
   - pytest_node: tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_lambda
     executable_checks:
-      d8-h-181-1:
+      pair-h-181-1:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_lambda#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -997,17 +802,9 @@ required_evidence:
             - mo_eval
             - det_eval
             - jastrow_eval
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - coulomb
-            - ao_eval
-            - mo_eval
-            - det_eval
-            - jastrow_eval
   - pytest_node: tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_mo
     executable_checks:
-      d8-h-182-1:
+      pair-h-182-1:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_mo#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -1025,15 +822,7 @@ required_evidence:
             - mo_eval
             - det_eval
             - jastrow_eval
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - coulomb
-            - ao_eval
-            - mo_eval
-            - det_eval
-            - jastrow_eval
-      d8-h-182-2:
+      pair-h-182-2:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_mo#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -1051,26 +840,32 @@ required_evidence:
             - mo_eval
             - det_eval
             - jastrow_eval
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - coulomb
-            - ao_eval
-            - mo_eval
-            - det_eval
-            - jastrow_eval
-  - pytest_node: tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_mo_sm_vs_rebuild_ab
-  - pytest_node: tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_mo_sm_vs_rebuild_near_coincident
-  - pytest_node: tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_lambda_sm_vs_rebuild_ab
+  - pytest_node: tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_param_node_candidate_is_finite_on_the_sm_route
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {kind: mo, seed: 1, delta: 0.0}
+    - {kind: mo, seed: 1, delta: 1.0e-10}
+    - {kind: lambda, seed: 1, delta: 0.0}
+    - {kind: lambda, seed: 1, delta: 1.0e-10}
+  - pytest_node: tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_param_node_candidate_matches_xla
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {kind: mo, seed: 1, delta: 0.0}
+    - {kind: mo, seed: 1, delta: 1.0e-10}
+    - {kind: lambda, seed: 1, delta: 0.0}
+    - {kind: lambda, seed: 1, delta: 1.0e-10}
+  - pytest_node: tests/test_rs_kernel/test_param_grad_el.py::test_ecp_param_rebuild_kernel_matches_xla
+    required_precision_modes: [full]
+    required_parameter_cases: [{kind: mo}, {kind: lambda}]
   - pytest_node: tests/test_rs_kernel/test_param_grad_el.py::test_grad_el_dtn_kinetic
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {pattern: mol_cart_sd_jdtn}
     - {pattern: mol_ecp_sphe_jdtn}
     - {pattern: mol_ecp_sphe_j3dtn}
     - {pattern: pbc_gamma_sphepgto_j3dtn}
     executable_checks:
-      d8-h-183-1:
+      pair-h-183-1:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_el_dtn_kinetic#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -1090,17 +885,7 @@ required_evidence:
             - det_grad_lap
             - wf_kinetic
             - jastrow_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
-            - jastrow_grad_lap
-      d8-h-183-2:
+      pair-h-183-2:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_el_dtn_kinetic#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -1120,17 +905,7 @@ required_evidence:
             - det_grad_lap
             - wf_kinetic
             - jastrow_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
-            - jastrow_grad_lap
-      d8-h-183-3:
+      pair-h-183-3:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_el_dtn_kinetic#comparison-3
         comparator: numpy.testing.assert_allclose
         actual:
@@ -1150,18 +925,8 @@ required_evidence:
             - det_grad_lap
             - wf_kinetic
             - jastrow_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
-            - jastrow_grad_lap
   - pytest_node: tests/test_rs_kernel/test_ecp_radial_nearest_selection.py::test_native_radial_gradient_preserves_nearest_centre_selection_effect
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases: [{seed: 0, spread: 1.2}, {seed: 1, spread: 1.8}, {seed: 2, spread: 1.2}]
     executable_checks:
       all-pairs-operator-linearity:
@@ -1171,7 +936,6 @@ required_evidence:
         reference: {role: sum-of-independent-single-centre-operators, expression: part_sum}
         precision:
           full: {policy: CMP-ZONE-ALLCLOSE-MEDIUM-001, zones: [coulomb, ao_eval, mo_eval, det_eval, jastrow_eval]}
-          mixed: {policy: CMP-ZONE-ALLCLOSE-MEDIUM-001, zones: [coulomb, ao_eval, mo_eval, det_eval, jastrow_eval]}
       nearest-selection-radial-gradient-effect:
         site: tests/test_rs_kernel/test_ecp_radial_nearest_selection.py::test_native_radial_gradient_preserves_nearest_centre_selection_effect#comparison-2
         comparator: numpy.testing.assert_allclose
@@ -1179,10 +943,9 @@ required_evidence:
         reference: {role: xla-analytical-nearest-selection-radial-derivative-effect, expression: expected}
         precision:
           full: {policy: CMP-XLA-RUST-MEDIUM-001, zones: [coulomb, ao_eval, mo_eval, det_eval, jastrow_eval]}
-          mixed: {policy: CMP-XLA-RUST-MEDIUM-001, zones: [coulomb, ao_eval, mo_eval, det_eval, jastrow_eval]}
   - pytest_node: tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_radial
     executable_checks:
-      d8-h-184-1:
+      pair-h-184-1:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_radial#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -1202,22 +965,12 @@ required_evidence:
             - det_grad_lap
             - wf_kinetic
             - jastrow_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
-            - jastrow_grad_lap
         iterations:
           variable: comparison_label
           required_values:
           - orb_data_up_spin
           - orb_data_dn_spin
-      d8-h-184-2:
+      pair-h-184-2:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_radial#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -1237,16 +990,6 @@ required_evidence:
             - det_grad_lap
             - wf_kinetic
             - jastrow_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
-            - jastrow_grad_lap
         iterations:
           variable: comparison_label
           required_values:
@@ -1254,7 +997,7 @@ required_evidence:
           - orb_data_dn_spin
   - pytest_node: tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_radial_periodic
     executable_checks:
-      d8-h-185-1:
+      pair-h-185-1:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_radial_periodic#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -1274,22 +1017,12 @@ required_evidence:
             - det_grad_lap
             - wf_kinetic
             - jastrow_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
-            - jastrow_grad_lap
         iterations:
           variable: comparison_label
           required_values:
           - orb_data_up_spin
           - orb_data_dn_spin
-      d8-h-185-2:
+      pair-h-185-2:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_radial_periodic#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -1309,16 +1042,6 @@ required_evidence:
             - det_grad_lap
             - wf_kinetic
             - jastrow_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
-            - jastrow_grad_lap
         iterations:
           variable: comparison_label
           required_values:
@@ -1326,7 +1049,7 @@ required_evidence:
           - orb_data_dn_spin
   - pytest_node: tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_jastrow_12
     executable_checks:
-      d8-h-186-1:
+      pair-h-186-1:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_jastrow_12#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -1344,15 +1067,7 @@ required_evidence:
             - mo_eval
             - det_eval
             - jastrow_eval
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - coulomb
-            - ao_eval
-            - mo_eval
-            - det_eval
-            - jastrow_eval
-      d8-h-186-2:
+      pair-h-186-2:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_jastrow_12#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -1370,17 +1085,9 @@ required_evidence:
             - mo_eval
             - det_eval
             - jastrow_eval
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - coulomb
-            - ao_eval
-            - mo_eval
-            - det_eval
-            - jastrow_eval
   - pytest_node: tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_j3
     executable_checks:
-      d8-h-187-1:
+      pair-h-187-1:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_j3#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -1398,22 +1105,14 @@ required_evidence:
             - mo_eval
             - det_eval
             - jastrow_eval
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - coulomb
-            - ao_eval
-            - mo_eval
-            - det_eval
-            - jastrow_eval
   - pytest_node: tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_dtn
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {pattern: mol_ecp_sphe_jdtn}
     - {pattern: mol_ecp_sphe_j3dtn}
     - {pattern: pbc_gamma_sphepgto_j3dtn}
     executable_checks:
-      d8-h-188-1:
+      pair-h-188-1:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_dtn#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -1431,15 +1130,7 @@ required_evidence:
             - mo_eval
             - det_eval
             - jastrow_eval
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - coulomb
-            - ao_eval
-            - mo_eval
-            - det_eval
-            - jastrow_eval
-      d8-h-188-2:
+      pair-h-188-2:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_dtn#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -1457,15 +1148,7 @@ required_evidence:
             - mo_eval
             - det_eval
             - jastrow_eval
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - coulomb
-            - ao_eval
-            - mo_eval
-            - det_eval
-            - jastrow_eval
-      d8-h-188-3:
+      pair-h-188-3:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_dtn#comparison-3
         comparator: numpy.testing.assert_allclose
         actual:
@@ -1483,17 +1166,9 @@ required_evidence:
             - mo_eval
             - det_eval
             - jastrow_eval
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - coulomb
-            - ao_eval
-            - mo_eval
-            - det_eval
-            - jastrow_eval
   - pytest_node: tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_periodic_det_jastrow_12
     executable_checks:
-      d8-h-189-1:
+      pair-h-189-1:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_periodic_det_jastrow_12#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -1513,17 +1188,7 @@ required_evidence:
             - det_grad_lap
             - wf_kinetic
             - jastrow_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
-            - jastrow_grad_lap
-      d8-h-189-2:
+      pair-h-189-2:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_periodic_det_jastrow_12#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -1543,17 +1208,7 @@ required_evidence:
             - det_grad_lap
             - wf_kinetic
             - jastrow_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
-            - jastrow_grad_lap
-      d8-h-189-3:
+      pair-h-189-3:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_periodic_det_jastrow_12#comparison-3
         comparator: numpy.testing.assert_allclose
         actual:
@@ -1573,17 +1228,7 @@ required_evidence:
             - det_grad_lap
             - wf_kinetic
             - jastrow_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
-            - jastrow_grad_lap
-      d8-h-189-4:
+      pair-h-189-4:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_periodic_det_jastrow_12#comparison-4
         comparator: numpy.testing.assert_allclose
         actual:
@@ -1603,19 +1248,9 @@ required_evidence:
             - det_grad_lap
             - wf_kinetic
             - jastrow_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
-            - jastrow_grad_lap
   - pytest_node: tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_periodic_j3
     executable_checks:
-      d8-h-190-1:
+      pair-h-190-1:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_periodic_j3#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -1635,19 +1270,9 @@ required_evidence:
             - det_grad_lap
             - wf_kinetic
             - jastrow_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
-            - jastrow_grad_lap
   - pytest_node: tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_periodic_dtn
     executable_checks:
-      d8-h-191-1:
+      pair-h-191-1:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_periodic_dtn#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -1667,17 +1292,7 @@ required_evidence:
             - det_grad_lap
             - wf_kinetic
             - jastrow_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
-            - jastrow_grad_lap
-      d8-h-191-2:
+      pair-h-191-2:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_periodic_dtn#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -1697,17 +1312,7 @@ required_evidence:
             - det_grad_lap
             - wf_kinetic
             - jastrow_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
-            - jastrow_grad_lap
-      d8-h-191-3:
+      pair-h-191-3:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_periodic_dtn#comparison-3
         comparator: numpy.testing.assert_allclose
         actual:
@@ -1727,19 +1332,9 @@ required_evidence:
             - det_grad_lap
             - wf_kinetic
             - jastrow_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
-            - jastrow_grad_lap
   - pytest_node: tests/test_rs_kernel/test_param_grad_el.py::test_grad_el_twist_ae_j123
     executable_checks:
-      d8-h-192-1:
+      pair-h-192-1:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_el_twist_ae_j123#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -1759,17 +1354,7 @@ required_evidence:
             - det_grad_lap
             - wf_kinetic
             - jastrow_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
-            - jastrow_grad_lap
-      d8-h-192-2:
+      pair-h-192-2:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_el_twist_ae_j123#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -1789,17 +1374,7 @@ required_evidence:
             - det_grad_lap
             - wf_kinetic
             - jastrow_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
-            - jastrow_grad_lap
-      d8-h-192-3:
+      pair-h-192-3:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_el_twist_ae_j123#comparison-3
         comparator: numpy.testing.assert_allclose
         actual:
@@ -1819,19 +1394,9 @@ required_evidence:
             - det_grad_lap
             - wf_kinetic
             - jastrow_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
-            - jastrow_grad_lap
   - pytest_node: tests/test_rs_kernel/test_param_grad_el.py::test_grad_el_twist_ecp_j12
     executable_checks:
-      d8-h-193-1:
+      pair-h-193-1:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_el_twist_ecp_j12#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -1851,17 +1416,7 @@ required_evidence:
             - det_grad_lap
             - wf_kinetic
             - jastrow_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
-            - jastrow_grad_lap
-      d8-h-193-2:
+      pair-h-193-2:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_el_twist_ecp_j12#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -1881,19 +1436,9 @@ required_evidence:
             - det_grad_lap
             - wf_kinetic
             - jastrow_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
-            - jastrow_grad_lap
   - pytest_node: tests/test_rs_kernel/test_param_grad_el.py::test_grad_el_twist_ecp_dtn
     executable_checks:
-      d8-h-194-1:
+      pair-h-194-1:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_el_twist_ecp_dtn#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -1913,17 +1458,7 @@ required_evidence:
             - det_grad_lap
             - wf_kinetic
             - jastrow_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
-            - jastrow_grad_lap
-      d8-h-194-2:
+      pair-h-194-2:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_el_twist_ecp_dtn#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -1943,17 +1478,7 @@ required_evidence:
             - det_grad_lap
             - wf_kinetic
             - jastrow_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
-            - jastrow_grad_lap
-      d8-h-194-3:
+      pair-h-194-3:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_el_twist_ecp_dtn#comparison-3
         comparator: numpy.testing.assert_allclose
         actual:
@@ -1964,16 +1489,6 @@ required_evidence:
           expression: comparison_reference_3
         precision:
           full:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
-            - jastrow_grad_lap
-          mixed:
             policy: CMP-XLA-RUST-MEDIUM-001
             zones:
             - ao_eval
@@ -2005,16 +1520,6 @@ required_evidence:
             - coulomb
             - jastrow_eval
             - jastrow_grad_lap
-          mixed:
-            policy: CMP-ZONE-ALLCLOSE-STRICT-001
-            zones:
-            - ao_eval
-            - ao_grad_lap
-            - det_eval
-            - wf_kinetic
-            - coulomb
-            - jastrow_eval
-            - jastrow_grad_lap
   - pytest_node: tests/test_rs_kernel/test_ungate_basis_opt_param_deriv.py::test_ungate_c3_basis_block_present
   - pytest_node: tests/test_rs_kernel/test_ungate_basis_opt_param_deriv.py::test_ungate_c3_basis_block_values
     executable_checks:
@@ -2029,13 +1534,6 @@ required_evidence:
           expression: np.real(ref[b])
         precision:
           full:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - det_eval
-            - jastrow_eval
-          mixed:
             policy: CMP-XLA-RUST-MEDIUM-001
             zones:
             - ao_eval
@@ -2070,17 +1568,6 @@ required_evidence:
             - wf_kinetic
             - jastrow_grad_lap
             - coulomb
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
-            - jastrow_grad_lap
-            - coulomb
   - pytest_node: tests/test_rs_kernel/test_ungate_complex_driver_param_deriv.py::test_complex_driver_delc_matches_xla
     executable_checks:
       w11-backend-medium-compare:
@@ -2104,32 +1591,25 @@ required_evidence:
             - wf_kinetic
             - jastrow_grad_lap
             - coulomb
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
-            - jastrow_grad_lap
-            - coulomb
   - pytest_node: tests/test_rs_kernel/test_ungate_complex_stress_leaf.py::test_ungate_c6_complex_stress_leaf
   - pytest_node: tests/test_rs_kernel/test_ungate_complex_stress_leaf.py::test_ungate_c6_pure_pw_gamma_stress_green
-  - pytest_node: tests/test_rs_kernel/test_ungate_complex_twist_param_deriv.py::test_ungate_c1_reference_is_trustworthy
+  - pytest_node: tests/test_jqmc_kernel/test_ungate_complex_twist_param_deriv_xla.py::test_ungate_c1_reference_is_trustworthy
     executable_checks:
       comparison-1:
-        site: tests/test_rs_kernel/test_ungate_complex_twist_param_deriv.py::test_ungate_c1_reference_is_trustworthy#comparison-1
+        site: tests/test_jqmc_kernel/test_ungate_complex_twist_param_deriv_xla.py::test_ungate_c1_reference_is_trustworthy#comparison-1
         comparator: numpy.testing.assert_allclose
         actual: {role: xla-analytical-optimizer-source, expression: ana}
         reference: {role: same-precision-xla-autodiff-source, expression: auto}
         precision:
-          full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, mo_eval, det_eval, jastrow_eval]}
-          mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, mo_eval, det_eval, jastrow_eval]}
+          full:
+            policy: CMP-ZONE-ALLCLOSE-STRICT-001
+            zones: [ao_eval, mo_eval, det_eval, jastrow_eval]
+          mixed:
+            policy: CMP-ZONE-ALLCLOSE-STRICT-001
+            zones: [ao_eval, mo_eval, det_eval, jastrow_eval]
   - pytest_node: tests/test_rs_kernel/test_ungate_complex_twist_param_deriv.py::test_ungate_c1_okc_mo_complex
     executable_checks:
-      d8-h-203:
+      pair-h-203:
         site: tests/test_rs_kernel/test_ungate_complex_twist_param_deriv.py::test_ungate_c1_okc_mo_complex#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -2146,16 +1626,9 @@ required_evidence:
             - mo_eval
             - det_eval
             - jastrow_eval
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - det_eval
-            - jastrow_eval
   - pytest_node: tests/test_rs_kernel/test_ungate_complex_twist_param_deriv.py::test_ungate_c1_okc_lambda_complex
     executable_checks:
-      d8-h-204:
+      pair-h-204:
         site: tests/test_rs_kernel/test_ungate_complex_twist_param_deriv.py::test_ungate_c1_okc_lambda_complex#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -2172,16 +1645,9 @@ required_evidence:
             - mo_eval
             - det_eval
             - jastrow_eval
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - det_eval
-            - jastrow_eval
   - pytest_node: tests/test_rs_kernel/test_ungate_complex_twist_param_deriv.py::test_ungate_c1_delc_mo_complex_kinetic_ae
     executable_checks:
-      d8-h-205:
+      pair-h-205:
         site: tests/test_rs_kernel/test_ungate_complex_twist_param_deriv.py::test_ungate_c1_delc_mo_complex_kinetic_ae#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -2202,20 +1668,9 @@ required_evidence:
             - wf_kinetic
             - jastrow_grad_lap
             - coulomb
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
-            - jastrow_grad_lap
-            - coulomb
   - pytest_node: tests/test_rs_kernel/test_ungate_complex_twist_param_deriv.py::test_ungate_c1_delc_mo_complex_ecp
     executable_checks:
-      d8-h-206:
+      pair-h-206:
         site: tests/test_rs_kernel/test_ungate_complex_twist_param_deriv.py::test_ungate_c1_delc_mo_complex_ecp#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -2226,17 +1681,6 @@ required_evidence:
           expression: ref
         precision:
           full:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
-            - jastrow_grad_lap
-            - coulomb
-          mixed:
             policy: CMP-XLA-RUST-MEDIUM-001
             zones:
             - ao_eval
@@ -2274,17 +1718,6 @@ required_evidence:
             - wf_kinetic
             - jastrow_grad_lap
             - coulomb
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
-            - jastrow_grad_lap
-            - coulomb
   - pytest_node: tests/test_rs_kernel/test_ungate_periodic_config_param_deriv.py::test_native_c_axis_is_lattice_shift_invariant
     executable_checks:
       w11-backend-medium-comparison-1:
@@ -2308,15 +1741,19 @@ required_evidence:
             - wf_kinetic
             - jastrow_grad_lap
             - coulomb
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_eval
-            - mo_grad
-            - mo_lap
-            - det_grad_lap
-            - wf_kinetic
-            - jastrow_grad_lap
-            - coulomb
   - pytest_node: tests/test_rs_kernel/test_rs_complex_twist_param_parity.py::test_rs_complex_twist_ecp_j3_basis_e_l_matches_xla
+  - pytest_node: tests/test_rs_kernel/test_param_grad_el.py::test_grad_el_twist_real_j3_source_matches_xla
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {}
+  - pytest_node: tests/test_rs_kernel/test_route_parity_param_deriv.py::test_time_reversal_open_shell_mo_derivative_matches_xla
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {ansatz: sd, quantity: ln_Psi}
+    - {ansatz: sd, quantity: e_L}
+    - {ansatz: agpn, quantity: ln_Psi}
+    - {ansatz: agpn, quantity: e_L}
+  - pytest_node: tests/test_rs_kernel/test_route_parity_param_deriv.py::test_time_reversal_open_shell_mo_optimization_completes_one_step_on_rust
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {}

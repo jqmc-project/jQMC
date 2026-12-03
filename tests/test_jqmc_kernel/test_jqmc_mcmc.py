@@ -67,7 +67,7 @@ from jqmc._setting import (
     ATOL_PYTHON_FP64_LOOSE,
     RTOL_PYTHON_FP64_LOOSE,
     ATOL_PYTHON_FP64_MEDIUM,
-    RTOL_C9_GAMMA_SR_UPDATE,
+    RTOL_GAMMA_SR_UPDATE,
     MCMC_MIN_BIN_BLOCKS,
     MCMC_MIN_STEPS,
     MCMC_MIN_WARMUP_STEPS,
@@ -77,7 +77,7 @@ from jqmc._setting import (
     rtol_consistency,
 )
 from jqmc.hamiltonians import Hamiltonian_data
-from jqmc.determinant import Geminal_data, compute_geminal_all_elements
+from jqmc.determinant import Geminal_data, compute_geminal_all_elements, to_AGP
 from jqmc.jastrow_factor import (
     Jastrow_data,
     Jastrow_DTN_data,
@@ -408,7 +408,7 @@ def test_mixed_xla_mcmc_debug_equals_production_in_well_conditioned_domain():
     assert get_dtype_jnp("ao_eval") is jnp.float32
     assert os.environ.get("JQMC_FLAG_RUST_ON_CPU") == "0", "this oracle is specifically the XLA route"
 
-    structure_data, _, mos_data, _, geminal_data, coulomb_potential_data = read_trexio_file(
+    structure_data, aos_data, _, _, geminal_data, coulomb_potential_data = read_trexio_file(
         trexio_file=os.path.join(
             os.path.dirname(os.path.dirname(__file__)),
             "trexio_example_files",
@@ -429,7 +429,7 @@ def test_mixed_xla_mcmc_debug_equals_production_in_well_conditioned_domain():
             structure_data=structure_data,
         ),
         jastrow_three_body_data=Jastrow_three_body_data.init_jastrow_three_body_data(
-            orb_data=mos_data,
+            orb_data=aos_data,
             random_init=True,
             random_scale=1.0e-3,
             seed=123,
@@ -553,7 +553,7 @@ class TestMCMCDriver:
             ("ao_eval", "jastrow_eval", "det_eval", "coulomb", "wf_kinetic"),
             "strict",
         )
-        # The force (get_aF) parity. The _MCMC_debug oracle uses _ANALYTIC_GRAD_ENABLED,
+        # The force (get_aF) parity. The _MCMC_debug oracle uses
         # the SAME analytic ao_grad_lap backend as production (autograd through the fp32
         # ao_eval forward would hit the fp32 representation limit in mixed): the parity is
         # analytic-vs-analytic, identical math differing only in loop structure (eager
@@ -565,8 +565,8 @@ class TestMCMCDriver:
         )
         (
             structure_data,
+            aos_data,
             _,
-            mos_data,
             _,
             geminal_mo_data,
             coulomb_potential_data,
@@ -598,7 +598,7 @@ class TestMCMCDriver:
         jastrow_dtn_data = None
         if with_3b_jastrow:
             jastrow_threebody_data = Jastrow_three_body_data.init_jastrow_three_body_data(
-                orb_data=mos_data, random_init=True, random_scale=1.0e-3, seed=123
+                orb_data=aos_data, random_init=True, random_scale=1.0e-3, seed=123
             )
             # The molecular H2 all-Jastrow row is also the MCMC integration
             # oracle for DTN: production uses the cached fast update while
@@ -729,7 +729,7 @@ class TestMCMCDriver:
         assert not np.any(np.isnan(np.asarray(Var_err_jax))), "NaN detected in second argument"
         np.testing.assert_allclose(Var_err_debug, Var_err_jax, atol=eL_atol, rtol=eL_rtol)
 
-        # aF -- the _MCMC_debug oracle uses _ANALYTIC_GRAD_ENABLED (the SAME derivative
+        # aF -- the _MCMC_debug oracle uses the analytic route (the SAME derivative
         # backend as production), so both drivers differentiate the identical forward graph
         # and the force/stress parity holds in mixed precision too.
         # aF
@@ -1981,11 +1981,19 @@ class TestMCMCOptimize:
             jastrow_three_body_data=Jastrow_three_body_data.init_jastrow_three_body_data(orb_data=aos_data),
         )
 
-        wavefunction_data = Wavefunction_data(jastrow_data=jastrow_data, geminal_data=geminal_mo_data)
+        # The geminal's Gaussian basis is optimized for an AGP geminal only (an SD or AGPn one is
+        # rejected, issue #1192), so the cases that request it run on the AGP form of the geminal.
+        optimizes_basis = bool(opt_flags.get("opt_lambda_basis_exp") or opt_flags.get("opt_lambda_basis_coeff"))
+        geminal_data = to_AGP(geminal_mo_data) if optimizes_basis else geminal_mo_data
+        wavefunction_data = Wavefunction_data(jastrow_data=jastrow_data, geminal_data=geminal_data)
         hamiltonian_data = Hamiltonian_data(
             structure_data=structure_data,
             coulomb_potential_data=coulomb_potential_data,
             wavefunction_data=wavefunction_data,
+        )
+        basis_before = (
+            np.asarray(geminal_data.ao_exponents_up).copy(),
+            np.asarray(geminal_data.ao_coefficients_up).copy(),
         )
 
         num_walkers = 2
@@ -2034,6 +2042,12 @@ class TestMCMCOptimize:
             assert np.all(np.isfinite(np.asarray(wf.geminal_data.ao_exponents_dn)))
             assert np.all(np.isfinite(np.asarray(wf.geminal_data.ao_coefficients_up)))
             assert np.all(np.isfinite(np.asarray(wf.geminal_data.ao_coefficients_dn)))
+        if optimizes_basis:
+            # The requested basis update is applied, not discarded.
+            basis_after = (np.asarray(wf.geminal_data.ao_exponents_up), np.asarray(wf.geminal_data.ao_coefficients_up))
+            changed = [not np.array_equal(b, a) for b, a in zip(basis_before, basis_after, strict=True)]
+            assert changed[0] == bool(opt_flags.get("opt_lambda_basis_exp")), "Gaussian exponents"
+            assert changed[1] == bool(opt_flags.get("opt_lambda_basis_coeff")), "contraction coefficients"
 
         jax.clear_caches()
 
@@ -3034,8 +3048,8 @@ class TestMPCJointJackknife:
         mean, std = driver.get_E_mpc(num_mcmc_warmup_steps=0, num_mcmc_bin_blocks=bins)
         ref_mean, ref_std, quadrature = self._reference(e_L, w_L, mpc_dV, bins)
 
-        np.testing.assert_allclose(mean, ref_mean, atol=ATOL_PYTHON_FP64_LOOSE, rtol=RTOL_C9_GAMMA_SR_UPDATE)
-        np.testing.assert_allclose(std, ref_std, atol=ATOL_PYTHON_FP64_LOOSE, rtol=RTOL_C9_GAMMA_SR_UPDATE)
+        np.testing.assert_allclose(mean, ref_mean, atol=ATOL_PYTHON_FP64_LOOSE, rtol=RTOL_GAMMA_SR_UPDATE)
+        np.testing.assert_allclose(std, ref_std, atol=ATOL_PYTHON_FP64_LOOSE, rtol=RTOL_GAMMA_SR_UPDATE)
         # the quadrature combination must be clearly distinguishable
         assert abs(quadrature - ref_std) > 0.1 * ref_std, (quadrature, ref_std)
 

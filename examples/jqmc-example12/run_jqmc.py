@@ -41,12 +41,7 @@ import numpy as np
 from jqmc import (
     GFMC_t,
     Hamiltonian_data,
-    Jastrow_data,
-    Jastrow_three_body_data,
-    Jastrow_two_body_data,
     MCMC,
-    Wavefunction_data,
-    read_trexio_file,
 )
 
 # Configure logging
@@ -72,32 +67,14 @@ if not os.path.exists(trexio_file):
 # =============================================================================
 logger.info(f"Converting {trexio_file} to {hamiltonian_file}...")
 
-(structure_data, aos_data, mos_data, _, geminal_data, coulomb_potential_data) = read_trexio_file(trexio_file, store_tuple=True)
-
-# Jastrow factor J2 + J3, as `jqmc-tool trexio convert-to ... -j2 1.0 -j3 mo`.
+# Jastrow factor J2 + J3, built by the same command as in jqmc-example01: a
+# two-body Pade Jastrow (initial parameter 1.0) and a three-body Jastrow in the
+# ao-small atomic-orbital basis (J matrix initialized to zero).
 # No one-body Jastrow: the J1 form imposes the electron-nucleus cusp with the
 # effective charge, which the smooth ccECP pseudopotentials do not need.
-# Jastrow 2-body (Pade, initial parameter 1.0)
-jastrow_twobody_data = Jastrow_two_body_data.init_jastrow_two_body_data(jastrow_2b_param=1.0)
-
-# Jastrow 3-body in the occupied-MO basis (J matrix initialized to zero)
-jastrow_threebody_data = Jastrow_three_body_data.init_jastrow_three_body_data(orb_data=mos_data)
-
-jastrow_data = Jastrow_data(
-    jastrow_one_body_data=None,
-    jastrow_two_body_data=jastrow_twobody_data,
-    jastrow_three_body_data=jastrow_threebody_data,
-)
-
-wavefunction_data = Wavefunction_data(jastrow_data=jastrow_data, geminal_data=geminal_data)
-
-hamiltonian_data = Hamiltonian_data(
-    structure_data=structure_data,
-    coulomb_potential_data=coulomb_potential_data,
-    wavefunction_data=wavefunction_data,
-)
-
-hamiltonian_data.save_to_hdf5(hamiltonian_file)
+command = ["jqmc-tool", "trexio", "convert-to", trexio_file, "-o", hamiltonian_file, "-j2", "1.0", "-j3", "ao-small"]
+subprocess.run(command, check=True)
+hamiltonian_data = Hamiltonian_data.load_from_hdf5(hamiltonian_file)
 logger.info(f"Saved Hamiltonian data to {hamiltonian_file}")
 
 

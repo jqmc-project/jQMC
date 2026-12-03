@@ -53,6 +53,7 @@ from jqmc.jqmc_gfmc import GFMC_n, GFMC_t
 from jqmc.jqmc_mcmc import MCMC
 from jqmc.trexio_wrapper import read_trexio_file
 from jqmc.wavefunction import Wavefunction_data
+from tests.test_jqmc_kernel.test_jqmc_tool import _flatten_cli_output
 
 pytestmark = [pytest.mark.heavy, pytest.mark.without_chdir]
 
@@ -105,12 +106,18 @@ def _run_checkpoint(root, driver_name, collect_steps, fixture="H2_ae_ccpvdz_cart
 
 
 def _assert_tool_force(driver, checkpoint, reference, driver_name, collect_steps, monkeypatch):
-    """Observe unrounded values but still execute the real formatter and CLI."""
-    captured = []
+    """Observe unrounded values but still execute the real formatter and CLI.
 
-    def observe_ufloat(value, error, *args, **kwargs):
-        captured.append((value, error))
-        return ufloat(value, error, *args, **kwargs)
+    Production builds each printed and recorded force row with the module-level
+    ``jqmc_tool._force_row(label, force_mean, force_std)``; the spy records the
+    arrays it is handed (before the row's float cast) and calls the real one.
+    """
+    captured = []
+    force_row = jqmc_tool._force_row
+
+    def observe_force_row(atomic_label, force_mean, force_std):
+        captured.append((np.asarray(force_mean), np.asarray(force_std)))
+        return force_row(atomic_label, force_mean, force_std)
 
     app = jqmc_tool.mcmc_app if driver_name == "MCMC" else jqmc_tool.lrdmc_app
     _num_steps, warmup, bins = _ANALYSIS[driver_name]
@@ -118,11 +125,11 @@ def _assert_tool_force(driver, checkpoint, reference, driver_name, collect_steps
     if driver_name != "MCMC":
         arguments.extend(["-c", str(collect_steps)])
     with monkeypatch.context() as patch:
-        patch.setattr(jqmc_tool, "ufloat", observe_ufloat)
+        patch.setattr(jqmc_tool, "_force_row", observe_force_row)
         result = CliRunner().invoke(app, arguments)
     assert result.exit_code == 0, (result.output, result.exception)
     assert "Found 1 MPI ranks" in result.output
-    observed = np.asarray(captured).T.reshape(2, 2, 3)
+    observed = np.asarray([[mean for mean, _ in captured], [std for _, std in captured]]).reshape(2, 2, 3)
     atol, rtol = get_tolerance_min(("local_energy", "det_grad_lap", "coulomb"), "strict")
     for field in ("mean", "error"):
         index = {"mean": 0, "error": 1}[field]
@@ -229,9 +236,12 @@ def test_force_cli_complex_twist_oracle_rejects_complex_jackknife(tmp_path, monk
     settings as the complex-twist route test and establish its baseline first.
     Then remove only the real-part projection of the live CLI's force
     jackknife samples inside a restoring patch context, with the
-    complex-to-real print cast allowed, so the fault is judged numerically:
-    the error, which then includes the imaginary fluctuation, must fail the
-    strict comparison against the driver.
+    complex-to-real print cast allowed. The fault is caught because a complex
+    force mean reaches the force row, before that row's print cast, and fails
+    the strict mean comparison against the driver's real mean. The error alone
+    does not separate it: on this fixture the imaginary fluctuation inflates
+    the jackknife error by only about 1e-7 to 1e-6 relative, at or below the
+    strict relative tolerance.
     """
     driver, checkpoint, reference = _run_checkpoint(tmp_path, driver_name, collect_steps, fixture="H2_pbc_ae_k025_cart.h5")
     _assert_tool_force(driver, checkpoint, reference, driver_name, collect_steps, monkeypatch)
@@ -248,3 +258,94 @@ def test_force_cli_complex_twist_oracle_rejects_complex_jackknife(tmp_path, monk
         patch.setattr(function, "__code__", namespace[function.__name__].__code__)
         with pytest.raises(AssertionError, match="Not equal to tolerance"):
             _assert_tool_force(driver, checkpoint, reference, driver_name, collect_steps, monkeypatch)
+
+
+def _blocked_mcmc_checkpoint(root):
+    """Run the real MCMC driver under a limit that needs history block length 2 and merge its checkpoint."""
+    import math
+
+    from jqmc._setting import MCMC_MAX_WARMUP_UNIT_FRACTION, RESTART_CHK_BYTES_PER_GB
+
+    source = Path(__file__).resolve().parents[1] / "trexio_example_files" / "N2_ecp_ccpvtz_cart.h5"
+    structure, _, _, _, geminal, coulomb = read_trexio_file(str(source), store_tuple=True)
+    jastrow = Jastrow_data(
+        jastrow_two_body_data=Jastrow_two_body_data.init_jastrow_two_body_data(
+            jastrow_2b_param=1.0, jastrow_2b_type="pade", structure_data=structure
+        )
+    )
+    ham = Hamiltonian_data(
+        structure_data=structure,
+        coulomb_potential_data=coulomb,
+        wavefunction_data=Wavefunction_data(geminal_data=geminal, jastrow_data=jastrow),
+    )
+    options = dict(
+        hamiltonian_data=ham,
+        num_walkers=2,
+        mcmc_seed=12345,
+        comput_position_deriv=True,
+        use_swct=False,
+        num_mcmc_per_measurement=1,
+        epsilon_AS=0.5,
+    )
+    # The smallest step count that allows block length 2, and a limit between what half as many
+    # rows need and what one row per step needs, from the driver's own size terms.
+    num_steps = math.ceil(2 / MCMC_MAX_WARMUP_UNIT_FRACTION)
+    terms = MCMC(**options)._restart_size_terms()
+    blocked_nbytes = terms.fixed_nbytes + math.ceil(num_steps / 2) * terms.blocked_row_nbytes
+    per_step_nbytes = terms.fixed_nbytes + num_steps * terms.row_nbytes
+    assert blocked_nbytes < per_step_nbytes
+    limit = ((blocked_nbytes + per_step_nbytes) // 2) / RESTART_CHK_BYTES_PER_GB
+    driver = MCMC(**options, max_restart_chk_size_gb=limit)
+    driver.run(num_mcmc_steps=num_steps)
+    pattern = str(root / "rank-{rank}.h5")
+    driver.save_to_hdf5(pattern.format(rank=0))
+    checkpoint = str(root / "restart.h5")
+    merge_rank_checkpoints(checkpoint, mpi_size=1, driver_type="MCMC", hamiltonian_data=ham, tmp_pattern=pattern)
+    return driver, checkpoint, num_steps
+
+
+@pytest.mark.gdd_electron_configuration(mode="required", position_source="production-driver-generated")
+def test_mcmc_tool_reads_the_stored_history_block_length(tmp_path, monkeypatch):
+    """The MCMC analysis commands use the block length stored with the checkpoint and equal the driver.
+
+    Committed N2 with an ECP (Cartesian GTO/MO determinant, Pade J2 = 1),
+    atomic forces, two walkers, seed 12345, no SWCT; the AS regularization
+    makes the weights vary. The run samples the smallest step count that allows
+    block length 2 under a limit that needs exactly that length, so the
+    checkpoint holds half as many rows as steps. With a warmup of two steps
+    (one block) and three bins, compute-force must match every driver get_aF
+    mean and error component and print the same table, and compute-energy
+    must match the driver's energy and error, at the strict policy of the
+    existing force-route test. A warmup of three steps is off the block
+    boundary and more bins than blocks cannot be formed: both are usage
+    errors that name the block length, for both commands, and print no
+    estimate.
+    """
+    driver, checkpoint, num_steps = _blocked_mcmc_checkpoint(tmp_path)
+    assert driver.history_block_length == 2
+    assert driver.w_L.shape[0] == num_steps // 2 and np.ptp(driver.w_L) > 0
+    _steps, warmup, bins = _ANALYSIS["MCMC"]
+    assert warmup % 2 == 0
+    reference = np.asarray(driver.get_aF(num_mcmc_warmup_steps=warmup, num_mcmc_bin_blocks=bins))
+    assert np.any(reference[0] != 0) and np.any(reference[1] > 0)
+    _assert_tool_force(driver, checkpoint, reference, "MCMC", 0, monkeypatch)
+
+    energy = driver.get_E(num_mcmc_warmup_steps=warmup, num_mcmc_bin_blocks=bins)
+    result = CliRunner().invoke(jqmc_tool.mcmc_app, ["compute-energy", checkpoint, "-b", str(bins), "-w", str(warmup)])
+    assert result.exit_code == 0, (result.output, result.exception)
+    printed = result.output.split("E = ")[1].split(" Ha.")[0].split(" +- ")
+    atol, rtol = get_tolerance_min(("local_energy", "det_grad_lap", "coulomb"), "strict")
+    np.testing.assert_allclose([float(value) for value in printed], energy[:2], atol=atol, rtol=rtol)
+
+    num_blocks = num_steps // 2 - warmup // 2
+    refusals = (
+        (["-b", str(bins), "-w", str(warmup + 1)], "is not a multiple of the history block length L = 2"),
+        (["-b", str(num_blocks + 1), "-w", str(warmup)], f"The largest valid value is {num_blocks}"),
+    )
+    for command in ("compute-energy", "compute-force"):
+        for arguments, message in refusals:
+            result = CliRunner().invoke(jqmc_tool.mcmc_app, [command, checkpoint, *arguments])
+            assert result.exit_code != 0, (command, arguments)
+            flattened = _flatten_cli_output(result.output)
+            assert message in flattened, (command, arguments, result.output)
+            assert "E = " not in result.output

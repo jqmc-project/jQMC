@@ -60,20 +60,28 @@ def test_xla_zero_radial_tail_matches_closed_form(family):
 
 @pytest.mark.parametrize("family", ["cart_l1_a1", "sphe_l1_a1"])
 def test_xla_zero_coefficient_tangent_matches_closed_form(family):
-    """A zero radial factor keeps the closed-form coefficient tangent of the AO value."""
-    aos, points, expected = zero_coefficient_tangent_case(family)
+    """A zero coefficient inside a contraction keeps the closed-form AO value and coefficient tangent.
+
+    The contraction (0, 1) has unit norm; an all-zero contraction (zero norm) is refused.
+    """
+    build, zero_kwargs = zero_coefficient_tangent_case(family, all_zero=True)
+    with pytest.raises(ValueError, match="nonzero, finite norm"):
+        build(**zero_kwargs)
+    aos, points, expected_value, expected_tangent = zero_coefficient_tangent_case(family)
     check_ao_eval_value_range(aos)
     coefficients = jnp.asarray(aos.radial.coefficients)
+    direction = (np.asarray(aos.radial.coefficients) == 0).astype(np.float64)  # along the zero coefficient
+    assert direction.sum() == 1
 
     def values(c):
         return compute_AOs(aos.replace(radial=aos.radial.replace(coefficients=c)), points)
 
-    primal, tangent = jax.jvp(values, (coefficients,), (jnp.ones_like(coefficients),))
+    primal, tangent = jax.jvp(values, (coefficients,), (jnp.asarray(direction),))
     primal, tangent = np.asarray(primal), np.asarray(tangent)
     if family == "sphe_l1_a1":
         primal = primal[np.asarray(aos.magnetic_quantum_numbers) == 0]
         tangent = tangent[np.asarray(aos.magnetic_quantum_numbers) == 0]
-    assert np.all(primal == 0)
     atol, rtol = get_tolerance("ao_eval", "strict")
-    assert np.all(expected > atol)
-    np.testing.assert_allclose(tangent, expected, atol=atol, rtol=rtol, equal_nan=False)
+    assert np.all(np.abs(expected_tangent) > atol)
+    np.testing.assert_allclose(primal, expected_value, atol=atol, rtol=rtol, equal_nan=False)
+    np.testing.assert_allclose(tangent, expected_tangent, atol=atol, rtol=rtol, equal_nan=False)

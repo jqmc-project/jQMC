@@ -72,7 +72,7 @@ from jqmc.jqmc_gfmc import GFMC_n, GFMC_t
 from jqmc.trexio_wrapper import read_trexio_file
 from jqmc.wavefunction import Wavefunction_data
 from tests._ecp_core_electrons import core_electrons_of
-from tests.test_rs_kernel._rs_fixtures import rs_ham
+from tests.test_rs_kernel._rs_fixtures import build_own_ao_basis_j3_ham, rs_ham
 
 _TREXIO = os.path.join(os.path.dirname(__file__), "..", "trexio_example_files")
 
@@ -173,8 +173,14 @@ def _run_gfmc(
     num_walkers=2,
     *,
     non_local_move="tmove",
+    E_scf=-1.0,
 ):
     """One production GFMC run using ``mode`` in {"jax", "rust"}.
+
+    ``E_scf`` is the GFMC_n projection energy. The projector needs
+    ``H_diag > E_scf`` at every hop and the driver refuses the interval
+    otherwise, so a fixture whose diagonal falls below the default passes a
+    lower value.
     Returns the driver (stored per-step arrays + get_E / force buffers live on it).
     """
     if mode == "jax":
@@ -195,7 +201,7 @@ def _run_gfmc(
             use_swct=use_swct,
         )
         if driver == "n":
-            g = GFMC_n(**common, num_mcmc_per_measurement=nsub, E_scf=-1.0)
+            g = GFMC_n(**common, num_mcmc_per_measurement=nsub, E_scf=E_scf)
         else:
             g = GFMC_t(**common, tau=tau)
         g.run(num_mcmc_steps=num_steps)
@@ -624,6 +630,25 @@ def test_gfmc_rust_vs_jax_energy(driver, stem, random_mesh, monkeypatch):
 
 
 @pytest.mark.heavy
+@pytest.mark.parametrize("driver", ["n", "t"])
+def test_gfmc_rust_vs_jax_energy_own_ao_basis_j3(driver, monkeypatch):
+    """Production GFMC_n/t energy with a J3 on its own ``ao-small`` AO basis matches XLA.
+
+    The J3 has fewer AOs than the determinant, so the native kinetic and ECP
+    J3 candidate tables must be built from the J3 orbital, not from the
+    determinant's AO leaf (water ccECP, live non-local channel).
+    """
+    ham = build_own_ao_basis_j3_ham("water_ccecp_ccpvqz.h5")
+    seed = 34356
+    xla = _run_gfmc(driver, ham, seed, "jax", _STEPS_STAT, random_mesh=True, num_walkers=1)
+    counts = _install_ctx_spy(monkeypatch)
+    rust = _run_gfmc(driver, ham, seed, "rust", _STEPS_STAT, random_mesh=True, num_walkers=1)
+    key = f"run_gfmc_projection_{driver}"
+    assert counts[key] >= _STEPS_STAT, f"native GFMC chunk did not engage: {counts}"
+    _assert_deterministic_driver_parity(rust, xla, driver, random_mesh=True)
+
+
+@pytest.mark.heavy
 @pytest.mark.parametrize(
     ("driver", "pattern"),
     [
@@ -699,8 +724,8 @@ def _assert_gfmc_force_stress_driver_pair(driver, pattern, ham, monkeypatch):
     method = f"run_gfmc_projection_{driver}"
     assert counts[method] >= _STEPS_STAT, f"{driver}/{pattern}: native interval did not run: {counts}"
     route_counts = jqmc_rs.gfmc_route_counters()
-    assert route_counts[64] >= _STEPS_STAT, f"{driver}/{pattern}: projection winv was not handed to Pulay force"
-    assert route_counts[65] == 0, f"{driver}/{pattern}: Pulay force rebuilt winv"
+    assert route_counts[61] >= _STEPS_STAT, f"{driver}/{pattern}: projection winv was not handed to Pulay force"
+    assert route_counts[62] == 0, f"{driver}/{pattern}: Pulay force rebuilt winv"
     _assert_deterministic_driver_parity(
         rust,
         xla,
@@ -773,6 +798,63 @@ def test_gfmc_rust_vs_xla_end_to_end_stress_only(driver, monkeypatch):
         stress=True,
         periodic=True,
     )
+
+
+@pytest.mark.heavy
+@pytest.mark.gdd_electron_configuration(mode="required", position_source="production-driver-generated", seed=34356)
+@pytest.mark.parametrize("non_local_move", ["dltmove"])
+@pytest.mark.parametrize("driver", ["n", "t"])
+def test_gfmc_rust_vs_xla_periodic_ecp_non_local_move_force_stress(driver, non_local_move):
+    """Periodic ECP force and stress follow the requested non-local move through the native driver.
+
+    With the determinant-locality T-move (``dltmove``) the non-local part of
+    the local energy, and with it the Hellmann-Feynman force and stress,
+    differs from the default T-move. The fixed-input native kernels already
+    agree with autodiff of the XLA local energy for both moves; this row checks
+    the production route that hands the move to them. ``GFMC_n`` and
+    ``GFMC_t`` run with two walkers, the random Threefry/Haar mesh and SWCT on
+    the periodic Li ccECP J1+J2 Gamma cell, once on the XLA backend and once on
+    the native backend with the same seed. With identical Threefry keys
+    (checked first) the walk is the same, so every stored per-step HF/PP force
+    and stress and the public force and stress estimators must agree within
+    the Rust/XLA parity tolerance.
+    """
+    ham = rs_ham("pbc_gamma_sphepgto_j12")
+    assert bool(ham.structure_data.pbc_flag), "fixture must be periodic"
+    assert bool(ham.coulomb_potential_data.ecp_flag), "fixture must carry an ECP non-local part"
+    common = dict(
+        pos_deriv=True,
+        comput_stress=True,
+        use_swct=True,
+        random_mesh=True,
+        num_walkers=2,
+        non_local_move=non_local_move,
+    )
+    xla = _run_gfmc(driver, ham, 34356, "jax", _STEPS_STAT, **common)
+    rust = _run_gfmc(driver, ham, 34356, "rust", _STEPS_STAT, **common)
+    np.testing.assert_array_equal(rust._jax_PRNG_key_list, xla._jax_PRNG_key_list)
+    # Walk, weights, local energies and public energy.
+    _assert_deterministic_driver_parity(rust, xla, driver, periodic=True, random_mesh=True)
+    # The stored per-step buffers are weighted walker averages, so with more than
+    # one walker the energy-times-Pulay buffers are not the product of the stored
+    # averages; each stored buffer is compared directly with its XLA counterpart.
+    for name in (
+        "_stored_force_HF",
+        "_stored_force_PP",
+        "_stored_E_L_force_PP",
+        "_stored_stress_HF",
+        "_stored_stress_PP",
+        "_stored_E_L_stress_PP",
+    ):
+        rust_value = np.asarray(getattr(rust, name))
+        xla_value = np.asarray(getattr(xla, name))
+        assert rust_value.shape == xla_value.shape and rust_value.shape[0] > 0, (
+            f"GFMC_{driver} {name}: shapes {rust_value.shape} vs {xla_value.shape}"
+        )
+        _assert_value_parity(rust_value, xla_value, f"GFMC_{driver} {name}", periodic=True)
+    args = (GFMC_MIN_WARMUP_STEPS, GFMC_MIN_BIN_BLOCKS)
+    _assert_value_parity(rust.get_aF(*args), xla.get_aF(*args), f"GFMC_{driver} public force", periodic=True)
+    _assert_value_parity(rust.get_aT(*args), xla.get_aT(*args), f"GFMC_{driver} public stress", periodic=True)
 
 
 class _FrozenGfmcRun:
@@ -869,40 +951,39 @@ def test_molecular_stress_expected_zero_contract_rejects_nonzero():
 
 # Complex Jastrow derivative-cache route counters (jqmc/rs/src/gfmc.rs
 # ``gfmc_route_counters``): (build, refresh, slow) per Jastrow family.
-_CPLX_JASTROW_CACHE_COUNTERS = {"dtn": (31, 32, 33), "j12": (35, 36, 37), "j123": (38, 39, 40)}
+_CPLX_JASTROW_CACHE_COUNTERS = {"dtn": (28, 29, 30), "j12": (32, 33, 34), "j123": (35, 36, 37)}
 
 
 def _assert_complex_driver_route_witnesses(route_counts, jastrow_kind):
     """Complex production-driver route witnesses.
 
     The carried complex fast state is built every interval and never declined
-    ([14] > 0, [23] CPLX_STATE_GATE_MISS == 0); the pGTO complex det derivative
-    cache builds and refreshes ([24], [25]) and never takes the counted slow route
-    ([30]); the Jastrow family's complex derivative cache builds, refreshes and
-    never falls back to the slow route; DTN serves the ECP mesh from its table ([63] > 0,
-    [34] == 0).
+    ([13] > 0); the pGTO complex det derivative
+    cache builds and refreshes ([21], [22]) and never takes the counted slow route
+    ([27]); the Jastrow family's complex derivative cache builds, refreshes and
+    never falls back to the slow route; DTN serves the ECP mesh from its table ([60] > 0,
+    [31] == 0).
     """
-    assert route_counts[14] > 0 and route_counts[23] == 0, (
-        f"complex {jastrow_kind}: complex fast state not carried "
-        f"(CPLX_STATE_INTERVALS={route_counts[14]}, CPLX_STATE_GATE_MISS={route_counts[23]})"
+    assert route_counts[13] > 0, (
+        f"complex {jastrow_kind}: complex fast state not carried (CPLX_STATE_INTERVALS={route_counts[13]})"
     )
-    assert route_counts[24] > 0 and route_counts[25] > 0, f"complex {jastrow_kind}: pGTO det derivative cache idle"
-    assert route_counts[30] == 0, f"complex {jastrow_kind}: complex det derivative took the slow route"
+    assert route_counts[21] > 0 and route_counts[22] > 0, f"complex {jastrow_kind}: pGTO det derivative cache idle"
+    assert route_counts[27] == 0, f"complex {jastrow_kind}: complex det derivative took the slow route"
     build, refresh, slow = _CPLX_JASTROW_CACHE_COUNTERS[jastrow_kind]
     assert route_counts[build] > 0, f"complex {jastrow_kind} derivative cache did not build"
     assert route_counts[refresh] > 0, f"complex {jastrow_kind} derivative cache did not refresh"
     assert route_counts[slow] == 0, f"complex {jastrow_kind} derivative cache took the slow route"
     if jastrow_kind == "dtn":
-        # ECP-mesh DTN ratios are served by the tabulated ECP table ([63]); the per-point
-        # cached-mesh fallback ([34] CPLX_DTN_MESH_HITS, bumped only when both tables miss,
+        # ECP-mesh DTN ratios are served by the tabulated ECP table ([60]); the per-point
+        # cached-mesh fallback ([31] CPLX_DTN_MESH_HITS, bumped only when both tables miss,
         # gfmc.rs ``dtn ratios_for_group``) stays silent on this fixture.
-        assert route_counts[63] > 0 and route_counts[34] == 0, (
+        assert route_counts[60] > 0 and route_counts[31] == 0, (
             f"complex dtn: ECP mesh DTN ratios left the tabulated route "
-            f"(TABPIP_ECP_HITS={route_counts[63]}, CPLX_DTN_MESH_HITS={route_counts[34]})"
+            f"(TABPIP_ECP_HITS={route_counts[60]}, CPLX_DTN_MESH_HITS={route_counts[31]})"
         )
     if jastrow_kind == "j123":
         # J1/J2 ride alongside J3 on this fixture.
-        assert route_counts[35] > 0 and route_counts[37] == 0, "complex j123: J1/J2 derivative cache misrouted"
+        assert route_counts[32] > 0 and route_counts[34] == 0, "complex j123: J1/J2 derivative cache misrouted"
 
 
 @pytest.mark.heavy
@@ -929,9 +1010,9 @@ def test_gfmc_complex_twist_rust_vs_jax_energy(driver, jastrow_kind, monkeypatch
     assert counts[key] >= _STEPS_STAT, f"native complex GFMC chunk did not engage in fast mode: {counts}"
     route_counts = list(jqmc_rs.gfmc_route_counters())
     _assert_complex_driver_route_witnesses(route_counts, jastrow_kind)
-    # Negative control: a declined complex state must turn the witness red.
+    # Negative control: an uncarried complex state must turn the witness red.
     mutated = list(route_counts)
-    mutated[23] = 1
+    mutated[13] = 0
     with pytest.raises(AssertionError, match="complex fast state not carried"):
         _assert_complex_driver_route_witnesses(mutated, jastrow_kind)
     _assert_deterministic_driver_parity(rust, xla, driver)

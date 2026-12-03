@@ -162,7 +162,8 @@ def test_gto_build_stores_raw_fp64_basis_like_trexio_route(ao_kind):
         np.asarray(built.ao_prim_to_shell_prim), np.asarray(trexio.ao_prim_to_shell_prim), strict=True
     )
     np.testing.assert_array_equal(built.exponents, raw_exponents, err_msg="exponents", strict=True)
-    np.testing.assert_array_equal(built.coefficients, raw_coefficients, err_msg="coefficients", strict=True)
+    # ``coefficients`` reports the evaluated (unit-norm) contraction; the stored one is the input.
+    np.testing.assert_array_equal(built._stored_coefficients, raw_coefficients, err_msg="coefficients", strict=True)
 
 
 # Ordinary (float32-range) coefficients for the evaluation test, so every
@@ -218,18 +219,12 @@ def test_gto_build_aos_equal_trexio_route_in_full_and_fp64_zone_in_mixed(ao_kind
     No tolerance is involved. A mixed factory that rounds the basis to float32
     shifts the mixed gradient/Laplacian by ~3e-8.
     """
-    native = (
-        dict(configure_native=jqmc_rs.configure_native_precision, native_policy_snapshot=jqmc_rs.native_precision_support)
-        if backend == "rust"
-        else {}
-    )
     mixed, full = mixed_vs_full(
         lambda: {
             "build": _build(ao_kind, coefficients=_ORDINARY_COEFFICIENTS),
             "trexio": _trexio_route(ao_kind, coefficients=_ORDINARY_COEFFICIENTS),
         },
         lambda leaves: _evaluate(leaves, backend),
-        **native,
     )
     for name, reference in full["trexio"].items():
         reference = np.asarray(reference)

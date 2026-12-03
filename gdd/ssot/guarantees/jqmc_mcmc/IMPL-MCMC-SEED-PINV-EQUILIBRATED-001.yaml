@@ -27,5 +27,5 @@ required_evidence:
     required_precision_modes: [full, mixed]
     required_parameter_cases: [{}]
   - pytest_node: tests/test_rs_kernel/test_tier2_sweep_state.py::test_driver_far_seed_keeps_far_electron_ratios_exact
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases: [{}]

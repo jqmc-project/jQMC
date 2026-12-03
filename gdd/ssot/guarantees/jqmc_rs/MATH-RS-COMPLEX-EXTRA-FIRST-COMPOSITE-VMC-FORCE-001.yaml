@@ -12,8 +12,7 @@ plain_language: 'The native complex-twist VMC Pulay force (d Re ln Psi / dR) and
   / grad_e_L_pbc_complex_batch equal reverse-mode AD of the XLA Re ln Psi and Re local energy (identity quadrature
   rotation) with every nucleus position leaf displaced together or the electron coordinates displaced, in the same
   precision. Every reference must be finite and distinguishable from zero. Full is judged against the independent
-  AD reference. This mathematical guarantee applies only to full precision at strict; paired mixed numerical
-  coverage is owned by NUM-RS-COMPLEX-EXTRA-FIRST-COMPOSITE-DERIVATIVE-MIXED-FIDELITY-001.'
+  AD reference. The Rust route computes in fp64 only; this guarantee is judged in full precision at strict.'
 verdict_methods: [VM-MATH-AD-ORACLE-001]
 required_evidence:
 - verdict_method: VM-MATH-AD-ORACLE-001
@@ -27,7 +26,7 @@ required_evidence:
     - {pattern: pgto_bspline_twist_jnone, order: extra_first}
     executable_checks:
       force-vs-ad:
-        site: tests/test_rs_kernel/test_vmc_complex_extra_first_force.py::test_vmc_complex_composite_forces_match_ad_in_both_child_orders#comparison-2
+        site: tests/test_rs_kernel/test_vmc_complex_extra_first_force.py::test_vmc_complex_composite_forces_match_ad_in_both_child_orders#comparison-1
         comparator: numpy.testing.assert_allclose
         actual: {role: rust-complex-vmc-pulay-and-hf-force, expression: value}
         reference: {role: same-precision-autodiff-of-ln-psi-and-local-energy, expression: reference}

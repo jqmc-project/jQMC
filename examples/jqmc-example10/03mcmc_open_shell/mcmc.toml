@@ -21,4 +21,4 @@ use_swct = true
 parameter_derivatives = false
 
 [precision]
-mode = "mixed"
+mode = "full"

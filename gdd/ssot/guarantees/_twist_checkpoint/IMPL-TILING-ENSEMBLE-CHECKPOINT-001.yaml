@@ -2,7 +2,7 @@ id: IMPL-TILING-ENSEMBLE-CHECKPOINT-001
 kind: implementation
 name: Tiled twist checkpoint preserves frozen blocks and shared supercell J3
 plain_language: >-
-  PW+pGTO composite blocks are also required, with both Cartesian and spherical
+  PW+pGTO and B-spline+pGTO composite blocks are also required, with both Cartesian and spherical
   GTO children where parameterized; independent supercell J3 remains separate.
   Combined optimized twist dumps retain complete ragged tiled SD providers,
   source-sector metadata and weights, primitive spin sharing and independent
@@ -31,3 +31,5 @@ required_evidence:
     - {backend: composite_cart, restricted: false}
     - {backend: composite_sphe, restricted: true}
     - {backend: composite_sphe, restricted: false}
+    - {backend: composite_bspline, restricted: true}
+    - {backend: composite_bspline, restricted: false}

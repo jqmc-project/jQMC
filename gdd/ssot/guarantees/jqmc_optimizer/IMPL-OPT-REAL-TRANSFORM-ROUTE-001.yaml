@@ -21,5 +21,5 @@ required_evidence:
 - verdict_method: VM-IMPL-ROUTE-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_optimizer_host_transform_jackknife_rust.py::test_real_wavefunction_host_transform_is_float64_and_equals_complex_route_real_part
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases: [{route: numpy}, {route: rust}]

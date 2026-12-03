@@ -6,10 +6,8 @@ derivative and input rebuilding are independent of the analytic derivative and s
 the energy implementation itself remains the production implementation, not an independent energy oracle.
 
 * GFMC_t: the third output of the module-level ``jqmc.jqmc_gfmc._compute_V_elements_t``.
-* GFMC_n: the third output of the ``_compute_V_elements_n`` closure defined inside
-  ``GFMC_n.run``. It is not reachable as an attribute, so its source is taken verbatim from the
-  production module and compiled in that module's namespace (``_production_V_elements_n``), then
-  called with ``use_fast_update=False`` exactly like the production ``_compute_local_energy_n``.
+* GFMC_n: the third output of the module-level ``jqmc.jqmc_gfmc._compute_V_elements_n``, called
+  with ``use_fast_update=False`` exactly like the production ``_compute_local_energy_n``.
 
 Every finite-difference point is a physically rebuilt input. A nuclear displacement or a strain
 ``F = I + eps`` builds each ``Structure_data`` leaf again through ``Structure_data.build`` and
@@ -66,8 +64,6 @@ cases, and these tests do not substitute a finite/nonzero smoke verdict in mixed
 
 from __future__ import annotations
 
-import ast
-import inspect
 import os
 from functools import cache
 
@@ -105,25 +101,6 @@ _ANALYTIC = {
 
 
 @cache
-def _production_V_elements_n():
-    """Return the verbatim ``_compute_V_elements_n`` closure of ``GFMC_n.run``.
-
-    The nested definition references only module-level names of ``jqmc.jqmc_gfmc`` (checked when
-    this was written), so it is compiled unchanged in that module's namespace.
-    """
-    source = inspect.getsource(jqmc_gfmc)
-    tree = ast.parse(source)
-    (gfmc_n,) = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "GFMC_n"]
-    (run,) = [node for node in gfmc_n.body if isinstance(node, ast.FunctionDef) and node.name == "run"]
-    found = [node for node in ast.walk(run) if isinstance(node, ast.FunctionDef) and node.name == "_compute_V_elements_n"]
-    assert len(found) == 1, f"expected one production _compute_V_elements_n closure, found {len(found)}"
-    module = ast.Module(body=[found[0]], type_ignores=[])
-    namespace = dict(vars(jqmc_gfmc))
-    exec(compile(module, inspect.getsourcefile(jqmc_gfmc), "exec"), namespace)
-    return namespace["_compute_V_elements_n"]
-
-
-@cache
 def _measurement_energy(algorithm: str, non_local_move: str | None):
     """Jitted production measurement energy ``Re e_L(ham, r_up, r_dn, RT)`` of one GFMC algorithm."""
     move = non_local_move or "tmove"  # AE: the ECP branch is not taken, the move label is unused.
@@ -133,10 +110,9 @@ def _measurement_energy(algorithm: str, non_local_move: str | None):
             return jnp.real(jqmc_gfmc._compute_V_elements_t(ham, r_up, r_dn, RT, move, _ALAT)[2])
 
     else:
-        closure = _production_V_elements_n()
 
         def energy(ham, r_up, r_dn, RT):
-            return jnp.real(closure(ham, r_up, r_dn, RT, RT, move, _ALAT, False)[2])
+            return jnp.real(jqmc_gfmc._compute_V_elements_n(ham, r_up, r_dn, RT, RT, move, _ALAT, False)[2])
 
     return jax.jit(energy)
 

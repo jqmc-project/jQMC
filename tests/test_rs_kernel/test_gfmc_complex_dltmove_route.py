@@ -52,7 +52,6 @@ import numpy as np
 import pytest
 
 import jqmc_rs
-from jqmc._precision import precision_policy_snapshot
 
 pytestmark = [pytest.mark.with_chdir]
 
@@ -80,7 +79,6 @@ def _ctx_and_cfg():
         False,  # want_stress
         want_force=False,
         want_gfmc=True,
-        precision_policy=precision_policy_snapshot(),
     )
     return ctx, np.asarray(r_up, float), np.asarray(r_dn, float), ham
 

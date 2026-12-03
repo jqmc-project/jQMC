@@ -3,7 +3,7 @@ verdict_methods:
 - VM-IMPL-BACKEND-PARITY-001
 name: Rust and XLA analytical derivative parity
 kind: implementation
-plain_language: Rust must implement and match XLA for every one of the 979 XLA analytical derivative obligations. Molecular-affine
+plain_language: Rust must implement and match XLA for every one of the 941 XLA analytical derivative obligations. Molecular-affine
   and periodic cell-strain are distinct semantic axes, but both require parity. A missing Rust implementation is a failure.
 statement: Every XLA analytical derivative obligation requires one blocking Rust production implementation and parity registration.
   The required Rust set is exactly the XLA universe and is never derived from the implementations currently present in Rust.
@@ -12,8 +12,8 @@ statement: Every XLA analytical derivative obligation requires one blocking Rust
 scope:
   universe: derivatives.rust_required_cases.v1
   fixture_set: DERIV-FIX-XLA-RUST-001
-  upstream_obligations: 979
-  required_obligations: 979
+  upstream_obligations: 941
+  required_obligations: 941
   explicit_not_applicable: 0
   coverage_relation:
     required: every-xla-required-cell

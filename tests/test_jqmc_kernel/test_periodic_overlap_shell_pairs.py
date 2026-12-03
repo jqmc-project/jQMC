@@ -32,12 +32,14 @@
 # ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
+from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
 import pytest
 
 from jqmc import atomic_orbital as ao
+from jqmc.trexio_wrapper import read_trexio_file
 from jqmc._setting import AO_IMAGE_TRUNCATION_ATOL, get_pgto_lattice_overlap_term_tolerance
 from jqmc._precision import get_dtype_np, get_tolerance
 from tests.conftest import make_pbc_structure
@@ -132,15 +134,68 @@ def test_periodic_shell_pair_overlap_reuses_cartesian_products(incomplete):
     """Complete and partial Cartesian shells reuse products beyond Hermitian-half savings."""
     base = small_basis("cart", incomplete=incomplete)
     tolerance = get_pgto_lattice_overlap_term_tolerance(get_dtype_np("det_eval"))
-    original = ao._compute_overlap_1d_cart_vectorized
-    with patch.object(ao, "_compute_overlap_1d_cart_vectorized", wraps=original) as old_integrals:
+    evaluations = {"reference": 0, "production": 0}
+
+    def counted(name, function):
+        """``function`` that adds the number of 1D integrals it returns to ``evaluations[name]``."""
+
+        def wrapper(*args):
+            values = function(*args)
+            evaluations[name] += int(np.size(values))
+            return values
+
+        return wrapper
+
+    with patch.object(ao, "_compute_overlap_1d_cart_vectorized", counted("reference", ao._compute_overlap_1d_cart_vectorized)):
         expected = ao._compute_overlap_matrix_periodic_cart_lattice_debug(
             base, k_point=(0.21, -0.13, 0.17), term_tolerance=tolerance
         )
-    with patch.object(ao, "_compute_overlap_1d_cart_vectorized", wraps=original) as new_integrals:
+    with patch.object(ao, "_compute_overlap_1d_cart_pairs", counted("production", ao._compute_overlap_1d_cart_pairs)):
         actual = ao._compute_overlap_matrix_periodic_cart_lattice(base, k_point=(0.21, -0.13, 0.17), term_tolerance=tolerance)
     atol, rtol = get_tolerance("det_eval", "strict")
     np.testing.assert_allclose(actual, expected, atol=atol, rtol=rtol)
     # A deterministic work guard: batching saves beyond the Hermitian half.
-    # This has no wall-clock dependency and changes no numerical tolerance.
-    assert 2 * new_integrals.call_count < old_integrals.call_count
+    # It counts the one-dimensional integrals (images x axes x power pairs)
+    # each implementation evaluates, has no wall-clock dependency and changes
+    # no numerical tolerance.
+    assert evaluations["production"] > 0
+    assert 2 * evaluations["production"] < evaluations["reference"]
+
+
+_TREXIO_DIR = Path(__file__).resolve().parents[1] / "trexio_example_files"
+# Periodic TREXIO leaves: Cartesian and spherical, Gamma and twisted, one to four
+# atoms, contracted s/p/d shells (Li cc-pVDZ all-electron) and an oxygen sector cell.
+_PERIODIC_FIXTURES = [
+    "H2_pbc_ae_cart.h5",
+    "H2_pbc_ae_k025_sphe.h5",
+    "H4_pbc_ae_k025_cart.h5",
+    "lithium_cart.h5",
+    "lithium_k025.h5",
+    "oxygen_tiling_sectors_sphe.h5",
+    "Li_pbc_ae_ccpvdz_sphe.h5",
+]
+
+
+@pytest.mark.light
+@pytest.mark.parametrize("fixture", _PERIODIC_FIXTURES)
+def test_periodic_overlap_matches_unbatched_reference_on_trexio_leaves(fixture):
+    """The public periodic overlap of TREXIO pGTO leaves equals the unbatched AO-pair lattice sum.
+
+    The reference evaluates every AO pair and primitive pair of the molecular
+    Cartesian base separately (same closed-form terms, rho/L image sets, cell
+    offsets and Bloch phase) and is mapped to the spherical basis by the
+    sphe -> cart transform. Strict det_eval tolerance.
+    """
+    leaf = read_trexio_file(str(_TREXIO_DIR / fixture), store_tuple=True)[1]
+    cart, transform = ao._aos_sphe_to_cart(ao._detile_ragged_to_molecular(leaf))
+    k_point = leaf.k_point if ao.is_complex_aos(leaf) else None
+    tolerance = get_pgto_lattice_overlap_term_tolerance(get_dtype_np("det_eval"))
+    expected = (
+        transform
+        @ ao._compute_overlap_matrix_periodic_cart_lattice_debug(cart, k_point=k_point, term_tolerance=tolerance)
+        @ transform.T
+    )
+    actual = np.asarray(ao.compute_overlap_matrix(leaf))
+    atol, rtol = get_tolerance("det_eval", "strict")
+    assert actual.shape == expected.shape == (leaf.num_ao, leaf.num_ao)
+    np.testing.assert_allclose(actual, expected, atol=atol, rtol=rtol)

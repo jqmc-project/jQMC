@@ -6,7 +6,7 @@ plain_language: >-
   job_type, and the nested [vmc].optimizer_kwargs options) accepts only a TOML boolean. A quoted string such as
   "false" or a number is rejected with a ValueError that names the section, the key and the given value, before any
   Hamiltonian or checkpoint file is read, so a leftover restart checkpoint is not continued and no output file is
-  written. Both TOML booleans are accepted for every such key and behave as before.
+  written except jqmc_output.jsonl, which records the rejected input as a run and its error. Both TOML booleans are accepted for every such key and behave as before.
 verdict_methods: [VM-ERROR-DISPOSITION-001, VM-IMPL-REVIEWED-CONTRACT-001]
 required_evidence:
 - verdict_method: VM-ERROR-DISPOSITION-001

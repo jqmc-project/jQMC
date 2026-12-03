@@ -1,0 +1,39 @@
+id: MATH-GFMC-MPI-MPC-CORRECTION-001
+kind: mathematical
+name: Two-rank GFMC MPC correction, MPC energy and stored MPC row against independent references
+plain_language: >-
+  Two properties of the GFMC/LRDMC MPC finite-size correction on two actual MPI ranks.
+  First, on ten fixed time slices of three unequal walkers with explicit real per-walker
+  MPC-minus-Ewald differences dV, stored as globally reduced moments on rank zero with
+  poison NaNs elsewhere, the conventional and load-balanced get_dE_mpc mean and error and
+  get_E_mpc mean and error must equal, on every rank, the walker-level weighted
+  delete-one-block jackknife with explicit products of the preceding bare weights for
+  v = dV and v = e_L + dV. A zero-width history over four blocks and a two-step history with
+  one warmup slice over three blocks are required; both take the scattered-bin branch.
+  Second, a production conventional and load-balanced run of periodic all-electron H2 with
+  the MPC observable on and five branching steps, in which both ranks start from the same two
+  walkers with the same random keys, must store on rank zero the same mpc_dV, e_L and w_L
+  rows as a one-rank run of those two walkers: the stored MPC row is the weighted mean
+  sum_i w_i dV_i / sum_i w_i over the walkers of both ranks, which for two identical rank
+  populations equals the one-rank mean. Both precision modes are required and use their own
+  local_energy strict policy; no statistical confidence band.
+  The MPC potential itself, the Rust MPC route and twist drivers with several ranks per twist
+  are not certified here.
+verdict_methods: [VM-MATH-REFERENCE-001]
+required_evidence:
+- verdict_method: VM-MATH-REFERENCE-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_mpc_correction_mpi.py::test_gfmc_mpi_mpc_correction_matches_weighted_jackknife
+    required_execution_profiles: [{name: mpi, world_size: 2}]
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {driver_kind: conventional, history: uniform}
+    - {driver_kind: conventional, history: history-warmup}
+    - {driver_kind: load-balanced, history: uniform}
+    - {driver_kind: load-balanced, history: history-warmup}
+  - pytest_node: tests/test_jqmc_kernel/test_mpc_correction_mpi.py::test_gfmc_mpi_run_mpc_rows_equal_one_rank_run_of_the_same_walkers
+    required_execution_profiles: [{name: mpi, world_size: 2}]
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {driver_kind: conventional}
+    - {driver_kind: load-balanced}

@@ -28,7 +28,7 @@ required_evidence:
 - verdict_method: VM-IMPL-ROUTE-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_det_gradlap_long_chain_rust.py::test_rust_det_gradlap_cache_long_chain_matches_fresh
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {case: agp_complex_twist_open}
     - {case: agp_mo_real_mol_open}

@@ -320,6 +320,8 @@ def test_published_analysis_commands_one_rank_one_walker(name, directory, monkey
     monkeypatch.setattr(
         jqmc_tool, "load_observables_from_checkpoint", lambda *a, **k: [{"e_L": energy, "w_L": np.ones_like(energy)}]
     )
+    # The synthetic checkpoint has one row per measurement step on its one rank.
+    monkeypatch.setattr(jqmc_tool, "read_mcmc_history_layout", lambda *a, **k: [(1, 0)])
     command = next(
         line for line in (example / "README.md").read_text().splitlines() if line.startswith("jqmc-tool mcmc compute-energy ")
     )

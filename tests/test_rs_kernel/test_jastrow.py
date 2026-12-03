@@ -186,7 +186,9 @@ def test_jastrow_three_body_value_matches_jax(seed):
     aos_data = _make_aos_data(R)
     orb_num = aos_data.num_ao
     j_matrix = (rng.random((orb_num, orb_num + 1)) - 0.5).astype(np.float64)
+    j_matrix[:, :-1] = 0.5 * (j_matrix[:, :-1] + j_matrix[:, :-1].T)  # symmetric J3 (bosonic)
     j3_data = Jastrow_three_body_data(orb_data=aos_data, j_matrix=j_matrix)
+    j3_data.sanity_check()
 
     r_up, r_dn = _electrons(rng, 4, 3)
     ref = float(compute_Jastrow_three_body(j3_data, r_up, r_dn))

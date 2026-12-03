@@ -1100,26 +1100,6 @@ required_evidence:
             zones:
             - jastrow_ratio
   - pytest_node: tests/test_jqmc_kernel/test_jastrow_dtn.py::test_dtn_ratio_streaming_state_matches_full_and_reinitialization
-  - pytest_node: tests/test_jqmc_kernel/test_jastrow.py::TestJastrowThreeBody::TestMOBasis::test_Jastrow_threebody_part_with_MOs_data_periodic_ragged_nonuniform
-    executable_checks:
-      comparison-1:
-        site: tests/test_jqmc_kernel/test_jastrow.py::TestJastrowThreeBody.TestMOBasis.test_Jastrow_threebody_part_with_MOs_data_periodic_ragged_nonuniform#comparison-1
-        comparator: numpy.testing.assert_allclose
-        actual:
-          role: existing-test-actual
-          expression: J3_debug
-        reference:
-          role: existing-test-reference
-          expression: J3_jax
-        precision:
-          full:
-            policy: CMP-ZONE-ALLCLOSE-STRICT-001
-            zones:
-            - jastrow_eval
-          mixed:
-            policy: CMP-ZONE-ALLCLOSE-STRICT-001
-            zones:
-            - jastrow_eval
   - pytest_node: tests/test_jqmc_kernel/test_jastrow_dtn.py::TestDTNFusedMesh::test_candidate_cache_multihop_matches_numpy_full_oracle
     executable_checks:
       strict-context-comparison-1:

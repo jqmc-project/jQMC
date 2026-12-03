@@ -9,7 +9,10 @@ plain_language: >-
   projects each force jackknife sample onto its real part before the mean and the error, as the drivers' get_aF do,
   so it neither casts complex values to real when printing nor folds the imaginary fluctuation into the error. The
   fixture must really carry a nonzero imaginary part, and removing the real-part projection (with the print cast
-  allowed) must fail the strict error comparison. The real-wavefunction route stays covered by
+  allowed) must be rejected: the complex force mean then reaches the force row before its print cast and fails the
+  strict mean comparison. The error alone does not separate that fault, since on this fixture the imaginary
+  fluctuation inflates the jackknife error by only about 1e-7 to 1e-6 relative, at or below the strict relative
+  tolerance. The real-wavefunction route stays covered by
   IMPL-TOOL-FORCE-DRIVER-PARITY-001. This is deterministic route equivalence, not an independent force law.
 verdict_methods: [VM-IMPL-ROUTE-PARITY-001, VM-IMPL-REVIEWED-CONTRACT-001]
 required_evidence:

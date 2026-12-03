@@ -72,7 +72,7 @@ NUM_VMC_MCMC_STEPS = 150  # MCMC measurements per optimization step
 WF_DUMP_FREQ = 1  # dump every step: VMC_Workflow hands on the average of the last 20 steps
 NUM_MCMC_STEPS = 10000  # measurements of the downstream MCMC run
 DT = 2.0  # MCMC step size (bohr)
-PRECISION_MODE = "mixed"  # "full" (default, reference) or "mixed"
+PRECISION_MODE = "full"  # "full" (default, reference); "mixed" runs on GPU only
 # docs: configuration-end
 
 
@@ -105,7 +105,7 @@ def build_workflows(base_dir: str) -> tuple[list[Container], Container]:
             number_of_walkers=NUMBER_OF_WALKERS,
             num_opt_steps=NUM_OPT_STEPS,
             num_mcmc_steps=NUM_VMC_MCMC_STEPS,
-            # Code minimums: 30 warmup measurements and 10 bins.
+            # Recommended minimums (not enforced): 30 warmup measurements and 10 bins.
             num_mcmc_warmup_steps=30,
             num_mcmc_bin_blocks=10,
             Dt=DT,

@@ -1,0 +1,39 @@
+id: NUM-RS-VMC-FORCE-TRICLINIC-FD-001
+kind: numerical
+name: Native periodic VMC electron force on a triclinic cell agrees with a finite difference of the local energy
+plain_language: 'The committed lithium.h5 (bcc Li, ccECP, spherical pGTO, Gamma, one up and one down electron) is mapped
+  into the non-orthogonal mild triclinic cell of tests/_triclinic_li_ecp.py with exponential J1 and J2; the cell inverse
+  differs from its transpose beyond the comparison band. One well-conditioned configuration (cond(G) below 15) is placed
+  in the home cell and, as a second case, translated by whole lattice vectors. For each placement the native periodic
+  real-Gamma VMC Hellmann-Feynman electron force dE_L/dr_up and dE_L/dr_dn (vmc_grad_e_L_pbc, default quadrature mesh,
+  identity rotation) agrees in every component with the central finite difference, step 1e-5 bohr, of the XLA local
+  energy over that electron coordinate, at the unchanged central tight FD tolerance. The finite difference does not use
+  either analytic derivative implementation. Every reference component set must be finite and distinguishable from zero.
+  Full only: the Rust route computes in fp64 only. The nuclear force and complex twists
+  are not covered by this finite difference.'
+verdict_methods:
+- VM-NUM-FIXED-INPUT-FD-001
+required_evidence:
+- verdict_method: VM-NUM-FIXED-INPUT-FD-001
+  nodes:
+  - pytest_node: tests/test_rs_kernel/test_vmc_forces.py::test_vmc_force_pbc_triclinic_matches_electron_fd_of_local_energy
+    required_precision_modes:
+    - full
+    required_parameter_cases:
+    - {}
+    executable_checks:
+      electron-force:
+        site: tests/test_rs_kernel/test_vmc_forces.py::test_vmc_force_pbc_triclinic_matches_electron_fd_of_local_energy#comparison-1
+        comparator: numpy.testing.assert_allclose
+        actual:
+          role: native-electron-force
+          expression: actual
+        reference:
+          role: central-finite-difference-of-xla-local-energy
+          expression: reference
+        precision:
+          full:
+            policy: CMP-FD-AUTODIFF-FULL-001
+        iterations:
+          variable: placement
+          required_values: [home, lattice-shifted]

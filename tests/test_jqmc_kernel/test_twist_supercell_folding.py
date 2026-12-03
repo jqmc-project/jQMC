@@ -295,7 +295,15 @@ def _exact_local_energy_mcmc(ru, rd, seen):
             self._ham = hamiltonian_data
             seen.append(tuple(np.asarray(hamiltonian_data.wavefunction_data.geminal_data.orb_data_up_spin.aos_data.k_point)))
 
-        def run(self, num_mcmc_steps, max_time):
+        def _restart_size_terms(self):
+            return (0, 0, 0)
+
+        def _set_job_restart_size_terms(self, terms):
+            self.job_restart_size_terms = tuple(terms)
+
+        def run(
+            self, num_mcmc_steps, max_time, num_mcmc_warmup_steps=None, num_mcmc_bin_blocks=None, _manage_external_control=True
+        ):
             assert num_mcmc_steps == 1
             # A completed MCMC run: the driver reads ``MCMC.mcmc_counter``.
             self.mcmc_counter = num_mcmc_steps
@@ -340,7 +348,7 @@ def _driver_twist_average(hams, weights, ru, rd):
     # The only integer Level-2 SUM is ``per_twist_stopped``; a completed twist sends zeros.
     stopped = [sent for sent in recorder.sent if sent.dtype.kind == "i"]
     assert len(stopped) == 1, "exactly one per_twist_stopped SUM"
-    np.testing.assert_array_equal(stopped[0], np.zeros(len(hams), dtype=np.int64))
+    np.testing.assert_array_equal(stopped[0], np.zeros((len(hams), 2), dtype=np.int64))
     return result, seen
 
 

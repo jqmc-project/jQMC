@@ -50,9 +50,9 @@ import pytest
 from jqmc import jqmc_optimizer as optimizer_module
 from jqmc._setting import (
     ATOL_BIT_EXACT,
-    ATOL_C9_GAMMA_SR_UPDATE,
+    ATOL_GAMMA_SR_UPDATE,
     ATOL_PYTHON_FP64_LOOSE,
-    RTOL_C9_GAMMA_SR_UPDATE,
+    RTOL_GAMMA_SR_UPDATE,
     RTOL_PYTHON_FP64_LOOSE,
     RTOL_PYTHON_FP64_ZERO,
     min_S_diag_abs,
@@ -78,7 +78,7 @@ _CASE = "j2-j3-sd-real-source"  # J2 Euclidean + J3 symmetric tie + SD S-Stiefel
 # 1024-sample streaming chunks) the wide route on both.
 _SAMPLES = {"tall": 64, "wide": 2800}
 # Same well-conditioned shift as the two-rank tall CG oracle, so a CG stopping
-# residual of ATOL_PYTHON_FP64_LOOSE bounds the CG error at the C9 tolerances.
+# residual of ATOL_PYTHON_FP64_LOOSE bounds the CG error at the SR-update tolerances.
 _EPSILON = 0.2
 _NEGLIGIBLE_LM_CONDITION_CUTOFF = 1.0e-12
 
@@ -162,7 +162,7 @@ def test_real_device_jackknife_matches_complex_route():
 def test_real_device_sr_direct_and_cg_match_complex_route(monkeypatch, regime):
     """Device SR direct (dense) and CG (streaming) on the real route match the complex route.
 
-    Direct solves agree at the C9 SR-update tolerances. CG runs to a stopping
+    Direct solves agree at the SR-update tolerances. CG runs to a stopping
     residual of ATOL_PYTHON_FP64_LOOSE (cg_tol is relative to the right-hand
     side), which bounds its error at the same tolerances.
     """
@@ -183,7 +183,7 @@ def test_real_device_sr_direct_and_cg_match_complex_route(monkeypatch, regime):
     direct_regime, direct = compute_device_sr_real_target(batch, cmap, cg=False, cg_tol=1.0e-5, all_real=True, **common)
     assert direct_regime == regime
     assert published and all(dtype == np.float64 for dtype in published)
-    np.testing.assert_allclose(direct.q, reference.q, rtol=RTOL_C9_GAMMA_SR_UPDATE, atol=ATOL_C9_GAMMA_SR_UPDATE)
+    np.testing.assert_allclose(direct.q, reference.q, rtol=RTOL_GAMMA_SR_UPDATE, atol=ATOL_GAMMA_SR_UPDATE)
     np.testing.assert_allclose(
         direct.prepared.metric_diagonal, reference.prepared.metric_diagonal, rtol=RTOL_PYTHON_FP64_LOOSE, atol=ATOL_BIT_EXACT
     )
@@ -197,10 +197,10 @@ def test_real_device_sr_direct_and_cg_match_complex_route(monkeypatch, regime):
     assert cg_regime == regime
     assert published and all(dtype == np.float64 for dtype in published)
     assert cg.residual_norm <= ATOL_PYTHON_FP64_LOOSE
-    np.testing.assert_allclose(cg.q, reference.q, rtol=RTOL_C9_GAMMA_SR_UPDATE, atol=ATOL_C9_GAMMA_SR_UPDATE)
+    np.testing.assert_allclose(cg.q, reference.q, rtol=RTOL_GAMMA_SR_UPDATE, atol=ATOL_GAMMA_SR_UPDATE)
     _complex_regime, complex_cg = compute_device_sr_real_target(batch, cmap, cg=True, cg_tol=cg_tol, all_real=False, **common)
     assert complex_cg.residual_norm <= ATOL_PYTHON_FP64_LOOSE
-    np.testing.assert_allclose(cg.q, complex_cg.q, rtol=RTOL_C9_GAMMA_SR_UPDATE, atol=ATOL_C9_GAMMA_SR_UPDATE)
+    np.testing.assert_allclose(cg.q, complex_cg.q, rtol=RTOL_GAMMA_SR_UPDATE, atol=ATOL_GAMMA_SR_UPDATE)
 
 
 def test_real_device_reduced_lm_pencil_matches_complex_route():
@@ -256,8 +256,8 @@ def test_real_wavefunction_optimizer_target_takes_real_device_route(monkeypatch,
     assert decisions and all(decision is False for decision in decisions)
     assert target.accepted_scale == pytest.approx(reference.accepted_scale, rel=RTOL_PYTHON_FP64_LOOSE, abs=ATOL_BIT_EXACT)
     assert (target.rejection_reason is None) == (reference.rejection_reason is None)
-    np.testing.assert_allclose(target.sr_q, reference.sr_q, rtol=RTOL_C9_GAMMA_SR_UPDATE, atol=ATOL_C9_GAMMA_SR_UPDATE)
-    np.testing.assert_allclose(target.q, reference.q, rtol=RTOL_C9_GAMMA_SR_UPDATE, atol=ATOL_C9_GAMMA_SR_UPDATE)
+    np.testing.assert_allclose(target.sr_q, reference.sr_q, rtol=RTOL_GAMMA_SR_UPDATE, atol=ATOL_GAMMA_SR_UPDATE)
+    np.testing.assert_allclose(target.q, reference.q, rtol=RTOL_GAMMA_SR_UPDATE, atol=ATOL_GAMMA_SR_UPDATE)
 
 
 def test_real_tall_chunk_cg_kernel_omits_zero_imaginary_block():
@@ -277,8 +277,8 @@ def test_real_tall_chunk_cg_kernel_omits_zero_imaginary_block():
     X = jax.numpy.asarray(np.concatenate(chunks, axis=1))
     F = jax.numpy.asarray(np.concatenate(forces))
     q_direct = solve_local_device_tall_real_direct(X, F, _EPSILON)
-    np.testing.assert_allclose(q_real, q_direct, rtol=RTOL_C9_GAMMA_SR_UPDATE, atol=ATOL_PYTHON_FP64_LOOSE)
-    np.testing.assert_allclose(q_real, q_complex, rtol=RTOL_C9_GAMMA_SR_UPDATE, atol=ATOL_PYTHON_FP64_LOOSE)
+    np.testing.assert_allclose(q_real, q_direct, rtol=RTOL_GAMMA_SR_UPDATE, atol=ATOL_PYTHON_FP64_LOOSE)
+    np.testing.assert_allclose(q_real, q_complex, rtol=RTOL_GAMMA_SR_UPDATE, atol=ATOL_PYTHON_FP64_LOOSE)
 
 
 # solver -> (inner solver it hands the dual RHS to, kernel getters whose compiled cache is cleared,

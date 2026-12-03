@@ -12,7 +12,7 @@ required_evidence:
   - pytest_node: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestSplineFidelityBandChunking::test_evaluate_spline_orbitals_chunking_is_bit_exact
   - pytest_node: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestSplineFidelityBandChunking::test_fidelity_residuals_chunked_vs_single_shot
     executable_checks:
-      d8-n-454:
+      pair-n-454:
         site: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestSplineFidelityBandChunking.test_fidelity_residuals_chunked_vs_single_shot#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -24,15 +24,15 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
   - pytest_node: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestSplineFitBandChunking::test_fit_chunked_and_subset_is_bit_exact
   - pytest_node: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestSplineFitBandChunking::test_spline_coefficients_unchanged_by_the_fit_budget
   - pytest_node: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection::test_chunked_fourier_blocks_match_dense
     executable_checks:
-      d8-n-455:
+      pair-n-455:
         site: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection.test_chunked_fourier_blocks_match_dense#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -44,11 +44,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
+            pair: TOL-PAIR-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
-      d8-n-456:
+            pair: TOL-PAIR-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
+      pair-n-456:
         site: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection.test_chunked_fourier_blocks_match_dense#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -60,10 +60,10 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
+            pair: TOL-PAIR-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
+            pair: TOL-PAIR-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
   - pytest_node: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection::test_pgto_converters_use_bounded_fourier_blocks
     required_precision_modes: [full, mixed]
     required_parameter_cases:
@@ -82,7 +82,7 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
+            pair: TOL-PAIR-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001
+            pair: TOL-PAIR-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001

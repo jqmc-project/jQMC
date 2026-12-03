@@ -64,9 +64,10 @@ import numpy as np
 import pytest
 import h5py
 
-from jqmc import output_parser
+from jqmc import _output_json
 from jqmc._precision import is_mixed_precision_enabled
 from tests._test_data_cache import qe_example_files_root
+from tests.test_jqmc_kernel._printed_output import assert_run_output, load_capture
 
 pytestmark = [pytest.mark.with_chdir]
 project_root = str(Path(__file__).parent.parent)
@@ -240,18 +241,20 @@ requires_mpirun = pytest.mark.skipif(
 )
 
 
-def _run_cli(toml_path: Path, cwd: Path, *, n_ranks: int = 2) -> subprocess.CompletedProcess:
+def _run_cli(toml_path: Path, cwd: Path, *, n_ranks: int = 2, printed: Path | None = None) -> subprocess.CompletedProcess:
     """Spawn ``mpirun -n N python -m jqmc.jqmc_cli`` on the given toml.
     We use the module-execution form rather than the ``jqmc``
     console-script entry so the test is independent of whether the
-    package is installed.
+    package is installed. With ``printed``, the module runs under
+    ``tests.test_jqmc_kernel._printed_output``, which writes the lines
+    world rank 0 printed to that file (:func:`load_capture`).
 
     The twist-averaged driver requires ``world_size % n_twist == 0``
     (equal compute per twist), so a 2-twist input needs
     >= 2 ranks. Tests skip when mpirun is unavailable.
     """
     return subprocess.run(
-        _cli_command(toml_path, n_ranks),
+        _cli_command(toml_path, n_ranks, printed),
         cwd=str(cwd),
         env=_cli_env(),
         capture_output=True,
@@ -264,8 +267,14 @@ def _mpirun_command(n_ranks: int, argv: list[str]) -> list[str]:
     return [_MPIRUN, "-n", str(n_ranks), *argv]
 
 
-def _cli_command(toml_path: Path, n_ranks: int) -> list[str]:
-    return _mpirun_command(n_ranks, [sys.executable, "-m", "jqmc.jqmc_cli", str(toml_path)])
+def _cli_argv(toml_path: Path, printed: Path | None = None) -> list[str]:
+    if printed is None:
+        return [sys.executable, "-m", "jqmc.jqmc_cli", str(toml_path)]
+    return [sys.executable, "-m", "tests.test_jqmc_kernel._printed_output", str(printed), str(toml_path)]
+
+
+def _cli_command(toml_path: Path, n_ranks: int, printed: Path | None = None) -> list[str]:
+    return _mpirun_command(n_ranks, _cli_argv(toml_path, printed))
 
 
 # Open MPI binds rank i to core i by default, and every ``mpirun`` numbers the
@@ -291,9 +300,9 @@ def _cli_env(**overrides: str) -> dict[str, str]:
     return env
 
 
-def _run_cli_concurrently(jobs: list[tuple[Path, Path]], *, n_ranks: int) -> list[subprocess.CompletedProcess]:
-    """Start every ``(toml_path, cwd)`` CLI job at once on this host and wait for all of them."""
-    cli_jobs = [([sys.executable, "-m", "jqmc.jqmc_cli", str(toml_path)], cwd) for toml_path, cwd in jobs]
+def _run_cli_concurrently(jobs: list[tuple[Path, Path, Path]], *, n_ranks: int) -> list[subprocess.CompletedProcess]:
+    """Start every ``(toml_path, cwd, printed)`` CLI job at once on this host and wait for all of them (see ``_run_cli``)."""
+    cli_jobs = [(_cli_argv(toml_path, printed), cwd) for toml_path, cwd, printed in jobs]
     return _run_mpirun_concurrently(cli_jobs, n_ranks=n_ranks)
 
 
@@ -451,8 +460,11 @@ class TestCLITwistDispatchSubprocess:
             toml = _write_toml(job_dir, ham_h5=str(ham_h5), ckpt_dir=str(ckpt_dir), restart=False)
             jobs.append((job, ckpt_dir, toml, job_dir))
 
-        results = _run_cli_concurrently([(toml, job_dir) for _, _, toml, job_dir in jobs], n_ranks=max(2, n_twist))
-        for (job, ckpt_dir, _, _), result in zip(jobs, results, strict=True):
+        jobs = [(job, ckpt_dir, toml, job_dir, job_dir / "printed.json") for job, ckpt_dir, toml, job_dir in jobs]
+        results = _run_cli_concurrently(
+            [(toml, job_dir, printed) for _, _, toml, job_dir, printed in jobs], n_ranks=max(2, n_twist)
+        )
+        for (job, ckpt_dir, _, job_dir, printed), result in zip(jobs, results, strict=True):
             out = result.stdout + result.stderr
             assert result.returncode == 0, f"concurrent jqmc CLI {job} exited {result.returncode}:\n{out}"
             assert "Twist-averaged dispatch" in out, (
@@ -467,18 +479,18 @@ class TestCLITwistDispatchSubprocess:
                     f"{job} twist_{ik:03d}.h5 missing.\nstdout+stderr:\n{out}"
                 )
             assert os.path.isfile(shared_state_path(str(ckpt_dir)))
-            # The BZ-mean E_TA appears in the final output, and jqmc.output_parser
-            # extracts it with one per-twist row per twist of the input (#308).
+            # The BZ-mean E_TA appears in the final output, and jqmc_output.jsonl (world rank 0 only)
+            # records it with one per-twist row per twist of the input (#308), and every line of the stdout.
             assert "E_TA" in out
-            parsed = output_parser.parse_twist_average_result(result.stdout)
-            assert parsed is not None, f"{job}: BZ-averaged energy not extracted"
+            (records,) = _output_json.read_runs(str(job_dir / _output_json.OUTPUT_FILENAME))
+            summary = assert_run_output(load_capture(str(printed)), records, f"{job} twist run")
+            twist_average = summary["twist_average"]
+            assert twist_average is not None, f"{job}: BZ-averaged energy not recorded"
             for name in ("energy", "energy_error", "s_twist"):
-                assert parsed[name] is not None and np.isfinite(parsed[name]), f"{job}: {name}"
-            assert [row["twist"] for row in parsed["per_twist"]] == list(range(n_twist)), f"{job}: per-twist rows"
-            for row in parsed["per_twist"]:
+                assert twist_average[name] is not None and np.isfinite(twist_average[name]), f"{job}: {name}"
+            assert [row["twist"] for row in twist_average["per_twist"]] == list(range(n_twist)), f"{job}: per-twist rows"
+            for row in twist_average["per_twist"]:
                 assert np.isfinite(row["energy"]) and np.isfinite(row["energy_error"]), f"{job}: twist {row['twist']}"
-            summary = output_parser.parse_jqmc_log(result.stdout, "mcmc")
-            assert summary["twist_average"] == parsed
 
     # ---------- end-to-end CLI: resume skips completed twists ----------
     @pytest.mark.heavy
@@ -517,7 +529,7 @@ class TestCLITwistDispatchSubprocess:
 
         # First run: fresh.
         toml1 = _write_toml(tmp_path, ham_h5=str(ham_h5), ckpt_dir=str(ckpt_dir), restart=False)
-        result1 = _run_cli(toml1, tmp_path, n_ranks=max(2, n_twist))
+        result1 = _run_cli(toml1, tmp_path, n_ranks=max(2, n_twist), printed=tmp_path / "printed_1.json")
         assert result1.returncode == 0, result1.stdout + result1.stderr
         _assert_twist_checkpoint_inputs(ham_h5, ckpt_dir, n_twist)
 
@@ -532,7 +544,7 @@ class TestCLITwistDispatchSubprocess:
         toml2 = _write_toml(tmp_path, ham_h5=str(ham_h5), ckpt_dir=str(ckpt_dir), restart=True)
         # A twist-averaged restart takes an omitted frozen key from the default, and says so.
         toml2.write_text(toml2.read_text().replace("mcmc_seed = 12345\n", ""))
-        result2 = _run_cli(toml2, tmp_path, n_ranks=max(2, n_twist))
+        result2 = _run_cli(toml2, tmp_path, n_ranks=max(2, n_twist), printed=tmp_path / "printed_2.json")
         out2 = result2.stdout + result2.stderr
         assert result2.returncode == 0, out2
         assert "The default value of mcmc_seed" in out2
@@ -542,6 +554,12 @@ class TestCLITwistDispatchSubprocess:
             "resume re-wrote completed twists -- the checkpoint-mtime invariance failed.\n--- second run ---\n" + out2
         )
         outputs = [result1.stdout + result1.stderr, out2]
+        # jqmc_output.jsonl holds both runs, each with the values of every line of its stdout.
+        runs = _output_json.read_runs(str(tmp_path / _output_json.OUTPUT_FILENAME))
+        assert len(runs) == 2
+        for index, (records, result) in enumerate(zip(runs, (result1, result2), strict=True), start=1):
+            events = load_capture(str(tmp_path / f"printed_{index}.json"))
+            assert assert_run_output(events, records, f"{kind} twist run")["job_type"] == "mcmc"
         mode = "mixed" if is_mixed_precision_enabled() else "full"
         for output in outputs:
             assert f"**section:precision**\n  mode={mode}\n" in output

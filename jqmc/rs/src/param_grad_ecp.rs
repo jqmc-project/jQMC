@@ -40,11 +40,10 @@ use numpy::ndarray::{Array1, Array2, ArrayView2};
 
 use crate::coulomb_potential::legendre;
 use crate::data::{JastrowData, JastrowOneBodyData, JastrowTwoBodyData};
-use crate::determinant::{compute_geminal_all_elements, inverse, GeminalData, OrbData};
+use crate::determinant::{compute_geminal_all_elements, GeminalData, OrbData};
 use crate::param_grad::{
-    grad_j1_param, grad_j2_param, grad_j3_jmatrix, grad_ln_det_lambda_from_orb,
-    grad_ln_det_mo_from_ao, j1_param_move_delta, j2_param_row, j2_partners,
-    j3_jmatrix_mesh_increment, j3_mesh_column_changes, mesh_positions,
+    grad_ln_det_lambda_from_orb, grad_ln_det_mo_from_ao, j1_param_move_delta, j2_param_row,
+    j2_partners, j3_jmatrix_mesh_increment, j3_mesh_column_changes, mesh_positions,
 };
 use crate::param_grad_basis;
 use crate::param_grad_dtn::{DtnMovedOk, DtnOkData};
@@ -54,18 +53,20 @@ use crate::param_grad_dtn::{DtnMovedOk, DtnOkData};
 /// its derivative equals `compute_grad_e_L` (which differentiates the NN e_L).
 pub(crate) const NN_DEFAULT: usize = 1;
 
-/// One mesh point: its non-local weight `V_grid` and the single-electron
+/// One mesh point: its non-local weight `V_grid`, the same weight without the
+/// determinant ratio (`v_weight`, so `v_grid = v_weight * d`), and the single-electron
 /// displacement (which spin, which electron, new Cartesian position).
 pub(crate) struct MeshPoint {
     pub v_grid: f64,
+    pub v_weight: f64,
     pub is_up: bool,
     pub idx: usize,
     pub pos: [f64; 3],
 }
 
-/// Enumerate the non-local ECP mesh (full-recompute path, 1:1 with
-/// `compute_ecp_nonlocal_parts_all_pairs`'s `geminal_inv=None` branch),
-/// collecting per-grid weights and displaced configs. Returns `(mesh, sumV)`.
+/// Enumerate the non-local ECP mesh using the same single-move determinant and
+/// Jastrow ratios as `compute_ecp_nonlocal_parts_all_pairs`, collecting per-grid
+/// weights and displaced configs. Returns `(mesh, sumV)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_mesh(
     geminal: &GeminalData,
@@ -103,27 +104,32 @@ pub(crate) fn collect_mesh(
     // full per-point recompute. Home-cell-wrap the base + mesh AO evals
     // (identity for molecular / PW), keeping the RAW geometry for the Legendre
     // angle and the min-image Jastrow ratios -- exactly the value path's split. ----
-    let r_up_ao = crate::atomic_orbital::wrap_r(&geminal.orb_up.aos, r_up);
-    let r_dn_ao = crate::atomic_orbital::wrap_r(&geminal.orb_dn.aos, r_dn);
+    let r_up_ao = geminal
+        .orb_up
+        .wrap_electrons(r_up)
+        .unwrap_or_else(|| r_up.to_owned());
+    let r_dn_ao = geminal
+        .orb_dn
+        .wrap_electrons(r_dn)
+        .unwrap_or_else(|| r_dn.to_owned());
     let r_up_ao_v = r_up_ao.view();
     let r_dn_ao_v = r_dn_ao.view();
     let det_state = crate::determinant::init_det_ratio_state(geminal, &r_up_ao_v, &r_dn_ao_v);
-    let ginv = crate::determinant::inverse(
+    let ginv = crate::determinant::geminal_inverse_guarded(
         &compute_geminal_all_elements(geminal, &r_up_ao_v, &r_dn_ao_v).view(),
     );
     // Fast single-move Jastrow-ratio state for the J3 channel (built on the wrapped
     // base orbitals, matching the wrapped mesh orbitals used per point below).
+    // The J3 orbitals wrap with the J3 leaf's own cell, not the determinant's (a
+    // periodic pGTO J3 beside a B-spline / PW determinant, #1282).
     let j3_ratio_state = j3.map(|(orb, jm)| {
-        let au = orb.compute(&r_up_ao_v);
-        let ad = orb.compute(&r_dn_ao_v);
+        let ruw = orb.wrap_electrons(r_up).unwrap_or_else(|| r_up.to_owned());
+        let rdw = orb.wrap_electrons(r_dn).unwrap_or_else(|| r_dn.to_owned());
+        let au = orb.compute(&ruw.view());
+        let ad = orb.compute(&rdw.view());
         (
             jm,
-            crate::jastrow_factor::init_j3_ratio_state_with_policy(
-                jm,
-                &au.view(),
-                &ad.view(),
-                jastrow.precision_policy.is_f32("jastrow_ratio"),
-            ),
+            crate::jastrow_factor::init_j3_ratio_state(jm, &au.view(), &ad.view()),
         )
     });
     // rel = R - r_e, Wigner-Seitz minimum-imaged under PBC (else raw Euclidean).
@@ -216,7 +222,9 @@ pub(crate) fn collect_mesh(
                     mesh_pts[[v, 2]] = pos[2];
                 }
                 // Home-cell-wrap the mesh points for the AO evals ONLY.
-                let mesh_pts_w = crate::atomic_orbital::wrap_r(&orb.aos, &mesh_pts.view());
+                let mesh_pts_w = orb
+                    .wrap_electrons(&mesh_pts.view())
+                    .unwrap_or_else(|| mesh_pts.clone());
                 let orb_mesh = orb.compute(&mesh_pts_w.view());
                 // Batched rank-1 factors: up move => row i changed, ratio =
                 // 1 + v*G^{-1}[:,i]; dn move => col i changed, ratio = 1 + G^{-1}[i,:]*u.
@@ -235,7 +243,12 @@ pub(crate) fn collect_mesh(
                         &orb_mesh.view(),
                     )
                 };
-                let j3_mesh = j3.map(|(orb3, _)| orb3.compute(&mesh_pts_w.view()));
+                let j3_mesh = j3.map(|(orb3, _)| {
+                    let wrapped = orb3
+                        .wrap_electrons(&mesh_pts.view())
+                        .unwrap_or_else(|| mesh_pts.clone());
+                    orb3.compute(&wrapped.view())
+                });
                 let dtn_mesh: Option<Vec<f64>> = jastrow.dtn.as_ref().map(|dtn| {
                     let mut o = vec![0.0_f64; nv];
                     crate::dtn::compute_dtn_ratio_mesh(
@@ -270,11 +283,12 @@ pub(crate) fn collect_mesh(
                     if let Some(dr_dtn) = &dtn_mesh {
                         jfac *= dr_dtn[v];
                     }
-                    let vg =
-                        v_l * ((2 * l + 1) as f64) * legendre(l, cosv[v]) * weights[v] * jfac * dr;
+                    let vw = v_l * ((2 * l + 1) as f64) * legendre(l, cosv[v]) * weights[v] * jfac;
+                    let vg = vw * dr;
                     sum_v += vg;
                     mesh.push(MeshPoint {
                         v_grid: vg,
+                        v_weight: vw,
                         is_up,
                         idx: i,
                         pos: poss[v],
@@ -313,18 +327,6 @@ fn outer(a: &Array1<f64>, b: &Array1<f64>) -> Array2<f64> {
     o
 }
 
-/// Near-singular fallback threshold on the single-move det ratio `d = det_new/det_base`.
-/// The Sherman-Morrison-incremental O_k divides the rank-1 correction by `d`; below
-/// `sqrt(eps)` (the classical half-mantissa rank-1-update conditioning bound) the moved
-/// geminal is within fp resolution of singular, so we defer THAT candidate to the fresh
-/// per-point rebuild (the pre-optimization path). Derived from `f64::EPSILON`, not a
-/// tuned/measured constant. In practice ECP mesh moves land near the ECP shell (well away
-/// from geminal nodes) so `d = O(1)` and the guard never fires on physical fixtures.
-#[inline]
-fn sm_singular_guard() -> f64 {
-    f64::EPSILON.sqrt()
-}
-
 /// Upper fallback threshold on `|d|`, from the base geminal's conditioning (both the
 /// dlambda and the dC SM reduces). The SM increment is built from the SINGLE base
 /// inverse, whose fp64 error is ~`eps * kappa(G_base)` relative; the rank-1 fold
@@ -335,12 +337,12 @@ fn sm_singular_guard() -> f64 {
 /// SD configurations (dC reduce, fp64): kappa=6.3e6 with one |d|=3.7e3 candidate gave
 /// a 7.2e-6 relative SM-vs-rebuild gap (model 5.1e-6); 10 of 12 such configurations
 /// were 3e-5..4e-4 off, while 1-ulp changes of the MO coefficients moved the rebuild
-/// by < 1e-8 and the SM result by up to 5e-4. Holding the error to the same
-/// half-mantissa budget as the lower guard (`eps * kappa * |d| <= sqrt(eps)`) gives
+/// by < 1e-8 and the SM result by up to 5e-4. Holding the error to the half-mantissa
+/// budget (`eps * kappa * |d| <= sqrt(eps)`) gives
 /// `|d| <= 1 / (sqrt(eps) * kappa_1)`, with the O(N^2) 1-norm estimate
 /// `kappa_1 = ||G||_1 ||G^{-1}||_1 >= 1` from the matrices already formed. Above it
 /// THAT candidate takes the fresh per-point rebuild; a non-finite estimate (exactly
-/// singular base) sends every candidate there, as the non-finite `d` already did.
+/// singular base) sends every candidate there.
 /// Derived from `f64::EPSILON`, not tuned. A well-conditioned base with ECP moves
 /// (`|d| = O(1)`) stays far below it, so the hot path is unchanged.
 fn sm_large_ratio_guard(g: &Array2<f64>, ginv: &Array2<f64>) -> f64 {
@@ -359,26 +361,14 @@ fn sm_large_ratio_guard(g: &Array2<f64>, ginv: &Array2<f64>) -> f64 {
 }
 
 /// True when mesh candidate `d` may use the SM increment; otherwise it takes the
-/// fresh per-point rebuild. `lower` is [`sm_effective_guard`] (`+inf` under the
-/// test-only force-rebuild hook), `upper` is [`sm_large_ratio_guard`] of the base.
+/// fresh per-point rebuild. `upper` is [`sm_large_ratio_guard`] of the base. There is
+/// no lower bound: the SM increment is weighted by the ratio-free `v_weight`
+/// (`v_grid / d` without the division), i.e. it is `v_weight * d(det G'/det G)/dtheta`,
+/// which stays finite and exact as `d -> 0` (a candidate on a node of the moved
+/// geminal), so no inverse or log-determinant of a singular moved matrix is formed.
 #[inline]
-fn sm_ratio_ok(dj: f64, lower: f64, upper: f64) -> bool {
-    dj.is_finite() && dj.abs() >= lower && dj.abs() <= upper
-}
-
-/// Effective guard, honoring the test-only `JQMC_ECP_OK_FORCE_REBUILD` hook: when
-/// set, the guard is `+inf` so EVERY mesh candidate takes the fresh per-point rebuild
-/// branch (the exact pre-optimization O_k reduce). Lets an A/B test compare the SM-
-/// incremental fast path against the per-point reference on identical inputs -- incl.
-/// a near-singular probe -- with no numeric drift beyond fp association. Read once per
-/// param-grad call (never per mesh point), so it is off the hot path.
-#[inline]
-fn sm_effective_guard() -> f64 {
-    if std::env::var_os("JQMC_ECP_OK_FORCE_REBUILD").is_some() {
-        f64::INFINITY
-    } else {
-        sm_singular_guard()
-    }
+fn sm_ratio_ok(dj: f64, upper: f64) -> bool {
+    dj.is_finite() && dj.abs() <= upper
 }
 
 /// `dV_ecp(non-local)/dlambda`, shape == `lambda`.
@@ -434,6 +424,8 @@ pub fn grad_ecp_lambda(
     // Dn-move (col i of B changes; E=A*lam_p, w=E*db, gc2=G^{-1}w):
     //   d = 1 + gc2[i],  h2 = [db - B*gc2[:n_dn] | -gc2[n_dn:]],  c2 = P[i,:] (fixed),
     //   contribution = outer(P[i,:], Sum_mp v_grid/d * h2_mp).
+    // `v_grid = v_weight * d`, so `v_grid * c` and `v_grid / d` are evaluated with the
+    // ratio-free `v_weight` (no division by d): finite and exact on a node (d = 0).
     // Per-candidate cost = a few (M x k) GEMMs; NO per-point O(N^3) inverse.
     let _ = sum_v;
     // Home-cell wrap for the AO evals, 1:1 `collect_mesh` (which wraps its own base
@@ -441,8 +433,14 @@ pub fn grad_ecp_lambda(
     // electron coordinate before an AO eval; the truncated image sum is enumerated
     // relative to the home cell, so a RAW coordinate outside it falls beyond the
     // static tiling and the AO collapses. Identity for molecular / pure PW.
-    let r_up_w = crate::atomic_orbital::wrap_r(&geminal.orb_up.aos, r_up);
-    let r_dn_w = crate::atomic_orbital::wrap_r(&geminal.orb_dn.aos, r_dn);
+    let r_up_w = geminal
+        .orb_up
+        .wrap_electrons(r_up)
+        .unwrap_or_else(|| r_up.to_owned());
+    let r_dn_w = geminal
+        .orb_dn
+        .wrap_electrons(r_dn)
+        .unwrap_or_else(|| r_dn.to_owned());
     // EXACT (un-screened) AO eval: this output is indexed BY lambda/AO, so a
     // LEPSBAS-screened row would land as an exact 0.0 where XLA has a small non-zero.
     let o_up0 = geminal.orb_up.compute_exact(&r_up_w.view()); // (M_up, N_up)
@@ -474,19 +472,18 @@ pub fn grad_ecp_lambda(
         .slice_mut(numpy::ndarray::s![.., n_dn..])
         .assign(&lam_u);
     let g = a.dot(&d_mat); // G (N_up, N_up)
-    let ginv = inverse(&g.view());
+    let ginv = crate::determinant::geminal_inverse_guarded(&g.view());
     let p_base = ginv.dot(&a); // P = G^{-1} A (N_up, M_up)
     let e_mat = a.dot(&lam_p); // E = A lam_p (N_up, M_dn)
-    let guard = sm_effective_guard();
     let upper = sm_large_ratio_guard(&g, &ginv);
 
     let n_up_e = r_up.nrows();
     let n_dn_e = r_dn.nrows();
-    let mut buckets: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_up_e + n_dn_e];
+    let mut buckets: Vec<Vec<(usize, f64, f64)>> = vec![Vec::new(); n_up_e + n_dn_e];
     let mut pts: Vec<Vec<[f64; 3]>> = vec![Vec::new(); n_up_e + n_dn_e];
     for mp in &mesh {
         let e = if mp.is_up { mp.idx } else { n_up_e + mp.idx };
-        buckets[e].push((pts[e].len(), mp.v_grid));
+        buckets[e].push((pts[e].len(), mp.v_grid, mp.v_weight));
         pts[e].push(mp.pos);
     }
     for e in 0..(n_up_e + n_dn_e) {
@@ -510,11 +507,15 @@ pub fn grad_ecp_lambda(
         // `MeshPoint::pos` is the RAW mesh point (the min-image Jastrow/DTN ratios and
         // the Legendre angle need it raw); wrap it for the AO eval only, exactly as
         // `collect_mesh` does with `mesh_pts_w`.
-        let ptmat_w = crate::atomic_orbital::wrap_r(&orb.aos, &ptmat.view());
+        let ptmat_w = orb
+            .wrap_electrons(&ptmat.view())
+            .unwrap_or_else(|| ptmat.clone());
         let orb_mesh = orb.compute_exact(&ptmat_w.view()); // (M_x, k)
         let mut vgc = vec![0.0_f64; k];
-        for &(j, vg) in &buckets[e] {
+        let mut vwc = vec![0.0_f64; k];
+        for &(j, vg, vw) in &buckets[e] {
             vgc[j] = vg;
+            vwc[j] = vw;
         }
         if is_up {
             // delta = orb_mesh - o_up0[:,idx]  (M_up, k)
@@ -545,9 +546,9 @@ pub fn grad_ecp_lambda(
                 for al in 0..n_up {
                     dj += g_col[al] * v[[al, x]];
                 }
-                if sm_ratio_ok(dj, guard, upper) {
+                if sm_ratio_ok(dj, upper) {
                     n_sm += 1;
-                    let inv = vgc[x] / dj;
+                    let inv = vwc[x];
                     for al in 0..m_up {
                         c_e[al] += inv * (delta[[al, x]] - z[[al, x]]);
                     }
@@ -580,9 +581,9 @@ pub fn grad_ecp_lambda(
             let (mut n_sm, mut n_rb) = (0_u64, 0_u64);
             for x in 0..k {
                 let dj = 1.0 + g_col2[[idx, x]];
-                if sm_ratio_ok(dj, guard, upper) {
+                if sm_ratio_ok(dj, upper) {
                     n_sm += 1;
-                    let inv = vgc[x] / dj;
+                    let inv = vwc[x];
                     for t in 0..m_dn {
                         h_e[t] += inv * (delta[[t, x]] - y2[[t, x]]);
                     }
@@ -701,13 +702,20 @@ pub fn grad_ecp_mo(
     //   d = 1 + gc2[i],  Wg = W gc2,  dw = lam_p do,  y2 = a_dn gc2[:n_dn],
     //   dC_up += outer(Sum v_grid (dw - Wg)/d, a_up G^{-1}[i,:]),
     //   dC_dn += outer(GQ[i,:], Sum v_grid (dao - y2)/d).
-    // No per-point O(N^3) inverse; candidates with |d| < sqrt(eps) or
-    // |d| > 1/(sqrt(eps) kappa_1(G)) defer to the fresh rebuild (`sm_ratio_ok`).
+    // No per-point O(N^3) inverse. The `v_grid / d` factors are the ratio-free
+    // `v_weight`; candidates with |d| > 1/(sqrt(eps) kappa_1(G)) defer to the fresh
+    // rebuild (`sm_ratio_ok`).
     let _ = sum_v;
     // Home-cell wrap for the AO evals -- see `grad_ecp_lambda` above (same contract:
     // raw coords fall outside the static image tiling and collapse the AO).
-    let r_up_w = crate::atomic_orbital::wrap_r(&geminal.orb_up.aos, r_up);
-    let r_dn_w = crate::atomic_orbital::wrap_r(&geminal.orb_dn.aos, r_dn);
+    let r_up_w = geminal
+        .orb_up
+        .wrap_electrons(r_up)
+        .unwrap_or_else(|| r_up.to_owned());
+    let r_dn_w = geminal
+        .orb_dn
+        .wrap_electrons(r_dn)
+        .unwrap_or_else(|| r_dn.to_owned());
     // EXACT (un-screened) AO eval -- see `grad_ecp_lambda` (output indexed BY AO).
     let a_up0 = geminal.orb_up.eval_aos_exact(&r_up_w.view()); // (num_ao_up, N_up)
     let a_dn0 = geminal.orb_dn.eval_aos_exact(&r_dn_w.view()); // (num_ao_dn, N_dn)
@@ -737,20 +745,19 @@ pub fn grad_ecp_mo(
     // occupied MO rows.  Dense AGP/AGPn continues through the same helpers.
     let w = geminal.w_from_dn(&orb_dn0.view(), n_up);
     let g = orb_up0.t().dot(&w);
-    let ginv = inverse(&g.view());
+    let ginv = crate::determinant::geminal_inverse_guarded(&g.view());
     let q = geminal.up_t_times_paired(&orb_up0.view()); // (N_up, m_dn)
     let gou = w.dot(&ginv); // (m_up, N_up)
     let gq = ginv.dot(&q); // (N_up, m_dn)
-    let guard = sm_effective_guard();
     let upper = sm_large_ratio_guard(&g, &ginv);
 
     let n_up_e = r_up.nrows();
     let n_dn_e = r_dn.nrows();
-    let mut buckets: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_up_e + n_dn_e];
+    let mut buckets: Vec<Vec<(usize, f64, f64)>> = vec![Vec::new(); n_up_e + n_dn_e];
     let mut pts: Vec<Vec<[f64; 3]>> = vec![Vec::new(); n_up_e + n_dn_e];
     for mp in &mesh {
         let e = if mp.is_up { mp.idx } else { n_up_e + mp.idx };
-        buckets[e].push((pts[e].len(), mp.v_grid));
+        buckets[e].push((pts[e].len(), mp.v_grid, mp.v_weight));
         pts[e].push(mp.pos);
     }
     for e in 0..(n_up_e + n_dn_e) {
@@ -772,11 +779,15 @@ pub fn grad_ecp_mo(
             ptmat[[j, 2]] = p[2];
         }
         // RAW `MeshPoint::pos` wrapped for the AO eval only -- see `grad_ecp_lambda`.
-        let ptmat_w = crate::atomic_orbital::wrap_r(&orb.aos, &ptmat.view());
+        let ptmat_w = orb
+            .wrap_electrons(&ptmat.view())
+            .unwrap_or_else(|| ptmat.clone());
         let ao_mesh = orb.eval_aos_exact(&ptmat_w.view()); // (num_ao, k)
         let mut vgc = vec![0.0_f64; k];
-        for &(j, vg) in &buckets[e] {
+        let mut vwc = vec![0.0_f64; k];
+        for &(j, vg, vw) in &buckets[e] {
             vgc[j] = vg;
+            vwc[j] = vw;
         }
         if is_up {
             // dao = ao_mesh - a_up0[:,idx]  (num_ao_up, k)
@@ -812,9 +823,9 @@ pub fn grad_ecp_mo(
                 for al in 0..n_up {
                     dj += g_col[al] * v[[al, x]];
                 }
-                if sm_ratio_ok(dj, guard, upper) {
+                if sm_ratio_ok(dj, upper) {
                     n_sm += 1;
-                    let inv = vgc[x] / dj;
+                    let inv = vwc[x];
                     for r in 0..num_ao_up {
                         cu[r] += inv * (dao[[r, x]] - s[[r, x]]);
                     }
@@ -865,9 +876,9 @@ pub fn grad_ecp_mo(
             let (mut n_sm, mut n_rb) = (0_u64, 0_u64);
             for x in 0..k {
                 let dj = 1.0 + g_col2[[idx, x]];
-                if sm_ratio_ok(dj, guard, upper) {
+                if sm_ratio_ok(dj, upper) {
                     n_sm += 1;
-                    let inv = vgc[x] / dj;
+                    let inv = vwc[x];
                     for al in 0..m_up {
                         cu2[al] += inv * (dw[[al, x]] - wg[[al, x]]);
                     }
@@ -913,59 +924,6 @@ pub fn grad_ecp_mo(
 // each moved-electron mesh configuration. Molecular (Euclidean mesh) scope.
 // ============================================================================
 
-/// Scalar `dV_ecp(non-local)/dp` for a single-parameter Jastrow O_k `ok(r_up, r_dn)`.
-#[allow(clippy::too_many_arguments)]
-fn mesh_reduce_scalar<F>(
-    mesh: &[MeshPoint],
-    sum_v: f64,
-    r_up: &ArrayView2<f64>,
-    r_dn: &ArrayView2<f64>,
-    ok: F,
-) -> f64
-where
-    F: Fn(&ArrayView2<f64>, &ArrayView2<f64>) -> f64,
-{
-    let ok_base = ok(r_up, r_dn);
-    let mut acc = 0.0_f64;
-    for mp in mesh {
-        let o = if mp.is_up {
-            let m = with_moved(r_up, mp.idx, mp.pos);
-            ok(&m.view(), r_dn)
-        } else {
-            let m = with_moved(r_dn, mp.idx, mp.pos);
-            ok(r_up, &m.view())
-        };
-        acc += o * mp.v_grid;
-    }
-    acc - ok_base * sum_v
-}
-
-/// Array `dV_ecp(non-local)/dc` for a matrix-valued Jastrow O_k `ok(r_up, r_dn)`.
-fn mesh_reduce_array<F>(
-    mesh: &[MeshPoint],
-    sum_v: f64,
-    r_up: &ArrayView2<f64>,
-    r_dn: &ArrayView2<f64>,
-    ok: F,
-) -> Array2<f64>
-where
-    F: Fn(&ArrayView2<f64>, &ArrayView2<f64>) -> Array2<f64>,
-{
-    let ok_base = ok(r_up, r_dn);
-    let mut acc = Array2::<f64>::zeros(ok_base.dim());
-    for mp in mesh {
-        let o = if mp.is_up {
-            let m = with_moved(r_up, mp.idx, mp.pos);
-            ok(&m.view(), r_dn)
-        } else {
-            let m = with_moved(r_dn, mp.idx, mp.pos);
-            ok(r_up, &m.view())
-        };
-        acc += &(o * mp.v_grid);
-    }
-    acc - &(ok_base * sum_v)
-}
-
 /// `dV_ecp(non-local)/dJ1_param` (scalar).
 #[allow(clippy::too_many_arguments)]
 pub fn grad_ecp_j1(
@@ -985,7 +943,7 @@ pub fn grad_ecp_j1(
     grid_points: &ArrayView2<f64>,
     cell_nmax: Option<(&ArrayView2<f64>, i32)>,
 ) -> f64 {
-    let (mesh, sum_v) = collect_mesh(
+    let (mesh, _) = collect_mesh(
         geminal,
         jastrow,
         j3,
@@ -1002,11 +960,7 @@ pub fn grad_ecp_j1(
         cell_nmax,
         NN_DEFAULT,
     );
-    if crate::gfmc::ecp_param_force_reference() {
-        crate::gfmc::record_ecp_param_ok(Some(mesh.len() + 1));
-        return mesh_reduce_scalar(&mesh, sum_v, r_up, r_dn, |ru, rd| grad_j1_param(j1, ru, rd));
-    }
-    crate::gfmc::record_ecp_param_ok(None);
+    crate::gfmc::record_ecp_param_ok();
     mesh.iter()
         .map(|mp| mp.v_grid * j1_param_move_delta(j1, r_up, r_dn, mp.is_up, mp.idx, mp.pos))
         .sum()
@@ -1031,7 +985,7 @@ pub fn grad_ecp_j2(
     grid_points: &ArrayView2<f64>,
     cell_nmax: Option<(&ArrayView2<f64>, i32)>,
 ) -> f64 {
-    let (mesh, sum_v) = collect_mesh(
+    let (mesh, _) = collect_mesh(
         geminal,
         jastrow,
         j3,
@@ -1048,11 +1002,7 @@ pub fn grad_ecp_j2(
         cell_nmax,
         NN_DEFAULT,
     );
-    if crate::gfmc::ecp_param_force_reference() {
-        crate::gfmc::record_ecp_param_ok(Some(mesh.len() + 1));
-        return mesh_reduce_scalar(&mesh, sum_v, r_up, r_dn, |ru, rd| grad_j2_param(j2, ru, rd));
-    }
-    crate::gfmc::record_ecp_param_ok(None);
+    crate::gfmc::record_ecp_param_ok();
     mesh_reduce_j2_incremental(
         j2,
         r_up,
@@ -1114,7 +1064,7 @@ pub fn grad_ecp_j3(
     grid_points: &ArrayView2<f64>,
     cell_nmax: Option<(&ArrayView2<f64>, i32)>,
 ) -> Array2<f64> {
-    let (mesh, sum_v) = collect_mesh(
+    let (mesh, _) = collect_mesh(
         geminal,
         jastrow,
         Some((j3_orb, j3_jm)),
@@ -1131,13 +1081,7 @@ pub fn grad_ecp_j3(
         cell_nmax,
         NN_DEFAULT,
     );
-    if crate::gfmc::ecp_param_force_reference() {
-        crate::gfmc::record_ecp_param_ok(Some(mesh.len() + 1));
-        return mesh_reduce_array(&mesh, sum_v, r_up, r_dn, |ru, rd| {
-            grad_j3_jmatrix(j3_orb, ru, rd)
-        });
-    }
-    crate::gfmc::record_ecp_param_ok(None);
+    crate::gfmc::record_ecp_param_ok();
     // Same home-cell wrap + orbital evaluation as `grad_j3_jmatrix` (base electrons and
     // every candidate column, evaluated in ONE batched call), then the exact linear
     // one-column increment.
@@ -1366,4 +1310,42 @@ pub fn grad_ecp_j3_radial(
     }
     axpy(&mut acc, &base, -sum_v);
     acc
+}
+
+#[cfg(test)]
+mod sm_guard_tests {
+    use super::{sm_large_ratio_guard, sm_ratio_ok};
+    use numpy::ndarray::array;
+
+    /// The SM/rebuild decision of the ECP parameter reduce splits exactly at the
+    /// conditioning-aware upper bound `1 / (sqrt(eps) * kappa_1(G))`: below it (including
+    /// a node candidate, `d = 0`) the candidate takes the SM increment, above it and for a
+    /// non-finite ratio it takes the fresh rebuild; an exactly singular base (non-finite
+    /// `kappa_1`) sends every nonzero candidate to the rebuild. The integrated wiring of
+    /// this predicate to the rebuild is the `else` branch of each `sm_ratio_ok` call in
+    /// `grad_ecp_lambda` / `grad_ecp_mo`.
+    #[test]
+    fn sm_ratio_ok_splits_at_the_conditioning_upper_guard() {
+        // kappa_1 = ||G||_1 ||G^{-1}||_1 = 1.001 * 2000 for this triangular base.
+        let g = array![[1.0, 1.0], [0.0, 1.0e-3]];
+        let ginv = array![[1.0, -1.0e3], [0.0, 1.0e3]];
+        let upper = sm_large_ratio_guard(&g, &ginv);
+        let expected = 1.0 / (f64::EPSILON.sqrt() * 1.001 * 2000.0);
+        assert!(
+            (upper - expected).abs() <= 4.0 * f64::EPSILON * expected,
+            "{upper} vs {expected}"
+        );
+        let below = upper * (1.0 - 1.0e-9);
+        let above = upper * (1.0 + 1.0e-9);
+        for d in [0.0, 1.0e-300, 1.0, -1.0, below, -below] {
+            assert!(sm_ratio_ok(d, upper), "d = {d} must take the SM increment");
+        }
+        for d in [above, -above, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(!sm_ratio_ok(d, upper), "d = {d} must take the rebuild");
+        }
+        let singular_inv = array![[f64::INFINITY, 0.0], [0.0, 1.0]];
+        let upper_singular = sm_large_ratio_guard(&g, &singular_inv);
+        assert_eq!(upper_singular, 0.0);
+        assert!(!sm_ratio_ok(1.0, upper_singular));
+    }
 }

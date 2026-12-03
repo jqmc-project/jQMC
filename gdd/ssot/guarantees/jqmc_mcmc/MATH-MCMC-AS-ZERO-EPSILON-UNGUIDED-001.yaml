@@ -14,4 +14,7 @@ required_evidence:
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_mcmc_as_factor_robust.py::test_driver_walker_leaves_an_underflowing_state_at_zero_epsilon
     required_precision_modes: [full, mixed]
-    required_parameter_cases: [{rust: '0'}, {rust: '1'}]
+    required_parameter_cases: [{}]
+  - pytest_node: tests/test_jqmc_kernel/test_mcmc_as_factor_robust.py::test_driver_walker_leaves_an_underflowing_state_at_zero_epsilon_rust
+    required_precision_modes: [full]
+    required_parameter_cases: [{}]

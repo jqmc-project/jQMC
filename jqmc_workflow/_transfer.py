@@ -38,6 +38,7 @@ The client is always localhost, so only server_machine_name is required.
 import fnmatch
 import glob
 import os
+import posixpath
 import shlex
 from logging import getLogger
 
@@ -46,14 +47,51 @@ from .machine import Machines_handler, get_machine
 logger = getLogger("jqmc-workflow").getChild(__name__)
 
 
+def _server_path_under_root(local_path: str, local_root: str, server_root: str) -> str | None:
+    """Map *local_path* to the server by its path components below *local_root*.
+
+    The part of *local_path* below *local_root* is joined onto *server_root*
+    (with POSIX separators, as the server is reached over SSH/SFTP).  Both
+    roots are normalized first, so containment is decided per path
+    component: a sibling sharing a name prefix with the root (``<root>-backup``)
+    or a path that merely contains the root string is not under the root.
+
+    Returns:
+        str | None: The server path, or ``None`` when *local_path* is neither
+        *local_root* itself nor below it.
+    """
+    root = os.path.normpath(os.path.abspath(local_root))
+    rel = os.path.relpath(os.path.normpath(os.path.abspath(local_path)), root)
+    if rel == os.pardir or rel.startswith(os.pardir + os.sep) or os.path.isabs(rel):
+        return None
+    server_root = posixpath.normpath(server_root)
+    if rel == os.curdir:
+        return server_root
+    return posixpath.join(server_root, *rel.split(os.sep))
+
+
 class Data_transfer:
-    """Convenience layer over Machines_handler for local <-> remote transfers.
+    """Map workflow file operations between localhost and a configured server.
+
+    Remote paths preserve the local path below the ``localhost`` workspace
+    root, joined onto the server's ``workspace_root``. Mapping normalizes
+    absolute local path components; it does not resolve symbolic links.
+    The local root defaults to the user's home directory when the localhost
+    entry or its workspace root is unavailable.
+
+    Uploads and downloads copy their source, overwrite matching destination
+    files, and retain unrelated destination entries. Operations are not
+    transactional: an error does not roll back earlier copies or deletions.
+    The server ``Machine`` is process-shared; ``ssh_close()`` is a no-op,
+    and ``close_all_machines()`` owns final connection shutdown.
 
     Args:
         server_machine_name (str):
-            Name of the server machine as defined in ~/.jqmc_setting/machine_data.yaml.
+            Server entry in ``~/.jqmc_setting/machine_data.yaml``.
         safe_mode (bool):
-            If True, verify root directories exist before transfer.
+            Before uploading, check that the server root is a directory if
+            it is nonempty, even for a local server. Downloads and
+            cleanup do not perform this additional check.
     """
 
     def __init__(self, server_machine_name: str, safe_mode: bool = False):
@@ -88,19 +126,38 @@ class Data_transfer:
     # -- put (local -> remote) --------------------------------------
 
     def put_objects(self, from_objects=None, exclude_patterns=None, *, work_dir=None):
-        """Upload files from *work_dir* to the corresponding remote directory.
+        """Copy local files or directories to their mapped server paths.
+
+        A local server performs no transfer, after the optional safe-mode
+        root check. For a remote server, both *work_dir* and each selected
+        source must map below the configured localhost workspace root.
 
         Args:
             from_objects (list[str], optional):
-                Basenames or glob patterns of files to upload.  When empty,
-                the entire *work_dir* is synced.
+                File or directory paths, or local glob patterns, resolved
+                relative to *work_dir*. Absolute paths are also accepted
+                under the local root. ``None`` or an empty list copies the
+                whole directory tree. Glob expansion is not recursive;
+                selected directories are copied recursively. Unmatched
+                globs and missing literal paths under the root are skipped.
             exclude_patterns (list[str], optional):
-                Glob patterns to exclude from the transfer.
+                Regular expressions matched with ``re.match`` against file
+                basenames and entries encountered inside copied directories.
+                Matching directory entries exclude their entire subtree;
+                a selected directory's own basename is not checked.
             work_dir (str, optional):
-                Local directory that maps to the remote workspace.  When
-                *None*, falls back to ``os.getcwd()`` for backward
-                compatibility, but callers should always pass this
-                explicitly.
+                Local directory whose relative path below the localhost
+                workspace root determines the remote counterpart. Relative
+                paths use the current directory; ``None`` or an empty string
+                uses ``os.getcwd()``. Pass explicitly for concurrent jobs.
+
+        Raises:
+            ValueError: The remote workspace root is unset, or *work_dir*
+                or a selected source lies outside the local workspace root.
+            FileNotFoundError: Safe mode cannot find a nonempty configured
+                server root as a directory.
+
+        Transfer exceptions propagate; earlier copies are not rolled back.
         """
         from_objects = from_objects or []
         exclude_patterns = exclude_patterns or []
@@ -121,13 +178,13 @@ class Data_transfer:
         if server_root is None:
             raise ValueError("server workspace_root is not configured.")
 
-        if local_root and local_root not in local_cwd:
+        server_dir = _server_path_under_root(local_cwd, local_root, server_root)
+        if server_dir is None:
             raise ValueError(f"work_dir ({local_cwd}) is not under local root ({local_root}). Cannot map paths to remote.")
 
         if not from_objects:
             # Sync entire work_dir
             client_dir = local_cwd
-            server_dir = local_cwd.replace(local_root, server_root)
             self.machine_handler.put_dir(
                 from_dir=client_dir,
                 to_dir=server_dir,
@@ -144,7 +201,9 @@ class Data_transfer:
 
             for obj_abs in expanded:
                 from_path = obj_abs
-                to_path = obj_abs.replace(local_root, server_root)
+                to_path = _server_path_under_root(obj_abs, local_root, server_root)
+                if to_path is None:
+                    raise ValueError(f"{obj_abs} is not under local root ({local_root}). Cannot map paths to remote.")
                 if os.path.isfile(from_path):
                     self.machine_handler.put(
                         from_file=from_path,
@@ -161,24 +220,45 @@ class Data_transfer:
     # -- get (remote -> local) --------------------------------------
 
     def get_objects(self, from_objects=None, exclude_patterns=None, *, work_dir=None, optional_patterns=None):
-        """Download files from the remote directory to *work_dir*.
+        """Copy objects from the mapped server directory into *work_dir*.
+
+        A local server returns without validating or copying files. Remote
+        downloads require *work_dir* to map below the localhost workspace
+        root. The server source and unrelated local entries are retained.
 
         Args:
             from_objects (list[str], optional):
-                Basenames or glob patterns of files to download.  When
-                empty, the entire remote directory is synced.
+                Literal file/directory paths relative to the mapped remote
+                directory, or glob patterns. ``None`` or an empty list copies
+                the whole directory tree. Globs match only top-level entry
+                basenames; directory components in a glob are ignored.
+                Selected directories are copied recursively. An unmatched
+                glob requests nothing, and an ``OSError`` while listing
+                entries for a glob is treated as an empty match.
             exclude_patterns (list[str], optional):
-                Glob patterns to exclude from the transfer.
+                Regular expressions matched with ``re.match`` against file
+                basenames and entries encountered inside copied directories.
+                Matching directory entries exclude their entire subtree;
+                a selected directory's own basename is not checked.
             work_dir (str, optional):
-                Local directory that maps to the remote workspace.  When
-                *None*, falls back to ``os.getcwd()`` for backward
-                compatibility, but callers should always pass this
-                explicitly.
+                Local directory that identifies the remote counterpart and
+                receives downloaded objects at the same relative paths.
+                Relative paths use the current directory; ``None`` or an
+                empty string uses ``os.getcwd()``. Pass explicitly for
+                concurrent jobs.
             optional_patterns (list[str], optional):
-                Basenames or glob patterns of files that are non-essential.
-                When a file matching one of these patterns is missing on
-                the server, a warning is logged instead of raising
-                ``FileNotFoundError``.
+                ``fnmatch`` patterns applied to each requested object name
+                after glob expansion. A missing matching object is skipped
+                with a warning. These patterns do not suppress errors while
+                copying an existing object or the whole directory tree.
+
+        Raises:
+            ValueError: The remote workspace root is unset, or *work_dir*
+                lies outside the local workspace root.
+            FileNotFoundError: A requested remote object is missing and
+                matches no optional pattern.
+
+        Transfer exceptions propagate; earlier copies are not rolled back.
         """
         from_objects = from_objects or []
         exclude_patterns = exclude_patterns or []
@@ -195,11 +275,11 @@ class Data_transfer:
             raise ValueError("server workspace_root is not configured.")
 
         local_cwd = os.path.abspath(work_dir) if work_dir else os.path.abspath(os.getcwd())
-        if local_root and local_root not in local_cwd:
+        server_dir = _server_path_under_root(local_cwd, local_root, server_root)
+        if server_dir is None:
             raise ValueError(f"work_dir ({local_cwd}) is not under local root ({local_root}).")
 
         client_dir = local_cwd
-        server_dir = local_cwd.replace(local_root, server_root)
 
         if not from_objects:
             self.machine_handler.get_dir(
@@ -230,7 +310,8 @@ class Data_transfer:
                         logger.warning(f"Optional file not found on server (skipped): {from_path}")
                         continue
                     raise FileNotFoundError(f"{from_path} not found on server.")
-                to_path = from_path.replace(server_root, local_root)
+                # The local counterpart of from_path, relative to the mapped directories.
+                to_path = os.path.join(client_dir, posixpath.relpath(from_path, server_dir))
                 if self.server_machine.is_file(file_name=from_path):
                     self.machine_handler.get(
                         from_file=from_path,
@@ -253,23 +334,35 @@ class Data_transfer:
         work_dir: str | None = None,
         protected_basenames: "frozenset[str] | set[str] | None" = None,
     ) -> None:
-        """Delete files matching *patterns* from local and (if remote) server.
+        """Delete matching local files, then attempt remote cleanup.
 
-        Matching is **recursive** -- each pattern is applied to *work_dir*
-        and all of its subdirectories (e.g. ``_pilot/``, ``_pilot_a/``).
+        Local cleanup runs even for a local server or an unmappable remote
+        directory. Only files are deleted; matching directories are retained.
+        Local filesystem errors propagate and prevent the remote phase.
+        Earlier deletions are not rolled back.
+
+        For a remote server, cleanup uses the same relative directory below
+        its workspace root. An unset server root or a *work_dir* outside the
+        local root produces a warning and skips remote cleanup. Each remote
+        command failure is logged as a warning, then the next pattern is
+        attempted; remote failure does not undo local cleanup.
 
         Args:
             patterns (list[str]):
-                Glob patterns relative to *work_dir* (e.g. ``["restart.h5",
-                "hamiltonian_opt*.h5"]``).  Each pattern is searched in
-                the top-level directory **and** all subdirectories.
+                Patterns expanded locally as ``work_dir/**/pattern`` with
+                recursive globbing. Remote cleanup uses ``find -name`` at
+                every depth. Basename patterns such as ``restart.h5`` or
+                ``hamiltonian_data_opt_step_*.h5`` can be used in both phases.
+                Patterns with no matching files do nothing.
             work_dir (str, optional):
-                Local directory.  When *None*, falls back to ``os.getcwd()``.
-            protected_basenames (frozenset[str], optional):
-                Basenames that must never be deleted, even when matched by
-                a pattern.  Used by :meth:`Workflow._cleanup_files` to
-                preserve ``workflow_state.toml`` against over-broad
-                patterns like ``"*.toml"``.
+                Local cleanup directory and the basis for remote mapping.
+                Relative paths use the current directory; ``None`` or an
+                empty string uses ``os.getcwd()``.
+            protected_basenames (frozenset[str] | set[str], optional):
+                Basenames to retain at every depth, such as
+                ``workflow_state.toml``. Local comparisons are exact;
+                remote protection uses ``find -name``. The caller supplies
+                the protected names; none are added automatically.
         """
         local_cwd = os.path.abspath(work_dir) if work_dir else os.path.abspath(os.getcwd())
         protected = frozenset(protected_basenames or ())
@@ -296,11 +389,11 @@ class Data_transfer:
             logger.warning("Cleanup: server workspace_root not configured; skipping remote cleanup.")
             return
 
-        if local_root and local_root not in local_cwd:
+        server_dir = _server_path_under_root(local_cwd, local_root, server_root)
+        if server_dir is None:
             logger.warning(f"Cleanup: work_dir ({local_cwd}) is not under local root ({local_root}). Skipping remote cleanup.")
             return
 
-        server_dir = local_cwd.replace(local_root, server_root)
         # Build a `find ... -name X ! -name P1 ! -name P2 ... -delete` clause
         # so protected files are spared remotely as well.
         protect_clause = " ".join(f"! -name {shlex.quote(p)}" for p in sorted(protected))

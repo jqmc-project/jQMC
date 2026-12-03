@@ -1,0 +1,21 @@
+id: MATH-DET-MO-GEMINAL-BASIS-STEP-001
+kind: mathematical
+name: The re-expression after a basis step keeps an SD up to a constant factor
+plain_language: >-
+  lambda_basis_exp and lambda_basis_coeff steps on an SD_data geminal change the Gaussian basis with the MO coefficients
+  fixed, and the occupied rows are then Loewdin re-orthonormalized in the updated AO overlap (two-stage for a
+  time-reversal open shell), checked against compute_overlap_matrix of the new basis. For a closed shell, independent
+  spins, a time-reversal open shell and a complex twist, each determinant changes by a constant factor only: the
+  determinant ratio to the fixed-coefficient geminal in the new basis is the same at every electron configuration, and the
+  new rows are continuous with the old ones in the row-coherence measure of vmc average-wf.
+verdict_methods: [VM-MATH-REVIEWED-IDENTITY-001]
+required_evidence:
+- verdict_method: VM-MATH-REVIEWED-IDENTITY-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_mo_geminal_basis_step.py::test_sd_basis_step_reorthonormalizes_and_keeps_the_determinant_up_to_a_constant
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {case: h2-closed-shell}
+    - {case: n-independent-spin}
+    - {case: n-time-reversal-open-shell}
+    - {case: h4-twist-complex}

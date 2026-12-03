@@ -190,8 +190,10 @@ The four optimization flags are:
 | `opt_lambda_basis_exp` | Exponents of geminal AOs |
 | `opt_lambda_basis_coeff` | Contraction coefficients of geminal AOs |
 
-Radial parameters are shared per shell: the optimizer sees one exponent and one coefficient per shell primitive, not one per AO. Shell-mates remain equal after updates. All selected basis parameters are optimized simultaneously; there is no signal-to-noise filter or parameter-count selection.
+Radial parameters are shared per shell: the optimizer sees one exponent and one coefficient per shell primitive, not one per AO. Shell-mates remain equal after updates. All selected basis parameters are optimized simultaneously; there is no signal-to-noise filter or parameter-count selection. Only Gaussian AO leaves own basis parameters: for a plane-wave or B-spline basis, whose functions are fixed by the cutoff or the spline grid, these flags are refused with an error; a Gaussian + plane-wave or Gaussian + B-spline composite is optimized through its Gaussian part.
 
-#### Restrictions
+With `time_reversal = true` the up- and down-spin orbitals share one AO basis, so each geminal basis parameter is one optimized parameter for both spins.
 
-* For an `AGP_data` input, `opt_lambda_basis_exp` and `opt_lambda_basis_coeff` cannot be combined with a positive `fix_geminal_rank`. The rank conversion uses an AO overlap matrix that would be invalidated by changing the AO radial basis. In a TOML input, `fix_geminal_rank = 0` is the sentinel for no rank conversion.
+The geminal basis can be optimized for `AGP_data` and `SD_data`. For an `SD_data` geminal, whose MO coefficients are orthonormal in the AO overlap, each basis step is followed by a re-orthonormalization of the occupied MO coefficients in the updated overlap, which changes the determinant by a constant factor only, and every stored contraction is kept at unit norm (sec. {ref}`subsec:ao_unit_norm`). An `AGPn_data` geminal is refused with an error, and so is an `AGP_data` input combined with a positive `fix_geminal_rank`, which would convert it to `AGPn_data`. In a TOML input, `fix_geminal_rank = 0` is the sentinel for no rank conversion.
+
+Known limitation: `opt_lambda_basis_exp` / `opt_lambda_basis_coeff` are refused for `AGPn_data`. After a basis step, an AGPn can be re-expressed exactly in natural orbitals that are orthonormal in the new overlap, but its diagonal-$\lambda$ form fixes those orbitals only up to a rotation among degenerate occupations, so near degenerate $\lambda$ the MO gauge cannot be kept continuous from step to step.

@@ -18,6 +18,9 @@ the derivative (block scale 1e2) on the twist Li fixture below, while the XLA
 route (``assemble._dV_ecp_dc``) was exact to the fp64 reference. On the
 issue-717 input this native error was part of the per-walker dE_L/dc mismatch
 that exceeded the strict mixed XLA--Rust pair on AMD EPYC.
+
+The Rust route now computes in fp64 only: this file checks the native derivative
+against XLA in full precision.
 """
 
 # Copyright (C) 2024- Kosuke Nakano
@@ -59,14 +62,11 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-import jqmc_rs
-from jqmc._precision import get_tolerance_min, is_mixed_precision_enabled
+from jqmc._precision import get_tolerance_min
 from jqmc.derivatives import assemble
 from jqmc.derivatives.bridge import _MASK_DEFAULTS, _reduce_c_param_grads
 from jqmc.jqmc_mcmc import _RsComplexPdCtx
-from tests._precision_fidelity import mixed_vs_full
 from tests.test_rs_kernel import test_batch_mesh_per_walker as per_walker
-from tests.test_rs_kernel._native_precision_fidelity import full_source_hamiltonian_factory
 from tests.test_rs_kernel._rs_fixtures import rs_ham
 from tests.test_rs_kernel.test_mcmc_observables import _geminal_inv, _is_complex, _walker_batch
 
@@ -109,28 +109,18 @@ def _ecp_mo_derivatives(ham):
 
 
 @pytest.mark.gdd_electron_configuration(mode="required", position_source="seeded-random")
-@pytest.mark.parametrize("backend", ["native", "xla"])
+@pytest.mark.parametrize("backend", ["native"])
 def test_twist_ecp_mo_derivative_matches_full_precision_rebuild(backend):
-    """Mixed twist ECP dV_nl/dMO equals the full rebuild at the strict float64 zone budget.
+    """The native twist ECP dV_nl/dMO equals XLA's at the strict float64 zone budget.
 
     ``twist_sphepgto_j12`` (lithium_k025.h5, bcc Li ccECP, k = (1/4, 1/4, 1/4),
     exp J1/J2), the three ``_walker_batch(seed=0)`` walkers and the three
     production rotations of ``test_batch_mesh_per_walker`` on the default Nv
-    mesh. In mixed the actual value comes from a Hamiltonian loaded from the
-    serialized full input under the mixed policy and the reference from an
-    independently loaded full Hamiltonian; the electron configurations must be
-    identical. In full both come from the same case (a consistency check).
+    mesh. The Rust route computes in fp64 only; the XLA mixed-against-full check
+    of this fixture is ``tests/test_jqmc_kernel/test_complex_ecp_mo_jastrow_ratio_zone_xla.py``.
     The derivative must be finite and live.
     """
-    if is_mixed_precision_enabled():
-        result, full = mixed_vs_full(
-            full_source_hamiltonian_factory(lambda: rs_ham(_PATTERN)),
-            _ecp_mo_derivatives,
-            configure_native=jqmc_rs.configure_native_precision,
-            native_policy_snapshot=jqmc_rs.native_precision_support,
-        )
-    else:
-        result = full = _ecp_mo_derivatives(rs_ham(_PATTERN))
+    result = full = _ecp_mo_derivatives(rs_ham(_PATTERN))
     np.testing.assert_array_equal(result["r_up"], full["r_up"])
     np.testing.assert_array_equal(result["r_dn"], full["r_dn"])
     actual = result[backend]

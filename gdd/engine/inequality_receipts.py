@@ -1,11 +1,9 @@
-"""Hand-written numerical inequalities as receipt-bearing comparison sites.
+"""Hand-written numerical inequalities as source-described comparison sites.
 
-A hand-written ``assert`` inequality is not a comparator call, so the call
-tracer in ``tolerance_runtime`` cannot observe its operands or tolerance. This
-module recognizes a small, reviewed set of source forms and replays exactly
-that form on the operand and tolerance values captured from the test frame when
-the comparison expression is entered. No test-source ``eval``, object method or
-production callable is executed; the replay uses NumPy on captured arrays.
+A hand-written ``assert`` inequality is not a comparator call, so its operands
+and tolerance are not described by a comparator signature. This module
+recognizes a small, reviewed set of source forms and names their operands and
+tolerance symbols. No test source is executed.
 
 Recognized forms (``<=`` or ``<``; tolerances are local names; operands are
 names, exact builtin-dict lookups with str/int keys, or numeric real/imag parts):
@@ -16,17 +14,15 @@ names, exact builtin-dict lookups with str/int keys, or numeric real/imag parts)
 - ``scaled-*``: the same bound with ``max(1., magnitude(B))`` or the full
   complex reference magnitude when the deviation uses its real/imag part.
 
-Explicit builtin float conversion of magnitudes is replayed. The source index
-may substitute an immediately preceding straight-line deviation/scale alias;
-the receipt additionally requires its captured value to equal the replay.
-Other reference scales, slices, custom mappings/properties and nonfinite values
-are rejected. Direct helper-call substitution retains its names-only grammar.
+The source index may substitute an immediately preceding straight-line
+deviation/scale alias. Other reference scales, slices and custom
+mappings/properties are not recognized. Direct helper-call substitution retains
+its names-only grammar.
 
 ``np.abs``/``np.absolute`` and builtin ``abs`` are accepted for the magnitude.
-Every other spelling is left unrecognized: it keeps its ordinary
-``numerical-bound`` observation and cannot be registered as an executable
-comparison (fail closed). This is not a claim that unrecognized inequalities
-are wrong, only that they are not yet receipt-certified.
+Every other spelling is left unrecognized: its site carries no comparison
+description and cannot be registered as an executable comparison (fail
+closed). This is not a claim that unrecognized inequalities are wrong.
 """
 
 # Copyright (C) 2024- Kosuke Nakano
@@ -64,12 +60,6 @@ are wrong, only that they are not yet receipt-certified.
 from __future__ import annotations
 
 import ast
-import copy
-from functools import lru_cache
-import hashlib
-import math
-from pathlib import Path
-from types import CodeType
 from typing import Any
 from collections.abc import Callable
 
@@ -81,48 +71,6 @@ FORMS = ("abs-deviation", "max-abs-deviation", "scaled-abs-deviation", "scaled-m
 _OPERATORS = {ast.Lt: "<", ast.LtE: "<="}
 _ABS = {"numpy.abs", "numpy.absolute", "builtins.abs"}
 _MAX = {"numpy.max", "numpy.amax"}
-EVALUATED = "evaluated"
-
-
-@lru_cache(maxsize=128)
-def helper_code_candidates(filename: str, name: str, line: int, syntax_sha256: str) -> tuple[CodeType, ...]:
-    """Compile, never execute, the reviewed helper, including pytest rewriting.
-
-    File/name/line matching alone would accept a substituted function whose
-    metadata imitates the original. Actual bytecode/constants must also match
-    source with the exact recorded AST identity. Only pytest's ordinary
-    assertion rewriting is an additional accepted compilation mode.
-    """
-    from gdd.engine.tolerance_provenance import _syntax
-
-    try:
-        source = Path(filename).read_bytes()
-        tree = ast.parse(source, filename=filename)
-        helpers = [
-            node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name and node.lineno == line
-        ]
-        if len(helpers) != 1 or hashlib.sha256(_syntax(helpers[0]).encode()).hexdigest() != syntax_sha256:
-            return ()
-        trees = [tree]
-        try:
-            from _pytest.assertion.rewrite import rewrite_asserts
-
-            rewritten = copy.deepcopy(tree)
-            rewrite_asserts(rewritten, source, module_path=filename)
-            trees.append(rewritten)
-        except ImportError:
-            pass
-        candidates = []
-        for variant in trees:
-            compiled = compile(variant, filename, "exec", dont_inherit=True)
-            candidates.extend(
-                code
-                for code in compiled.co_consts
-                if isinstance(code, CodeType) and code.co_name == name and code.co_firstlineno == line
-            )
-        return tuple(candidates)
-    except (OSError, SyntaxError, ValueError, TypeError):
-        return ()
 
 
 def _same(left: ast.AST, right: ast.AST) -> bool:
@@ -239,214 +187,3 @@ def recognize(test: ast.AST, resolve: Callable[[ast.AST], str | None]) -> dict[s
         result["scale_reference"] = scale[1]
         result["scale_floor"] = floor
     return result
-
-
-def _numeric(value: Any) -> bool:
-    """Reject user conversion/property hooks before NumPy or attribute access."""
-    import numpy as np
-
-    if type(value) in (int, float, complex, bool, np.ndarray) or type(value) in set(np.sctypeDict.values()):
-        return True
-    if type(value).__module__ in {"jaxlib._jax", "jaxlib.xla_extension"}:
-        import sys
-
-        module = sys.modules.get(type(value).__module__)
-        return module is not None and type(value) is getattr(module, "ArrayImpl", None)
-    return False
-
-
-def _read(node: ast.AST, local: dict[str, Any], global_: dict[str, Any]) -> Any:
-    """Read the small capture grammar without eval, custom lookup or properties."""
-    if isinstance(node, ast.Name):
-        if node.id in local:
-            return local[node.id]
-        if node.id in global_:
-            return global_[node.id]
-        raise ValueError(f"unobserved name: {node.id}")
-    if isinstance(node, ast.Subscript):
-        mapping = _read(node.value, local, global_)
-        key = node.slice.value if isinstance(node.slice, ast.Constant) else _read(node.slice, local, global_)
-        # Reject custom key hashing/equality too, even in an otherwise plain dict.
-        if type(mapping) is not dict or type(key) not in (str, int):
-            raise ValueError("only builtin dict and str/int keys are capturable")
-        if any(type(existing) not in (str, int) for existing in mapping):
-            raise ValueError("dictionary has custom keys")
-        return mapping[key]
-    if isinstance(node, ast.Attribute) and node.attr in {"real", "imag"}:
-        value = _read(node.value, local, global_)
-        if not _numeric(value):
-            raise ValueError("numeric component requires a trusted numeric value")
-        # Access only NumPy's own component descriptors, never a user property.
-        import numpy as np
-
-        array = np.asarray(value)
-        return array.real if node.attr == "real" else array.imag
-    raise ValueError("unsupported operand expression")
-
-
-def _indexed_address(node: ast.AST, local: dict[str, Any], global_: dict[str, Any]) -> tuple | None:
-    """Identify an already validated dict slot, catching two key aliases of itself."""
-    if isinstance(node, ast.Subscript):
-        key = node.slice.value if isinstance(node.slice, ast.Constant) else _read(node.slice, local, global_)
-        return (id(_read(node.value, local, global_)), key)
-    if isinstance(node, ast.Attribute):
-        base = _indexed_address(node.value, local, global_)
-        return None if base is None else (*base, node.attr)
-    return None
-
-
-def _scalar(value: Any) -> Any:
-    import numpy as np
-
-    if _numeric(value) and isinstance(value, (np.floating, np.integer)) and not isinstance(value, np.bool_):
-        value = value.item()
-    if type(value) in (int, float) and math.isfinite(value):
-        return value
-    return {"invalid_type": type(value).__name__}
-
-
-def operand_check(
-    form: str,
-    operator: str,
-    actual: Any,
-    reference: Any,
-    atol: Any,
-    rtol: Any,
-    *,
-    scale_reference: Any = None,
-    scale_floor: bool = False,
-    deviation_float: bool = False,
-    scale_float: bool = False,
-    aliases: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Replay the recognized source form on captured values, without scalar broadcasting."""
-    # Imported lazily: static inventory/rendering of this module must not
-    # import numerical libraries.
-    import numpy as np
-
-    result: dict[str, Any] = {}
-    try:
-        if not _numeric(actual) or not _numeric(reference):
-            result["operand_check"] = "unsupported-operands"
-            return result
-        # The same array object on both sides compares a value with itself.
-        # (Identity of cached Python scalars carries no such meaning.)
-        if actual is reference and isinstance(actual, np.ndarray):
-            result["operand_check"] = "aliased-operands"
-            return result
-        a, b = np.asarray(actual), np.asarray(reference)
-        result["operand_shapes"] = {"actual": list(a.shape), "reference": list(b.shape)}
-        result["operand_dtypes"] = {"actual": str(a.dtype), "reference": str(b.dtype)}
-        if (
-            form not in FORMS
-            or operator not in _OPERATORS.values()
-            or a.shape != b.shape
-            or a.dtype.kind not in "biufc"
-            or b.dtype.kind not in "biufc"
-            or (form in {"abs-deviation", "scaled-abs-deviation"} and a.ndim != 0)
-        ):
-            result["operand_check"] = "invalid-shape-or-dtype"
-            return result
-        if any(type(value) not in (int, float) or not math.isfinite(value) or value < 0 for value in (atol, rtol)):
-            result["operand_check"] = "invalid-tolerance"
-            return result
-        if not a.size:
-            result["operand_check"] = "empty"
-            return result
-        if np.any(np.isnan(a)) or np.any(np.isnan(b)):
-            result["operand_check"] = "nan"
-            return result
-        if not np.all(np.isfinite(a)) or not np.all(np.isfinite(b)):
-            result["operand_check"] = "nonfinite"
-            return result
-        deviation = np.abs(a - b)
-        if form.startswith("scaled-"):
-            if not _numeric(scale_reference):
-                result["operand_check"] = "unsupported-operands"
-                return result
-            scaling = np.asarray(scale_reference)
-            if scaling.shape != b.shape or scaling.dtype.kind not in "biufc" or not np.all(np.isfinite(scaling)):
-                result["operand_check"] = "invalid-scale"
-                return result
-        else:
-            scaling = b
-        scale = np.abs(scaling)
-        if form in {"max-abs-deviation", "scaled-max-abs-deviation"}:
-            deviation, scale = deviation.max(), scale.max()
-        if deviation_float:
-            deviation = float(deviation)
-        if scale_float:
-            scale = float(scale)
-        if scale_floor:
-            scale = max(1.0, scale)
-        for role, replayed in (("deviation", deviation), ("scale", scale)):
-            if aliases is not None and role in aliases:
-                observed = _scalar(aliases[role])
-                if isinstance(observed, dict) or observed != replayed:
-                    result["operand_check"] = "stale-expression-alias"
-                    return result
-        bound = atol + rtol * scale
-        holds = deviation <= bound if operator == "<=" else deviation < bound
-        result["evaluated"] = {"deviation": float(deviation), "bound": float(bound)}
-        result["operand_check"] = "passed" if bool(holds) else "value-mismatch"
-    except (TypeError, ValueError, OverflowError):
-        result["operand_check"] = "unsupported-operands"
-    return result
-
-
-def capture(spec: dict[str, Any], local: dict[str, Any], global_: dict[str, Any]) -> dict[str, Any]:
-    """Build the receipt call for one entered inequality from the actual frame values."""
-    symbols = spec.get("symbols", {})
-    call: dict[str, Any] = {"comparator": COMPARATOR, "arguments": {}, "outcome": EVALUATED}
-    values = {}
-    addresses = {}
-    roles = ["actual", "reference", "atol", "rtol"]
-    if spec.get("form", "").startswith("scaled-"):
-        roles.append("scale_reference")
-    for role in roles:
-        name = symbols.get(role)
-        if not isinstance(name, str):
-            call["capture_error"] = f"inequality site has no {role} symbol"
-            call["operand_check"] = "unsupported-operands"
-            return call
-        try:
-            node = ast.parse(name, mode="eval").body
-            if not _operand(node) or (role in {"atol", "rtol"} and not isinstance(node, ast.Name)):
-                raise ValueError("unsupported capture grammar")
-            values[role] = _read(node, local, global_)
-            if role in {"actual", "reference"}:
-                addresses[role] = _indexed_address(node, local, global_)
-        except (KeyError, ValueError, SyntaxError, TypeError) as exc:
-            call["capture_error"] = f"inequality {role} was not observed: {name}: {exc}"
-            call["operand_check"] = "unsupported-operands"
-            return call
-    if addresses["actual"] is not None and addresses["actual"] == addresses["reference"]:
-        call["operand_check"] = "aliased-operands"
-        return call
-    call["arguments"] = {name: _scalar(values[name]) for name in ("atol", "rtol")}
-    aliases = {}
-    for role, name in spec.get("expression_aliases", {}).items():
-        if role not in {"deviation", "scale"} or not isinstance(name, str) or not name.isidentifier():
-            call["operand_check"] = "unsupported-operands"
-            return call
-        try:
-            aliases[role] = _read(ast.Name(id=name), local, global_)
-        except ValueError:
-            call["operand_check"] = "unsupported-operands"
-            return call
-    call.update(
-        operand_check(
-            spec.get("form"),
-            spec.get("operator"),
-            values["actual"],
-            values["reference"],
-            call["arguments"]["atol"],
-            call["arguments"]["rtol"],
-            scale_reference=values.get("scale_reference"),
-            scale_floor=spec.get("scale_floor", False),
-            deviation_float=spec.get("deviation_float", False),
-            scale_float=spec.get("scale_float", False),
-            aliases=aliases,
-        )
-    )
-    return call

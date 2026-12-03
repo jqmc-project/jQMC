@@ -68,6 +68,79 @@ required_evidence:
         reference: {role: autodiff-mo-laplacian, expression: lap_auto}
         precision:
           full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, mo_lap]}
+  - pytest_node: tests/test_jqmc_kernel/test_molecular_orbital.py::TestMOsImplicitIdentity::test_implicit_identity_derivatives_match_forward_mode_ad
+    executable_checks:
+      gradient-x:
+        site: tests/test_jqmc_kernel/test_molecular_orbital.py::TestMOsImplicitIdentity.test_implicit_identity_derivatives_match_forward_mode_ad#comparison-1
+        comparator: numpy.testing.assert_allclose
+        actual: {role: analytical-implicit-identity-mo-gradient-x, expression: gx}
+        reference: {role: forward-mode-ad-of-implicit-identity-value-mo-gradient-x, expression: gx_ad}
+        precision:
+          full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, mo_grad]}
+          mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, mo_grad]}
+      gradient-y:
+        site: tests/test_jqmc_kernel/test_molecular_orbital.py::TestMOsImplicitIdentity.test_implicit_identity_derivatives_match_forward_mode_ad#comparison-2
+        comparator: numpy.testing.assert_allclose
+        actual: {role: analytical-implicit-identity-mo-gradient-y, expression: gy}
+        reference: {role: forward-mode-ad-of-implicit-identity-value-mo-gradient-y, expression: gy_ad}
+        precision:
+          full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, mo_grad]}
+          mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, mo_grad]}
+      gradient-z:
+        site: tests/test_jqmc_kernel/test_molecular_orbital.py::TestMOsImplicitIdentity.test_implicit_identity_derivatives_match_forward_mode_ad#comparison-3
+        comparator: numpy.testing.assert_allclose
+        actual: {role: analytical-implicit-identity-mo-gradient-z, expression: gz}
+        reference: {role: forward-mode-ad-of-implicit-identity-value-mo-gradient-z, expression: gz_ad}
+        precision:
+          full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, mo_grad]}
+          mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, mo_grad]}
+      laplacian:
+        site: tests/test_jqmc_kernel/test_molecular_orbital.py::TestMOsImplicitIdentity.test_implicit_identity_derivatives_match_forward_mode_ad#comparison-4
+        comparator: numpy.testing.assert_allclose
+        actual: {role: analytical-implicit-identity-mo-laplacian, expression: lap}
+        reference: {role: forward-mode-ad-of-implicit-identity-value-mo-laplacian, expression: lap_ad}
+        precision:
+          full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, mo_lap]}
+          mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, mo_lap]}
+      fused-gradient-x:
+        site: tests/test_jqmc_kernel/test_molecular_orbital.py::TestMOsImplicitIdentity.test_implicit_identity_derivatives_match_forward_mode_ad#comparison-5
+        comparator: numpy.testing.assert_allclose
+        actual: {role: analytical-implicit-identity-fused-mo-gradient-x, expression: gx_f}
+        reference: {role: forward-mode-ad-of-implicit-identity-value-mo-gradient-x, expression: gx_ad}
+        precision:
+          full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, mo_grad]}
+          mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, mo_grad]}
+      fused-gradient-y:
+        site: tests/test_jqmc_kernel/test_molecular_orbital.py::TestMOsImplicitIdentity.test_implicit_identity_derivatives_match_forward_mode_ad#comparison-6
+        comparator: numpy.testing.assert_allclose
+        actual: {role: analytical-implicit-identity-fused-mo-gradient-y, expression: gy_f}
+        reference: {role: forward-mode-ad-of-implicit-identity-value-mo-gradient-y, expression: gy_ad}
+        precision:
+          full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, mo_grad]}
+          mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, mo_grad]}
+      fused-gradient-z:
+        site: tests/test_jqmc_kernel/test_molecular_orbital.py::TestMOsImplicitIdentity.test_implicit_identity_derivatives_match_forward_mode_ad#comparison-7
+        comparator: numpy.testing.assert_allclose
+        actual: {role: analytical-implicit-identity-fused-mo-gradient-z, expression: gz_f}
+        reference: {role: forward-mode-ad-of-implicit-identity-value-mo-gradient-z, expression: gz_ad}
+        precision:
+          full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, mo_grad]}
+          mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, mo_grad]}
+      fused-laplacian:
+        site: tests/test_jqmc_kernel/test_molecular_orbital.py::TestMOsImplicitIdentity.test_implicit_identity_derivatives_match_forward_mode_ad#comparison-8
+        comparator: numpy.testing.assert_allclose
+        actual: {role: analytical-implicit-identity-fused-mo-laplacian, expression: lap_f}
+        reference: {role: forward-mode-ad-of-implicit-identity-value-mo-laplacian, expression: lap_ad}
+        precision:
+          full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, mo_lap]}
+          mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, mo_lap]}
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {case: H2_ae_ccpvdz_cart.h5}
+    - {case: water_ccecp_ccpvqz.h5}
+    - {case: lithium.h5}
+    - {case: lithium_k025.h5}
+    - {case: bspline}
 - verdict_method: VM-MATH-REVIEWED-IDENTITY-001
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_molecular_orbital.py::TestMOsFusedAPI::test_MOs_value_grad_lap

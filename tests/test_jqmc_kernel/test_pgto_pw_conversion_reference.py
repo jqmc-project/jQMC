@@ -42,6 +42,7 @@ from jqmc._precision import get_dtype_np, get_tolerance_min
 from jqmc.molecular_orbital import compute_MOs
 from jqmc.pw_pgto_projection import CartPrimitive, ProjectionResult
 from jqmc.qe_wrapper import QEBands, QECell, QEReference, QEWavefunction
+from tests._orthonormal_fixture_mos import ao_overlap, loewdin_rows
 
 pytestmark = [pytest.mark.light, pytest.mark.without_chdir]
 
@@ -101,12 +102,33 @@ def _elementary_orbitals(ref, projection, k, points):
     return (pgto + pw).T
 
 
+def _packaged_rows_and_conversion(ref, projection):
+    """The converted SD and the packaged occupied rows (with their AO leaf) handed to its orthonormalization."""
+    captured = {}
+    orthonormalize = conversion._orthonormal_occupied_geminal
+
+    def spy(geminal_data, *, kind):
+        captured["pre"] = geminal_data.orb_data_up_spin
+        return orthonormalize(geminal_data, kind=kind)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(conversion, "_orthonormal_occupied_geminal", spy)
+        _, _, geminal = conversion.build_wavefunction_from_projection(ref, projection, kind="pgto+pw")
+    return geminal, captured["pre"]
+
+
 def _compare_conversion(skew, twisted):
     ref, projection, k = _projection(skew, twisted)
-    _, _, geminal = conversion.build_wavefunction_from_projection(ref, projection, kind="pgto+pw")
+    geminal, packaged = _packaged_rows_and_conversion(ref, projection)
     fractions = np.array([[0.12, 0.21, 0.32], [0.4, 0.3, 0.2], [0.73, 0.26, 0.48], [-0.1, 0.04, 0.14], [1.12, 0.21, 0.32]])
     r_cart = fractions @ ref.cell.a
-    reference = _elementary_orbitals(ref, projection, k, r_cart)
+    # The converter stores the packaged occupied rows C made orthonormal in the AO
+    # overlap S of their leaf, T C with T = conj(M^{-1/2}), M = conj(C) S C^T. T is
+    # formed in NumPy from the packaged rows; the elementary sums are those of C.
+    rows = np.asarray(packaged.mo_coefficients)
+    gram = rows.conj() @ ao_overlap(packaged.aos_data) @ rows.T
+    transform = loewdin_rows(np.eye(rows.shape[0]), gram)
+    reference = transform @ _elementary_orbitals(ref, projection, k, r_cart)
     atol, rtol = get_tolerance_min(("ao_eval", "mo_eval"), "strict")
     for spin, orbitals in (("up", geminal.orb_data_up_spin), ("down", geminal.orb_data_dn_spin)):
         actual = np.asarray(compute_MOs(orbitals, r_cart))
@@ -127,7 +149,8 @@ def test_converted_pgto_pw_orbitals_match_elementary_sums(skew, twisted):
     (1/4,-1/8,3/8), on five fixed fractional points including an image pair
     and a negative coordinate. No random positions or cond(G) filtering.
     Independent image enumeration [-4,4]^3 and elementary Fourier sums use
-    active AO precision, then the input MO coefficients. Compare every band
+    active AO precision, then the input MO coefficients and the NumPy Loewdin
+    factor that orthonormalizes the packaged occupied rows. Compare every band
     and point in both spin channels using same-mode central strict tolerances.
     This verifies faithful conversion of the supplied projection, not that
     a pGTO tail is representable by the original finite QE plane-wave set.

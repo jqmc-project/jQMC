@@ -536,7 +536,7 @@ class TestMCMCForce:
 # Implementation note: this test exercises the PRODUCTION bridge r/R
 # position-grad closures ``bridge.batched_grad_e_L`` /
 # ``bridge.batched_grad_ln_Psi`` (``wrt=("r", "R")``,
-# ``with_geminal_inv=True``, ``analytic=_ANALYTIC_GRAD_ENABLED``) -- the
+# ``with_geminal_inv=True``, analytic route) -- the
 # SAME closures ``MCMC.run`` builds via ``_cached_grad_e_L_rR`` /
 # ``_cached_grad_ln_psi_rR`` per step when ``comput_position_deriv=True``.
 # The fused ``("r", "R")`` closures emit every force leaf (drift dr_up/dr_dn,
@@ -573,7 +573,7 @@ class TestMCMCForceRegression:
         import jax.numpy as jnp
 
         from jqmc.derivatives import bridge
-        from jqmc.jqmc_mcmc import _ANALYTIC_GRAD_ENABLED, _geminal_inv_batched
+        from jqmc.jqmc_mcmc import _geminal_inv_batched
 
         here = os.path.dirname(__file__)
         if here not in sys.path:
@@ -592,18 +592,18 @@ class TestMCMCForceRegression:
 
         # de_L r/R: fused drift (dr_up, dr_dn) + HF/Pulay force (dR) in ONE trace,
         # via the production bridge closure (returns pure position arrays).
-        grad_e_L_r_up, grad_e_L_r_dn, grad_e_L_R = bridge.batched_grad_e_L(
-            wrt=("r", "R"), with_geminal_inv=True, analytic=_ANALYTIC_GRAD_ENABLED
-        )(hamiltonian_data, r_up_b, r_dn_b, RT_b, ginv)
+        grad_e_L_r_up, grad_e_L_r_dn, grad_e_L_R = bridge.batched_grad_e_L(wrt=("r", "R"), with_geminal_inv=True)(
+            hamiltonian_data, r_up_b, r_dn_b, RT_b, ginv
+        )
         assert np.isfinite(np.asarray(grad_e_L_R)).all(), f"de_L/dR has non-finite entries: {np.asarray(grad_e_L_R)}"
         assert np.isfinite(np.asarray(grad_e_L_r_up)).all(), f"de_L/dr_up has non-finite entries: {np.asarray(grad_e_L_r_up)}"
         assert np.isfinite(np.asarray(grad_e_L_r_dn)).all(), f"de_L/dr_dn has non-finite entries: {np.asarray(grad_e_L_r_dn)}"
 
         # Pulay ln|Psi| r/R: fused dR (Pulay force) + dr_up + dr_dn via the
         # production bridge closure.
-        grad_ln_Psi_R, grad_ln_Psi_r_up, grad_ln_Psi_r_dn = bridge.batched_grad_ln_Psi(
-            wrt=("r", "R"), with_geminal_inv=True, analytic=_ANALYTIC_GRAD_ENABLED
-        )(hamiltonian_data, r_up_b, r_dn_b, ginv)
+        grad_ln_Psi_R, grad_ln_Psi_r_up, grad_ln_Psi_r_dn = bridge.batched_grad_ln_Psi(wrt=("r", "R"), with_geminal_inv=True)(
+            hamiltonian_data, r_up_b, r_dn_b, ginv
+        )
         assert np.isfinite(np.asarray(grad_ln_Psi_R)).all(), f"dln_Psi/dR has non-finite entries: {np.asarray(grad_ln_Psi_R)}"
         assert np.isfinite(np.asarray(grad_ln_Psi_r_up)).all(), (
             f"dln_Psi/dr_up has non-finite entries: {np.asarray(grad_ln_Psi_r_up)}"

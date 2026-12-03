@@ -5,13 +5,13 @@ Layer 1 (pure unit) + Layer 2 (real filesystem on tmp_path): no subprocess, no S
 Test class layout (expanded to cover
 the 25 public helpers + 3 enums in this 808-LOC module):
     TestStatusEnums            -- WorkflowStatus / JobStatus / CompletionStatus invariants
-    TestCreateState            -- create + reset, preserve [estimation], [[jobs]], [input_fingerprints]
+    TestCreateState            -- create + reset, preserve [[jobs]], [input_fingerprints], drop [estimation]
     TestReadState              -- round-trip, missing file, legacy [job] migration
     TestUpdateStatus           -- status update + phase + result_/workflow_ extras
     TestJobHistory             -- add_job / update_job / get_job / get_job_by_step / get_jobs
-    TestResultsAndEstimation   -- set_result / set_estimation / get_estimation
+    TestResults                -- set_result
     TestValidateCompletion     -- 4 checks (program-ends, non-finite, no energy, threshold)
-    TestReconcileFetchedJobs   -- promotion to "fetched" when Program ends + .h5 present
+    TestReconcileFetchedJobs   -- promotion to "fetched" when the jqmc run ended + .h5 present
     TestReconcileRecursive     -- walks nested workflow dirs
     TestDiscovery              -- get_all_workflow_statuses + get_workflow_summary
     TestErrorAndAccounting     -- set_error + save_job_accounting
@@ -73,7 +73,6 @@ from jqmc_workflow.state import (
     get_all_workflow_statuses,
     get_artifact_lineage,
     get_artifact_registry,
-    get_estimation,
     get_input_fingerprints,
     get_job,
     get_job_by_step,
@@ -85,13 +84,13 @@ from jqmc_workflow.state import (
     register_artifact,
     save_job_accounting,
     set_error,
-    set_estimation,
     set_input_fingerprints,
     set_result,
     update_job,
     update_status,
     validate_completion,
 )
+from tests.test_jqmc_workflow._jqmc_output_records import write_jqmc_run
 
 pytestmark = [pytest.mark.with_chdir]
 
@@ -104,14 +103,14 @@ def _bootstrap(directory: Path, label: str = "test", wf_type: str = "Workflow") 
     return create_state(str(directory), label=label, workflow_type=wf_type)
 
 
-def _write_program_ends(path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("some output\nProgram ends\n")
+def _write_ended_run(directory: Path, input_file: str) -> None:
+    """The jqmc run of the job *input_file* ended normally (an end record)."""
+    write_jqmc_run(directory, input_file)
 
 
-def _write_no_program_ends(path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("some output without the marker\n")
+def _write_unended_run(directory: Path, input_file: str) -> None:
+    """The jqmc run of the job *input_file* has no end record (killed)."""
+    write_jqmc_run(directory, input_file, final=None)
 
 
 # -- Tests -----------------------------------------------------------
@@ -152,11 +151,13 @@ class TestCreateState:
             create_state(str(tmp_path), label="x", workflow_type="W", status="bogus")
 
     @pytest.mark.light
-    def test_preserves_estimation_on_reset(self, tmp_path):
-        _bootstrap(tmp_path)
-        set_estimation(str(tmp_path), pilot_steps=100, target_error=0.001)
+    def test_drops_estimation_table_on_reset(self, tmp_path):
+        """A reset does not carry over the pilot estimates of an older state file."""
+        state = _bootstrap(tmp_path)
+        state["estimation"] = {"pilot_steps": 100, "target_error": 0.001, "estimated_steps": 3000}
+        _write(str(tmp_path), state)
         create_state(str(tmp_path), label="rerun", workflow_type="W")
-        assert get_estimation(str(tmp_path)) == {"pilot_steps": 100, "target_error": 0.001}
+        assert "estimation" not in read_state(str(tmp_path))
 
     @pytest.mark.light
     def test_preserves_jobs_on_reset(self, tmp_path):
@@ -339,7 +340,7 @@ class TestJobHistory:
         assert get_jobs(str(tmp_path)) == []
 
 
-class TestResultsAndEstimation:
+class TestResults:
     @pytest.mark.light
     def test_set_result_merges_into_result_section(self, tmp_path):
         _bootstrap(tmp_path)
@@ -354,31 +355,13 @@ class TestResultsAndEstimation:
         set_result(str(tmp_path), energy=-1.0)
         assert not (tmp_path / STATE_FILENAME).exists()
 
-    @pytest.mark.light
-    def test_set_estimation_round_trip(self, tmp_path):
-        _bootstrap(tmp_path)
-        set_estimation(str(tmp_path), pilot_steps=100, target_error=1e-3)
-        assert get_estimation(str(tmp_path)) == {"pilot_steps": 100, "target_error": 1e-3}
-
-    @pytest.mark.light
-    def test_set_estimation_merges_on_repeat_call(self, tmp_path):
-        _bootstrap(tmp_path)
-        set_estimation(str(tmp_path), pilot_steps=100)
-        set_estimation(str(tmp_path), target_error=1e-3)
-        assert get_estimation(str(tmp_path)) == {"pilot_steps": 100, "target_error": 1e-3}
-
-    @pytest.mark.light
-    def test_get_estimation_empty_when_unset(self, tmp_path):
-        _bootstrap(tmp_path)
-        assert get_estimation(str(tmp_path)) == {}
-
 
 class TestValidateCompletion:
     @pytest.mark.light
     def test_ok_when_all_jobs_normal_no_target(self, tmp_path):
         _bootstrap(tmp_path)
         add_job(str(tmp_path), "i.toml", "out.o", "1", "local", status="fetched")
-        _write_program_ends(tmp_path / "out.o")
+        _write_ended_run(tmp_path, "i.toml")
         update_job(str(tmp_path), "i.toml", status="fetched")
         status, msg = validate_completion(str(tmp_path))
         assert status == CompletionStatus.OK
@@ -388,11 +371,22 @@ class TestValidateCompletion:
     def test_failed_when_program_ends_missing(self, tmp_path):
         _bootstrap(tmp_path)
         add_job(str(tmp_path), "i.toml", "out.o", "1", "local", status="fetched")
-        _write_no_program_ends(tmp_path / "out.o")
+        _write_unended_run(tmp_path, "i.toml")
         update_job(str(tmp_path), "i.toml", status="fetched")
         status, msg = validate_completion(str(tmp_path))
         assert status == CompletionStatus.FAILED
         assert "Abnormal termination" in msg
+
+    @pytest.mark.light
+    @pytest.mark.parametrize("run", ["error-record", "no-run"])
+    def test_failed_when_the_run_stopped_with_an_error_or_is_missing(self, tmp_path, run):
+        _bootstrap(tmp_path)
+        add_job(str(tmp_path), "i.toml", "out.o", "1", "local", status="fetched")
+        if run == "error-record":
+            write_jqmc_run(tmp_path, "i.toml", final="error")
+        status, msg = validate_completion(str(tmp_path))
+        assert status == CompletionStatus.FAILED
+        assert ("FloatingPointError" if run == "error-record" else "jqmc wrote no jqmc_output.jsonl run for i.toml") in msg
 
     @pytest.mark.light
     def test_failed_on_non_finite_energy(self, tmp_path):
@@ -479,7 +473,7 @@ class TestReconcileFetchedJobs:
     def test_promotes_submitted_to_fetched(self, tmp_path):
         _bootstrap(tmp_path)
         add_job(str(tmp_path), "i.toml", "out.o", "1", "local", status="submitted")
-        _write_program_ends(tmp_path / "out.o")
+        _write_ended_run(tmp_path, "i.toml")
         (tmp_path / "restart.h5").touch()
         n = reconcile_fetched_jobs(str(tmp_path))
         assert n == 1
@@ -491,7 +485,7 @@ class TestReconcileFetchedJobs:
     def test_skips_when_no_h5_present(self, tmp_path):
         _bootstrap(tmp_path)
         add_job(str(tmp_path), "i.toml", "out.o", "1", "local", status="submitted")
-        _write_program_ends(tmp_path / "out.o")
+        _write_ended_run(tmp_path, "i.toml")
         n = reconcile_fetched_jobs(str(tmp_path))
         assert n == 0
         assert get_jobs(str(tmp_path))[0]["status"] == "submitted"
@@ -500,7 +494,7 @@ class TestReconcileFetchedJobs:
     def test_skips_when_program_ends_absent(self, tmp_path):
         _bootstrap(tmp_path)
         add_job(str(tmp_path), "i.toml", "out.o", "1", "local", status="submitted")
-        _write_no_program_ends(tmp_path / "out.o")
+        _write_unended_run(tmp_path, "i.toml")
         (tmp_path / "restart.h5").touch()
         assert reconcile_fetched_jobs(str(tmp_path)) == 0
 
@@ -509,8 +503,8 @@ class TestReconcileFetchedJobs:
         _bootstrap(tmp_path)
         add_job(str(tmp_path), "i1.toml", "out1.o", "1", "local", status="fetched")
         add_job(str(tmp_path), "i2.toml", "out2.o", "2", "local", status="failed")
-        for o in ("out1.o", "out2.o"):
-            _write_program_ends(tmp_path / o)
+        for i in ("i1.toml", "i2.toml"):
+            _write_ended_run(tmp_path, i)
         (tmp_path / "restart.h5").touch()
         assert reconcile_fetched_jobs(str(tmp_path)) == 0
 
@@ -529,14 +523,14 @@ class TestReconcileRecursive:
     def test_walks_into_nested_pilot_dirs(self, tmp_path):
         _bootstrap(tmp_path)
         add_job(str(tmp_path), "i.toml", "out.o", "1", "local", status="submitted")
-        _write_program_ends(tmp_path / "out.o")
+        _write_ended_run(tmp_path, "i.toml")
         (tmp_path / "restart.h5").touch()
 
         pilot = tmp_path / "_pilot_b"
         pilot.mkdir()
         _bootstrap(pilot, label="pilot", wf_type="MCMC_Pilot")
         add_job(str(pilot), "p_i.toml", "p_out.o", "2", "local", status="submitted")
-        _write_program_ends(pilot / "p_out.o")
+        _write_ended_run(pilot, "p_i.toml")
         (pilot / "restart.h5").touch()
 
         total = reconcile_fetched_jobs_recursive(str(tmp_path))
@@ -548,7 +542,7 @@ class TestReconcileRecursive:
     def test_continues_past_corrupted_state_file(self, tmp_path):
         _bootstrap(tmp_path)
         add_job(str(tmp_path), "i.toml", "out.o", "1", "local", status="submitted")
-        _write_program_ends(tmp_path / "out.o")
+        _write_ended_run(tmp_path, "i.toml")
         (tmp_path / "restart.h5").touch()
 
         broken = tmp_path / "_pilot_corrupt"

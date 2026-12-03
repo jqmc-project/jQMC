@@ -78,10 +78,16 @@ from jqmc.derivatives._auto import _jit_vmap_local_stress_HF, _jit_vmap_local_st
 from jqmc.jqmc_mcmc import MCMC
 from jqmc.trexio_wrapper import read_trexio_file
 from jqmc.wavefunction import Wavefunction_data
+from jqmc.coulomb_potential import _ewald_cartesian_tables
 
 # JAX float64
 jax.config.update("jax_enable_x64", True)
 jax.config.update("jax_traceback_filtering", "off")
+
+_RUST_FP64_ONLY = pytest.mark.skip_mixed_precision(
+    reason="the Rust route computes in fp64 only; mixed precision on it is refused",
+    alternative_guarantee_ref="IMPL-DRVH-RUST-ROUTE-MIXED-REFUSAL-001",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -385,9 +391,7 @@ class TestMCMCStressAD:
             charges_np,
             positions_np,
             eta,
-            np.asarray(ewald_data.real_image_list, dtype=np.float64),
-            np.asarray(ewald_data.g_vectors, dtype=np.float64),
-            np.asarray(ewald_data.g_factors, dtype=np.float64),
+            *_ewald_cartesian_tables(ewald_data),
             volume_np,
             np.asarray(structure_data._cell_jnp, dtype=np.float64),
         )
@@ -728,11 +732,7 @@ def _quadrature_strain_ad(ham, r_up, r_dn, carry_quadrature):
     return np.asarray(jax.jacrev(energy)(jnp.zeros((3, 3))))
 
 
-@pytest.mark.heavy
-@pytest.mark.parametrize("backend", ["xla", "rust"])
-@pytest.mark.parametrize("stem", ["lithium.h5", "lithium_k025.h5"], ids=["gamma", "twist"])
-@pytest.mark.gdd_electron_configuration(mode="required", position_source="production-driver-generated")
-def test_mcmc_stress_hf_matches_fixed_quadrature_strain_ad(stem, backend):
+def _mcmc_stress_hf_matches_fixed_quadrature_strain_ad(stem, backend):
     """Stored stress_HF equals AD of e_L with the ECP quadrature directions held fixed under strain.
 
     Committed lithium.h5 (real Gamma) and lithium_k025.h5 (complex Bloch twist
@@ -794,3 +794,20 @@ def test_mcmc_stress_hf_matches_fixed_quadrature_strain_ad(stem, backend):
         assert_native_ran(counts, "MCMC fixed-quadrature stress AD reference")
     else:
         assert_no_native_ran(counts, "MCMC fixed-quadrature stress AD reference")
+
+
+@pytest.mark.heavy
+@pytest.mark.parametrize("stem", ["lithium.h5", "lithium_k025.h5"], ids=["gamma", "twist"])
+@pytest.mark.gdd_electron_configuration(mode="required", position_source="production-driver-generated")
+def test_mcmc_stress_hf_matches_fixed_quadrature_strain_ad(stem):
+    """XLA route of ``_mcmc_stress_hf_matches_fixed_quadrature_strain_ad``."""
+    _mcmc_stress_hf_matches_fixed_quadrature_strain_ad(stem=stem, backend="xla")
+
+
+@_RUST_FP64_ONLY
+@pytest.mark.heavy
+@pytest.mark.parametrize("stem", ["lithium.h5", "lithium_k025.h5"], ids=["gamma", "twist"])
+@pytest.mark.gdd_electron_configuration(mode="required", position_source="production-driver-generated")
+def test_mcmc_stress_hf_matches_fixed_quadrature_strain_ad_rust(stem):
+    """Rust route of ``_mcmc_stress_hf_matches_fixed_quadrature_strain_ad``; the Rust route computes in fp64 only."""
+    _mcmc_stress_hf_matches_fixed_quadrature_strain_ad(stem=stem, backend="rust")

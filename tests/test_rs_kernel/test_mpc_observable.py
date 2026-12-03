@@ -77,6 +77,11 @@ pytestmark = pytest.mark.without_chdir
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _MPC_ZONES = ("coulomb", "ewald")
 _FIXTURE_GRID = (6, 8, 10)
+# An explicit grid must hold the whole cutoff sphere. Six points hold the integer
+# frequencies up to 2, which the 1 Ha sphere does not exceed along any axis of any
+# fixture cell (longest lattice vector 11.50 Bohr, the skewed H2 cell), and 1 Ha
+# keeps the first reciprocal shell of each of them (at most 0.45 Ha).
+_FIXTURE_CUTOFF_HA = 1.0
 
 
 def _new_mpc_module():
@@ -366,14 +371,14 @@ def test_mpc_correction_xla_rust_pairwise_fixtures(case, tmp_path):
         f"{case['id']}: built Hamiltonian no longer represents its MPC coverage row; "
         f"actual={sorted(actual_axes)}, expected={sorted(case['expected_axes'])}"
     )
-    mpc_data = mpc_module.build_mpc_data(ham, grid=_FIXTURE_GRID)
+    mpc_data = mpc_module.build_mpc_data(ham, cutoff_ha=_FIXTURE_CUTOFF_HA, grid=_FIXTURE_GRID)
     r_up, r_dn = _config(ham, seed=17)
     _assert_correction_parity(mpc_module, ham, mpc_data, r_up, r_dn, case["id"])
 
 
 _BOUNDARY_ROWS = (
     pytest.param((6, 8, 10), False, False, id="noncubic_grid_outside_cell"),
-    pytest.param((7, 9, 11), True, True, id="odd_grid_skew_cell_close_pair_single_spin"),
+    pytest.param((8, 10, 12), True, True, id="finer_grid_skew_cell_close_pair_single_spin"),
 )
 
 
@@ -397,7 +402,7 @@ def test_mpc_correction_xla_rust_valid_table_boundaries(grid_shape, apply_skew, 
     if apply_skew:
         deformation = jnp.asarray([[1.0, 0.17, -0.08], [0.0, 1.0, 0.11], [0.0, 0.0, 1.0]])
         ham = ham._apply_strain(deformation)
-    mpc_data = mpc_module.build_mpc_data(ham, grid=grid_shape)
+    mpc_data = mpc_module.build_mpc_data(ham, cutoff_ha=_FIXTURE_CUTOFF_HA, grid=grid_shape)
 
     gem = ham.wavefunction_data.geminal_data
     n_up, n_dn = int(gem.num_electron_up), int(gem.num_electron_dn)
@@ -464,7 +469,7 @@ def test_mpc_v_lr_interpolation_xla_rust_parity():
     """
     mpc_module = _new_mpc_module()
     ham = _build_ham_for_cell("H2_pbc_ae_cart.h5", False, None, "SD")
-    mpc_data = mpc_module.build_mpc_data(ham, grid=_FIXTURE_GRID)
+    mpc_data = mpc_module.build_mpc_data(ham, cutoff_ha=_FIXTURE_CUTOFF_HA, grid=_FIXTURE_GRID)
     points = _interp_parity_points(ham, _FIXTURE_GRID, seed=5)
 
     ref = np.asarray(mpc_module.evaluate_v_lr(mpc_data, points), dtype=np.float64)

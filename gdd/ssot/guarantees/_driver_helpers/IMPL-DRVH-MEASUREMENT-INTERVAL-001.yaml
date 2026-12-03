@@ -34,15 +34,18 @@ required_evidence:
   - pytest_node: tests/test_jqmc_kernel/test_measurement_interval_domain.py::test_cli_rejects_nonpositive_num_mcmc_per_measurement
     required_precision_modes: [full, mixed]
     required_parameter_cases:
-    - {job_type: mcmc, backend: rust, value: 0}
-    - {job_type: mcmc, backend: rust, value: -4}
-    - {job_type: mcmc, backend: xla, value: 0}
-    - {job_type: mcmc, backend: xla, value: -4}
-    - {job_type: vmc, backend: rust, value: 0}
-    - {job_type: vmc, backend: rust, value: -4}
-    - {job_type: vmc, backend: xla, value: 0}
-    - {job_type: vmc, backend: xla, value: -4}
-    - {job_type: lrdmc-bra, backend: rust, value: 0}
-    - {job_type: lrdmc-bra, backend: rust, value: -4}
-    - {job_type: lrdmc-bra, backend: xla, value: 0}
-    - {job_type: lrdmc-bra, backend: xla, value: -4}
+    - {job_type: mcmc, value: 0}
+    - {job_type: mcmc, value: -4}
+    - {job_type: vmc, value: 0}
+    - {job_type: vmc, value: -4}
+    - {job_type: lrdmc-bra, value: 0}
+    - {job_type: lrdmc-bra, value: -4}
+  - pytest_node: tests/test_jqmc_kernel/test_measurement_interval_domain.py::test_cli_rejects_nonpositive_num_mcmc_per_measurement_rust
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {job_type: mcmc, value: 0}
+    - {job_type: mcmc, value: -4}
+    - {job_type: vmc, value: 0}
+    - {job_type: vmc, value: -4}
+    - {job_type: lrdmc-bra, value: 0}
+    - {job_type: lrdmc-bra, value: -4}

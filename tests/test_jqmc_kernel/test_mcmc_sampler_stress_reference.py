@@ -22,6 +22,17 @@ G set, ion-ion energy).  ``_detile_aos_data_for_save`` is called once on the
 loaded, unstrained leaf only to recover the geometry-free molecular basis
 (exponents, coefficients, angular labels); it is not called on a strained
 system.
+
+The committed MO rows ``C`` are not orthonormal in the AO overlap of the
+triclinic cell.  Every system, strained or not, therefore Loewdin-orthonormalizes
+them in its own AO overlap ``S`` with the fixture helper
+``tests/_orthonormal_fixture_mos.py`` (NumPy, not the production
+orthonormalization) and goes through ``Hamiltonian_data.build`` with its MO
+orthonormality refusal.  Loewdin maps ``C`` to ``M^{-1/2} C`` with
+``M = C S C^T``, which multiplies each spin determinant by ``det(M)^{-1/2}``
+and leaves ``e_L`` unchanged.  The FD of ``ln|Psi|`` adds ``ln det(M) / 2`` of
+each spin back, so it is the strain derivative at fixed MO coefficients, as
+``_apply_strain`` defines it.
 """
 
 # Copyright (C) 2024- Kosuke Nakano
@@ -77,6 +88,7 @@ from jqmc.structure import Structure_data
 from jqmc.trexio_wrapper import read_trexio_file
 from jqmc.wavefunction import Wavefunction_data, evaluate_ln_wavefunction
 from tests._ecp_core_electrons import core_electrons_of
+from tests._orthonormal_fixture_mos import ao_overlap, loewdin_rows
 from tests.test_rs_kernel.conftest import assert_native_ran, assert_no_native_ran, native_ctx_spy
 from tests.test_rs_kernel.test_gfmc_projection import _backend_env
 
@@ -110,8 +122,18 @@ def _raw_inputs():
     return structure, basis, mo_up, mo_dn, geminal, coulomb, cell, positions
 
 
+def _committed_mo_rows():
+    """The committed up and dn MO rows ``C`` (before the Loewdin step of :func:`_build_hamiltonian`)."""
+    _, _, mo_up, mo_dn, _, _, _, _ = _raw_inputs()
+    return [np.asarray(mo.mo_coefficients) for mo in (mo_up, mo_dn)]
+
+
 def _build_hamiltonian(F):
-    """Rebuild the triclinic Li Hamiltonian with cell and nuclei mapped by ``F`` in this file."""
+    """Rebuild the triclinic Li Hamiltonian with cell and nuclei mapped by ``F`` in this file.
+
+    The committed MO rows are Loewdin-orthonormalized in the AO overlap of the
+    mapped cell (module docstring).
+    """
     structure, basis, mo_up, mo_dn, geminal, coulomb, cell, positions = _raw_inputs()
     cell = cell @ F.T
     positions = positions @ F.T
@@ -136,8 +158,10 @@ def _build_hamiltonian(F):
         angular_momentums=basis.angular_momentums,
         magnetic_quantum_numbers=basis.magnetic_quantum_numbers,
     )
+    overlap = ao_overlap(aos)
     orbitals = [
-        MOs_data(num_mo=mo.num_mo, mo_coefficients=np.asarray(mo.mo_coefficients), aos_data=aos) for mo in (mo_up, mo_dn)
+        MOs_data(num_mo=mo.num_mo, mo_coefficients=loewdin_rows(rows, overlap), aos_data=aos)
+        for mo, rows in zip((mo_up, mo_dn), _committed_mo_rows())
     ]
     determinant = SD_data.build(
         num_electron_up=geminal.num_electron_up,
@@ -176,8 +200,23 @@ def _build_hamiltonian(F):
     return Hamiltonian_data.build(structure_data=sd, coulomb_potential_data=potential, wavefunction_data=wavefunction)
 
 
+def _ln_psi_fixed_mo(ham, r_up, r_dn):
+    """``ln|Psi|`` of ``ham`` with its Loewdin factor removed: the committed MO rows held fixed under strain.
+
+    ``ln|Psi(C)| = ln|Psi(M^{-1/2} C)| + sum_spin ln det(M) / 2`` with ``M = C S C^T``
+    in the AO overlap ``S`` of ``ham`` (module docstring).
+    """
+    overlap = ao_overlap(ham.wavefunction_data.geminal_data.orb_data_up_spin.aos_data)
+    log_det = 0.0
+    for rows in _committed_mo_rows():
+        sign, value = np.linalg.slogdet(rows @ overlap @ rows.T)
+        assert sign > 0.0, f"MO Gram is not positive definite: sign={sign}"
+        log_det += 0.5 * float(value)
+    return float(evaluate_ln_wavefunction(ham.wavefunction_data, r_up, r_dn)) + log_det
+
+
 def _strain_fd_reference(r_up, r_dn):
-    """Central FD of e_L and ln|Psi| over all nine strain entries; the quadrature rotation stays RT = I."""
+    """Central FD of e_L and ln|Psi| (fixed MO rows) over all nine strain entries; the quadrature rotation stays RT = I."""
     energy = float(compute_local_energy(_build_hamiltonian(np.eye(3)), r_up, r_dn, np.eye(3)))
     hf, pp = np.zeros((3, 3)), np.zeros((3, 3))
     for i in range(3):
@@ -190,7 +229,7 @@ def _strain_fd_reference(r_up, r_dn):
                 values.append(
                     (
                         float(compute_local_energy(ham, r_up @ F.T, r_dn @ F.T, np.eye(3))),
-                        float(evaluate_ln_wavefunction(ham.wavefunction_data, r_up @ F.T, r_dn @ F.T)),
+                        _ln_psi_fixed_mo(ham, r_up @ F.T, r_dn @ F.T),
                     )
                 )
             hf[i, j] = (values[0][0] - values[1][0]) / (2.0 * _STEP)

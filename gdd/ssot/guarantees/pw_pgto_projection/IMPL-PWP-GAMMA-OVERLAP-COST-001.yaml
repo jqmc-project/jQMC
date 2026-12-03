@@ -21,5 +21,5 @@ required_evidence:
         actual: {role: source-computed-value, expression: observed_cond}
         reference: {role: independent-dense-ao-overlap, expression: reference_cond}
         precision:
-          full: {policy: CMP-SOURCE-CENTRAL-PAIR-001, pair: TOL-D8-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001}
-          mixed: {policy: CMP-SOURCE-CENTRAL-PAIR-001, pair: TOL-D8-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001}
+          full: {policy: CMP-SOURCE-CENTRAL-PAIR-001, pair: TOL-PAIR-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001}
+          mixed: {policy: CMP-SOURCE-CENTRAL-PAIR-001, pair: TOL-PAIR-PW-PROJECTION-FP64-R-PW-PROJECTION-FP64-001}

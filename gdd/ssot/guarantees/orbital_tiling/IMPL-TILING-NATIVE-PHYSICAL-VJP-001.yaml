@@ -2,7 +2,7 @@ id: IMPL-TILING-NATIVE-PHYSICAL-VJP-001
 kind: implementation
 name: Native tiled physical VGL cotangents equal XLA analytic
 plain_language: >-
-  PW+pGTO composite blocks are also required, with both Cartesian and spherical
+  PW+pGTO and B-spline+pGTO composite blocks are also required, with both Cartesian and spherical
   GTO children where parameterized; independent supercell J3 remains separate.
   Native primitive image kernels and block-local coefficient contractions produce
   independent physical-atom, all-nine strain and electron VGL responses matching
@@ -17,7 +17,7 @@ required_evidence:
 - verdict_method: VM-IMPL-BACKEND-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_orbital_tiling.py::test_native_tiled_physical_vgl_cotangents
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {backend: pw, conjugate: false}
     - {backend: pw, conjugate: true}
@@ -31,3 +31,5 @@ required_evidence:
     - {backend: composite_cart, conjugate: true}
     - {backend: composite_sphe, conjugate: false}
     - {backend: composite_sphe, conjugate: true}
+    - {backend: composite_bspline, conjugate: false}
+    - {backend: composite_bspline, conjugate: true}

@@ -50,6 +50,7 @@ sys.path.insert(0, str(ROOT))
 _LINK = re.compile(r"(\]\()([^\s)]+)(\))")
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _HTML_ANCHOR = re.compile(r'^<a id="([^"]+)"></a>$')
+_INLINE_HTML_ANCHOR = re.compile(r'^<a id="([^"]+)"></a>(.+)$')
 _HEADING = re.compile(r"^(#{1,4})\s+(.+?)\s*$")
 _SLUG_CLEAN = re.compile(r"[^\w\u4e00-\u9fff\- ]")
 
@@ -81,10 +82,11 @@ def _heading_text(markup: str) -> str:
     return markup.replace("*", "").replace("~", "")
 
 
-def _page_anchor_slugs(content: str) -> tuple[dict[str, list[tuple[int, str]]], set[str]]:
-    """Map generated HTML anchors to the following MyST heading slugs."""
+def _page_anchor_slugs(content: str) -> tuple[dict[str, list[tuple[int, str]]], set[str], set[str]]:
+    """Find heading aliases and inline paragraph anchors outside code fences."""
     anchors: dict[str, list[tuple[int, str]]] = {}
     slugs: set[str] = set()
+    inline_anchors: set[str] = set()
     pending: list[tuple[str, int]] = []
     fence = None
     offset = 0
@@ -104,6 +106,8 @@ def _page_anchor_slugs(content: str) -> tuple[dict[str, list[tuple[int, str]]], 
             pending.append((anchor[1], offset))
             offset += len(line_with_end)
             continue
+        if anchor := _INLINE_HTML_ANCHOR.fullmatch(line):
+            inline_anchors.add(anchor[1])
         if heading := _HEADING.match(line):
             base = _SLUG_CLEAN.sub("", _heading_text(heading[2]).lower().replace(" ", "-"))
             slug = base
@@ -120,15 +124,21 @@ def _page_anchor_slugs(content: str) -> tuple[dict[str, list[tuple[int, str]]], 
         offset += len(line_with_end)
     if pending:
         raise ValueError(f"generated anchor(s) {pending!r} have no following heading")
-    return anchors, slugs
+    return anchors, slugs, inline_anchors
 
 
 def _sphinx_fragment_links(outputs: dict[str, str]) -> dict[str, str]:
-    """Point generated fragments at MyST heading IDs instead of raw HTML IDs."""
-    page_anchors = {name: _page_anchor_slugs(content)[0] for name, content in outputs.items()}
+    """Resolve generated heading fragments and paragraph targets through MyST."""
+    page_targets = {name: _page_anchor_slugs(content) for name, content in outputs.items()}
+    page_anchors = {name: targets[0] for name, targets in page_targets.items()}
+    # Paragraph labels are global in Sphinx; keep identical rule IDs page-local.
+    inline_targets = {
+        name: {anchor: f"gdd-inline-{name.encode().hex()}-{anchor}" for anchor in targets[2]}
+        for name, targets in page_targets.items()
+    }
     owners: dict[str, list[str]] = {}
-    for name, anchors in page_anchors.items():
-        for anchor in anchors:
+    for name, (heading_anchors, _slugs, inline_anchors) in page_targets.items():
+        for anchor in heading_anchors.keys() | inline_anchors:
             owners.setdefault(anchor, []).append(name)
 
     def owner_for(source: str, target: str, anchor: str) -> str | None:
@@ -152,9 +162,12 @@ def _sphinx_fragment_links(outputs: dict[str, str]) -> dict[str, str]:
             if parsed.scheme or parsed.netloc or not parsed.fragment:
                 return match[0]
             target = posixpath.normpath(posixpath.join(posixpath.dirname(name), unquote(parsed.path))) if parsed.path else name
-            owner = target if parsed.fragment in page_anchors.get(target, {}) else owner_for(name, target, parsed.fragment)
+            local_targets = page_anchors.get(target, {}).keys() | inline_targets.get(target, {}).keys()
+            owner = target if parsed.fragment in local_targets else owner_for(name, target, parsed.fragment)
             if owner is None:
                 return match[0]
+            if label := inline_targets[owner].get(parsed.fragment):
+                return match[1] + label + match[3]
             path = parsed.path if owner == target else posixpath.relpath(owner, posixpath.dirname(name))
             choices = page_anchors[owner][parsed.fragment]
             fragment = choices[0][1]
@@ -175,7 +188,10 @@ def _sphinx_fragment_links(outputs: dict[str, str]) -> dict[str, str]:
                 fence = marker[1]
                 result.append(line)
             else:
-                result.append(_LINK.sub(replace, line))
+                if anchor := _INLINE_HTML_ANCHOR.fullmatch(line.rstrip("\r\n")):
+                    result.append(f"\n({inline_targets[name][anchor[1]]})=\n\n{_LINK.sub(replace, anchor[2])}\n")
+                else:
+                    result.append(_LINK.sub(replace, line))
             line_offset += len(line)
         rewritten[name] = "".join(result)
     return rewritten

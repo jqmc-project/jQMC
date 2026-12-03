@@ -1,9 +1,9 @@
 """Coherent value-scale bias of the periodic Cartesian pGTO value routes (issue #718).
 
 In mixed precision the standalone Cartesian AO value kernels (XLA ``compute_AOs`` through
-``AOs_cart_gto_data._compute_AOs`` on a periodic leaf, and the Rust f32 value kernel behind
-``jqmc_rs.compute_AOs`` / ``compute_AOs_exact``) evaluate the coordinate-dependent part
-(r^2, exp) in float32. The electron-independent radial factor -- the primitive normalization N,
+``AOs_cart_gto_data._compute_AOs`` on a periodic leaf) evaluates the coordinate-dependent part
+(r^2, exp) in float32; the Rust ``jqmc_rs.compute_AOs`` / ``compute_AOs_exact`` compute in fp64
+only. The electron-independent radial factor -- the primitive normalization N,
 the contraction coefficient c and the exponent Z -- must stay at storage precision and enter the
 value through ONE rounding of the primitive product N (c exp(-Z r^2)). Rounding N, c or Z to
 float32 separately is carried coherently into every value of that primitive and every lattice
@@ -252,7 +252,7 @@ def measure(route, seed=_SEED, n_points=_N_POINTS):
 
 
 @pytest.mark.light
-@pytest.mark.parametrize("route", list(_ROUTES))
+@pytest.mark.parametrize("route", ["rust_compute_AOs_exact", "rust_compute_AOs"])
 def test_cart_pgto_value_has_no_coherent_scale_bias_vs_independent_lattice_sum(route):
     """Periodic Cartesian pGTO s-AO values carry no resolved coherent scale bias vs an fp64 lattice sum."""
     home_rows, kappa, standard_error, n_eff = measure(route)

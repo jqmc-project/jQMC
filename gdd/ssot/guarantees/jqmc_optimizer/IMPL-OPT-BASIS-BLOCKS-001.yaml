@@ -51,7 +51,6 @@ required_evidence:
     - {parameter: exp, owner: j3}
     - {parameter: coeff, owner: j3}
   - pytest_node: tests/test_jqmc_kernel/test_ao_basis_optimization.py::TestAOBasisOptimizationMisc::test_j3_ao_properties_with_ao_data
-  - pytest_node: tests/test_jqmc_kernel/test_ao_basis_optimization.py::TestAOBasisOptimizationMisc::test_j3_ao_properties_with_mo_data
   - pytest_node: tests/test_jqmc_kernel/test_ao_basis_optimization.py::TestAOBasisOptimizationMisc::test_j3_with_updated_ao_exponents
   - pytest_node: tests/test_jqmc_kernel/test_ao_basis_optimization.py::TestAOBasisOptimizationMisc::test_geminal_ao_properties
   - pytest_node: tests/test_jqmc_kernel/test_ao_basis_optimization.py::TestAOBasisOptimizationMisc::test_geminal_with_updated_ao_exponents
@@ -67,7 +66,7 @@ required_evidence:
     - {parameter: coeff}
     - {parameter: combined}
   - pytest_node: tests/test_rs_kernel/test_cartesian_radial_ownership.py::test_native_cartesian_trexio_physical_shell_pullback
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {}
   - pytest_node: tests/test_jqmc_kernel/test_periodic_j3_basis_updates.py::test_periodic_j3_physical_updates_and_derivatives
@@ -76,52 +75,20 @@ required_evidence:
     - mixed
     required_parameter_cases:
     - angular: cart
-      wrapper: ao
       flags: matrix
     - angular: cart
-      wrapper: ao
       flags: exp
     - angular: cart
-      wrapper: ao
       flags: coeff
     - angular: cart
-      wrapper: ao
-      flags: combined
-    - angular: cart
-      wrapper: mo
-      flags: matrix
-    - angular: cart
-      wrapper: mo
-      flags: exp
-    - angular: cart
-      wrapper: mo
-      flags: coeff
-    - angular: cart
-      wrapper: mo
       flags: combined
     - angular: sphe
-      wrapper: ao
       flags: matrix
     - angular: sphe
-      wrapper: ao
       flags: exp
     - angular: sphe
-      wrapper: ao
       flags: coeff
     - angular: sphe
-      wrapper: ao
-      flags: combined
-    - angular: sphe
-      wrapper: mo
-      flags: matrix
-    - angular: sphe
-      wrapper: mo
-      flags: exp
-    - angular: sphe
-      wrapper: mo
-      flags: coeff
-    - angular: sphe
-      wrapper: mo
       flags: combined
   - pytest_node: tests/test_jqmc_kernel/test_periodic_j3_basis_updates.py::test_invalid_periodic_basis_candidate_is_atomic
     required_precision_modes:
@@ -129,99 +96,39 @@ required_evidence:
     - mixed
     required_parameter_cases:
     - angular: cart
-      wrapper: ao
       parameter: exp
       bad_case: zero
     - angular: cart
-      wrapper: ao
       parameter: exp
       bad_case: negative
     - angular: cart
-      wrapper: ao
       parameter: exp
       bad_case: nan
     - angular: cart
-      wrapper: ao
       parameter: exp
       bad_case: infinity
     - angular: cart
-      wrapper: ao
       parameter: coeff
       bad_case: nan
     - angular: cart
-      wrapper: ao
-      parameter: coeff
-      bad_case: infinity
-    - angular: cart
-      wrapper: mo
-      parameter: exp
-      bad_case: zero
-    - angular: cart
-      wrapper: mo
-      parameter: exp
-      bad_case: negative
-    - angular: cart
-      wrapper: mo
-      parameter: exp
-      bad_case: nan
-    - angular: cart
-      wrapper: mo
-      parameter: exp
-      bad_case: infinity
-    - angular: cart
-      wrapper: mo
-      parameter: coeff
-      bad_case: nan
-    - angular: cart
-      wrapper: mo
       parameter: coeff
       bad_case: infinity
     - angular: sphe
-      wrapper: ao
       parameter: exp
       bad_case: zero
     - angular: sphe
-      wrapper: ao
       parameter: exp
       bad_case: negative
     - angular: sphe
-      wrapper: ao
       parameter: exp
       bad_case: nan
     - angular: sphe
-      wrapper: ao
       parameter: exp
       bad_case: infinity
     - angular: sphe
-      wrapper: ao
       parameter: coeff
       bad_case: nan
     - angular: sphe
-      wrapper: ao
-      parameter: coeff
-      bad_case: infinity
-    - angular: sphe
-      wrapper: mo
-      parameter: exp
-      bad_case: zero
-    - angular: sphe
-      wrapper: mo
-      parameter: exp
-      bad_case: negative
-    - angular: sphe
-      wrapper: mo
-      parameter: exp
-      bad_case: nan
-    - angular: sphe
-      wrapper: mo
-      parameter: exp
-      bad_case: infinity
-    - angular: sphe
-      wrapper: mo
-      parameter: coeff
-      bad_case: nan
-    - angular: sphe
-      wrapper: mo
       parameter: coeff
       bad_case: infinity
   - pytest_node: tests/test_jqmc_kernel/test_periodic_j3_audit_optimization.py::test_audit_ordinary_supercell_j3_update_and_restart

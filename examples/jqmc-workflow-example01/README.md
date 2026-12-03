@@ -145,11 +145,7 @@ or 341-360); `output_values["optimized_hamiltonian_steps"]` records them.
 
 Re-running the script is safe: every stage records its jobs in
 `workflow_state.toml`. Completed stages are skipped, and a stage whose job is
-still queued resumes polling it. These results were in fact produced by two
-launches. The first used `max_continuation=1` for VMC, and R = 0.50, 0.60 and
-0.80 stopped as "VMC NOT converged". The script was then changed to
-`max_continuation=3` and launched again: it reused every finished job and
-only ran the missing continuation runs and the downstream stages.
+still queued resumes polling it.
 
 ## Results
 
@@ -213,7 +209,7 @@ directory:
 
 ```bash
 cd R_0.74
-jqmc-tool vmc analyze-output 02_vmc/*.out
+jqmc-tool vmc analyze-output 02_vmc/jqmc_output.jsonl
 jqmc-tool mcmc compute-energy 03_mcmc/restart.h5 -w 50 -b 50
 jqmc-tool mcmc compute-force 03_mcmc/restart.h5 -w 50 -b 50
 jqmc-tool lrdmc compute-energy 04_lrdmc/restart.h5 -w 50 -b 50 -c 20

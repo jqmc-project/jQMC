@@ -18,7 +18,7 @@ required_evidence:
 - verdict_method: VM-IMPL-BACKEND-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_periodic_multi_electron_j3_stress.py::test_pulay_stress_pbc_multi_electron_j3
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {seed: 7}
     - {seed: 3}

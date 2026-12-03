@@ -13,7 +13,7 @@ required_evidence:
   - pytest_node: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection::test_build_pgto_primitives_is_uncontracted_and_ignores_pswfc_fit_coefficients
   - pytest_node: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection::test_eval_primitive_periodicity
     executable_checks:
-      d8-n-457:
+      pair-n-457:
         site: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection.test_eval_primitive_periodicity#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -25,10 +25,10 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-PW-PROJECTION-FP64-R-PYTHON-FP64-LOOSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PW-PROJECTION-FP64-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-PW-PROJECTION-FP64-R-PYTHON-FP64-LOOSE-001
   - pytest_node: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection::test_grid_points_shape
   - pytest_node: tests/test_jqmc_kernel/test_pw_pgto_projection.py::TestPWPGTOProjection::test_filter_shells_by_alpha_min_drops_diffuse
 - verdict_method: VM-ERROR-DISPOSITION-001

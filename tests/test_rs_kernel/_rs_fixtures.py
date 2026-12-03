@@ -97,10 +97,6 @@ _PATTERNS: dict[str, tuple[str, bool, dict | None, str]] = {
     # ---- QE pgto(+)pw composite (real Gamma) ----
     "pbc_composite_jnone": ("QE:Li_gamma_pgto+pw", False, None, "SD"),
     "pbc_composite_j12": ("QE:Li_gamma_pgto+pw", True, None, "SD"),
-    # main P14/P15: MO-wrapped composite J3 whose GTO child owns radial
-    # exponent/coeff variational blocks.  This is intentionally distinct from
-    # ``pbc_composite_j12``; without an active J3 it cannot exercise those leaves.
-    "pbc_composite_j123": ("QE:Li_gamma_pgto+pw", True, {"j3": "mo"}, "SD"),
     # ---- QE plane-wave (real Gamma, ECP) ----
     "pw_gamma_jnone": ("QEPROJ:pw:Li_gamma:ECP", False, None, "SD"),
     # ---- QE B-spline (real Gamma, ECP) ----
@@ -248,8 +244,45 @@ def _apply_jastrow_forms(ham, forms: tuple[str, str] | None):
     return ham.replace(wavefunction_data=ham.wavefunction_data.replace(jastrow_data=jd))
 
 
+#: Plane-wave / B-spline determinant rows with an active J3. A J3 basis is a GTO/pGTO
+#: basis, so these rows carry the independent UPF-seeded periodic pGTO J3 the QE converter
+#: builds for such a determinant (``build_grid_pgto_j3_ham``). Kept out of ``_PATTERNS`` so
+#: they do not expand the shared matrices.
+_GRID_PGTO_J3_PATTERNS = {"pw_gamma_j123": "pw", "bspline_gamma_j123": "bspline"}
+
+
+def build_grid_pgto_j3_ham(basis: str):
+    """QE Li Gamma ccECP PW/B-spline SD with exp J1/J2 and an active periodic pGTO J3.
+
+    The J3 basis is the independent UPF-seeded periodic pGTO basis
+    (``build_supercell_jastrow_three_body``, ``ao-small``) and its coupling is
+    the seed-5 O(0.1) draw of the generated-matrix recipe ``_make_j3``.
+    """
+    import os
+
+    from jqmc.jqmc_tool import build_supercell_jastrow_three_body
+    from jqmc.qe_wrapper import load_qe_reference
+    from jqmc.upf_wrapper import UPFExponentInit
+    from tests.test_jqmc_kernel._generated_matrix_base import _make_j3
+
+    ham = _build_ham_for_cell(f"QEPROJ:{basis}:Li_gamma:ECP", True, None, "SD")
+    save = os.path.join(qe_example_files_root(), "Li_gamma", "out", "li.save")
+    ref = load_qe_reference(save, ik=1)
+    strategy = UPFExponentInit(
+        {ref.atom_labels[0].lower(): os.path.join(save, "Li.ccECP.upf")}, g_target=float(np.sqrt(2.0 * ref.ecutwfc))
+    )
+    shells = [strategy.shells_for_element(label.lower()) for label in ref.atom_labels]
+    j3 = _make_j3(build_supercell_jastrow_three_body(ham.structure_data, shells, "ao-small").orb_data)
+    wf = ham.wavefunction_data
+    ham = ham.replace(wavefunction_data=wf.replace(jastrow_data=wf.jastrow_data.replace(jastrow_three_body_data=j3)))
+    ham.sanity_check()
+    return ham
+
+
 def rs_ham(pattern: str):
     """Build the committed-fixture ham for a canonical ``pattern`` name."""
+    if pattern in _GRID_PGTO_J3_PATTERNS:
+        return build_grid_pgto_j3_ham(_GRID_PGTO_J3_PATTERNS[pattern])
     if pattern not in _PATTERNS:
         raise KeyError(f"unknown rs fixture pattern {pattern!r}; known: {sorted(_PATTERNS)}")
     stem, with_jastrow, spec, gem = _PATTERNS[pattern]
@@ -326,41 +359,85 @@ def build_pade_j2_dtn_no_j1_ham():
     return ham.replace(wavefunction_data=ham.wavefunction_data.replace(jastrow_data=jd))
 
 
-def build_twist_mo_j3_ham():
-    """Complex-twist fixture with a genuinely non-square MO-wrapped J3.
+def build_own_ao_basis_j3_ham(stem: str):
+    """Molecular ECP SD + J1/J2 + a J3 on its OWN ``ao-small`` AO basis (issues #1154, #1173).
 
-    The generic ``j3="mo"`` matrix fixture intentionally uses a square identity
-    wrapper around its AO leaf.  That exercises the structural MO dispatch but
-    cannot detect either dropping a dense complex MO projection or taking
-    ``Re`` before it.  The committed ``lithium_k025.h5`` geminal instead carries
-    a complex occupied-MO matrix with shape ``(1, 26)``.  Reusing that orbital as
-    the phase-free J3 reference basis gives the production non-square case while
-    keeping the fixture deterministic and committed-data-only. The complex MO
-    coefficients stay unchanged; only the Bloch phases are removed, independently
-    of the determinant's retained twist.
+    Every ``_PATTERNS`` J3 reuses the determinant's AO leaf, so a native kernel that reads the determinant's AOs where it must read
+    the J3 orbital is invisible there. This J3 is the one ``jqmc-tool trexio
+    convert-to -j3 ao-small`` writes: an uncontracted, shell-reduced copy of the
+    determinant basis with fewer AOs, here with a random symmetric ``j_matrix``.
+    Kept out of ``_PATTERNS`` so it does not expand the shared matrices.
     """
-    from jqmc.jastrow_factor import Jastrow_three_body_data, _phase_free_j3_orbitals
+    from jqmc.jastrow_factor import Jastrow_three_body_data
+    from jqmc.jqmc_tool import build_jastrow_three_body_for_basis
 
-    ham = rs_ham("twist_sphepgto_j12")
+    ham = _build_ham_for_cell(stem, True, None, "SD")
     wf = ham.wavefunction_data
-    orb = wf.geminal_data.orb_data_up_spin
-    coefficients = np.asarray(orb.mo_coefficients)
-    assert coefficients.ndim == 2 and coefficients.shape[0] != coefficients.shape[1]
-    assert np.iscomplexobj(coefficients) and np.max(np.abs(coefficients.imag)) > 1.0e-3
-
-    j3 = Jastrow_three_body_data.build(
-        orb_data=_phase_free_j3_orbitals(orb),
-        random_init=True,
-        random_scale=1.0e-3,
-        seed=123,
-    )
-    ham = ham.replace(
-        wavefunction_data=wf.replace(
-            jastrow_data=wf.jastrow_data.replace(jastrow_three_body_data=j3),
-        ),
-    )
+    geminal_orb = wf.geminal_data.orb_data_up_spin
+    j3_orb = build_jastrow_three_body_for_basis(geminal_orb.aos_data, "ao-small").orb_data
+    n_orb = int(j3_orb.num_ao)
+    rng = np.random.default_rng(1154)
+    j_matrix = 0.05 * rng.normal(size=(n_orb, n_orb + 1))
+    j_matrix[:, :n_orb] = 0.5 * (j_matrix[:, :n_orb] + j_matrix[:, :n_orb].T)
+    j3 = Jastrow_three_body_data(orb_data=j3_orb, j_matrix=j_matrix)
+    ham = ham.replace(wavefunction_data=wf.replace(jastrow_data=wf.jastrow_data.replace(jastrow_three_body_data=j3)))
     ham.sanity_check()
+    # Non-vacuity: molecular, live non-local ECP channel, a J3 AO set smaller
+    # than (so index-incompatible with) the determinant's, of the same AO kind.
+    assert not ham.structure_data.pbc_flag
+    cp = ham.coulomb_potential_data
+    assert cp.ecp_flag
+    l_local = np.asarray(cp.max_ang_mom_plus_1)[np.asarray(cp.nucleus_index)]
+    live_non_local = (np.asarray(cp.ang_moms) != l_local) & (np.asarray(cp.coefficients) != 0.0)
+    assert np.any(live_non_local), "the fixture needs a live non-local ECP channel"
+    assert n_orb < int(geminal_orb.aos_data.num_ao)
+    assert type(j3_orb) is type(geminal_orb.aos_data)
     return ham
+
+
+def with_nonlocal_ecp_power(ham, power: int):
+    """Return ``ham`` with every NON-LOCAL ECP term's radial power replaced by ``power``.
+
+    The non-local radial factor is ``c r^(n-2) exp(-a r^2)``; every committed ccECP
+    table stores ``n = 2``, where the ``(n - 2)`` term of its radial derivative
+    vanishes (issue #1054). Local terms, coefficients, exponents and the periodic
+    Ewald tables (which do not read the ECP powers) are unchanged.
+    """
+    coulomb = ham.coulomb_potential_data
+    assert coulomb.ecp_flag
+    non_local = [int(i) for i in np.asarray(coulomb._non_local_part_index)]
+    assert non_local, "the fixture must carry non-local ECP terms"
+    powers = list(coulomb.powers)
+    local_before = tuple(int(p) for p in np.asarray(coulomb._powers_local_part))
+    for index in non_local:
+        powers[index] = int(power)
+    coulomb = coulomb.replace(powers=tuple(powers))
+    coulomb.sanity_check()
+    assert all(int(p) == int(power) for p in np.asarray(coulomb._powers_non_local_part))
+    assert tuple(int(p) for p in np.asarray(coulomb._powers_local_part)) == local_before
+    return ham.replace(coulomb_potential_data=coulomb)
+
+
+def draw_near_ecp_centre_cfg(ham, seed: int, scale: float = 0.6, *, cond_max: float = 1.0e3, max_draw_tries: int = 100):
+    """Draw every electron Gaussian-distributed around the heaviest nucleus, away from a geminal node.
+
+    Near the ECP centre the non-local term is O(1) Ha; the ion-scattered parity draws
+    leave it at ~1e-4 of the force. The acceptance predicate is the XLA geminal
+    condition number only (as in ``draw_well_conditioned_cfg``).
+    """
+    from jqmc.determinant import compute_geminal_all_elements
+
+    gd = ham.wavefunction_data.geminal_data
+    nu, nd = int(gd.num_electron_up), int(gd.num_electron_dn)
+    centre = np.asarray(ham.structure_data.positions, dtype=np.float64)[int(np.argmax(ham.structure_data.atomic_numbers))]
+    rng = np.random.default_rng(seed)
+    for _ in range(max_draw_tries):
+        r_up = centre + rng.normal(scale=scale, size=(nu, 3))
+        r_dn = centre + rng.normal(scale=scale, size=(nd, 3))
+        condition = float(np.linalg.cond(np.asarray(compute_geminal_all_elements(gd, r_up, r_dn))))
+        if np.isfinite(condition) and condition < cond_max:
+            return np.ascontiguousarray(r_up), np.ascontiguousarray(r_dn)
+    raise AssertionError(f"no near-centre configuration with cond(G) < {cond_max:g} from seed={seed}")
 
 
 def draw_cfg(ham, seed: int = 0, scale: float = 0.7):

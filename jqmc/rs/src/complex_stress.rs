@@ -35,7 +35,6 @@
 //! field-grad x (r_w-R)) + image-T term (kernel field-grad x phase x T_kappa), in the
 //! sphe home/kernel rank with the complex image phase. `ln|det|`/`T` real -> Re.
 
-use crate::complex_det::det_ratio_complex;
 use numpy::ndarray::{Array2, ArrayView2};
 use numpy::Complex64;
 
@@ -43,13 +42,11 @@ use crate::atomic_orbital::{
     compute_aos_gradlap_kernel_sphe, compute_aos_hessian_kernel_sphe, compute_aos_vgl_kernel,
     AosGtoData,
 };
-use crate::complex_ao::{
-    compute_aos_vgl_complex, compute_pw_complex, compute_pw_vgl_complex, fold_complex,
-    ComplexPwData,
-};
+use crate::complex_ao::{compute_pw_complex, compute_pw_vgl_complex, fold_complex, ComplexPwData};
 use crate::complex_det::{
-    complex_gem_forward, complex_geminal_reverse, compute_geminal_complex, det_phase_lnabs,
-    grads_and_laplacian_ln_det_complex, ComplexGeminal, ComplexOrb,
+    complex_gem_forward, complex_geminal_reverse, grads_and_laplacian_ratio_det_complex,
+    grads_and_laplacian_ratio_det_complex_with_inv, moved_numerator_base_c,
+    moved_ratio_weighted_inverse_c, ComplexAoLeaf, ComplexGeminal, ComplexGtoLeaf, ComplexOrb,
 };
 use crate::coulomb_potential::legendre;
 use crate::ewald::{inv3, min_image};
@@ -122,8 +119,11 @@ pub(crate) fn complex_field_stress(
 /// jqmc's `_ComplexBlochPGTOMixin` convention (`compute_AOs` wraps) -- the SAME identity
 /// the complex e_L value kernels use (`ComplexOrb.wrap`, WrapCtx). `None` wrap (molecular
 /// / Gamma-real leaf) = identity.
-pub(crate) fn wrap_restore(orb: &ComplexOrb, r: &ArrayView2<f64>) -> (Array2<f64>, Vec<Complex64>) {
-    match &orb.wrap {
+pub(crate) fn wrap_restore(
+    gto: &ComplexGtoLeaf,
+    r: &ArrayView2<f64>,
+) -> (Array2<f64>, Vec<Complex64>) {
+    match &gto.wrap {
         Some(w) => w.wrap(r),
         None => (r.to_owned(), vec![Complex64::new(1.0, 0.0); r.nrows()]),
     }
@@ -132,28 +132,28 @@ pub(crate) fn wrap_restore(orb: &ComplexOrb, r: &ArrayView2<f64>) -> (Array2<f64
 /// Per-side complex grad fields: folded (home, complex) + kernel (real). Evaluated at the
 /// caller-WRAPPED `r_w` (the caller applies the Bloch restore phase via `complex_field_stress`).
 pub(crate) fn grad_fields(
-    orb: &ComplexOrb,
+    gto: &ComplexGtoLeaf,
     r_w: &Array2<f64>,
 ) -> ([Array2<Complex64>; 3], [Array2<f64>; 3]) {
-    let (_, gx, gy, gz, _) = compute_aos_vgl_kernel(&orb.aos, &r_w.view(), false);
+    let (_, gx, gy, gz, _) = compute_aos_vgl_kernel(&gto.aos, &r_w.view(), false);
     let gk = [gx, gy, gz];
     let gf = [
-        fold_complex(&orb.aos, &gk[0], &orb.image_phase),
-        fold_complex(&orb.aos, &gk[1], &orb.image_phase),
-        fold_complex(&orb.aos, &gk[2], &orb.image_phase),
+        fold_complex(&gto.aos, &gk[0], &gto.image_phase),
+        fold_complex(&gto.aos, &gk[1], &gto.image_phase),
+        fold_complex(&gto.aos, &gk[2], &gto.image_phase),
     ];
     (gf, gk)
 }
 
 fn gradlap_fields(
-    orb: &ComplexOrb,
+    gto: &ComplexGtoLeaf,
     r_w: &Array2<f64>,
 ) -> ([Array2<Complex64>; 3], [Array2<f64>; 3]) {
-    let gk = compute_aos_gradlap_kernel_sphe(&orb.aos, &r_w.view(), false);
+    let gk = compute_aos_gradlap_kernel_sphe(&gto.aos, &r_w.view(), false);
     let gf = [
-        fold_complex(&orb.aos, &gk[0], &orb.image_phase),
-        fold_complex(&orb.aos, &gk[1], &orb.image_phase),
-        fold_complex(&orb.aos, &gk[2], &orb.image_phase),
+        fold_complex(&gto.aos, &gk[0], &gto.image_phase),
+        fold_complex(&gto.aos, &gk[1], &gto.image_phase),
+        fold_complex(&gto.aos, &gk[2], &gto.image_phase),
     ];
     (gf, gk)
 }
@@ -163,25 +163,25 @@ fn gradlap_fields(
 /// grad is the e-th Hessian column `H[:][e]`). Caller-wrapped `r_w` (sphe leaf).
 #[allow(clippy::type_complexity)]
 fn hessian_fields(
-    orb: &ComplexOrb,
+    gto: &ComplexGtoLeaf,
     r_w: &Array2<f64>,
 ) -> ([[Array2<Complex64>; 3]; 3], [[Array2<f64>; 3]; 3]) {
-    let hk = compute_aos_hessian_kernel_sphe(&orb.aos, &r_w.view(), false);
+    let hk = compute_aos_hessian_kernel_sphe(&gto.aos, &r_w.view(), false);
     let hf = [
         [
-            fold_complex(&orb.aos, &hk[0][0], &orb.image_phase),
-            fold_complex(&orb.aos, &hk[0][1], &orb.image_phase),
-            fold_complex(&orb.aos, &hk[0][2], &orb.image_phase),
+            fold_complex(&gto.aos, &hk[0][0], &gto.image_phase),
+            fold_complex(&gto.aos, &hk[0][1], &gto.image_phase),
+            fold_complex(&gto.aos, &hk[0][2], &gto.image_phase),
         ],
         [
-            fold_complex(&orb.aos, &hk[1][0], &orb.image_phase),
-            fold_complex(&orb.aos, &hk[1][1], &orb.image_phase),
-            fold_complex(&orb.aos, &hk[1][2], &orb.image_phase),
+            fold_complex(&gto.aos, &hk[1][0], &gto.image_phase),
+            fold_complex(&gto.aos, &hk[1][1], &gto.image_phase),
+            fold_complex(&gto.aos, &hk[1][2], &gto.image_phase),
         ],
         [
-            fold_complex(&orb.aos, &hk[2][0], &orb.image_phase),
-            fold_complex(&orb.aos, &hk[2][1], &orb.image_phase),
-            fold_complex(&orb.aos, &hk[2][2], &orb.image_phase),
+            fold_complex(&gto.aos, &hk[2][0], &gto.image_phase),
+            fold_complex(&gto.aos, &hk[2][1], &gto.image_phase),
+            fold_complex(&gto.aos, &hk[2][2], &gto.image_phase),
         ],
     ];
     (hf, hk)
@@ -249,26 +249,14 @@ fn pw_gou_stress_complex(
 /// `cm_lap_full` / `cm_gou_full` are the FULL (gto (+) bspline) AO-rank cotangents; the bspline
 /// rows are sliced here (mirrors the composite slice of the complex geminal reverse).
 fn bspline_kstress_side_complex(
-    orb: &ComplexOrb,
-    cm_lap_full: &Array2<Complex64>,
-    cm_gou_full: &[Array2<Complex64>; 3],
+    bs: &crate::bspline::AosBsplineComplexData,
+    cm_lap: &Array2<Complex64>,
+    cm_gou: &[Array2<Complex64>; 3],
     r: &ArrayView2<f64>,
     out: &mut Array2<Complex64>,
 ) {
-    let bs = match &orb.bspline {
-        Some(b) => b,
-        None => return,
-    };
     let num_bs = bs.num_ao;
-    let total = cm_lap_full.nrows();
-    let num_gto = total - num_bs;
-    let bs0 = if orb.gto_first { num_gto } else { 0 };
-    let sl = |cm: &Array2<Complex64>| {
-        cm.slice(numpy::ndarray::s![bs0..bs0 + num_bs, ..])
-            .to_owned()
-    };
     let (ga, _gl, h) = bs.det_egrad_fields(r); // ga[p], h[p][q] cart Bloch fields (num_bs, N)
-    let cm_lap = sl(cm_lap_full);
     let n = cm_lap.ncols();
     // lap term: out[p,q] += -2 Sum_{b,i} cm_lap[b,i] * Hess[p][q][b,i]
     for p in 0..3 {
@@ -283,15 +271,10 @@ fn bspline_kstress_side_complex(
         }
     }
     // gou term (withJ / nonzero drift only): out[p,q] += -Sum_{b,i} cm_gou[q][b,i] * grad[p][b,i]
-    let has_gou = cm_gou_full
+    let has_gou = cm_gou
         .iter()
         .any(|m| m.iter().any(|x| *x != Complex64::new(0.0, 0.0)));
     if has_gou {
-        let cm_gou = [
-            sl(&cm_gou_full[0]),
-            sl(&cm_gou_full[1]),
-            sl(&cm_gou_full[2]),
-        ];
         for p in 0..3 {
             for q in 0..3 {
                 let mut acc = Complex64::new(0.0, 0.0);
@@ -313,6 +296,264 @@ fn cm_project(orb: &ComplexOrb, bar: &Array2<Complex64>) -> Array2<Complex64> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn ao_kinetic_strain_side_complex(
+    orb: &ComplexOrb,
+    r: &ArrayView2<f64>,
+    cm_o: &Array2<Complex64>,
+    cm_l: &Array2<Complex64>,
+    cm_g: Option<&[Array2<Complex64>; 3]>,
+    home: &[usize],
+    kern: &[usize],
+    positions: &ArrayView2<f64>,
+    use_fused_gto: bool,
+    acc: &mut Array2<Complex64>,
+) {
+    // Preserve the pre-composite-children operation order for every layout that the old
+    // representation could express.  In particular, the old path always accumulated the GTO
+    // block before the optional PW/B-spline block, independently of their AO-axis order.
+    let mut gtos = orb.gto_children();
+    let legacy_gto = gtos.next();
+    let one_gto = gtos.next().is_none();
+    let mut extras = orb
+        .children
+        .iter()
+        .filter(|child| !matches!(child.leaf, ComplexAoLeaf::Gto(_)));
+    let legacy_extra = extras.next();
+    let one_extra = extras.next().is_none();
+    if one_gto && one_extra {
+        let slice = |cm: &Array2<Complex64>, offset: usize, count: usize| {
+            cm.slice(numpy::ndarray::s![offset..offset + count, ..])
+                .to_owned()
+        };
+        if let Some((child, gto)) = legacy_gto {
+            let n = gto.aos.num_ao;
+            let (r_w, restore) = wrap_restore(gto, r);
+            let o = slice(cm_o, child.offset, n);
+            let l = slice(cm_l, child.offset, n);
+            let gs = cm_g.map(|g| {
+                [
+                    slice(&g[0], child.offset, n),
+                    slice(&g[1], child.offset, n),
+                    slice(&g[2], child.offset, n),
+                ]
+            });
+            let fused = use_fused_gto.then(|| {
+                fused_complex_field_stress(
+                    gto,
+                    &r_w,
+                    &restore,
+                    &o,
+                    Some(&l),
+                    gs.as_ref().map(|g| [&g[0], &g[1], &g[2]]),
+                    home,
+                    kern,
+                    positions,
+                    false,
+                )
+            });
+            if let Some(Some((re, _))) = fused {
+                for c in 0..3 {
+                    for d in 0..3 {
+                        acc[[c, d]] += Complex64::new(re[[c, d]], 0.0);
+                    }
+                }
+            } else {
+                let (gf, gk) = grad_fields(gto, &r_w);
+                complex_field_stress(
+                    &gto.aos,
+                    &o,
+                    &gf,
+                    &gk,
+                    &gto.image_phase,
+                    &restore,
+                    &r_w,
+                    home,
+                    kern,
+                    positions,
+                    acc,
+                );
+                let (gfl, gkl) = gradlap_fields(gto, &r_w);
+                complex_field_stress(
+                    &gto.aos,
+                    &l,
+                    &gfl,
+                    &gkl,
+                    &gto.image_phase,
+                    &restore,
+                    &r_w,
+                    home,
+                    kern,
+                    positions,
+                    acc,
+                );
+                if let Some(gs) = &gs {
+                    let (hf, hk) = hessian_fields(gto, &r_w);
+                    for e in 0..3 {
+                        let gfe = [hf[0][e].clone(), hf[1][e].clone(), hf[2][e].clone()];
+                        let gke = [hk[0][e].clone(), hk[1][e].clone(), hk[2][e].clone()];
+                        complex_field_stress(
+                            &gto.aos,
+                            &gs[e],
+                            &gfe,
+                            &gke,
+                            &gto.image_phase,
+                            &restore,
+                            &r_w,
+                            home,
+                            kern,
+                            positions,
+                            acc,
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(child) = legacy_extra {
+            let n = child.leaf.num_ao();
+            match &child.leaf {
+                ComplexAoLeaf::Pw(pw) => {
+                    let l = slice(cm_l, child.offset, n);
+                    pw_lap_stress_complex(pw, &l, r, acc);
+                    if let Some(g) = cm_g {
+                        let gs = [
+                            slice(&g[0], child.offset, n),
+                            slice(&g[1], child.offset, n),
+                            slice(&g[2], child.offset, n),
+                        ];
+                        pw_gou_stress_complex(pw, &gs, r, acc);
+                    }
+                }
+                ComplexAoLeaf::Bspline(bs) => {
+                    let l = slice(cm_l, child.offset, n);
+                    let gs = cm_g.map_or_else(
+                        || std::array::from_fn(|_| Array2::zeros(l.raw_dim())),
+                        |g| {
+                            [
+                                slice(&g[0], child.offset, n),
+                                slice(&g[1], child.offset, n),
+                                slice(&g[2], child.offset, n),
+                            ]
+                        },
+                    );
+                    bspline_kstress_side_complex(bs, &l, &gs, r, acc);
+                }
+                ComplexAoLeaf::Gto(_) => unreachable!(),
+            }
+        }
+        return;
+    }
+
+    let (mut home_offset, mut kernel_offset) = (0usize, 0usize);
+    for child in &orb.children {
+        let n = child.leaf.num_ao();
+        let slice = |cm: &Array2<Complex64>| {
+            cm.slice(numpy::ndarray::s![child.offset..child.offset + n, ..])
+                .to_owned()
+        };
+        match &child.leaf {
+            ComplexAoLeaf::Gto(gto) => {
+                let nh = gto.aos.num_ao;
+                let nk = gto.aos.num_ao_kernel;
+                let child_home = &home[home_offset..home_offset + nh];
+                let child_kern = &kern[kernel_offset..kernel_offset + nk];
+                let (r_w, restore) = wrap_restore(gto, r);
+                let o = slice(cm_o);
+                let l = slice(cm_l);
+                let gs = cm_g.map(|g| [slice(&g[0]), slice(&g[1]), slice(&g[2])]);
+                let fused = use_fused_gto.then(|| {
+                    fused_complex_field_stress(
+                        gto,
+                        &r_w,
+                        &restore,
+                        &o,
+                        Some(&l),
+                        gs.as_ref().map(|g| [&g[0], &g[1], &g[2]]),
+                        child_home,
+                        child_kern,
+                        positions,
+                        false,
+                    )
+                });
+                if let Some(Some((re, _))) = fused {
+                    for c in 0..3 {
+                        for d in 0..3 {
+                            acc[[c, d]] += Complex64::new(re[[c, d]], 0.0);
+                        }
+                    }
+                } else {
+                    let (gf, gk) = grad_fields(gto, &r_w);
+                    complex_field_stress(
+                        &gto.aos,
+                        &o,
+                        &gf,
+                        &gk,
+                        &gto.image_phase,
+                        &restore,
+                        &r_w,
+                        child_home,
+                        child_kern,
+                        positions,
+                        acc,
+                    );
+                    let (gfl, gkl) = gradlap_fields(gto, &r_w);
+                    complex_field_stress(
+                        &gto.aos,
+                        &l,
+                        &gfl,
+                        &gkl,
+                        &gto.image_phase,
+                        &restore,
+                        &r_w,
+                        child_home,
+                        child_kern,
+                        positions,
+                        acc,
+                    );
+                    if let Some(gs) = &gs {
+                        let (hf, hk) = hessian_fields(gto, &r_w);
+                        for e in 0..3 {
+                            let gfe = [hf[0][e].clone(), hf[1][e].clone(), hf[2][e].clone()];
+                            let gke = [hk[0][e].clone(), hk[1][e].clone(), hk[2][e].clone()];
+                            complex_field_stress(
+                                &gto.aos,
+                                &gs[e],
+                                &gfe,
+                                &gke,
+                                &gto.image_phase,
+                                &restore,
+                                &r_w,
+                                child_home,
+                                child_kern,
+                                positions,
+                                acc,
+                            );
+                        }
+                    }
+                }
+                home_offset += nh;
+                kernel_offset += nk;
+            }
+            ComplexAoLeaf::Pw(pw) => {
+                let l = slice(cm_l);
+                pw_lap_stress_complex(pw, &l, r, acc);
+                if let Some(g) = cm_g {
+                    let gs = [slice(&g[0]), slice(&g[1]), slice(&g[2])];
+                    pw_gou_stress_complex(pw, &gs, r, acc);
+                }
+            }
+            ComplexAoLeaf::Bspline(bs) => {
+                let l = slice(cm_l);
+                let gs = cm_g.map_or_else(
+                    || std::array::from_fn(|_| Array2::zeros(l.raw_dim())),
+                    |g| [slice(&g[0]), slice(&g[1]), slice(&g[2])],
+                );
+                bspline_kstress_side_complex(bs, &l, &gs, r, acc);
+            }
+        }
+    }
+}
+
 /// Complex det Pulay stress `dln det/deps` (COMPLEX 3x3) at a config (the det
 /// cotangent field strain, before taking the real part, and the ECP non-local ratio stress.
 #[allow(clippy::too_many_arguments)]
@@ -330,7 +571,7 @@ pub fn pbc_det_pulay_stress_complex(
     // Pure plane-wave / B-spline determinant (no GTO rows, no tiled leaf): the det VALUE
     // strain-Pulay is identically zero (fractional coordinates are strain-invariant), so skip
     // the geminal forward that would only feed empty field sweeps.
-    let no_gto = |o: &ComplexOrb| o.tiled.is_none() && o.aos.num_ao == 0;
+    let no_gto = |o: &ComplexOrb| o.tiled.is_none() && o.gto_children().next().is_none();
     if no_gto(&gem.orb_up) && no_gto(&gem.orb_dn) {
         return Array2::<Complex64>::zeros((3, 3));
     }
@@ -384,49 +625,45 @@ pub(crate) fn det_strain_side_complex(
         );
         return;
     }
-    let (r_w, restore) = wrap_restore(orb, r); // wrap + Bloch restore (jqmc compute_AOs convention)
     let cm = cm_project(orb, bar);
-    // Composite / pure non-pgto: slice the GTO rows only. The PW / B-spline det VALUE Pulay is
-    // strain-invariant (frac-invariant), so the extra rows contribute nothing; for a pure
-    // PW / B-spline leaf num_gto=0 -> an empty cm and a no-op gto field stress.
-    let num_extra = orb
-        .pw
-        .as_ref()
-        .map(|p| p.num_ao)
-        .or_else(|| orb.bspline.as_ref().map(|b| b.num_ao))
-        .unwrap_or(0);
-    let cm = if num_extra == 0 {
-        cm
-    } else {
-        let g0 = if orb.gto_first { 0 } else { num_extra };
-        cm.slice(numpy::ndarray::s![g0..g0 + (cm.nrows() - num_extra), ..])
-            .to_owned()
-    };
-    if let Some((re, im)) = fused_complex_field_stress(
-        orb, &r_w, &restore, &cm, None, None, home, kern, positions, true,
-    ) {
-        let im = im.unwrap();
-        for c in 0..3 {
-            for d in 0..3 {
-                acc[[c, d]] += Complex64::new(re[[c, d]], im[[c, d]]);
+    let (mut home_offset, mut kernel_offset) = (0usize, 0usize);
+    for (child, gto) in orb.gto_children() {
+        let nh = gto.aos.num_ao;
+        let nk = gto.aos.num_ao_kernel;
+        let child_cm = cm
+            .slice(numpy::ndarray::s![child.offset..child.offset + nh, ..])
+            .to_owned();
+        let child_home = &home[home_offset..home_offset + nh];
+        let child_kern = &kern[kernel_offset..kernel_offset + nk];
+        let (r_w, restore) = wrap_restore(gto, r);
+        if let Some((re, im)) = fused_complex_field_stress(
+            gto, &r_w, &restore, &child_cm, None, None, child_home, child_kern, positions, true,
+        ) {
+            let im = im.unwrap();
+            for c in 0..3 {
+                for d in 0..3 {
+                    acc[[c, d]] += Complex64::new(re[[c, d]], im[[c, d]]);
+                }
             }
+        } else {
+            let (gf, gk) = grad_fields(gto, &r_w);
+            complex_field_stress(
+                &gto.aos,
+                &child_cm,
+                &gf,
+                &gk,
+                &gto.image_phase,
+                &restore,
+                &r_w,
+                child_home,
+                child_kern,
+                positions,
+                acc,
+            );
         }
-        return;
+        home_offset += nh;
+        kernel_offset += nk;
     }
-    let (gf, gk) = grad_fields(orb, &r_w);
-    complex_field_stress(
-        &orb.aos,
-        &cm,
-        &gf,
-        &gk,
-        &orb.image_phase,
-        &restore,
-        &r_w,
-        home,
-        kern,
-        positions,
-        acc,
-    );
 }
 
 /// The REAL parts of [`det_strain_side_complex`] for two orbital-rank cotangents `bars` at the
@@ -448,14 +685,19 @@ pub(crate) fn det_strain_side_complex_re_pair(
             acc.mapv(|x| x.re)
         })
     };
-    let aos = &orb.aos;
-    if orb.tiled.is_some()
-        || aos.num_ao == 0
-        || std::env::var("JQMC_RS_MESH_TABLES").is_ok()
-        || !crate::mesh_vgs::supported(aos)
-        || orb.image_phase.len() != aos.num_ao_kernel
-    {
-        return if orb.tiled.is_some() || aos.num_ao > 0 {
+    if orb.tiled.is_some() {
+        return fallback();
+    }
+    let mut gtos = orb.gto_children();
+    let Some((gto_child, gto)) = gtos.next() else {
+        return [Array2::zeros((3, 3)), Array2::zeros((3, 3))];
+    };
+    if gtos.next().is_some() {
+        return fallback();
+    }
+    let aos = &gto.aos;
+    if !crate::mesh_vgs::supported(aos) || gto.image_phase.len() != aos.num_ao_kernel {
+        return if aos.num_ao > 0 {
             fallback()
         } else {
             [Array2::zeros((3, 3)), Array2::zeros((3, 3))]
@@ -464,9 +706,9 @@ pub(crate) fn det_strain_side_complex_re_pair(
     let Some(geom) = crate::mesh_vgs::ShellGeom::new(aos, home, Some((kern, positions))) else {
         return fallback();
     };
-    let (r_w, restore) = wrap_restore(orb, r);
+    let (r_w, restore) = wrap_restore(gto, r);
     let n = r_w.nrows();
-    let g0 = orb.gto_ao_offset();
+    let g0 = gto_child.offset;
     let split = |bar: &Array2<Complex64>| -> (Vec<f64>, Vec<f64>) {
         let cm = cm_project(orb, bar);
         let (mut re, mut im) = (vec![0.0; aos.num_ao * n], vec![0.0; aos.num_ao * n]);
@@ -480,8 +722,8 @@ pub(crate) fn det_strain_side_complex_re_pair(
         (re, im)
     };
     let (a, b) = (split(bars[0]), split(bars[1]));
-    let ph_re: Vec<f64> = orb.image_phase.iter().map(|z| z.re).collect();
-    let ph_im: Vec<f64> = orb.image_phase.iter().map(|z| z.im).collect();
+    let ph_re: Vec<f64> = gto.image_phase.iter().map(|z| z.re).collect();
+    let ph_im: Vec<f64> = gto.image_phase.iter().map(|z| z.im).collect();
     let pts: Vec<[f64; 3]> = (0..n)
         .map(|k| [r_w[[k, 0]], r_w[[k, 1]], r_w[[k, 2]]])
         .collect();
@@ -512,7 +754,6 @@ pub(crate) fn det_strain_side_complex_re_pair(
         &pts,
         &ws,
         crate::ao_cart_deriv::AoScreen::None,
-        crate::ao_cart_deriv::AoScreen::None,
         Some(&geom),
         &mut outs,
     );
@@ -528,9 +769,8 @@ pub(crate) fn det_strain_side_complex_re_pair(
 /// columns are its base column over the det ratio): `Sum_v s[v] FS(col, point v)` from two
 /// fused real contractions (real and imaginary part of the Bloch-phased kernel weights
 /// `w_kap = (C^T col)[home(kap)] * image_phase[kap]`, [`crate::mesh_vgs`]) instead of the
-/// kernel-rank complex AO gradient tables, under the e_L's ECP mesh value screen (shell and
-/// primitive `pz_val`, as the real-Gamma moved electron; a dropped image contributes below
-/// `FAST_SCREEN_ABS_BOUND`). `None` when the leaf is not covered (tiled orbitals, no
+/// kernel-rank complex AO gradient tables, unscreened (a derivative output: no value screen,
+/// as the complex base tables). `None` when the leaf is not covered (tiled orbitals, no
 /// Cartesian gto block, or a shell without one home atom).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn det_strain_side_complex_col(
@@ -542,31 +782,19 @@ pub(crate) fn det_strain_side_complex_col(
     kern: &[usize],
     positions: &ArrayView2<f64>,
 ) -> Option<Array2<Complex64>> {
-    if orb.tiled.is_some()
-        || orb.aos.num_ao == 0
-        || std::env::var("JQMC_RS_MESH_TABLES").is_ok()
-        || !crate::mesh_vgs::supported(&orb.aos)
-    {
+    let mut gtos = orb.gto_children();
+    let (gto_child, gto) = gtos.next()?;
+    if orb.tiled.is_some() || gtos.next().is_some() || !crate::mesh_vgs::supported(&gto.aos) {
         return None;
     }
-    let geom = crate::mesh_vgs::ShellGeom::new(&orb.aos, home, Some((kern, positions)))?;
-    let (r_w, restore) = wrap_restore(orb, pts);
+    let geom = crate::mesh_vgs::ShellGeom::new(&gto.aos, home, Some((kern, positions)))?;
+    let (r_w, restore) = wrap_restore(gto, pts);
     let cm = cm_project(orb, &col.clone().insert_axis(numpy::ndarray::Axis(1)));
-    let num_extra = orb
-        .pw
-        .as_ref()
-        .map(|p| p.num_ao)
-        .or_else(|| orb.bspline.as_ref().map(|b| b.num_ao))
-        .unwrap_or(0);
-    let g0 = if num_extra == 0 || orb.gto_first {
-        0
-    } else {
-        num_extra
-    };
-    let aos = &orb.aos;
+    let g0 = gto_child.offset;
+    let aos = &gto.aos;
     let (mut w_re, mut w_im) = (vec![0.0; aos.num_ao_kernel], vec![0.0; aos.num_ao_kernel]);
     for kap in 0..aos.num_ao_kernel {
-        let u = cm[[g0 + aos.kernel_to_home[kap], 0]] * orb.image_phase[kap];
+        let u = cm[[g0 + aos.kernel_to_home[kap], 0]] * gto.image_phase[kap];
         w_re[kap] = u.re;
         w_im[kap] = u.im;
     }
@@ -580,7 +808,7 @@ pub(crate) fn det_strain_side_complex_col(
             aos,
             &p,
             crate::mesh_vgs::Weights::Kernel(w),
-            crate::ao_cart_deriv::AoScreen::MeshValue,
+            crate::ao_cart_deriv::DerivScreens::EXACT,
             Some(&geom),
             &mut o,
         );
@@ -602,8 +830,8 @@ pub(crate) fn det_strain_side_complex_col(
 /// `Sum_a col[a] grad mo_a(r_v)` per point (the orbital gradient contracted with one MO-rank
 /// column), the gradient part of [`ComplexOrb::value_grad_lap`] without forming the orbital
 /// gradient tables: the gto block from two fused real contractions with the Bloch-phased
-/// kernel weights (wrap + restore; the e_L's ECP mesh value screen, as the real-Gamma moved
-/// electron), the plane-wave /
+/// kernel weights (wrap + restore; unscreened, as the per-candidate gradient tables of the
+/// uncovered leaf), the plane-wave /
 /// B-spline child from its own gradient tables. `None` when the leaf is not covered.
 pub(crate) fn contracted_grad_complex(
     orb: &ComplexOrb,
@@ -611,8 +839,9 @@ pub(crate) fn contracted_grad_complex(
     col: &numpy::ndarray::Array1<Complex64>,
 ) -> Option<Vec<[Complex64; 3]>> {
     if orb.tiled.is_some()
-        || std::env::var("JQMC_RS_MESH_TABLES").is_ok()
-        || (orb.aos.num_ao > 0 && !crate::mesh_vgs::supported(&orb.aos))
+        || orb
+            .gto_children()
+            .any(|(_, gto)| !crate::mesh_vgs::supported(&gto.aos))
     {
         return None;
     }
@@ -620,64 +849,129 @@ pub(crate) fn contracted_grad_complex(
         Some(c) => c.t().dot(col),
         None => col.clone(),
     };
-    let n_gto = orb.aos.num_ao;
-    let n_extra = orb.num_extra_ao();
-    if u.len() != n_gto + n_extra {
+    if u.len() != orb.num_ao_total() {
         return None;
     }
-    let (g0, e0) = if orb.gto_first {
-        (0, n_gto)
-    } else {
-        (n_extra, 0)
-    };
     let np = r.nrows();
-    let mut out = vec![[Complex64::new(0.0, 0.0); 3]; np];
-    if n_gto > 0 {
-        let aos = &orb.aos;
-        let (r_w, restore) = wrap_restore(orb, r);
-        let (mut w_re, mut w_im) = (vec![0.0; aos.num_ao_kernel], vec![0.0; aos.num_ao_kernel]);
-        for kap in 0..aos.num_ao_kernel {
-            let x = u[g0 + aos.kernel_to_home[kap]] * orb.image_phase[kap];
-            w_re[kap] = x.re;
-            w_im[kap] = x.im;
-        }
-        let p: Vec<[f64; 3]> = (0..np)
-            .map(|v| [r_w[[v, 0]], r_w[[v, 1]], r_w[[v, 2]]])
-            .collect();
-        let run = |w: &[f64]| {
-            let mut o = crate::mesh_vgs::MeshVgs::new(np, None, false, None);
-            crate::mesh_vgs::mesh_vgs(
-                aos,
-                &p,
-                crate::mesh_vgs::Weights::Kernel(w),
-                crate::ao_cart_deriv::AoScreen::MeshValue,
-                None,
-                &mut o,
-            );
-            o.grad
-        };
-        let (gr, gi) = (run(&w_re), run(&w_im));
-        for v in 0..np {
-            for d in 0..3 {
-                out[v][d] += restore[v] * Complex64::new(gr[v][d], gi[v][d]);
+    let mut legacy_gtos = orb.gto_children();
+    let legacy_gto = legacy_gtos.next();
+    let one_gto = legacy_gtos.next().is_none();
+    let mut legacy_extras = orb
+        .children
+        .iter()
+        .filter(|child| !matches!(child.leaf, ComplexAoLeaf::Gto(_)));
+    let legacy_extra = legacy_extras.next();
+    let one_extra = legacy_extras.next().is_none();
+    if one_gto && one_extra {
+        let mut out = vec![[Complex64::new(0.0, 0.0); 3]; np];
+        if let Some((child, gto)) = legacy_gto {
+            let aos = &gto.aos;
+            let (r_w, restore) = wrap_restore(gto, r);
+            let (mut w_re, mut w_im) = (vec![0.0; aos.num_ao_kernel], vec![0.0; aos.num_ao_kernel]);
+            for kap in 0..aos.num_ao_kernel {
+                let x = u[child.offset + aos.kernel_to_home[kap]] * gto.image_phase[kap];
+                w_re[kap] = x.re;
+                w_im[kap] = x.im;
+            }
+            let p: Vec<[f64; 3]> = (0..np)
+                .map(|v| [r_w[[v, 0]], r_w[[v, 1]], r_w[[v, 2]]])
+                .collect();
+            let run = |w: &[f64]| {
+                let mut o = crate::mesh_vgs::MeshVgs::new(np, None, false, None);
+                crate::mesh_vgs::mesh_vgs(
+                    aos,
+                    &p,
+                    crate::mesh_vgs::Weights::Kernel(w),
+                    crate::ao_cart_deriv::DerivScreens::EXACT,
+                    None,
+                    &mut o,
+                );
+                o.grad
+            };
+            let (gr, gi) = (run(&w_re), run(&w_im));
+            for v in 0..np {
+                for d in 0..3 {
+                    out[v][d] += restore[v] * Complex64::new(gr[v][d], gi[v][d]);
+                }
             }
         }
-    }
-    if n_extra > 0 {
-        let grads: [Array2<Complex64>; 3] = if let Some(pw) = &orb.pw {
-            crate::complex_ao::compute_pw_vgl_complex(pw, r).1
-        } else if let Some(bs) = &orb.bspline {
-            bs.value_grad_lap(r).1
-        } else {
-            return None;
-        };
-        for v in 0..np {
-            for d in 0..3 {
-                let mut acc = Complex64::new(0.0, 0.0);
-                for a in 0..n_extra {
-                    acc += u[e0 + a] * grads[d][[a, v]];
+        if let Some(child) = legacy_extra {
+            let grads: [Array2<Complex64>; 3] = match &child.leaf {
+                ComplexAoLeaf::Pw(pw) => crate::complex_ao::compute_pw_vgl_complex(pw, r).1,
+                ComplexAoLeaf::Bspline(bs) => bs.value_grad_lap(r).1,
+                ComplexAoLeaf::Gto(_) => unreachable!(),
+            };
+            let n_extra = child.leaf.num_ao();
+            for v in 0..np {
+                for d in 0..3 {
+                    let mut acc = Complex64::new(0.0, 0.0);
+                    for a in 0..n_extra {
+                        acc += u[child.offset + a] * grads[d][[a, v]];
+                    }
+                    out[v][d] += acc;
                 }
-                out[v][d] += acc;
+            }
+        }
+        return Some(out);
+    }
+    let mut out = vec![[Complex64::new(0.0, 0.0); 3]; np];
+    for child in &orb.children {
+        match &child.leaf {
+            ComplexAoLeaf::Gto(gto) => {
+                let aos = &gto.aos;
+                let (r_w, restore) = wrap_restore(gto, r);
+                let (mut w_re, mut w_im) =
+                    (vec![0.0; aos.num_ao_kernel], vec![0.0; aos.num_ao_kernel]);
+                for kap in 0..aos.num_ao_kernel {
+                    let x = u[child.offset + aos.kernel_to_home[kap]] * gto.image_phase[kap];
+                    w_re[kap] = x.re;
+                    w_im[kap] = x.im;
+                }
+                let p: Vec<[f64; 3]> = (0..np)
+                    .map(|v| [r_w[[v, 0]], r_w[[v, 1]], r_w[[v, 2]]])
+                    .collect();
+                let run = |w: &[f64]| {
+                    let mut o = crate::mesh_vgs::MeshVgs::new(np, None, false, None);
+                    crate::mesh_vgs::mesh_vgs(
+                        aos,
+                        &p,
+                        crate::mesh_vgs::Weights::Kernel(w),
+                        crate::ao_cart_deriv::DerivScreens::EXACT,
+                        None,
+                        &mut o,
+                    );
+                    o.grad
+                };
+                let (gr, gi) = (run(&w_re), run(&w_im));
+                for v in 0..np {
+                    for d in 0..3 {
+                        out[v][d] += restore[v] * Complex64::new(gr[v][d], gi[v][d]);
+                    }
+                }
+            }
+            ComplexAoLeaf::Pw(pw) => {
+                let grads = crate::complex_ao::compute_pw_vgl_complex(pw, r).1;
+                for v in 0..np {
+                    for d in 0..3 {
+                        let mut acc = Complex64::new(0.0, 0.0);
+                        for a in 0..pw.num_ao {
+                            acc += u[child.offset + a] * grads[d][[a, v]];
+                        }
+                        out[v][d] += acc;
+                    }
+                }
+            }
+            ComplexAoLeaf::Bspline(bs) => {
+                let grads = bs.value_grad_lap(r).1;
+                for v in 0..np {
+                    for d in 0..3 {
+                        let mut acc = Complex64::new(0.0, 0.0);
+                        for a in 0..bs.num_ao {
+                            acc += u[child.offset + a] * grads[d][[a, v]];
+                        }
+                        out[v][d] += acc;
+                    }
+                }
             }
         }
     }
@@ -685,22 +979,18 @@ pub(crate) fn contracted_grad_complex(
 }
 
 /// Leaves the fused complex moved-electron contraction [`moved_group_complex`] covers: no tiled
-/// orbitals, a gto block (when non-empty) evaluated in an fp64 value zone (`aos.value_zone`; the
-/// Bloch `ao_bloch_eval` zone is fp64 in both precision modes; an empty gto block of a pure
-/// plane-wave / B-spline leaf is not evaluated, so its zone is not checked, as in
-/// [`ComplexOrb::mesh_wdot_ok`]), at most one plane-wave / B-spline
+/// orbitals, at most one plane-wave / B-spline
 /// child, a gto block (when present) of the shell-table Cartesian form with one Bloch phase per
-/// kernel AO, and an MO layer (when present) of AO rank. An fp32 `ao_eval` zone is covered: the
-/// plane-wave / B-spline child then takes the value convention of the per-candidate fallback
-/// (`ComplexOrb::value_grad_lap`: fp64 body, value rounded to fp32, gradient fp64).
+/// kernel AO, and an MO layer (when present) of AO rank.
 pub(crate) fn moved_group_ok(orb: &ComplexOrb) -> bool {
+    let gto_count = orb.gto_children().count();
+    let extra_count = orb.pw_children().count() + orb.bspline_children().count();
     orb.tiled.is_none()
-        && std::env::var("JQMC_RS_MESH_TABLES").is_err()
-        && (orb.aos.num_ao == 0 || !orb.precision_policy.is_f32(orb.aos.value_zone))
-        && !(orb.pw.is_some() && orb.bspline.is_some())
-        && (orb.aos.num_ao == 0
-            || (crate::mesh_vgs::supported(&orb.aos)
-                && orb.image_phase.len() == orb.aos.num_ao_kernel))
+        && gto_count <= 1
+        && extra_count <= 1
+        && orb.gto_children().all(|(_, gto)| {
+            crate::mesh_vgs::supported(&gto.aos) && gto.image_phase.len() == gto.aos.num_ao_kernel
+        })
         && orb
             .mo
             .as_ref()
@@ -730,7 +1020,7 @@ pub(crate) struct MovedGroupC {
 /// the AO value table. The gto block is evaluated at the home-wrapped points times the wrap
 /// restore phase, with the Bloch-phased kernel weights split into real and imaginary weight
 /// sets of one [`crate::mesh_vgs::mesh_vgs_multi`] pass (the folded value table carries the
-/// phase components), under `screen`; the plane-wave / B-spline child from its own tables at
+/// phase components), under the value / derivative screens `scr`; the plane-wave / B-spline child from its own tables at
 /// the raw points. `None` when [`moved_group_ok`] declines the leaf.
 pub(crate) fn moved_group_complex(
     orb: &ComplexOrb,
@@ -739,7 +1029,7 @@ pub(crate) fn moved_group_complex(
     geom: Option<&crate::mesh_vgs::ShellGeom>,
     n_atom: usize,
     want_strain: bool,
-    screen: crate::ao_cart_deriv::AoScreen,
+    scr: crate::ao_cart_deriv::DerivScreens,
 ) -> Option<MovedGroupC> {
     if !moved_group_ok(orb) {
         return None;
@@ -748,16 +1038,18 @@ pub(crate) fn moved_group_complex(
         Some(c) => c.t().dot(col),
         None => col.clone(),
     };
-    let n_gto = orb.aos.num_ao;
-    let n_extra = orb.num_extra_ao();
-    if u.len() != n_gto + n_extra {
+    let gto_entry = orb.gto_children().next();
+    let extra_entry = orb
+        .children
+        .iter()
+        .find(|child| !matches!(child.leaf, ComplexAoLeaf::Gto(_)));
+    let n_gto = gto_entry.map_or(0, |(_, gto)| gto.aos.num_ao);
+    let n_extra = extra_entry.map_or(0, |child| child.leaf.num_ao());
+    if u.len() != orb.num_ao_total() {
         return None;
     }
-    let (g0, e0) = if orb.gto_first {
-        (0, n_gto)
-    } else {
-        (n_extra, 0)
-    };
+    let g0 = gto_entry.map_or(0, |(child, _)| child.offset);
+    let e0 = extra_entry.map_or(0, |child| child.offset);
     let np = pts.len();
     let z = Complex64::new(0.0, 0.0);
     let mut out = MovedGroupC {
@@ -769,20 +1061,21 @@ pub(crate) fn moved_group_complex(
         } else {
             Vec::new()
         },
-        aotab: Array2::<Complex64>::zeros((n_gto + n_extra, np)),
+        aotab: Array2::<Complex64>::zeros((orb.num_ao_total(), np)),
     };
     let rmat = Array2::from_shape_fn((np, 3), |(v, c)| pts[v][c]);
     if n_gto > 0 {
         if (n_atom > 0 || want_strain) && geom.is_none() {
             return None;
         }
-        let aos = &orb.aos;
-        let (r_w, restore) = wrap_restore(orb, &rmat.view());
+        let (_, gto) = gto_entry.unwrap();
+        let aos = &gto.aos;
+        let (r_w, restore) = wrap_restore(gto, &rmat.view());
         let nk = aos.num_ao_kernel;
         let (mut w_re, mut w_im) = (vec![0.0; nk], vec![0.0; nk]);
         let (mut ph_re, mut ph_im) = (vec![0.0; nk], vec![0.0; nk]);
         for kap in 0..nk {
-            let ph = orb.image_phase[kap];
+            let ph = gto.image_phase[kap];
             let x = u[g0 + aos.kernel_to_home[kap]] * ph;
             w_re[kap] = x.re;
             w_im[kap] = x.im;
@@ -805,7 +1098,7 @@ pub(crate) fn moved_group_complex(
                 crate::mesh_vgs::Weights::Kernel(&w_im),
             ],
             &[Some(&ph_re), Some(&ph_im)],
-            screen,
+            scr,
             geom,
             &mut outs,
         );
@@ -837,29 +1130,24 @@ pub(crate) fn moved_group_complex(
         }
     }
     if n_extra > 0 {
-        let (vals, grads): (Array2<Complex64>, [Array2<Complex64>; 3]) = if let Some(pw) = &orb.pw {
-            if pw.phase_is_sin.is_none() {
-                // Bloch plane waves e^{i gk.r}: the vectorized value kernel, grad = i gk value.
-                let mut v =
-                    crate::complex_ao::compute_pw_complex_with_policy(pw, &rmat.view(), false);
-                let ii = Complex64::new(0.0, 1.0);
-                let g = [0, 1, 2].map(|d| {
-                    Array2::from_shape_fn(v.raw_dim(), |(a, e)| ii * pw.gk[a][d] * v[[a, e]])
-                });
-                // fp32 `ao_eval`: round the completed value as `compute_pw_vgl_complex` does.
-                if pw.precision_policy.is_f32("ao_eval") {
-                    v.mapv_inplace(|x| Complex64::new((x.re as f32) as f64, (x.im as f32) as f64));
+        let (vals, grads): (Array2<Complex64>, [Array2<Complex64>; 3]) =
+            match &extra_entry.unwrap().leaf {
+                ComplexAoLeaf::Pw(pw) if pw.phase_is_sin.is_none() => {
+                    // Bloch plane waves e^{i gk.r}: the vectorized value kernel, grad = i gk value.
+                    let v = crate::complex_ao::compute_pw_complex(pw, &rmat.view());
+                    let ii = Complex64::new(0.0, 1.0);
+                    let g = [0, 1, 2].map(|d| {
+                        Array2::from_shape_fn(v.raw_dim(), |(a, e)| ii * pw.gk[a][d] * v[[a, e]])
+                    });
+                    (v, g)
                 }
-                (v, g)
-            } else {
-                let (v, g, _) = crate::complex_ao::compute_pw_vgl_complex(pw, &rmat.view());
-                (v, g)
-            }
-        } else if let Some(bs) = &orb.bspline {
-            bs.value_grad(&rmat.view())
-        } else {
-            return None;
-        };
+                ComplexAoLeaf::Pw(pw) => {
+                    let (v, g, _) = crate::complex_ao::compute_pw_vgl_complex(pw, &rmat.view());
+                    (v, g)
+                }
+                ComplexAoLeaf::Bspline(bs) => bs.value_grad(&rmat.view()),
+                ComplexAoLeaf::Gto(_) => unreachable!(),
+            };
         for v in 0..np {
             let mut acc = z;
             let mut ga = [z; 3];
@@ -898,17 +1186,20 @@ pub(crate) fn fused_complex_kin_force(
     geom: &crate::mesh_vgs::ShellGeom,
     n_atom: usize,
 ) -> Option<(Array2<f64>, Array2<f64>)> {
-    let aos = &orb.aos;
-    if orb.tiled.is_some()
-        || aos.num_ao == 0
-        || std::env::var("JQMC_RS_MESH_TABLES").is_ok()
+    let mut gtos = orb.gto_children();
+    let (_, gto) = gtos.next()?;
+    if orb.tiled.is_some() || gtos.next().is_some() {
+        return None;
+    }
+    let aos = &gto.aos;
+    if aos.num_ao == 0
         || !crate::mesh_vgs::supported(aos)
         || cm_o.nrows() != aos.num_ao
-        || orb.image_phase.len() != aos.num_ao_kernel
+        || gto.image_phase.len() != aos.num_ao_kernel
     {
         return None;
     }
-    let (r_w, restore) = wrap_restore(orb, r);
+    let (r_w, restore) = wrap_restore(gto, r);
     let n = r_w.nrows();
     let split = |cm: &Array2<Complex64>| -> (Vec<f64>, Vec<f64>) {
         let (mut re, mut im) = (vec![0.0; cm.nrows() * n], vec![0.0; cm.nrows() * n]);
@@ -924,8 +1215,8 @@ pub(crate) fn fused_complex_kin_force(
     let o = split(cm_o);
     let l = cm_l.map(split);
     let g = cm_g.map(|g| [split(g[0]), split(g[1]), split(g[2])]);
-    let ph_re: Vec<f64> = orb.image_phase.iter().map(|z| z.re).collect();
-    let ph_im: Vec<f64> = orb.image_phase.iter().map(|z| z.im).collect();
+    let ph_re: Vec<f64> = gto.image_phase.iter().map(|z| z.re).collect();
+    let ph_im: Vec<f64> = gto.image_phase.iter().map(|z| z.im).collect();
     let pts: Vec<[f64; 3]> = (0..n)
         .map(|k| [r_w[[k, 0]], r_w[[k, 1]], r_w[[k, 2]]])
         .collect();
@@ -963,7 +1254,6 @@ pub(crate) fn fused_complex_kin_force(
         &pts,
         &ws,
         crate::ao_cart_deriv::AoScreen::None,
-        crate::ao_cart_deriv::AoScreen::None,
         Some(geom),
         &mut outs,
     );
@@ -984,7 +1274,7 @@ pub(crate) fn fused_complex_kin_force(
 /// [`hessian_fields`]. `None` when the gto block is not covered.
 #[allow(clippy::too_many_arguments)]
 fn fused_complex_field_stress(
-    orb: &ComplexOrb,
+    gto: &ComplexGtoLeaf,
     r_w: &Array2<f64>,
     restore: &[Complex64],
     cm_o: &Array2<Complex64>,
@@ -995,13 +1285,8 @@ fn fused_complex_field_stress(
     positions: &ArrayView2<f64>,
     want_im: bool,
 ) -> Option<(Array2<f64>, Option<Array2<f64>>)> {
-    let aos = &orb.aos;
-    if orb.tiled.is_some()
-        || aos.num_ao == 0
-        || std::env::var("JQMC_RS_MESH_TABLES").is_ok()
-        || !crate::mesh_vgs::supported(aos)
-        || cm_o.nrows() != aos.num_ao
-    {
+    let aos = &gto.aos;
+    if aos.num_ao == 0 || !crate::mesh_vgs::supported(aos) || cm_o.nrows() != aos.num_ao {
         return None;
     }
     let geom = crate::mesh_vgs::ShellGeom::new(aos, home, Some((kern, positions)))?;
@@ -1020,8 +1305,8 @@ fn fused_complex_field_stress(
     let o = split(cm_o);
     let l = cm_l.map(split);
     let g = cm_g.map(|g| [split(g[0]), split(g[1]), split(g[2])]);
-    let ph_re: Vec<f64> = orb.image_phase.iter().map(|z| z.re).collect();
-    let ph_im: Vec<f64> = orb.image_phase.iter().map(|z| z.im).collect();
+    let ph_re: Vec<f64> = gto.image_phase.iter().map(|z| z.re).collect();
+    let ph_im: Vec<f64> = gto.image_phase.iter().map(|z| z.im).collect();
     let pts: Vec<[f64; 3]> = (0..n)
         .map(|k| [r_w[[k, 0]], r_w[[k, 1]], r_w[[k, 2]]])
         .collect();
@@ -1060,7 +1345,6 @@ fn fused_complex_field_stress(
         aos,
         &pts,
         &ws,
-        crate::ao_cart_deriv::AoScreen::None,
         crate::ao_cart_deriv::AoScreen::None,
         Some(&geom),
         &mut outs,
@@ -1183,36 +1467,10 @@ pub fn grad_t_wrt_strain_complex(
             );
             return;
         }
-        let (r_w, restore) = wrap_restore(orb, r); // wrap + Bloch restore (jqmc compute_AOs convention)
         let cm_o = cm_project(orb, bar_orb);
-        let (gf, gk) = grad_fields(orb, &r_w);
-        complex_field_stress(
-            &orb.aos,
-            &cm_o,
-            &gf,
-            &gk,
-            &orb.image_phase,
-            &restore,
-            &r_w,
-            home,
-            kern,
-            positions,
-            acc,
-        );
         let cm_l = cm_project(orb, bar_lap);
-        let (gfl, gkl) = gradlap_fields(orb, &r_w);
-        complex_field_stress(
-            &orb.aos,
-            &cm_l,
-            &gfl,
-            &gkl,
-            &orb.image_phase,
-            &restore,
-            &r_w,
-            home,
-            kern,
-            positions,
-            acc,
+        ao_kinetic_strain_side_complex(
+            orb, r, &cm_o, &cm_l, None, home, kern, positions, false, acc,
         );
     };
     do_side(
@@ -1292,103 +1550,21 @@ pub fn grad_t_wrt_strain_complex_withj(
             );
             return;
         }
-        let (r_w, restore) = wrap_restore(orb, r); // wrap + Bloch restore (jqmc compute_AOs convention)
-                                                   // Composite (pgto(+)pw): cm_project spans the full AO rank = GTO (image-
-                                                   // tiled) + PW (untiled). Slice the GTO rows for the field-strain (its
-                                                   // `home` map is the tiled GTO count) and the PW rows for the PW block.
-                                                   // Non-composite (pw=None): full cm, no slice, no PW (backward compatible).
-                                                   // Slice the GTO rows out of the full AO-rank cotangent. The "extra" block is EITHER a PW
-                                                   // child OR a B-spline child (mutually exclusive); for a pure PW / B-spline leaf num_gto=0
-                                                   // so this yields a 0-row array and the gto field stress is a no-op (mirrors the complex
-                                                   // geminal reverse's `num_extra` slice). Bare pgto (no extra) => full cm passthrough.
-        let num_extra = orb
-            .pw
-            .as_ref()
-            .map(|p| p.num_ao)
-            .or_else(|| orb.bspline.as_ref().map(|b| b.num_ao))
-            .unwrap_or(0);
-        let gsl = |cm: &Array2<Complex64>| -> Array2<Complex64> {
-            if num_extra == 0 {
-                return cm.clone();
-            }
-            let total = cm.nrows();
-            let g0 = if orb.gto_first { 0 } else { num_extra };
-            cm.slice(numpy::ndarray::s![g0..g0 + (total - num_extra), ..])
-                .to_owned()
-        };
-        let psl = |cm: &Array2<Complex64>, pw: &ComplexPwData| -> Array2<Complex64> {
-            let (total, npw) = (cm.nrows(), pw.num_ao);
-            let p0 = if orb.gto_first { total - npw } else { 0 };
-            cm.slice(numpy::ndarray::s![p0..p0 + npw, ..]).to_owned()
-        };
-        // bar_orb * dAO/deps  (PW value is strain-invariant -> no PW value term)
         let cm_o = cm_project(orb, bar_orb);
-        let (gf, gk) = grad_fields(orb, &r_w);
-        complex_field_stress(
-            &orb.aos,
-            &gsl(&cm_o),
-            &gf,
-            &gk,
-            &orb.image_phase,
-            &restore,
-            &r_w,
-            home,
-            kern,
-            positions,
-            acc,
-        );
-        // bar_lap * d(grad^2AO)/deps
         let cm_l = cm_project(orb, bar_lap);
-        let (gfl, gkl) = gradlap_fields(orb, &r_w);
-        complex_field_stress(
-            &orb.aos,
-            &gsl(&cm_l),
-            &gfl,
-            &gkl,
-            &orb.image_phase,
-            &restore,
-            &r_w,
+        let cm_gs = std::array::from_fn(|e| cm_project(orb, &bar_gou[e]));
+        ao_kinetic_strain_side_complex(
+            orb,
+            r,
+            &cm_o,
+            &cm_l,
+            Some(&cm_gs),
             home,
             kern,
             positions,
+            false,
             acc,
         );
-        // bar_gou[e] * d(grad_e AO)/deps  (e-th Hessian column field stress)
-        let (hf, hk) = hessian_fields(orb, &r_w);
-        let mut cm_gs: Vec<Array2<Complex64>> = Vec::with_capacity(3);
-        for e in 0..3 {
-            let cm_g = cm_project(orb, &bar_gou[e]);
-            let gfe = [hf[0][e].clone(), hf[1][e].clone(), hf[2][e].clone()];
-            let gke = [hk[0][e].clone(), hk[1][e].clone(), hk[2][e].clone()];
-            complex_field_stress(
-                &orb.aos,
-                &gsl(&cm_g),
-                &gfe,
-                &gke,
-                &orb.image_phase,
-                &restore,
-                &r_w,
-                home,
-                kern,
-                positions,
-                acc,
-            );
-            cm_gs.push(cm_g);
-        }
-        // PW kinetic stress (composite): lap + gou. PW uses the RAW (unwrapped) r --
-        // a plane wave is exact at any coordinate (no image tiling), matching the JAX
-        // ``_pw_kinetic_stress_contrib`` raw-r convention.
-        if let Some(pw) = &orb.pw {
-            pw_lap_stress_complex(pw, &psl(&cm_l, pw), r, acc);
-            let cm_gou_pw = [psl(&cm_gs[0], pw), psl(&cm_gs[1], pw), psl(&cm_gs[2], pw)];
-            pw_gou_stress_complex(pw, &cm_gou_pw, r, acc);
-        }
-        // B-spline kinetic stress (pure-B-spline det or pgto(+)bspline composite): metric response
-        // via the complex Bloch cart fields (value frac-invariant), sharing `cm_l`/`cm_gs`.
-        if orb.bspline.is_some() {
-            let cm_gou_full = [cm_gs[0].clone(), cm_gs[1].clone(), cm_gs[2].clone()];
-            bspline_kstress_side_complex(orb, &cm_l, &cm_gou_full, r, acc);
-        }
     };
     do_side(
         &gem.orb_up,
@@ -1415,7 +1591,7 @@ pub fn grad_t_wrt_strain_complex_withj(
     // include J1/J2 + the complex J3 drift.
     let dtn = jastrow.and_then(|j| j.dtn.as_ref());
     if j1.is_some() || j2.is_some() || j3c.is_some() || dtn.is_some() {
-        let (gd_up, gd_dn, _, _) = grads_and_laplacian_ln_det_complex(gem, r_up, r_dn);
+        let (gd_up, gd_dn, _, _) = grads_and_laplacian_ratio_det_complex(gem, r_up, r_dn);
         let n_up = r_up.nrows();
         let n_e = n_up + r_dn.nrows();
         let mut cot = Array2::<f64>::zeros((n_e, 3));
@@ -1523,114 +1699,21 @@ pub fn complex_kinetic_stress_w(
             );
             return;
         }
-        let (r_w, restore) = wrap_restore(orb, r); // wrap + Bloch restore (jqmc compute_AOs convention)
-                                                   // Slice the GTO rows out of the full AO-rank cotangent. The "extra" block is EITHER a PW
-                                                   // child OR a B-spline child (mutually exclusive); for a pure PW / B-spline leaf num_gto=0
-                                                   // so this yields a 0-row array and the gto field stress is a no-op (mirrors the complex
-                                                   // geminal reverse's `num_extra` slice). Bare pgto (no extra) => full cm passthrough.
-        let num_extra = orb
-            .pw
-            .as_ref()
-            .map(|p| p.num_ao)
-            .or_else(|| orb.bspline.as_ref().map(|b| b.num_ao))
-            .unwrap_or(0);
-        let gsl = |cm: &Array2<Complex64>| -> Array2<Complex64> {
-            if num_extra == 0 {
-                return cm.clone();
-            }
-            let total = cm.nrows();
-            let g0 = if orb.gto_first { 0 } else { num_extra };
-            cm.slice(numpy::ndarray::s![g0..g0 + (total - num_extra), ..])
-                .to_owned()
-        };
-        let psl = |cm: &Array2<Complex64>, pw: &ComplexPwData| -> Array2<Complex64> {
-            let (total, npw) = (cm.nrows(), pw.num_ao);
-            let p0 = if orb.gto_first { total - npw } else { 0 };
-            cm.slice(numpy::ndarray::s![p0..p0 + npw, ..]).to_owned()
-        };
         let cm_o = cm_project(orb, bar_orb);
         let cm_l = cm_project(orb, bar_lap);
-        let cm_gs: Vec<Array2<Complex64>> = (0..3).map(|e| cm_project(orb, &bar_gou[e])).collect();
-        // Fused gto block (only the real part of `acc` is read below).
-        let fused = fused_complex_field_stress(
+        let cm_gs = std::array::from_fn(|e| cm_project(orb, &bar_gou[e]));
+        ao_kinetic_strain_side_complex(
             orb,
-            &r_w,
-            &restore,
-            &gsl(&cm_o),
-            Some(&gsl(&cm_l)),
-            Some([&gsl(&cm_gs[0]), &gsl(&cm_gs[1]), &gsl(&cm_gs[2])]),
+            r,
+            &cm_o,
+            &cm_l,
+            Some(&cm_gs),
             home,
             kern,
             positions,
-            false,
+            true,
+            acc,
         );
-        if let Some((re, _)) = fused {
-            for c in 0..3 {
-                for d in 0..3 {
-                    acc[[c, d]] += Complex64::new(re[[c, d]], 0.0);
-                }
-            }
-        } else {
-            let (gf, gk) = grad_fields(orb, &r_w);
-            complex_field_stress(
-                &orb.aos,
-                &gsl(&cm_o),
-                &gf,
-                &gk,
-                &orb.image_phase,
-                &restore,
-                &r_w,
-                home,
-                kern,
-                positions,
-                acc,
-            );
-            let (gfl, gkl) = gradlap_fields(orb, &r_w);
-            complex_field_stress(
-                &orb.aos,
-                &gsl(&cm_l),
-                &gfl,
-                &gkl,
-                &orb.image_phase,
-                &restore,
-                &r_w,
-                home,
-                kern,
-                positions,
-                acc,
-            );
-            let (hf, hk) = hessian_fields(orb, &r_w);
-            for e in 0..3 {
-                let cm_g = &cm_gs[e];
-                let gfe = [hf[0][e].clone(), hf[1][e].clone(), hf[2][e].clone()];
-                let gke = [hk[0][e].clone(), hk[1][e].clone(), hk[2][e].clone()];
-                complex_field_stress(
-                    &orb.aos,
-                    &gsl(cm_g),
-                    &gfe,
-                    &gke,
-                    &orb.image_phase,
-                    &restore,
-                    &r_w,
-                    home,
-                    kern,
-                    positions,
-                    acc,
-                );
-            }
-        }
-        if let Some(pw) = &orb.pw {
-            pw_lap_stress_complex(pw, &psl(&cm_l, pw), r, acc);
-            let cm_gou_pw = [psl(&cm_gs[0], pw), psl(&cm_gs[1], pw), psl(&cm_gs[2], pw)];
-            pw_gou_stress_complex(pw, &cm_gou_pw, r, acc);
-        }
-        // B-spline kinetic stress (pure-B-spline det or pgto(+)bspline composite): the metric
-        // response via the complex Bloch cart fields (value frac-invariant). Shares the same
-        // g_inv-reused reverse cotangents (`cm_l`/`cm_gs`, full AO rank).
-        if orb.bspline.is_some() {
-            let cm_gou_full = [cm_gs[0].clone(), cm_gs[1].clone(), cm_gs[2].clone()];
-            bspline_kstress_side_complex(orb, &cm_l, &cm_gou_full, r, acc);
-        }
     };
     do_side(
         &gem.orb_up,
@@ -1683,13 +1766,7 @@ pub fn complex_kinetic_stress_w(
         if let (Some(j3o), Some(jm)) = (j3c, j3_jm) {
             let bg_up = cot.slice(numpy::ndarray::s![0..n_up, ..]).mapv(|x| -x);
             let bg_dn = cot.slice(numpy::ndarray::s![n_up.., ..]).mapv(|x| -x);
-            // A PURE (MO-wrapped) plane-wave / B-spline complex J3 leaf (home/kernel None) has
-            // orbital rank != AO rank, which the AO-rank-sliced `j3_pbc_kstress_complex` cannot
-            // address; its kinetic SELF-strain is served by the leaf-owning
-            // `j3_leaf_kstress_side_complex` (no atom-centered home/kernel needed).
-            if j3o.aos.num_ao == 0 && (j3o.bspline.is_some() || j3o.pw.is_some()) {
-                j3_leaf_kstress_side_complex(j3o, jm, r_up, r_dn, &bg_up, &bg_dn, w, &mut out);
-            } else if let (Some(hm), Some(km)) = (j3_home, j3_kernel) {
+            if let (Some(hm), Some(km)) = (j3_home, j3_kernel) {
                 j3_pbc_kstress_complex(
                     j3o, jm, r_up, r_dn, &bg_up, &bg_dn, w, positions, hm, km, &mut out,
                 );
@@ -1755,75 +1832,17 @@ pub fn j3_pbc_kstress_complex(
     out: &mut Array2<f64>,
 ) {
     use numpy::ndarray::{s, Axis};
-    // The shared J3 basis has no Bloch phase. Its forward values and reverse
-    // strain fields must use the SAME home-cell coordinates. Under an affine
-    // cell/electron strain the integer image label is fixed, so straining the
-    // wrapped coordinate is exactly straining r - image * cell, not holding
-    // the subtracted lattice translation constant.
-    let wrapped_up = j3.wrap.as_ref().map(|ctx| ctx.wrap(r_up).0);
-    let wrapped_dn = j3.wrap.as_ref().map(|ctx| ctx.wrap(r_dn).0);
-    let r_up = &wrapped_up
-        .as_ref()
-        .map_or_else(|| r_up.view(), |r| r.view());
-    let r_dn = &wrapped_dn
-        .as_ref()
-        .map_or_else(|| r_dn.view(), |r| r.view());
     let n_up_w = r_up.nrows();
     let w_up: Option<Vec<f64>> = w.map(|w| w[0..n_up_w].to_vec());
     let w_dn: Option<Vec<f64>> = w.map(|w| w[n_up_w..].to_vec());
     let re = |m: &Array2<Complex64>| m.mapv(|x| x.re);
-    // ORBITAL-rank path (any MO layer and/or a B-spline child): cotangents at orbital rank,
-    // MO-projected to AO rank (`C^T bar`) before the per-child field strains (issue #89).
-    let orbital_rank = j3.j3_orbital_rank();
-    // COMPOSITE pgto(+)pw J3: append the PW child Re(value/grad/lap) in gto_first order.
-    // PW value is strain-INVARIANT; only its lap/gradient fields respond (pw_lap/gou_stress
-    // _complex). `pw = None` => byte-identical single leaf.
-    let num_pw = j3.pw.as_ref().map_or(0, |p| p.num_ao);
-    let gto0 = if j3.gto_first { 0 } else { num_pw };
-    let vs = |gto: &Array2<f64>, pw: &Array2<f64>| -> Array2<f64> {
-        let (top, bot) = if j3.gto_first { (gto, pw) } else { (pw, gto) };
-        numpy::ndarray::concatenate(Axis(0), &[top.view(), bot.view()]).unwrap()
-    };
     let basis = |r: &ArrayView2<f64>| -> (Array2<f64>, [Array2<f64>; 3], Array2<f64>) {
-        if orbital_rank {
-            let (v, g, l) = j3.value_grad_lap(r);
-            return (re(&v), [re(&g[0]), re(&g[1]), re(&g[2])], re(&l));
-        }
-        let (v, gx, gy, gz, l) = compute_aos_vgl_complex(&j3.aos, &j3.image_phase, r);
-        let (vg, gxg, gyg, gzg, lg) = (re(&v), re(&gx), re(&gy), re(&gz), re(&l));
-        match &j3.pw {
-            None => (vg, [gxg, gyg, gzg], lg),
-            Some(pw) => {
-                let (pv, pg, pl) = crate::complex_ao::compute_pw_vgl_complex(pw, r);
-                (
-                    vs(&vg, &re(&pv)),
-                    [
-                        vs(&gxg, &re(&pg[0])),
-                        vs(&gyg, &re(&pg[1])),
-                        vs(&gzg, &re(&pg[2])),
-                    ],
-                    vs(&lg, &re(&pl)),
-                )
-            }
-        }
+        let (v, g, l) = j3.value_grad_lap(r);
+        (re(&v), [re(&g[0]), re(&g[1]), re(&g[2])], re(&l))
     };
     let (a_up, go_u, lo_u) = basis(r_up);
     let (a_dn, go_d, lo_d) = basis(r_dn);
     let orb = a_up.nrows();
-    let num_gto = if orbital_rank {
-        j3.aos.num_ao
-    } else {
-        orb - num_pw
-    };
-    // AO-rank row offsets (orbital rank: of the MO-projected cotangent rows).
-    let (gto0, pw0) = if orbital_rank {
-        (
-            j3.gto_ao_offset(),
-            if j3.gto_first { j3.aos.num_ao } else { 0 },
-        )
-    } else {
-        (gto0, if j3.gto_first { num_gto } else { 0 })
-    };
     let (n_up, n_dn) = (a_up.ncols(), a_dn.ncols());
     let ku = crate::stress_pbc::k_strict_lower(n_up);
     let kd = crate::stress_pbc::k_strict_lower(n_dn);
@@ -1900,205 +1919,25 @@ pub fn j3_pbc_kstress_complex(
                    bgo: &[Array2<f64>; 3],
                    r: &ArrayView2<f64>,
                    acc: &mut Array2<Complex64>| {
-        // wrap + Bloch restore (jqmc compute_AOs convention; the J3 cotangents are REAL, so
-        // Re(cm*restore*gfold) = cm*Re(restore*gfold) -- the Re-per-orbital J3 form survives).
-        let (r_w, restore) = wrap_restore(j3, r);
-        // GTO block: complex sphe/cart AO field strain over the gto rows [gto0, gto0+num_gto).
-        let czg = |a: &Array2<f64>| {
-            if orbital_rank {
-                j3.mo_project_t(a)
-                    .slice(s![gto0..gto0 + num_gto, ..])
-                    .to_owned()
-            } else {
-                a.slice(s![gto0..gto0 + num_gto, ..])
-                    .mapv(|x| Complex64::new(x, 0.0))
-            }
-        };
-        let (gf, gk) = grad_fields(j3, &r_w);
-        complex_field_stress(
-            &j3.aos,
-            &czg(ba),
-            &gf,
-            &gk,
-            &j3.image_phase,
-            &restore,
-            &r_w,
+        let czg = |a: &Array2<f64>| a.mapv(|x| Complex64::new(x, 0.0));
+        let cm_o = cm_project(j3, &czg(ba));
+        let cm_l = cm_project(j3, &czg(blo));
+        let cm_g = std::array::from_fn(|e| cm_project(j3, &czg(&bgo[e])));
+        ao_kinetic_strain_side_complex(
+            j3,
+            r,
+            &cm_o,
+            &cm_l,
+            Some(&cm_g),
             home,
             kernel,
             positions,
+            false,
             acc,
         );
-        let (gfl, gkl) = gradlap_fields(j3, &r_w);
-        complex_field_stress(
-            &j3.aos,
-            &czg(blo),
-            &gfl,
-            &gkl,
-            &j3.image_phase,
-            &restore,
-            &r_w,
-            home,
-            kernel,
-            positions,
-            acc,
-        );
-        let (hf, hk) = hessian_fields(j3, &r_w);
-        for e in 0..3 {
-            let gfe = [hf[0][e].clone(), hf[1][e].clone(), hf[2][e].clone()];
-            let gke = [hk[0][e].clone(), hk[1][e].clone(), hk[2][e].clone()];
-            complex_field_stress(
-                &j3.aos,
-                &czg(&bgo[e]),
-                &gfe,
-                &gke,
-                &j3.image_phase,
-                &restore,
-                &r_w,
-                home,
-                kernel,
-                positions,
-                acc,
-            );
-        }
-        // PW block: value strain-invariant; lap + gradient fields via the reciprocal metric.
-        if let Some(pw) = &j3.pw {
-            let czp = |a: &Array2<f64>| {
-                if orbital_rank {
-                    j3.mo_project_t(a)
-                        .slice(s![pw0..pw0 + num_pw, ..])
-                        .to_owned()
-                } else {
-                    a.slice(s![pw0..pw0 + num_pw, ..])
-                        .mapv(|x| Complex64::new(x, 0.0))
-                }
-            };
-            pw_lap_stress_complex(pw, &czp(blo), r, acc);
-            let cm_gou_pw = [czp(&bgo[0]), czp(&bgo[1]), czp(&bgo[2])];
-            pw_gou_stress_complex(pw, &cm_gou_pw, r, acc);
-        }
-        // B-spline block (orbital rank only): value strain-invariant (fractional coordinates);
-        // lap + gradient fields via the complex B-spline kinetic strain, AO-rank cotangents.
-        if j3.bspline.is_some() {
-            let cm_lap = j3.mo_project_t(blo);
-            let cm_gou = [
-                j3.mo_project_t(&bgo[0]),
-                j3.mo_project_t(&bgo[1]),
-                j3.mo_project_t(&bgo[2]),
-            ];
-            bspline_kstress_side_complex(j3, &cm_lap, &cm_gou, r, acc);
-        }
     };
     do_side(&bar_a_up, &blo_u, &bgo_u, r_up, &mut acc);
     do_side(&bar_a_dn, &blo_d, &bgo_d, r_dn, &mut acc);
-    *out = &*out + &acc.mapv(|x| x.re);
-}
-
-/// Complex-twist J3 kinetic STRAIN `dT_J3/deps` (3x3, added Re to `out`) for a PURE (MO-wrapped)
-/// plane-wave / B-spline complex J3 leaf -- the complex twin of the real
-/// [`crate::gfmc_forces::j3_leaf_kstress_side`], and the leaf-owning analog of
-/// [`j3_pbc_kstress_complex`] (which slices `j_matrix` at AO rank and so cannot see a MO-wrapped
-/// leaf whose orbital rank differs from its AO rank).
-///
-/// The J3 kinetic-strain cotangents (`bgo` = gou/gradient-field cotangent, `blo` = lap-field
-/// cotangent) are LEAF-INDEPENDENT: `coef = dJ3/dA` from the Re-projected ORBITAL VALUE
-/// ([`ComplexOrb::value`], MO-wrapping aware) and the drift `bg = -(gJ + Re(gD))`, exactly as
-/// `j3_pbc_kstress_complex`. The **value** field-strain (`bar_a`) is 0 for these leaves (the
-/// B-spline / PW value is affine-strain-invariant -- fractional coords / reciprocal metric fixed),
-/// so ONLY the lap + gou metric responses survive; those are MO-projected to AO rank and supplied
-/// by the SAME [`bspline_kstress_side_complex`] / [`pw_lap_stress_complex`]+[`pw_gou_stress_complex`]
-/// the determinant kinetic stress uses (no new strain math). `w` = S' mask (None => 1).
-#[allow(clippy::too_many_arguments)]
-pub fn j3_leaf_kstress_side_complex(
-    j3: &ComplexOrb,
-    j_matrix: &ArrayView2<f64>,
-    r_up: &ArrayView2<f64>,
-    r_dn: &ArrayView2<f64>,
-    bg_up: &Array2<f64>,
-    bg_dn: &Array2<f64>,
-    w: Option<&[f64]>,
-    out: &mut Array2<f64>,
-) {
-    use numpy::ndarray::{s, Array1, Axis};
-    let n_up_w = r_up.nrows();
-    let w_up: Option<Vec<f64>> = w.map(|w| w[0..n_up_w].to_vec());
-    let w_dn: Option<Vec<f64>> = w.map(|w| w[n_up_w..].to_vec());
-    // ORBITAL-rank value (Re), MO-wrapping aware -- 1:1 the value leg of `j3_grads_lap_complex`.
-    let av = |r: &ArrayView2<f64>| j3.value(r).mapv(|x| x.re);
-    let a_up = av(r_up);
-    let a_dn = av(r_dn);
-    let orb_n = a_up.nrows();
-    let (n_up, n_dn) = (a_up.ncols(), a_dn.ncols());
-    let ku = crate::stress_pbc::k_strict_lower(n_up);
-    let kd = crate::stress_pbc::k_strict_lower(n_dn);
-    let m = j_matrix.slice(s![.., 0..orb_n]).to_owned();
-    let j1col = j_matrix.column(orb_n).to_owned();
-    let s_up = a_up.sum_axis(Axis(1));
-    let s_dn = a_dn.sum_axis(Axis(1));
-    let m_s_dn = m.dot(&s_dn);
-    let mt_s_up = m.t().dot(&s_up);
-    let coef = |a: &Array2<f64>, k: &Array2<f64>, cross: &Array1<f64>| -> Array2<f64> {
-        let mut g = m.dot(a).dot(k) + m.t().dot(a).dot(&k.t());
-        let nc = a.ncols();
-        for p in 0..orb_n {
-            for c in 0..nc {
-                g[[p, c]] += j1col[p] + cross[p];
-            }
-        }
-        g
-    };
-    let coef_up = coef(&a_up, &ku, &m_s_dn);
-    let coef_dn = coef(&a_dn, &kd, &mt_s_up);
-    // bgo = w*bg*coef (gou field), blo = -0.5*w*coef (lap field); value bar_a = 0 (affine-inv).
-    let side = |coef: &Array2<f64>,
-                bg: &Array2<f64>,
-                wcol: &Option<Vec<f64>>|
-     -> ([Array2<f64>; 3], Array2<f64>) {
-        let nc = coef.ncols();
-        let mut bgo = [
-            Array2::<f64>::zeros((orb_n, nc)),
-            Array2::<f64>::zeros((orb_n, nc)),
-            Array2::<f64>::zeros((orb_n, nc)),
-        ];
-        let mut blo = Array2::<f64>::zeros((orb_n, nc));
-        for a in 0..orb_n {
-            for k in 0..nc {
-                let wk = wcol.as_ref().map_or(1.0, |v| v[k]);
-                for d in 0..3 {
-                    bgo[d][[a, k]] = wk * bg[[k, d]] * coef[[a, k]];
-                }
-                blo[[a, k]] = wk * (-0.5) * coef[[a, k]];
-            }
-        }
-        (bgo, blo)
-    };
-    let (bgo_u, blo_u) = side(&coef_up, bg_up, &w_up);
-    let (bgo_d, blo_d) = side(&coef_dn, bg_dn, &w_dn);
-    // MO-project the (real) orbital-rank cotangents to AO rank (complex), delegate to the complex
-    // leaf kinetic-stress kernels (Re last). `mo == None` => AO rank == orbital rank.
-    let cmz = |bar: &Array2<f64>| -> Array2<Complex64> {
-        let barc = bar.mapv(|x| Complex64::new(x, 0.0));
-        match &j3.mo {
-            Some(c) => c.t().dot(&barc),
-            None => barc,
-        }
-    };
-    let mut acc = Array2::<Complex64>::zeros((3, 3));
-    let do_side = |blo: &Array2<f64>,
-                   bgo: &[Array2<f64>; 3],
-                   r: &ArrayView2<f64>,
-                   acc: &mut Array2<Complex64>| {
-        let cm_lap = cmz(blo);
-        let cm_gou = [cmz(&bgo[0]), cmz(&bgo[1]), cmz(&bgo[2])];
-        if j3.bspline.is_some() {
-            bspline_kstress_side_complex(j3, &cm_lap, &cm_gou, r, acc);
-        }
-        if let Some(pw) = &j3.pw {
-            pw_lap_stress_complex(pw, &cm_lap, r, acc);
-            pw_gou_stress_complex(pw, &cm_gou, r, acc);
-        }
-    };
-    do_side(&blo_u, &bgo_u, r_up, &mut acc);
-    do_side(&blo_d, &bgo_d, r_dn, &mut acc);
     *out = &*out + &acc.mapv(|x| x.re);
 }
 
@@ -2155,56 +1994,11 @@ pub fn j3_value_strain_complex(
     home: &[usize],
     kernel: &[usize],
 ) -> Array2<f64> {
-    use numpy::ndarray::s;
     let (coef_up, coef_dn, _, _) = j3_coefa_complex(j3, j_matrix, r_up, r_dn);
-    // Composite: only the GTO rows of coefA drive the J3 VALUE strain; the PW value is
-    // strain-invariant (cos(G.r) invariant under a proper strain), so its rows contribute
-    // nothing. Slice the gto rows [gto0, gto0+num_gto) matching the complex sphe AO block.
-    let num_pw = j3.pw.as_ref().map_or(0, |p| p.num_ao);
-    let orb = coef_up.nrows();
-    // ORBITAL-rank J3 (any MO layer and/or a B-spline child): MO-project coefA to AO rank and take
-    // the gto rows at their AO offset (issue #89). Otherwise the AO-rank rows ARE the AO rows.
-    let orbital_rank = j3.j3_orbital_rank();
-    let num_gto = if orbital_rank {
-        j3.aos.num_ao
-    } else {
-        orb - num_pw
-    };
-    let gto0 = if orbital_rank {
-        j3.gto_ao_offset()
-    } else if j3.gto_first {
-        0
-    } else {
-        num_pw
-    };
-    let cz = |a: &Array2<f64>| {
-        if orbital_rank {
-            j3.mo_project_t(a)
-                .slice(s![gto0..gto0 + num_gto, ..])
-                .to_owned()
-        } else {
-            a.slice(s![gto0..gto0 + num_gto, ..])
-                .mapv(|x| Complex64::new(x, 0.0))
-        }
-    };
+    let cz = |a: &Array2<f64>| a.mapv(|x| Complex64::new(x, 0.0));
     let mut acc = Array2::<Complex64>::zeros((3, 3));
-    // wrap + Bloch restore (jqmc compute_AOs convention; real J3 cotangent commutes with Re).
     for (coef, r) in [(&coef_up, r_up.to_owned()), (&coef_dn, r_dn.to_owned())] {
-        let (r_w, restore) = wrap_restore(j3, &r.view());
-        let (gf, gk) = grad_fields(j3, &r_w);
-        complex_field_stress(
-            &j3.aos,
-            &cz(coef),
-            &gf,
-            &gk,
-            &j3.image_phase,
-            &restore,
-            &r_w,
-            home,
-            kernel,
-            positions,
-            &mut acc,
-        );
+        det_strain_side_complex(j3, &r.view(), &cz(coef), home, kernel, positions, &mut acc);
     }
     acc.mapv(|x| x.re)
 }
@@ -2223,41 +2017,18 @@ pub fn j3_value_force_complex(
     n_atom: usize,
 ) -> Array2<f64> {
     let (coef_up, coef_dn, _, _) = j3_coefa_complex(j3, j_matrix, r_up, r_dn);
-    // Composite: coefA runs over the full basis (gto (+) pw), but only the GTO AOs carry a
-    // nuclear force (the PW child is R-independent -> dA_pw/dR = 0). Scatter only the gto
-    // rows [gto0, gto0+num_gto) of coefA against the gto grad (`nuc` maps gto AOs -> atoms).
-    let num_pw = j3.pw.as_ref().map_or(0, |p| p.num_ao);
-    let orb = coef_up.nrows();
-    // ORBITAL-rank J3 (any MO layer and/or a B-spline child): MO-project coefA to AO rank and take
-    // the gto rows at their AO offset (issue #89). Otherwise the AO-rank rows ARE the AO rows.
-    let orbital_rank = j3.j3_orbital_rank();
-    let num_gto = if orbital_rank {
-        j3.aos.num_ao
-    } else {
-        orb - num_pw
-    };
-    let gto0 = if orbital_rank {
-        j3.gto_ao_offset()
-    } else if j3.gto_first {
-        0
-    } else {
-        num_pw
-    };
+    let num_gto = coef_up.nrows();
     let mut out = Array2::<f64>::zeros((n_atom, 3));
     let mut side = |coef: &Array2<f64>, r: &ArrayView2<f64>| {
         let ga = j3.ao_grad(r);
         let nc = coef.ncols();
-        let pcoef = if orbital_rank {
-            j3.mo_project_t(coef)
-        } else {
-            coef.mapv(|x| Complex64::new(x, 0.0))
-        };
+        let pcoef = coef.mapv(|x| Complex64::new(x, 0.0));
         let mut s = Array2::<f64>::zeros((3, num_gto));
         for d in 0..3 {
             for c in 0..num_gto {
                 let mut acc = Complex64::new(0.0, 0.0);
                 for k in 0..nc {
-                    acc += pcoef[[gto0 + c, k]] * ga[d][[c, k]];
+                    acc += pcoef[[c, k]] * ga[d][[c, k]];
                 }
                 s[[d, c]] = -acc.re;
             }
@@ -2347,7 +2118,9 @@ pub fn grad_v_ecp_nonlocal_strain_complex(
             crate::gfmc::ComplexJasRatioState::new(jd, j3c, j3_jm, r_up, r_dn),
         )
     });
-    let det_base = det_phase_lnabs(&compute_geminal_complex(gem, r_up, r_dn));
+    // Base `(G, X)` of the ratio-weighted inverses `R G'^{-1}` of the mesh candidates, whose
+    // determinant fields are then numerators (`R` times the field; issue #1332, D3).
+    let numerator_base = moved_numerator_base_c(gem, r_up, r_dn, None);
     let mut pulay_base = pbc_det_pulay_stress_complex(
         gem, r_up, r_dn, positions, home_up, kernel_up, home_dn, kernel_dn, None,
     );
@@ -2405,12 +2178,23 @@ pub fn grad_v_ecp_nonlocal_strain_complex(
                         m[[i, 2]] = rp[2];
                         (r_up.to_owned(), m)
                     };
-                    let mut ratio = det_ratio_complex(
-                        det_phase_lnabs(&compute_geminal_complex(gem, &mu.view(), &md.view())),
-                        det_base,
+                    // `drift` / `pulay_m`: `det_ratio` times the candidate fields; `jfac` the
+                    // Jastrow value ratio.
+                    let (det_ratio, num) = moved_ratio_weighted_inverse_c(
+                        gem,
+                        &numerator_base,
+                        &mu.view(),
+                        &md.view(),
+                        is_up,
+                        i,
                     );
-                    let (gdu, gdd, _, _) =
-                        grads_and_laplacian_ln_det_complex(gem, &mu.view(), &md.view());
+                    let mut jfac = Complex64::new(1.0, 0.0);
+                    let (gdu, gdd, _, _) = grads_and_laplacian_ratio_det_complex_with_inv(
+                        gem,
+                        &mu.view(),
+                        &md.view(),
+                        &num.view(),
+                    );
                     let mut drift = if is_up {
                         [gdu[[i, 0]], gdu[[i, 1]], gdu[[i, 2]]]
                     } else {
@@ -2425,17 +2209,18 @@ pub fn grad_v_ecp_nonlocal_strain_complex(
                         kernel_up,
                         home_dn,
                         kernel_dn,
-                        None,
+                        Some(&num.view()),
                     );
                     if let Some((jd, st)) = &jas_ratio {
-                        ratio *= st.ratio(jd, j3c, r_up, r_dn, is_up, i, rp);
+                        jfac *= st.ratio(jd, j3c, r_up, r_dn, is_up, i, rp);
                         let (jgu, jgd) = jdrift(&mu.view(), &md.view());
                         let jg = if is_up { &jgu } else { &jgd };
                         for c in 0..3 {
-                            drift[c] += Complex64::new(jg[[i, c]], 0.0);
+                            drift[c] += det_ratio * jg[[i, c]];
                         }
-                        pulay_m += &jvs(&mu.view(), &md.view()).mapv(|x| Complex64::new(x, 0.0));
+                        pulay_m += &jvs(&mu.view(), &md.view()).mapv(|x| det_ratio * x);
                     }
+                    let ratio = det_ratio * jfac;
                     let drift_vg = drift[0] * vg[0] + drift[1] * vg[1] + drift[2] * vg[2];
                     let a = vl * ((2 * l + 1) as f64) * pl * weights[v];
                     for c in 0..3 {
@@ -2445,11 +2230,11 @@ pub fn grad_v_ecp_nonlocal_strain_complex(
                             let da = ((2 * l + 1) as f64)
                                 * weights[v]
                                 * (vlp * pl * rel[c] * rel[d] / nrm + vl * dpl * dcth);
-                            let mesh_wf = pulay_m[[c, d]] - drift[c] * (nrm * vg[d])
-                                + (rel[c] * rel[d] / nrm) * drift_vg;
-                            let dln_ratio = mesh_wf - pulay_base[[c, d]];
-                            out[[c, d]] += ratio
-                                * (Complex64::new(da, 0.0) + Complex64::new(a, 0.0) * dln_ratio);
+                            let r_dln_ratio = pulay_m[[c, d]] - drift[c] * (nrm * vg[d])
+                                + (rel[c] * rel[d] / nrm) * drift_vg
+                                - det_ratio * pulay_base[[c, d]];
+                            out[[c, d]] += ratio * Complex64::new(da, 0.0)
+                                + jfac * Complex64::new(a, 0.0) * r_dln_ratio;
                         }
                     }
                 }
@@ -2523,7 +2308,8 @@ pub fn grad_v_ecp_nonlocal_force_complex(
             crate::gfmc::ComplexJasRatioState::new(jd, j3c, j3_jm, r_up, r_dn),
         )
     });
-    let det_base = det_phase_lnabs(&compute_geminal_complex(gem, r_up, r_dn));
+    // Base of the ratio-weighted mesh candidates, as in the strain kernel (issue #1332, D3).
+    let numerator_base = moved_numerator_base_c(gem, r_up, r_dn, None);
     let mut or_base = pbc_det_pulay_force_complex(gem, r_up, r_dn, nuc_up, nuc_dn, n_atom, None);
     if with_j {
         or_base += &jforce(r_up, r_dn).mapv(|x| Complex64::new(x, 0.0));
@@ -2580,10 +2366,17 @@ pub fn grad_v_ecp_nonlocal_force_complex(
                         m[[i, 2]] = rp[2];
                         (r_up.to_owned(), m)
                     };
-                    let mut ratio = det_ratio_complex(
-                        det_phase_lnabs(&compute_geminal_complex(gem, &mu.view(), &md.view())),
-                        det_base,
+                    // `or_mesh` / `drift`: `det_ratio` times the candidate fields; `jfac` the
+                    // Jastrow value ratio.
+                    let (det_ratio, num) = moved_ratio_weighted_inverse_c(
+                        gem,
+                        &numerator_base,
+                        &mu.view(),
+                        &md.view(),
+                        is_up,
+                        i,
                     );
+                    let mut jfac = Complex64::new(1.0, 0.0);
                     let mut or_mesh = pbc_det_pulay_force_complex(
                         gem,
                         &mu.view(),
@@ -2591,38 +2384,44 @@ pub fn grad_v_ecp_nonlocal_force_complex(
                         nuc_up,
                         nuc_dn,
                         n_atom,
-                        None,
+                        Some(&num.view()),
                     );
-                    let (gdu, gdd, _, _) =
-                        grads_and_laplacian_ln_det_complex(gem, &mu.view(), &md.view());
+                    let (gdu, gdd, _, _) = grads_and_laplacian_ratio_det_complex_with_inv(
+                        gem,
+                        &mu.view(),
+                        &md.view(),
+                        &num.view(),
+                    );
                     let mut drift = if is_up {
                         [gdu[[i, 0]], gdu[[i, 1]], gdu[[i, 2]]]
                     } else {
                         [gdd[[i, 0]], gdd[[i, 1]], gdd[[i, 2]]]
                     };
                     if let Some((jd, st)) = &jas_ratio {
-                        ratio *= st.ratio(jd, j3c, r_up, r_dn, is_up, i, rp);
-                        or_mesh += &jforce(&mu.view(), &md.view()).mapv(|x| Complex64::new(x, 0.0));
+                        jfac *= st.ratio(jd, j3c, r_up, r_dn, is_up, i, rp);
+                        or_mesh += &jforce(&mu.view(), &md.view()).mapv(|x| det_ratio * x);
                         let (jgu, jgd) = jdrift(&mu.view(), &md.view());
                         let jg = if is_up { &jgu } else { &jgd };
                         for d in 0..3 {
-                            drift[d] += Complex64::new(jg[[i, d]], 0.0);
+                            drift[d] += det_ratio * jg[[i, d]];
                         }
                     }
+                    let ratio = det_ratio * jfac;
                     let drift_vg = drift[0] * vg[0] + drift[1] * vg[1] + drift[2] * vg[2];
                     let a = vl * ((2 * l + 1) as f64) * pl * weights[v];
                     for big_i in 0..n_atom {
                         for d in 0..3 {
-                            let mut term = ratio * a * (or_mesh[[big_i, d]] - or_base[[big_i, d]]);
+                            let mut term =
+                                jfac * a * (or_mesh[[big_i, d]] - det_ratio * or_base[[big_i, d]]);
                             if big_i == ia {
-                                // explicit dA/dR_ia + mesh-motion
+                                // explicit dA/dR_ia + mesh-motion (numerator drift)
                                 let dcth = -vg[d] / (nrm * vgn) - cth * uei[d] / nrm;
                                 let da = ((2 * l + 1) as f64)
                                     * weights[v]
                                     * (vlp * pl * uei[d] + vl * dpl * dcth);
                                 let motion = drift[d] + uei[d] * drift_vg;
-                                term += ratio
-                                    * (Complex64::new(da, 0.0) + Complex64::new(a, 0.0) * motion);
+                                term += ratio * Complex64::new(da, 0.0)
+                                    + jfac * Complex64::new(a, 0.0) * motion;
                             }
                             out[[big_i, d]] += term;
                         }
@@ -2632,31 +2431,6 @@ pub fn grad_v_ecp_nonlocal_force_complex(
         }
     }
     out.mapv(|x| x.re)
-}
-
-/// Near-singular fallback threshold on the single-move complex det ratio `d`. Mirror
-/// of the REAL `param_grad_ecp::sm_singular_guard`: below `sqrt(f64::EPSILON)` (the
-/// classical half-mantissa rank-1-update conditioning bound) the moved geminal is
-/// within fp resolution of singular, so THAT candidate defers to the fresh per-point
-/// O_k rebuild. Derived from `f64::EPSILON`, not a tuned constant. ECP mesh moves land
-/// near the ECP shell (well away from geminal nodes) so `|d| = O(1)` in practice.
-#[inline]
-fn sm_singular_guard_c() -> f64 {
-    f64::EPSILON.sqrt()
-}
-
-/// Effective guard honoring the test-only `JQMC_ECP_OK_FORCE_REBUILD` hook (mirror of
-/// the REAL `param_grad_ecp::sm_effective_guard`): when set, `+inf` forces EVERY mesh
-/// candidate through the fresh per-point rebuild so an A/B test can compare the SM-
-/// incremental fast path against the per-point reference on identical inputs. Read once
-/// per call (never per mesh point), so it is off the hot path.
-#[inline]
-fn sm_effective_guard_c() -> f64 {
-    if std::env::var_os("JQMC_ECP_OK_FORCE_REBUILD").is_some() {
-        f64::INFINITY
-    } else {
-        sm_singular_guard_c()
-    }
 }
 
 /// Complex rank-1 outer product `a b^T` -> (a.len(), b.len()) folding the SM reduced
@@ -2696,7 +2470,9 @@ fn outer_c(
 /// single-inverse contraction; the SM update produces ONE consistent updated inverse,
 /// matching XLA's order. Byte-consistent 1:1 with the REAL `param_grad_ecp::grad_ecp_mo`
 /// SM decomposition, in complex holomorphic arithmetic (plain transpose, never conj).
-/// Near-singular candidates defer to the fresh per-point rebuild (`sm_singular_guard_c`).
+/// Every candidate is weighted by the ratio-free `wr * jf` (the det ratio cancels the SM
+/// denominator), i.e. `wr * jf * d(det G'/det G)/dc`, which stays finite and exact when a
+/// candidate lands on a node of the moved geminal (`d -> 0`).
 #[allow(clippy::too_many_arguments)]
 pub fn grad_v_ecp_nonlocal_mo_complex(
     gem: &ComplexGeminal,
@@ -2716,7 +2492,6 @@ pub fn grad_v_ecp_nonlocal_mo_complex(
     cell: &ArrayView2<f64>,
     nmax: i32,
 ) -> (Array2<Complex64>, Array2<Complex64>) {
-    use crate::complex_det::{grad_ln_det_mo_complex, inverse_complex};
     use numpy::ndarray::{s, Array1};
     let inv = inv3(cell);
     let nv = weights.len();
@@ -2736,13 +2511,10 @@ pub fn grad_v_ecp_nonlocal_mo_complex(
         })
         .map(|jd| {
             let st =
-                crate::gfmc::mesh_fast_state_complex(gem, jd, j3c, jm_view.as_ref(), r_up, r_dn)
-                    .expect("standard-layout j_matrix always seeds the complex mesh Jastrow state");
+                crate::gfmc::mesh_fast_state_complex(gem, jd, j3c, jm_view.as_ref(), r_up, r_dn);
             (jd, st)
         });
-    let guard = sm_effective_guard_c();
     let zero = Complex64::new(0.0, 0.0);
-    let one = Complex64::new(1.0, 0.0);
 
     // ---- Base fields (computed ONCE; the SM rank-1 rides this single base G^{-1}). ----
     // Mirror `grad_ln_det_mo_complex` so `ok_*_base` is bit-identical to the reference
@@ -2763,7 +2535,9 @@ pub fn grad_v_ecp_nonlocal_mo_complex(
     // `lambda` AGP twist (real-pairing twist: Im == 0 -> byte-identical).
     let w = gem.w_from_dn(&orb_dn0, n_up);
     let g = orb_up0.t().dot(&w);
-    let ginv = inverse_complex(&g);
+    // Guarded seed inverse (#1391): finite at an exactly singular G, where a
+    // Gauss-Jordan inverse is inf/NaN; the per-point SM rides this base.
+    let ginv = crate::complex_det::geminal_inverse_guarded_complex(&g.view());
     let q = gem.up_t_times_paired(&orb_up0); // (N_up, m_dn)
     let gou = w.dot(&ginv); // (m_up, N_up)  = bar_orb_up
     let gq = ginv.dot(&q); // (N_up, m_dn)
@@ -2933,28 +2707,13 @@ pub fn grad_v_ecp_nonlocal_mo_complex(
             let mut cu = Array1::<Complex64>::zeros(num_ao_up);
             let mut cd = Array1::<Complex64>::zeros(m_dn);
             for x in 0..k {
-                let mut dj = one;
-                for al in 0..n_up {
-                    dj += g_col[al] * v[[al, x]];
+                // ratio-free weight: the det ratio cancels the SM denominator.
+                let inv = Complex64::new(wr[x] * jf[x], 0.0);
+                for r in 0..num_ao_up {
+                    cu[r] += inv * (dao[[r, x]] - s[[r, x]]);
                 }
-                let a = Complex64::new(wr[x] * jf[x], 0.0) * dj; // = A * ratio
-                if dj.re.is_finite() && dj.im.is_finite() && dj.norm() >= guard {
-                    let inv = a / dj; // = wr*jf (det ratio cancels the SM denominator)
-                    for r in 0..num_ao_up {
-                        cu[r] += inv * (dao[[r, x]] - s[[r, x]]);
-                    }
-                    for bcol in 0..m_dn {
-                        cd[bcol] += inv * (dq[[bcol, x]] - tt[[bcol, x]]);
-                    }
-                } else {
-                    // near-singular candidate: fresh per-point O_k rebuild (pre-opt path).
-                    let mut m = r_up.to_owned();
-                    m[[idx, 0]] = pos_e[e][x][0];
-                    m[[idx, 1]] = pos_e[e][x][1];
-                    m[[idx, 2]] = pos_e[e][x][2];
-                    let (fu, fd) = grad_ln_det_mo_complex(gem, &m.view(), r_dn);
-                    g_up.scaled_add(a, &(&fu - &ok_up_base));
-                    g_dn.scaled_add(a, &(&fd - &ok_dn_base));
+                for bcol in 0..m_dn {
+                    cd[bcol] += inv * (dq[[bcol, x]] - tt[[bcol, x]]);
                 }
             }
             g_up += &outer_c(&gou_i, &cu);
@@ -2992,24 +2751,12 @@ pub fn grad_v_ecp_nonlocal_mo_complex(
             let mut cu2 = Array1::<Complex64>::zeros(m_up);
             let mut cd2 = Array1::<Complex64>::zeros(num_ao_dn);
             for x in 0..k {
-                let dj = one + g_col2[[idx, x]];
-                let a = Complex64::new(wr[x] * jf[x], 0.0) * dj;
-                if dj.re.is_finite() && dj.im.is_finite() && dj.norm() >= guard {
-                    let inv = a / dj;
-                    for al in 0..m_up {
-                        cu2[al] += inv * (dw[[al, x]] - wg[[al, x]]);
-                    }
-                    for r in 0..num_ao_dn {
-                        cd2[r] += inv * (dao[[r, x]] - y2[[r, x]]);
-                    }
-                } else {
-                    let mut m = r_dn.to_owned();
-                    m[[idx, 0]] = pos_e[e][x][0];
-                    m[[idx, 1]] = pos_e[e][x][1];
-                    m[[idx, 2]] = pos_e[e][x][2];
-                    let (fu, fd) = grad_ln_det_mo_complex(gem, r_up, &m.view());
-                    g_up.scaled_add(a, &(&fu - &ok_up_base));
-                    g_dn.scaled_add(a, &(&fd - &ok_dn_base));
+                let inv = Complex64::new(wr[x] * jf[x], 0.0);
+                for al in 0..m_up {
+                    cu2[al] += inv * (dw[[al, x]] - wg[[al, x]]);
+                }
+                for r in 0..num_ao_dn {
+                    cd2[r] += inv * (dao[[r, x]] - y2[[r, x]]);
                 }
             }
             g_up += &outer_c(&cu2, &ru2);
@@ -3034,102 +2781,86 @@ mod moved_group_tests {
     use super::*;
 
     #[test]
-    fn pure_bspline_moved_group_matches_per_point_reference_in_both_modes() {
-        // A pure complex B-spline leaf (0-AO gto placeholder in the `ao_eval` zone) is covered by
-        // the fused moved-electron contraction in both precision modes, and its contracted value
+    fn pure_bspline_moved_group_matches_per_point_reference() {
+        // A pure complex B-spline leaf (0-AO gto placeholder) is covered by
+        // the fused moved-electron contraction, and its contracted value
         // and gradient equal the per-point orbital route `col . value_grad_lap(r)` within the
         // reduction-order class (the fused kernel uses `value_grad`, the first two outputs of
         // `value_grad_lap`).
         let rtol = crate::central_setting_f64("RTOL_REDUCTION_ORDER");
-        let mixed = crate::PrecisionPolicy {
-            dtypes: crate::PRECISION_ZONES.map(|zone| match zone {
-                "ao_eval" | "jastrow_eval" | "jastrow_grad_lap" => crate::RealDType::F32,
-                _ => crate::RealDType::F64,
-            }),
-        };
-        fn leaf(policy: crate::PrecisionPolicy) -> ComplexOrb {
-            let mut aos = crate::atomic_orbital::AosGtoData::empty();
-            aos.precision_policy = policy;
+        fn leaf() -> ComplexOrb {
             ComplexOrb {
-                precision_policy: policy,
-                aos,
-                image_phase: Vec::new(),
+                children: vec![crate::complex_det::ComplexAoChild {
+                    offset: 0,
+                    leaf: ComplexAoLeaf::Bspline(Box::new(
+                        crate::bspline::synthetic_complex_bspline_for_tests(
+                            6,
+                            0x005e_ed91,
+                            [0.21, -0.13, 0.08],
+                            false,
+                        ),
+                    )),
+                }],
                 mo: None,
-                pw: None,
-                gto_first: true,
-                wrap: None,
-                bspline: Some(crate::bspline::synthetic_complex_bspline_for_tests(
-                    6,
-                    0x005e_ed91,
-                    [0.21, -0.13, 0.08],
-                    false,
-                )),
                 tiled: None,
             }
         }
-        for (mode, orb) in [
-            ("full", leaf(crate::PrecisionPolicy::full())),
-            ("mixed", leaf(mixed)),
-        ] {
-            assert!(
-                moved_group_ok(&orb),
-                "{mode}: the pure B-spline leaf must be covered"
-            );
-            let n = orb.num_ao_total();
-            let col = numpy::ndarray::Array1::from_shape_fn(n, |a| {
-                Complex64::new(
-                    0.3 * ((a % 5) as f64 - 2.0),
-                    0.2 * (((a * 3) % 7) as f64 - 3.0),
-                )
-            });
-            let pts: Vec<[f64; 3]> = (0..24)
-                .map(|v| {
-                    let t = 0.37 * v as f64;
-                    [
-                        0.4 + 1.3 * t.cos(),
-                        -0.2 + 0.9 * t.sin(),
-                        0.1 * v as f64 - 0.8,
-                    ]
-                })
-                .collect();
-            let got = moved_group_complex(
-                &orb,
-                &pts,
-                &col,
-                None,
-                0,
-                false,
-                crate::ao_cart_deriv::AoScreen::None,
+        let orb = leaf();
+        assert!(
+            moved_group_ok(&orb),
+            "the pure B-spline leaf must be covered"
+        );
+        let n = orb.num_ao_total();
+        let col = numpy::ndarray::Array1::from_shape_fn(n, |a| {
+            Complex64::new(
+                0.3 * ((a % 5) as f64 - 2.0),
+                0.2 * (((a * 3) % 7) as f64 - 3.0),
             )
-            .expect("covered leaf");
-            let rmat = Array2::from_shape_fn((pts.len(), 3), |(v, c)| pts[v][c]);
-            let (vals, grads, _) = orb.value_grad_lap(&rmat.view());
-            let mut max_val = 0.0_f64;
-            for v in 0..pts.len() {
-                let want: Complex64 = (0..n).map(|a| col[a] * vals[[a, v]]).sum();
-                let scale: f64 = (0..n).map(|a| col[a].norm() * vals[[a, v]].norm()).sum();
-                let tol = rtol * scale;
-                assert!(
-                    (got.val[v] - want).norm() <= tol,
-                    "{mode} v={v}: value {} vs {want}",
-                    got.val[v]
-                );
-                for (d, grads_d) in grads.iter().enumerate() {
-                    let want_g: Complex64 = (0..n).map(|a| col[a] * grads_d[[a, v]]).sum();
-                    let scale_g: f64 = (0..n).map(|a| col[a].norm() * grads_d[[a, v]].norm()).sum();
-                    let tol_g = rtol * scale_g;
-                    assert!(
-                        (got.grad[v][d] - want_g).norm() <= tol_g,
-                        "{mode} v={v} d={d}: grad {} vs {want_g}",
-                        got.grad[v][d]
-                    );
-                }
-                max_val = max_val.max(want.norm());
-            }
+        });
+        let pts: Vec<[f64; 3]> = (0..24)
+            .map(|v| {
+                let t = 0.37 * v as f64;
+                [
+                    0.4 + 1.3 * t.cos(),
+                    -0.2 + 0.9 * t.sin(),
+                    0.1 * v as f64 - 0.8,
+                ]
+            })
+            .collect();
+        let got = moved_group_complex(
+            &orb,
+            &pts,
+            &col,
+            None,
+            0,
+            false,
+            crate::ao_cart_deriv::DerivScreens::EXACT,
+        )
+        .expect("covered leaf");
+        let rmat = Array2::from_shape_fn((pts.len(), 3), |(v, c)| pts[v][c]);
+        let (vals, grads, _) = orb.value_grad_lap(&rmat.view());
+        let mut max_val = 0.0_f64;
+        for v in 0..pts.len() {
+            let want: Complex64 = (0..n).map(|a| col[a] * vals[[a, v]]).sum();
+            let scale: f64 = (0..n).map(|a| col[a].norm() * vals[[a, v]].norm()).sum();
+            let tol = rtol * scale;
             assert!(
-                max_val > 1.0e-3,
-                "{mode}: vacuous contraction (max {max_val})"
+                (got.val[v] - want).norm() <= tol,
+                "v={v}: value {} vs {want}",
+                got.val[v]
             );
+            for (d, grads_d) in grads.iter().enumerate() {
+                let want_g: Complex64 = (0..n).map(|a| col[a] * grads_d[[a, v]]).sum();
+                let scale_g: f64 = (0..n).map(|a| col[a].norm() * grads_d[[a, v]].norm()).sum();
+                let tol_g = rtol * scale_g;
+                assert!(
+                    (got.grad[v][d] - want_g).norm() <= tol_g,
+                    "v={v} d={d}: grad {} vs {want_g}",
+                    got.grad[v][d]
+                );
+            }
+            max_val = max_val.max(want.norm());
         }
+        assert!(max_val > 1.0e-3, "vacuous contraction (max {max_val})");
     }
 }

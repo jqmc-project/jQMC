@@ -655,12 +655,9 @@ class ComparisonBinding:
         "CMP-ZONE-ALLCLOSE-MEDIUM-001": "medium",
         "CMP-XLA-RUST-STRICT-001": "strict",
         "CMP-XLA-RUST-MEDIUM-001": "medium",
-        "CMP-XLA-RUST-INDEPENDENT-FP32-001": "independent_fp32",
     }
     _FIXED_POLICIES: ClassVar[dict[str, str]] = {
-        "CMP-DERIV-AUTODIFF-ANALYTICAL-FULL-001": "full",
         "CMP-FD-AUTODIFF-FULL-001": "full",
-        "CMP-INTEGRATION-MIXED-001": "mixed",
         "CMP-MIXED-FULL-FIDELITY-001": "mixed",
     }
     # These central pairs apply in either execution mode. The DTN pair is

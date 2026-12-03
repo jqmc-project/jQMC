@@ -32,7 +32,7 @@
 # ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
-from ._setting import MPC_CUTOFF_HA, OPTIMIZER_DEFAULT_CG_MAX_ITER, OPTIMIZER_DEFAULT_CG_TOL
+from ._setting import MAX_RESTART_CHK_SIZE_GB, MPC_CUTOFF_HA, OPTIMIZER_DEFAULT_CG_MAX_ITER, OPTIMIZER_DEFAULT_CG_TOL
 
 # Keys that a generated input file must not carry. The generated
 # TOML doubles as the CONTINUATION TOML -- the documented journey edits
@@ -57,6 +57,7 @@ cli_parameters = {
         "restart_chk": "restart.h5",
         "hamiltonian_h5": "hamiltonian_data.h5",
         "verbosity": "low",
+        "max_restart_chk_size_gb": MAX_RESTART_CHK_SIZE_GB,
     },
     "control_comments": {
         "job_type": 'Specify the job type. "mcmc", "vmc", "lrdmc-bra", or "lrdmc-tau".',
@@ -72,6 +73,11 @@ cli_parameters = {
         ),
         "hamiltonian_h5": "Hamiltonian checkpoint file. If restart is False, this file is used.",
         "verbosity": 'Verbosity level. "low", "high", "devel", "mpi-low", "mpi-high", "mpi-devel"',
+        "max_restart_chk_size_gb": (
+            "Upper limit in GB (1 GB = 10^9 bytes) on the restart checkpoint, summed over all MPI processes and twists. "
+            "MCMC stores its history as block means long enough to fit; an LRDMC run that would exceed the limit "
+            "stops before sampling."
+        ),
     },
     # Restart-inheritance contract. On restart the driver
     # rebuilds from the checkpoint (MCMC.load_from_hdf5), so some TOML keys are
@@ -91,6 +97,7 @@ cli_parameters = {
         "restart_chk": "mutable",
         "hamiltonian_h5": "frozen",
         "verbosity": "mutable",
+        "max_restart_chk_size_gb": "mutable",
     },
     "mcmc": {
         "num_mcmc_steps": None,
@@ -236,19 +243,27 @@ cli_parameters = {
         "opt_J2_param": "Optimize the J2 parameter.",
         "opt_J3_param": "Optimize the J3 parameters.",
         "opt_geminal": (
-            "If true, optimize the geminal: the pairing matrix for AGP, the MO coefficients and the "
-            "diagonal pairing weights for AGPn, the MO coefficients only for SD."
+            "If true, optimize the geminal: the pairing matrix for AGP, the MO coefficients only for SD. "
+            "For AGPn (the MO coefficients with lambda_diag and lambda_unpaired), and for an AGP that "
+            "fix_geminal_rank converts to AGPn, it is currently refused with an error."
         ),
         "fix_geminal_rank": (
             "Rank control of the geminal optimization. 0 (default) means 'not set': full-rank "
             "optimization of the input geminal. A positive integer converts an AGP geminal to AGPn "
-            "of that rank at the start of the optimization; AGPn / SD inputs have a fixed rank, so "
-            "a mismatch is warned (AGPn) or raised (SD). Default: 0."
+            "of that rank at the start of the optimization, only with opt_geminal = true; the geminal "
+            "optimization of AGPn is currently refused, so with an AGP input this is an error. SD inputs "
+            "have a fixed rank, so a mismatch is raised. Default: 0."
         ),
         "opt_J3_basis_exp": "Optimize the AO basis exponents in the three-body Jastrow factor.",
         "opt_J3_basis_coeff": "Optimize the AO basis contraction coefficients in the three-body Jastrow factor.",
-        "opt_lambda_basis_exp": "Optimize the AO basis exponents in the geminal (lambda) determinant.",
-        "opt_lambda_basis_coeff": "Optimize the AO basis contraction coefficients in the geminal (lambda) determinant.",
+        "opt_lambda_basis_exp": (
+            "Optimize the AO basis exponents in the geminal (lambda) determinant (SD or AGP). For SD the MO "
+            "coefficients are re-orthonormalized in the updated basis after each step; AGPn is refused."
+        ),
+        "opt_lambda_basis_coeff": (
+            "Optimize the AO basis contraction coefficients in the geminal (lambda) determinant (SD or AGP). For SD "
+            "the MO coefficients are re-orthonormalized in the updated basis after each step; AGPn is refused."
+        ),
         "opt_JDTN_u_param": (
             "Optimize the DTN polynomial e-e channel (alpha_indep, 'u' block, J2 analogue). "
             "Has effect only when the wavefunction was built with a DTN preset containing 'u' "
@@ -268,9 +283,12 @@ cli_parameters = {
             "gradient -- the only supported optimizer). Keys: 'delta' (prefactor in c_i <- c_i + delta * "
             "S^{-1} f), 'epsilon' (regularization strength added to S), optional 'cg_flag'/'cg_max_iter'/'cg_tol' "
             "controlling the conjugate-gradient solver ('cg_tol' is relative: CG stops once ||r|| <= cg_tol * ||b||), "
-            "and 'use_lm' (with 'lm_subspace_dim'/'lm_cond') to enable the linear method. 'lm_cond' is the smallest "
+            "and 'use_lm' (default true) to enable the accelerated-SR / linear-method family selected by "
+            "'lm_subspace_dim' (0: accelerated SR (aSR, default), >0: reduced linear method, -1: full linear "
+            "method). 'lm_cond' is the smallest "
             "eigenvalue kept in the correlation matrix of the LM coordinates and must lie in the open interval (0, 1); "
-            "coordinates are removed by one pivoted Cholesky pass until the kept set satisfies it."
+            "coordinates are removed by one pivoted Cholesky pass until the kept set satisfies it. The remaining keys "
+            "('asr_gamma_max', 'asr_fallback_gamma', 'lm_reference_weight_min') are listed in the CLI reference."
         ),
     },
     "lrdmc-bra": {
@@ -304,7 +322,7 @@ cli_parameters = {
         "compute_stress": (
             "If true, compute the symmetric stress tensor sigma (Ha/bohr^3) and the diagonal pressure "
             "P = -diag(sigma). Supported by both lrdmc-bra (GFMC_n) and lrdmc-tau (GFMC_t). "
-            "Periodic systems only; molecular systems return zeros. Default: false."
+            "Periodic systems only; ignored for molecular runs. Default: false."
         ),
         "use_swct": "If true, apply Space Warp Coordinate Transformation (SWCT) to atomic forces. Default is False for LRDMC.",
         "epsilon_PW": "Pathak-Wagner regularization parameter (bohr). When > 0, the force estimator is regularized near the nodal surface. Default is 0.0 (no regularization).",
@@ -361,7 +379,9 @@ cli_parameters = {
             "Reciprocal-space kinetic-energy cutoff (Ha) for the MPC kernel and density FFT grid. "
             "This is the only numerical knob of MPC -- it is a CONVERGENCE parameter, not a "
             "physical one: double it until the correction stops moving. Matches CASINO's "
-            "mpc_cutoff and QMCPACK's cutoff. Ignored when mpc = false. Default: 30.0."
+            "mpc_cutoff and QMCPACK's cutoff. Must be at least 0.5 * |G_min|^2, the first non-zero "
+            "reciprocal shell of the cell; a smaller cutoff keeps only G = 0 and is rejected. "
+            "Ignored when mpc = false. Default: 30.0."
         ),
     },
 }

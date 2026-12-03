@@ -181,81 +181,6 @@ pub fn sincos(x: f64) -> (f64, f64) {
     (s_val, c_val)
 }
 
-/// fp32 `exp(x)` for `x <= 88` (~1 ULP; cephes `expf` minimax): the vectorizable
-/// fp32 counterpart of [`exp_neg`] for the mixed `ao_eval` zone, which XLA evaluates
-/// in fp32 with its own (non-libm) polynomial. Round-to-nearest of `x*log2e` via
-/// the 1.5*2^23 shifter, 2-part Cody-Waite `ln2`, degree-6 polynomial, direct
-/// binary32 `2^k`. Below -87.3 (smallest normal) the result is flushed to +0.
-#[inline(always)]
-pub fn exp_f32(x: f32) -> f32 {
-    const SHIFTER: f32 = 12_582_912.0; // 1.5 * 2^23
-    const LN2_HI: f32 = 0.693_359_4;
-    const LN2_LO: f32 = -2.121_944_4e-4;
-    let xc = x.clamp(-87.0, 88.0);
-    let kf = xc.mul_add(std::f32::consts::LOG2_E, SHIFTER) - SHIFTER;
-    let r = (-kf).mul_add(LN2_LO, (-kf).mul_add(LN2_HI, xc));
-    let mut p = 1.987_569_1e-4_f32;
-    p = p.mul_add(r, 1.398_199_9e-3);
-    p = p.mul_add(r, 8.333_452e-3);
-    p = p.mul_add(r, 4.166_579_6e-2);
-    p = p.mul_add(r, 1.666_666_5e-1);
-    p = p.mul_add(r, 5e-1);
-    let y = (p * r).mul_add(r, r) + 1.0;
-    // `as` saturates (NaN -> 0); kf is integral with |kf| <= 127 otherwise.
-    let k = kf as i32;
-    let v = y * f32::from_bits(((k + 127) << 23) as u32);
-    if x < -87.0 {
-        // exp(-87) = 1.6e-38: the remaining tail is at or below the smallest
-        // normal float, i.e. negligible against any finite AO coefficient.
-        0.0
-    } else {
-        v
-    }
-}
-
-/// `dst[i] = exp_f32(src[i])` (counted loop; auto-vectorized, 16 lanes on AVX-512).
-#[inline]
-pub fn exp_f32_into(src: &[f32], dst: &mut [f32]) {
-    let n = src.len().min(dst.len());
-    let (src, dst) = (&src[..n], &mut dst[..n]);
-    for i in 0..n {
-        dst[i] = exp_f32(src[i]);
-    }
-}
-
-/// fp32 sin/cos (~1-2 ULP for |x| <~ 1e4; cephes `sinf`/`cosf` minimax on
-/// [-pi/4, pi/4]): 3-part Cody-Waite reduction by pi/2 and the branchless
-/// quadrant selection of [`sincos`]. The vectorizable fp32 plane-wave kernel of
-/// the mixed `ao_eval` zone.
-#[inline(always)]
-pub fn sincos_f32(x: f32) -> (f32, f32) {
-    const SHIFTER: f32 = 12_582_912.0;
-    const INVPIO2: f32 = std::f32::consts::FRAC_2_PI;
-    const P1: f32 = 1.570_312_5;
-    const P2: f32 = 4.837_513e-4;
-    const P3: f32 = 7.549_79e-8;
-    let fq = x.mul_add(INVPIO2, SHIFTER) - SHIFTER;
-    let mut r = (-fq).mul_add(P1, x);
-    r = (-fq).mul_add(P2, r);
-    r = (-fq).mul_add(P3, r);
-    let z = r * r;
-    let ps = (-1.951_529_6e-4_f32)
-        .mul_add(z, 8.332_161e-3)
-        .mul_add(z, -1.666_665_5e-1);
-    let rsin = (ps * z).mul_add(r, r);
-    let pc = 2.443_315_7e-5_f32
-        .mul_add(z, -1.388_731_6e-3)
-        .mul_add(z, 4.166_664_6e-2);
-    let rcos = pc.mul_add(z * z, (-0.5_f32).mul_add(z, 1.0));
-    let q = fq as i32;
-    let swap = q & 1 != 0;
-    let s_val = if swap { rcos } else { rsin };
-    let c_val = if swap { rsin } else { rcos };
-    let s_val = if q & 2 != 0 { -s_val } else { s_val };
-    let c_val = if (q + 1) & 2 != 0 { -c_val } else { c_val };
-    (s_val, c_val)
-}
-
 /// `erfc(z)` for `0 <= z < ZMAX`.
 #[inline(always)]
 fn erfc_core(z: f64) -> f64 {
@@ -284,7 +209,10 @@ pub fn erfc_scalar(z: f64) -> f64 {
 const EPS_MACHINE_PRECISION: f64 = 1.0e-300;
 
 /// `Sum_n erfc(eta d_n)/d_n` with `d_n = |mic + image_n|`. `alat = None` masks the
-/// `d = 0` term; `Some(a)` floors every distance at `a` (the discretized potential).
+/// `d = 0` term; `Some(a)` floors every distance at `a` (the discretized potential:
+/// `d_n = max(sqrt(sum v^2), a)`, the where-mask definition of
+/// `coulomb_potential.compute_ewald_potential_ei_discretized`, with no distance offset;
+/// a term whose floored distance is 0 (`v = 0` at `a = 0`) is masked as for `None`).
 /// `work` is scratch of the image-list length; `ix/iy/iz` are the image columns and
 /// `inorm` their norms `|T_n|`, sorted ascending (see `ewald::image_columns`).
 ///
@@ -335,12 +263,13 @@ pub fn ewald_image_sum(
             for i in 0..n {
                 let (vx, vy, vz) = (mic[0] + ix[i], mic[1] + iy[i], mic[2] + iz[i]);
                 let d2 = vx * vx + vy * vy + vz * vz;
-                let d0 = (d2 + crate::jastrow_factor::EPS_SAFE_DISTANCE).sqrt();
+                let d0 = d2.sqrt();
                 let d = if d0 > a { d0 } else { a };
-                let z = eta * d;
+                let ds = if d > 0.0 { d } else { EPS_MACHINE_PRECISION };
+                let z = eta * ds;
                 let zc = if z < ZMAX { z } else { ZMAX };
-                let v = erfc_core(zc) / d;
-                work[i] = if z < ZMAX { v } else { 0.0 };
+                let v = erfc_core(zc) / ds;
+                work[i] = if d > 0.0 && z < ZMAX { v } else { 0.0 };
             }
         }
     }
@@ -466,40 +395,6 @@ mod tests {
             assert_eq!(exp_neg(x), 0.0, "exp_neg({x}) must underflow to 0");
         }
         assert!(exp_neg(f64::NAN).is_nan());
-    }
-}
-
-#[cfg(test)]
-mod tests_f32 {
-    use super::*;
-    #[test]
-    fn exp_f32_and_sincos_f32_match_libm_to_fp32_ulps() {
-        // Relative to libm's fp32 functions, in units of fp32 eps.
-        let rtol = crate::central_setting_f64("RTOL_FASTMATH_F32_VS_LIBM");
-        let mut x = -87.0_f32;
-        while x <= 0.0 {
-            let (a, b) = (x.exp() as f64, exp_f32(x) as f64);
-            assert!(((a - b) / a).abs() <= rtol, "exp x={x} {a} {b}");
-            x += 1.7e-3;
-        }
-        assert_eq!(exp_f32(-200.0), 0.0);
-        assert_eq!(exp_f32(0.0), 1.0);
-        let atol = crate::central_setting_f64("ATOL_FASTMATH_F32_SINCOS_VS_LIBM");
-        let mut t = -400.0_f32;
-        while t <= 400.0 {
-            let (s, c) = sincos_f32(t);
-            assert!(
-                ((t.sin() - s) as f64).abs() <= atol,
-                "sin t={t} {} {s}",
-                t.sin()
-            );
-            assert!(
-                ((t.cos() - c) as f64).abs() <= atol,
-                "cos t={t} {} {c}",
-                t.cos()
-            );
-            t += 0.0137;
-        }
     }
 }
 

@@ -1,0 +1,46 @@
+id: IMPL-OUTPUT-JSON-TOOL-001
+kind: implementation
+name: Each covered jqmc-tool command appends its printed results to jqmc_tool_output.jsonl at full precision
+plain_language: >-
+  Run through the jqmc-tool command line, mcmc compute-energy, lrdmc compute-energy, mcmc compute-force, lrdmc
+  compute-force, lrdmc extrapolate-energy, trexio show-info, hamiltonian show-info, trexio convert-to and qe each
+  append one result record to jqmc_tool_output.jsonl in the working directory. The record holds the command, its
+  arguments as given, the build information printed on stderr (environment) and every field of the command's results
+  (the energy estimates, the force table and, for a twist checkpoint directory, the hydrostatic pressure under
+  the keys of the P_hydro row of jqmc_output.jsonl, the extrapolation or the system summary; none for the two conversions), null
+  when its line is not printed; every line the command printed, formatted by its template from the values the record
+  stores, gives exactly the printed text, so each number is stored at full precision. Every other line with a number
+  that a covered command prints on standard output is one of the named non-result lines (the basis details of the
+  system summary, the twist table of a twist-averaged input, the extrapolation heading, the vmc analyze-output table
+  and the vmc average-wf summary): lrdmc extrapolate-energy records the MPC cutoff and, per checkpoint read, its MPI
+  ranks and binned samples, and hamiltonian show-info records the number of complex plane-wave AOs. A second invocation appends a
+  second record and leaves the first. hamiltonian to-xyz, hamiltonian conv-wf, vmc average-wf and vmc analyze-output each append a
+  result record with only the command, its arguments and the build information, and an error record when they fail;
+  when vmc average-wf or vmc analyze-output refuses its input with "Error: ...", the record's message is the printed text.
+  A recognized command that exits with status 1 after printing an error message,
+  or whose arguments are rejected, appends an error record after the earlier result record, with the fields printed
+  before the failure and the exception type and message. When jqmc_tool_output.jsonl cannot be written (a read-only
+  working directory), a command writes no record and prints one warning line on stderr, and its printed output,
+  exception and exit status are those of the same command in a writable directory. The public module jqmc.output_json reads both files with the
+  writers' own definitions: read_runs, merge_run, output_filename, OUTPUT_FILENAME and PER_RANK_VERBOSITIES are the
+  objects of the jqmc writer, and read_tool_records returns every record of jqmc_tool_output.jsonl in the order it was
+  appended. A
+  record is a line ending with a newline: read_tool_records ignores a last line without one and raises on any other line
+  that is not a record. rank_log_filename(rank)
+  is the log that rank of a per-rank run prints, PER_RANK_LOG_PATTERN matches it, and PER_RANK_OUTPUT_PATTERN matches the
+  per-rank results file of every rank and neither jqmc_output.jsonl nor a log.
+verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001, VM-ERROR-DISPOSITION-001]
+required_evidence:
+- verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_output_json_tool.py::test_each_command_records_the_values_of_the_lines_it_prints
+  - pytest_node: tests/test_jqmc_kernel/test_output_json_tool.py::test_each_invocation_appends_its_record
+  - pytest_node: tests/test_jqmc_kernel/test_output_json_tool.py::test_a_command_whose_result_is_not_a_value_records_its_invocation
+  - pytest_node: tests/test_jqmc_kernel/test_output_json_tool.py::test_the_public_reader_module_reads_both_files_with_the_writers_definitions
+  - pytest_node: tests/test_jqmc_kernel/test_cli_logging_contract.py::test_the_public_per_rank_names_are_those_of_the_files_a_per_rank_run_writes
+- verdict_method: VM-ERROR-DISPOSITION-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_output_json_tool.py::test_a_recognized_command_that_fails_appends_an_error_record
+  - pytest_node: tests/test_jqmc_kernel/test_output_json_tool.py::test_analyze_output_records_the_message_of_each_refusal
+  - pytest_node: tests/test_jqmc_kernel/test_output_json_tool.py::test_read_tool_records_ignores_a_torn_last_line_and_raises_on_an_earlier_one
+  - pytest_node: tests/test_jqmc_kernel/test_output_json_tool.py::test_a_command_in_a_read_only_directory_behaves_as_in_a_writable_one

@@ -56,8 +56,8 @@ pytestmark = [pytest.mark.with_chdir]
 
 _SEED = 34356
 # gfmc_route_counters indices: complex native state intervals, winv rank-one advances.
-_CPLX_STATE_INTERVALS = 14
-_WINV_ADVANCES = 57
+_CPLX_STATE_INTERVALS = 13
+_WINV_ADVANCES = 54
 
 
 @pytest.mark.light

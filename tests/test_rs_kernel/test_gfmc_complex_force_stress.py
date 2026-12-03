@@ -5,10 +5,9 @@ Asserts the Rust analytic kernels
     jqmc_rs._gfmc_grad_e_L_ecp_pbc_complex   (force, returns (dR, dr_up, dr_dn))
     jqmc_rs._gfmc_stress_ecp_pbc_complex     (stress, returns (3, 3))
 
-reproduce jqmc's XLA analytic GFMC force/stress oracle
-``jqmc.derivatives.gfmc.grad_e_L_{t,n}_wrt_{positions,strain}`` on the COMMITTED
-complex-twist ECP fixture ``tests/trexio_example_files/lithium_k025.h5``
-(NO external bench h5).
+reproduce direct Python/XLA autodiff of the reconstructed continuum ECP local
+energy on the COMMITTED complex-twist ECP fixture
+``tests/trexio_example_files/lithium_k025.h5`` (NO external bench h5).
 
 At a twist the wave-function and ECP derivative intermediates are complex
 (holomorphic in the complex Bloch orbitals); the observable HF force/stress is
@@ -56,11 +55,11 @@ j123ao (AO-leaf J3) are covered.
 
 from __future__ import annotations
 
+import jax
 import numpy as np
 import pytest
 
 import jqmc_rs
-from jqmc._setting import ATOL_RS_GFMC_SPRIME_FAST_VS_FULL, RTOL_RS_GFMC_SPRIME_FAST_VS_FULL
 from jqmc._precision import get_tolerance_xla_rust_consistency
 from jqmc.coulomb_potential import icosahedron_sym_mesh_Nv12
 from jqmc.derivatives import gfmc
@@ -76,10 +75,19 @@ from jqmc.wavefunction import Wavefunction_data
 
 from conftest import trexio_path  # test_rs_kernel is not a package; pytest prepends its dir to sys.path
 from tests._ecp_core_electrons import core_electrons_of
+from tests.test_rs_kernel._gfmc_ecp_oracles import _oracle_complex_force, _oracle_complex_stress
+from tests.test_rs_kernel._rs_fixtures import with_nonlocal_ecp_power
 
 # Mandatory CWD classification (tests/conftest.py): these tests read only ABSOLUTE committed-fixture
 # paths (``trexio_path``), so the autouse ``_isolate_cwd`` isolation is harmless -- ``with_chdir``.
 pytestmark = [pytest.mark.with_chdir]
+
+
+@pytest.fixture(autouse=True)
+def _clear_jax_caches_between_cases():
+    yield
+    jax.clear_caches()
+
 
 _FIXTURE = "lithium_k025.h5"
 # jnone + j12 (J1+J2) + DTN (u/chi/f) + j123 (J1+J2+J3, complex-sphe Bloch J3) are the covered WF
@@ -254,61 +262,29 @@ def test_gfmc_complex_force(kind, nlm):
         _NN,
         nlm == "dltmove",
     )
-    # The compatibility ``debug`` surface delegates to the same novar=0
-    # continuous measurement kernel. Keep this assertion to pin the public
-    # production/debug contract while XLA parity below supplies an independent
-    # numerical oracle.
-    dR_debug, dru_debug, drd_debug = jqmc_rs._gfmc_grad_e_L_ecp_pbc_complex(
-        wf.geminal_data,
-        wf.jastrow_data,
-        ham.coulomb_potential_data,
-        ru,
-        rd,
-        alat,
-        _rt_np(RT),
-        _WEIGHTS,
-        _GRID,
-        _NN,
-        nlm == "dltmove",
-        debug=True,
-    )
-    for label, fast, full in (
-        ("dR", dR, dR_debug),
-        ("dr_up", dru, dru_debug),
-        ("dr_dn", drd, drd_debug),
-    ):
-        np.testing.assert_allclose(
-            np.asarray(fast),
-            np.asarray(full),
-            atol=ATOL_RS_GFMC_SPRIME_FAST_VS_FULL,
-            rtol=RTOL_RS_GFMC_SPRIME_FAST_VS_FULL,
-            err_msg=f"Rust production/debug measurement-force mismatch ({label}, {kind}, {nlm})",
-        )
-
     atol, rtol = get_tolerance_xla_rust_consistency(_ZONES_BY_KIND[kind], level="medium")
-    for estimator, fn in (("t", gfmc.grad_e_L_t_wrt_positions), ("n", gfmc.grad_e_L_n_wrt_positions)):
-        oR, oru, ord_ = fn(ham, r_up, r_dn, RT, alat, non_local_move=nlm)
-        np.testing.assert_allclose(
-            np.asarray(dR),
-            np.real(np.asarray(oR)),
-            atol=atol,
-            rtol=rtol,
-            err_msg=f"dR mismatch ({kind}, {nlm}, GFMC_{estimator})",
-        )
-        np.testing.assert_allclose(
-            np.asarray(dru),
-            np.real(np.asarray(oru)),
-            atol=atol,
-            rtol=rtol,
-            err_msg=f"dr_up mismatch ({kind}, {nlm}, GFMC_{estimator})",
-        )
-        np.testing.assert_allclose(
-            np.asarray(drd),
-            np.real(np.asarray(ord_)),
-            atol=atol,
-            rtol=rtol,
-            err_msg=f"dr_dn mismatch ({kind}, {nlm}, GFMC_{estimator})",
-        )
+    oR, oru, ord_ = _oracle_complex_force(ham, r_up, r_dn, RT, alat, nlm == "dltmove")
+    np.testing.assert_allclose(
+        np.asarray(dR),
+        np.asarray(oR),
+        atol=atol,
+        rtol=rtol,
+        err_msg=f"dR mismatch ({kind}, {nlm})",
+    )
+    np.testing.assert_allclose(
+        np.asarray(dru),
+        np.asarray(oru),
+        atol=atol,
+        rtol=rtol,
+        err_msg=f"dr_up mismatch ({kind}, {nlm})",
+    )
+    np.testing.assert_allclose(
+        np.asarray(drd),
+        np.asarray(ord_),
+        atol=atol,
+        rtol=rtol,
+        err_msg=f"dr_dn mismatch ({kind}, {nlm})",
+    )
 
 
 @pytest.mark.heavy
@@ -337,38 +313,15 @@ def test_gfmc_complex_stress(kind, nlm):
         _NN,
         nlm == "dltmove",
     )
-    sigma_debug = jqmc_rs._gfmc_stress_ecp_pbc_complex(
-        wf.geminal_data,
-        wf.jastrow_data,
-        ham.coulomb_potential_data,
-        ru,
-        rd,
-        alat,
-        _rt_np(RT),
-        _WEIGHTS,
-        _GRID,
-        _NN,
-        nlm == "dltmove",
-        debug=True,
-    )
+    atol, rtol = get_tolerance_xla_rust_consistency(_ZONES_BY_KIND[kind], level="medium")
+    osig = _oracle_complex_stress(ham, r_up, r_dn, RT, alat, nlm == "dltmove")
     np.testing.assert_allclose(
         np.asarray(sigma),
-        np.asarray(sigma_debug),
-        atol=ATOL_RS_GFMC_SPRIME_FAST_VS_FULL,
-        rtol=RTOL_RS_GFMC_SPRIME_FAST_VS_FULL,
-        err_msg=f"Rust production/debug measurement-stress mismatch ({kind}, {nlm})",
+        np.asarray(osig),
+        atol=atol,
+        rtol=rtol,
+        err_msg=f"stress mismatch ({kind}, {nlm})",
     )
-
-    atol, rtol = get_tolerance_xla_rust_consistency(_ZONES_BY_KIND[kind], level="medium")
-    for estimator, fn in (("t", gfmc.grad_e_L_t_wrt_strain), ("n", gfmc.grad_e_L_n_wrt_strain)):
-        osig = fn(ham, r_up, r_dn, RT, alat, non_local_move=nlm)
-        np.testing.assert_allclose(
-            np.asarray(sigma),
-            np.real(np.asarray(osig)),
-            atol=atol,
-            rtol=rtol,
-            err_msg=f"stress mismatch ({kind}, {nlm}, GFMC_{estimator})",
-        )
 
 
 @pytest.mark.heavy
@@ -440,3 +393,77 @@ def test_gfmc_zero_k_complex_bspline_dtn_force_stress(nlm, tmp_path):
                     rtol=rtol,
                     err_msg=f"{name} mismatch ({tag}, GFMC_{estimator})",
                 )
+
+
+# Non-local ECP radial power n != 2 (issue #1054). The non-local radial factor
+# c r^(n-2) exp(-a r^2) has the radial derivative c [(n-2) r^(n-3) - 2 a r^(n-1)]
+# exp(-a r^2); the committed Li ccECP stores n = 2, where the first term vanishes.
+# These rows replace every non-local power by n = 1 and n = 3 (local terms
+# unchanged). The complex-twist derivative kernels and their XLA references run in
+# float64 in both precision modes, so the strict Rust/XLA tier applies. The
+# spherical determinant runs the per-candidate mesh force; the same determinant
+# converted to Cartesian AOs (``geminal_data.to_cartesian()``) passes the
+# ``mesh_vgs::supported`` gate and runs the grouped mesh force
+# (``ecp_nl_force_complex_grouped``), a separate copy of the radial factor.
+_NONLOCAL_POWERS = [1, 3]
+
+
+@pytest.mark.heavy
+@pytest.mark.parametrize(
+    "route,determinant",
+    [
+        ("gfmc_tmove", "sphe"),
+        ("gfmc_dltmove", "sphe"),
+        ("vmc", "sphe"),
+        ("gfmc_dltmove", "cart"),
+        ("vmc", "cart"),
+    ],
+)
+@pytest.mark.parametrize("power", _NONLOCAL_POWERS)
+def test_complex_ecp_force_stress_nonlocal_radial_power(power, route, determinant):
+    """Complex-twist ECP force and stress, native == XLA, non-local ECP power n.
+
+    ``lithium_k025.h5`` (twist, ccECP, no Jastrow; ``cart``: the determinant
+    converted to Cartesian AOs) at the adversarial twist configuration.
+    ``gfmc_*``: native ``_gfmc_grad_e_L_ecp_pbc_complex`` and
+    ``_gfmc_stress_ecp_pbc_complex`` against the XLA ``grad_e_L_t_wrt_positions`` /
+    ``grad_e_L_t_wrt_strain`` of the same non-local move. ``vmc``: native
+    ``vmc_grad_e_L_pbc_complex`` and ``vmc_grad_e_L_eps_pbc_complex`` against
+    ``assemble.compute_grad_e_L`` (wrt R, r and eps).
+    """
+    import jax.numpy as jnp
+
+    from jqmc.derivatives import assemble
+
+    ham = with_nonlocal_ecp_power(_build_ham("jnone"), power)
+    if determinant == "cart":
+        wf0 = ham.wavefunction_data
+        ham = ham.replace(wavefunction_data=wf0.replace(geminal_data=wf0.geminal_data.to_cartesian()))
+    r_up, r_dn, RT, alat, _nonempty = _twist_config(ham)
+    wf = ham.wavefunction_data
+    gd, jd, cp = wf.geminal_data, wf.jastrow_data, ham.coulomb_potential_data
+    ru = np.asarray(r_up, dtype=np.float64)
+    rd = np.asarray(r_dn, dtype=np.float64)
+    if route == "vmc":
+        dR, dru, drd = jqmc_rs.vmc_grad_e_L_pbc_complex(gd, jd, cp, ru, rd, _WEIGHTS, _GRID, None)
+        sigma = jqmc_rs.vmc_grad_e_L_eps_pbc_complex(gd, jd, cp, ru, rd, _WEIGHTS, _GRID)
+        RT0 = jnp.eye(3)
+        oR = assemble.compute_grad_e_L(ham, jnp.asarray(ru), jnp.asarray(rd), RT0, wrt="R")
+        oru, ord_ = assemble.compute_grad_e_L(ham, jnp.asarray(ru), jnp.asarray(rd), RT0, wrt="r")
+        osig = assemble.compute_grad_e_L(ham, jnp.asarray(ru), jnp.asarray(rd), RT0, wrt="eps")
+    else:
+        nlm = route.removeprefix("gfmc_")
+        dltmove = nlm == "dltmove"
+        dR, dru, drd = jqmc_rs._gfmc_grad_e_L_ecp_pbc_complex(
+            gd, jd, cp, ru, rd, alat, _rt_np(RT), _WEIGHTS, _GRID, _NN, dltmove
+        )
+        sigma = jqmc_rs._gfmc_stress_ecp_pbc_complex(gd, jd, cp, ru, rd, alat, _rt_np(RT), _WEIGHTS, _GRID, _NN, dltmove)
+        oR, oru, ord_ = gfmc.grad_e_L_t_wrt_positions(ham, r_up, r_dn, RT, alat, non_local_move=nlm)
+        osig = gfmc.grad_e_L_t_wrt_strain(ham, r_up, r_dn, RT, alat, non_local_move=nlm)
+    atol, rtol = get_tolerance_xla_rust_consistency(_ZONES_JNONE, level="strict")
+    for name, got, ref in (("dR", dR, oR), ("dr_up", dru, oru), ("dr_dn", drd, ord_), ("stress", sigma, osig)):
+        ref = np.real(np.asarray(ref))
+        assert np.all(np.isfinite(ref)) and np.max(np.abs(ref)) > 0.0, name
+        np.testing.assert_allclose(
+            np.asarray(got), ref, atol=atol, rtol=rtol, err_msg=f"{name} mismatch (n={power}, {route}, {determinant})"
+        )

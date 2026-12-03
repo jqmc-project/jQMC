@@ -1,15 +1,19 @@
-"""Per-sub-step incremental-vs-full-recompute twin of the Rust GFMC_n interval (periodic all-electron).
+"""Per-sub-step native GFMC_n interval versus the XLA reference machine (periodic all-electron).
 
 Rust leg. The native interval carries the diagonal potential
 (``IntervalPotState``: Ewald ee structure factor plus per-electron bare and
-discretized ei rows) across hops; ``debug_full_recompute=True`` recomputes it
-per sub-step. The existing twin cells are all ECP, where the discretized-row
-channel is absent. Here the fixture is ``H4_pbc_ae_cart.h5`` (periodic,
-all-electron), and ``run_gfmc_projection_n`` is driven with ``nsub = 1 .. K``
-from one key: each run follows the same walk one sub-step further, so the
-``w_L`` / ``V_diag`` / ``e_L`` of run ``k`` are built from the carried state
-through ``k`` hops, compared with the twin at the tight absolute twin pin. The
-walk is byte-identical and the liveness counter equals ``nsub`` (zero on the twin).
+discretized ei rows) across hops. The oracle is the XLA reference machine of
+``test_gfmc_projection.py`` (``_xla_interval_n``): it recomputes every diagonal
+piece at every sub-step with the XLA kernels and is itself pinned against the
+production driver by ``test_projection_reference_machine_matches_production_driver``.
+The comparison uses the GFMC Rust-vs-XLA projection policy of that module
+(``get_tolerance_xla_rust_consistency(zones, "medium")``, walkers at
+``ATOL_PYTHON_FP64_LOOSE``, keys exact). The existing twin cells are all ECP, where the discretized-row channel
+is absent. Here the fixture is ``H4_pbc_ae_cart.h5`` (periodic, all-electron),
+and ``run_gfmc_projection_n`` is driven with ``nsub = 1 .. K`` from one key:
+each run follows the same walk one sub-step further, so the ``w_L`` /
+``V_diag`` / ``e_L`` of run ``k`` are built from the carried state through
+``k`` hops. The liveness counter equals ``nsub``.
 
 The discretized rows enter the propagation ``V_diag`` only for an electron whose
 kinetic elements flip sign and whose ``ei_disc`` row exceeds its ZV value. The
@@ -61,18 +65,30 @@ the floor).
 
 import jax
 import jqmc_rs
-from jqmc._precision import precision_policy_snapshot
+from jqmc._precision import get_tolerance_xla_rust_consistency
 import numpy as np
 import pytest
 
-from jqmc._setting import ATOL_GFMC_INCREMENTAL_TWIN, RTOL_GFMC_INCREMENTAL_TWIN
+from jqmc._setting import (
+    ATOL_GFMC_INCREMENTAL_TWIN,
+    ATOL_PYTHON_FP64_LOOSE,
+    RTOL_GFMC_INCREMENTAL_TWIN,
+    RTOL_PYTHON_FP64_ZERO,
+)
 from jqmc.coulomb_potential import (
+    _ewald_cartesian_tables,
     compute_coulomb_potential_ei_discretized_dispatch,
     compute_coulomb_potential_ei_dispatch,
 )
 from jqmc.wavefunction import compute_kinetic_energy_all_elements
 from tests.test_jqmc_kernel.test_gfmc_incremental_pot_state_ae_pbc import _ALAT, _build_ham
-from tests.test_rs_kernel.test_gfmc_projection import _MESH_GP, _MESH_W, _xla_step
+from tests.test_rs_kernel.test_gfmc_projection import (
+    _EL_ZONES_PBC,
+    _MESH_GP,
+    _MESH_W,
+    _xla_interval_n,
+    _xla_step,
+)
 
 pytestmark = [pytest.mark.with_chdir]
 
@@ -104,9 +120,65 @@ def _disc_row_selected(ham, r_up, r_dn):
     return step["sign_flip"] & (disc > zv)
 
 
+def _assert_interval_matches_reference(prod, ref, nsub, label):
+    """Native interval vs the XLA reference machine: walker, key, liveness, then w_L / V_diag / e_L."""
+    np.testing.assert_allclose(np.asarray(prod["r_up"]), ref["r_up"], atol=ATOL_PYTHON_FP64_LOOSE, rtol=RTOL_PYTHON_FP64_ZERO)
+    np.testing.assert_allclose(np.asarray(prod["r_dn"]), ref["r_dn"], atol=ATOL_PYTHON_FP64_LOOSE, rtol=RTOL_PYTHON_FP64_ZERO)
+    assert list(np.asarray(prod["final_key"], dtype=np.uint32)) == list(np.asarray(ref["key"], dtype=np.uint32))
+    assert int(prod["n_pot_updates"]) == nsub
+    atol, rtol = get_tolerance_xla_rust_consistency(_EL_ZONES_PBC, "medium")
+    for k in ("w_L", "V_diag", "e_L"):
+        np.testing.assert_allclose(
+            float(np.real(prod[k])),
+            float(np.real(ref[k])),
+            atol=atol,
+            rtol=rtol,
+            err_msg=f"Rust interval vs XLA reference machine{label}: {k} at sub-step {nsub}",
+        )
+
+
+def _native_fresh_potential(ham, r_up, r_dn):
+    """Fresh native recompute at one configuration: (ee + ii + bare el-ion rows, alat-floored el-ion rows)."""
+    cp, sd = ham.coulomb_potential_data, ham.structure_data
+    cell = np.asarray(sd.cell, float)
+    eta, n_max = float(cp.ewald_data.eta), int(sd._n_max)
+    images, g_vectors, g_factors = _ewald_cartesian_tables(cp.ewald_data)
+    charges, positions = np.asarray(cp._effective_charges, float), np.asarray(sd.positions, float)
+    ewald = (eta, images, g_vectors, g_factors, cell, n_max)
+    ee = jqmc_rs.compute_ewald_potential_ee(r_up, r_dn, *ewald)
+    ii = jqmc_rs.compute_ewald_potential_ii(charges, positions, eta, images, g_vectors, g_factors, cell)
+    bare = np.asarray(jqmc_rs._ewald_ei_per_electron(r_up, r_dn, *ewald, charges, positions, None))
+    floored = np.asarray(jqmc_rs._ewald_ei_per_electron(r_up, r_dn, *ewald, charges, positions, _ALAT))
+    return float(ee) + float(ii) + float(np.sum(bare)), floored
+
+
+def _assert_carried_potential_matches_recompute(ham, prod, nsub, label):
+    """Same walk, same configuration, same backend: the carried diagonal potential equals a fresh recompute.
+
+    ``v_pot_diag`` (ee + ii + bare el-ion rows) and ``ei_disc_rows`` (the
+    alat-floored el-ion rows) are read from the native interval's carried state
+    at its returned configuration and recomputed there by the native Ewald kernels.
+    """
+    potential, floored = _native_fresh_potential(ham, np.asarray(prod["r_up"]), np.asarray(prod["r_dn"]))
+    np.testing.assert_allclose(
+        float(prod["v_pot_diag"]),
+        potential,
+        atol=ATOL_GFMC_INCREMENTAL_TWIN,
+        rtol=RTOL_GFMC_INCREMENTAL_TWIN,
+        err_msg=f"carried vs recomputed diagonal potential{label} at sub-step {nsub}",
+    )
+    np.testing.assert_allclose(
+        np.asarray(prod["ei_disc_rows"]),
+        floored,
+        atol=ATOL_GFMC_INCREMENTAL_TWIN,
+        rtol=RTOL_GFMC_INCREMENTAL_TWIN,
+        err_msg=f"carried vs recomputed floored el-ion rows{label} at sub-step {nsub}",
+    )
+
+
 @pytest.mark.light
 def test_rust_ae_pbc_gfmc_n_interval_matches_full_recompute_per_substep():
-    """Rust GFMC_n interval on the AE periodic fixture: carried w_L / V_diag / e_L == full recompute at every sub-step."""
+    """Rust GFMC_n interval on the AE periodic fixture: carried w_L / V_diag / e_L == XLA reference machine at every sub-step."""
     ham = _build_ham()
     wf = ham.wavefunction_data
     ctx = jqmc_rs.build_obs_ctx(
@@ -118,7 +190,6 @@ def test_rust_ae_pbc_gfmc_n_interval_matches_full_recompute_per_substep():
         False,
         want_force=False,
         want_gfmc=True,
-        precision_policy=precision_policy_snapshot(),
     )
     r_up, r_dn = _start_config(ham)
     start = np.concatenate([r_up, r_dn])
@@ -128,20 +199,9 @@ def test_rust_ae_pbc_gfmc_n_interval_matches_full_recompute_per_substep():
         args = (r_up, r_dn, _ALAT, -1.0, nsub, int(key[0]), int(key[1]), np.zeros((0, 3, 3)), _MESH_W, _MESH_GP)
         kw = dict(random_mesh=False, dltmove=False, nn=1)
         prod = ctx.run_gfmc_projection_n(*args, **kw)
-        twin = ctx.run_gfmc_projection_n(*args, debug_full_recompute=True, **kw)
-        np.testing.assert_array_equal(np.asarray(prod["r_up"]), np.asarray(twin["r_up"]))
-        np.testing.assert_array_equal(np.asarray(prod["r_dn"]), np.asarray(twin["r_dn"]))
-        assert int(prod["n_pot_updates"]) == nsub
-        assert int(twin["n_pot_updates"]) == 0
-        for k in ("w_L", "V_diag", "e_L"):
-            comparison_label = f"{nsub}/{k}"
-            np.testing.assert_allclose(
-                float(np.real(prod[k])),
-                float(np.real(twin[k])),
-                atol=ATOL_GFMC_INCREMENTAL_TWIN,
-                rtol=RTOL_GFMC_INCREMENTAL_TWIN,
-                err_msg=f"Rust incremental vs full-recompute interval: {k} at sub-step {nsub} ({comparison_label})",
-            )
+        ref = _xla_interval_n(ham, r_up, r_dn, _ALAT, -1.0, nsub, key, "tmove")
+        _assert_interval_matches_reference(prod, ref, nsub, "")
+        _assert_carried_potential_matches_recompute(ham, prod, nsub, "")
         ru, rd = np.asarray(prod["r_up"]), np.asarray(prod["r_dn"])
         moved = np.any(np.concatenate([ru, rd]) != start, axis=1)
         selected_moved += int(np.count_nonzero(moved & _disc_row_selected(ham, ru, rd)))
@@ -176,8 +236,8 @@ def test_rust_ae_pbc_gfmc_n_floor_active_carried_row_matches_full_recompute():
     """Rust GFMC_n interval where a moved electron's floor-active carried ``ei_disc`` row enters ``V_diag``.
 
     Same comparison as the test above (nsub = 1 .. ``_FLOOR_N_SUB`` from one
-    key, walker byte-identical, w_L / V_diag / e_L at the twin pin, update
-    counter == nsub, zero on the twin), from the ``_FLOOR_OFFSET`` start. In
+    key against the XLA reference machine, update counter == nsub), from the
+    ``_FLOOR_OFFSET`` start. In
     addition some sub-step must select, into ``V_diag``, the carried
     ``ei_disc`` row of a moved electron that sits inside the ``alat`` floor
     (discretized row != bare row), so a carried row written with the bare
@@ -194,7 +254,6 @@ def test_rust_ae_pbc_gfmc_n_floor_active_carried_row_matches_full_recompute():
         False,
         want_force=False,
         want_gfmc=True,
-        precision_policy=precision_policy_snapshot(),
     )
     nuclei = np.asarray(ham.structure_data.positions, dtype=np.float64)
     ez = np.array([0.0, 0.0, 1.0])
@@ -207,20 +266,9 @@ def test_rust_ae_pbc_gfmc_n_floor_active_carried_row_matches_full_recompute():
         args = (r_up, r_dn, _ALAT, -1.0, nsub, int(key[0]), int(key[1]), np.zeros((0, 3, 3)), _MESH_W, _MESH_GP)
         kw = dict(random_mesh=False, dltmove=False, nn=1)
         prod = ctx.run_gfmc_projection_n(*args, **kw)
-        twin = ctx.run_gfmc_projection_n(*args, debug_full_recompute=True, **kw)
-        np.testing.assert_array_equal(np.asarray(prod["r_up"]), np.asarray(twin["r_up"]))
-        np.testing.assert_array_equal(np.asarray(prod["r_dn"]), np.asarray(twin["r_dn"]))
-        assert int(prod["n_pot_updates"]) == nsub
-        assert int(twin["n_pot_updates"]) == 0
-        for k in ("w_L", "V_diag", "e_L"):
-            comparison_label = f"{nsub}/{k}"
-            np.testing.assert_allclose(
-                float(np.real(prod[k])),
-                float(np.real(twin[k])),
-                atol=ATOL_GFMC_INCREMENTAL_TWIN,
-                rtol=RTOL_GFMC_INCREMENTAL_TWIN,
-                err_msg=f"Rust incremental vs full-recompute interval (floor start): {k} ({comparison_label})",
-            )
+        ref = _xla_interval_n(ham, r_up, r_dn, _ALAT, -1.0, nsub, key, "tmove")
+        _assert_interval_matches_reference(prod, ref, nsub, " (floor start)")
+        _assert_carried_potential_matches_recompute(ham, prod, nsub, " (floor start)")
         ru, rd = np.asarray(prod["r_up"]), np.asarray(prod["r_dn"])
         floor_selected += _floor_active_selected_moved(ham, start, ru, rd)
     assert floor_selected > 0, "no sub-step selected a floor-active carried ei_disc row of a moved electron"

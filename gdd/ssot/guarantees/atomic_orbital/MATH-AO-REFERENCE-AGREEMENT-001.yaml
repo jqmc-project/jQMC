@@ -19,7 +19,7 @@ required_evidence:
   - pytest_node: tests/test_jqmc_kernel/test_atomic_orbital.py::TestBsplineLeaf::test_bspline_compute_AOs_matches_numpy_evaluator
   - pytest_node: tests/test_jqmc_kernel/test_atomic_orbital.py::TestBsplineLeaf::test_bspline_reproduces_smooth_bands
     executable_checks:
-      d8-n-089:
+      pair-n-089:
         site: tests/test_jqmc_kernel/test_atomic_orbital.py::TestBsplineLeaf.test_bspline_reproduces_smooth_bands#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -31,10 +31,10 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-INTERPOLATION-TIGHT-R-BIT-EXACT-001
+            pair: TOL-PAIR-INTERPOLATION-TIGHT-R-BIT-EXACT-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-INTERPOLATION-TIGHT-R-BIT-EXACT-001
+            pair: TOL-PAIR-INTERPOLATION-TIGHT-R-BIT-EXACT-001
   - pytest_node: tests/test_jqmc_kernel/test_atomic_orbital.py::TestOverlapMatrix::test_overlap_matrix_analytic_vs_numerical_debug_molecular
     required_precision_modes: [full, mixed]
     required_parameter_cases:
@@ -175,7 +175,7 @@ required_evidence:
   - pytest_node: tests/test_jqmc_kernel/test_ao_radial_shell.py::TestAORadialShell::test_dedup_reduces_storage_and_maps_are_consistent
   - pytest_node: tests/test_jqmc_kernel/test_atomic_orbital.py::TestComputeAOs::test_pgto_image_indices_roundtrip
     executable_checks:
-      d8-n-090:
+      pair-n-090:
         site: tests/test_jqmc_kernel/test_atomic_orbital.py::TestComputeAOs.test_pgto_image_indices_roundtrip#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -193,7 +193,7 @@ required_evidence:
             pair: TOL-PYTHON-MEDIUM-BITZERO-001
   - pytest_node: tests/test_jqmc_kernel/test_atomic_orbital.py::TestPWLeaf::test_pw_g_indices_roundtrip
     executable_checks:
-      d8-n-091:
+      pair-n-091:
         site: tests/test_jqmc_kernel/test_atomic_orbital.py::TestPWLeaf.test_pw_g_indices_roundtrip#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -209,7 +209,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-LOOSE-BITZERO-001
-      d8-n-092:
+      pair-n-092:
         site: tests/test_jqmc_kernel/test_atomic_orbital.py::TestPWLeaf.test_pw_g_indices_roundtrip#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:

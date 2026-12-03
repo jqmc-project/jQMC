@@ -2,7 +2,10 @@ id: MATH-SWCT-DEFINING-FORMULA-001
 kind: mathematical
 name: SWCT weights equal the defining formula on the right displacements
 plain_language: Under PBC the production and debug omega, domega and omega-dot equal an independent brute-force minimum-image
-  evaluation of kappa = 1/d^4; for molecules the weights are the raw r - R formula bit for bit.
+  evaluation of kappa = 1/d^4; for molecules the weights are the raw r - R formula bit for bit. On a rectangular lattice
+  written in a non-reduced basis, whose nearest image lies beyond one cell of the parallelepiped-wrapped displacement,
+  the XLA omega, domega and omega-dot (single and batched) and the native fused contraction and weight derivative equal
+  the defining formula on the exact per-axis nearest image.
 verdict_methods:
 - VM-MATH-REFERENCE-001
 required_evidence:
@@ -101,3 +104,17 @@ required_evidence:
             zones:
             - swct
   - pytest_node: tests/test_jqmc_kernel/test_swct_pbc.py::test_swct_molecular_values_are_the_raw_formula_bit_for_bit
+  - pytest_node: tests/test_rs_kernel/test_swct_native_routing.py::test_swct_non_reduced_basis_matches_rectangular_wrap
+    required_precision_modes: [full]
+    required_parameter_cases: [{}]
+    executable_checks:
+      non-reduced-basis-reference:
+        site: tests/test_rs_kernel/test_swct_native_routing.py::test_swct_non_reduced_basis_matches_rectangular_wrap#comparison-1
+        comparator: numpy.testing.assert_allclose
+        actual: {role: xla-and-native-swct-component, expression: observed}
+        reference: {role: independent-numpy-per-axis-wrap-reference, expression: expected}
+        precision:
+          full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [swct]}
+        iterations:
+          variable: quantity
+          required_values: [xla-omega, xla-domega, xla-omega-dot, xla-omega-dot-batched, native-contracted, native-domega]

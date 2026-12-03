@@ -42,7 +42,7 @@ import numpy as np
 import pytest
 
 import jqmc_rs
-from jqmc._precision import get_dtype_np, precision_policy_snapshot
+from jqmc._precision import get_dtype_np
 from jqmc._setting import ATOL_REDUCTION_ORDER, RTOL_BIT_EXACT, RTOL_REDUCTION_ORDER
 from jqmc.determinant import SD_data
 from jqmc.jqmc_mcmc import MCMC
@@ -69,9 +69,8 @@ def _capture_fast_chunk(monkeypatch, ham, steps=503):
             captured.append({key: np.array(value, copy=True) for key, value in result.items()})
             return result
 
-    def build(*args, precision_policy, **kwargs):
-        assert precision_policy == precision_policy_snapshot()
-        return Context(original(*args, precision_policy=precision_policy, **kwargs))
+    def build(*args, **kwargs):
+        return Context(original(*args, **kwargs))
 
     monkeypatch.setenv("JQMC_FLAG_RUST_ON_CPU", "1")
     monkeypatch.setattr(jqmc_rs, "build_obs_ctx", build)

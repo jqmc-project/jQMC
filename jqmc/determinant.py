@@ -59,12 +59,15 @@ from flax import struct
 from jax import jit, lax, vmap
 
 from . import _complex_update
+from . import _output_json as jsonl
 from ._precision import cast_to_zone, get_dtype_jnp, get_dtype_np
 from ._setting import (
     AO_OVERLAP_EIGENVALUE_FLOOR,
     ATOL_TWIST_CHECKPOINT_KPOINT_MATCH,
     GEMINAL_EQUILIBRATION_MAX_EXPONENT,
     GEMINAL_REPRESENTATION_ATOL,
+    MO_ROWS_ORTHONORMAL_ROUNDOFF,
+    PRODUCTION_ORTHONORMALITY_ATOL,
     RTOL_BIT_EXACT,
     as_linear_min_sq_norm,
     atol_consistency,
@@ -684,8 +687,18 @@ class _GeminalBase:
         suffix = "basis_exp" if kind == "exp" else "basis_coeff"
         n_up = len(self.ao_exponents_up if kind == "exp" else self.ao_coefficients_up)
         up_vals, dn_vals = vals[:n_up], vals[n_up:]
-        up_block = block.replace(name=suffix, values=up_vals, shape=up_vals.shape, size=int(up_vals.size))
-        dn_block = block.replace(name=suffix, values=dn_vals, shape=dn_vals.shape, size=int(dn_vals.size))
+        # The per-spin leaf blocks carry plain storage values: the optimizer
+        # coordinate geometry of the concatenated block (a time-reversal tie
+        # of the two halves) has already been decoded into ``block.values``.
+        from .wavefunction import ParameterTangentSpec
+
+        leaf_spec = ParameterTangentSpec.euclidean(state_token=block.state_token)
+        up_block = block.replace(
+            name=suffix, values=up_vals, shape=up_vals.shape, size=int(up_vals.size), tangent_spec=leaf_spec
+        )
+        dn_block = block.replace(
+            name=suffix, values=dn_vals, shape=dn_vals.shape, size=int(dn_vals.size), tangent_spec=leaf_spec
+        )
         new_orb_up = self._delegate_leaf_basis_update(self.orb_data_up_spin, up_block)
         new_orb_dn = self._delegate_leaf_basis_update(self.orb_data_dn_spin, dn_block)
         return self.replace(orb_data_up_spin=new_orb_up, orb_data_dn_spin=new_orb_dn)
@@ -713,6 +726,113 @@ class _GeminalBase:
                 f"{type(aos).__name__} has no primitive exponents"
             )
         return orb_data.replace(aos_data=new_aos) if isinstance(orb_data, MOs_data) else new_aos
+
+    def orthonormalized(self) -> "Geminal_data":
+        """Return this geminal with MO rows orthonormal in the overlap of their own AO leaf.
+
+        The overlap ``S`` is that of the AO leaf under the MO coefficients, taken
+        through its structured Gram (``AOs_base_data._overlap_gram``: no dense
+        plane-wave or composite overlap), so the operation does not depend on the AO kind
+        (GTO, periodic pGTO, plane wave, B-spline, composite; real or complex
+        Bloch). The rows satisfy ``conj(C) S C^T = 1`` afterwards and the
+        wavefunction is kept:
+
+        * :class:`SD_data`: Loewdin orthonormalization; each determinant
+          changes by a constant factor only. With time reversal ``S_dn =
+          conj(S_up)`` and an open shell is orthonormalized in two stages, so
+          ``C_dn = conj(C_up[:N_dn])`` still holds.
+        * :class:`AGPn_data`: exact re-expression in natural orbitals; the AO
+          geminal matrix (paired and unpaired blocks) of a closed shell is
+          unchanged and new real occupations are returned. The orbital
+          order, phases and the basis inside degenerate occupations are
+          those of the decomposition.
+        * :class:`AGP_data`: no orthonormality is assumed, since its pairing
+          matrix is general in whatever orbitals it uses; a closed shell is
+          returned as it is.
+
+        For an open shell the unpaired orbitals are also brought to the
+        open-shell canonical form (see :func:`open_shell_canonical_residual`):
+        Loewdin-orthonormal in the orbital metric, with the paired block
+        projected off them, ``U^H S L Q^H = 0`` (``Q = 1`` without time
+        reversal, ``Q`` the S-projector onto the unpaired orbitals with it).
+        An SD satisfies it after its Loewdin step with no further change; an
+        AGP or AGPn changes by a constant factor only.
+
+        Raises:
+            NotImplementedError: implicit identity MOs or tiled orbitals, which
+                have no coefficient matrix to re-express.
+            FloatingPointError: the MO rows or the unpaired orbitals are
+                linearly dependent in ``S``, or the result fails the
+                orthonormality or open-shell postcondition.
+        """
+        raise NotImplementedError(f"{type(self).__name__} does not define orthonormalized().")
+
+    def with_canonical_contractions(self) -> "Geminal_data":
+        """Return this geminal with every stored Gaussian contraction at ``c^T S_l c = 1``.
+
+        Each AO is evaluated with unit norm for any stored contraction, so the
+        geminal is unchanged. A leaf shared by both spins stays shared; tiled
+        orbitals are kept as they are.
+        """
+        done: dict[int, object] = {}
+
+        def canonical(orb: object) -> object:
+            if isinstance(orb, TiledOrbitalSet_data):
+                return orb
+            if id(orb) not in done:
+                aos = orb.aos_data if isinstance(orb, MOs_data) else orb
+                new = aos.with_canonical_contractions()
+                if new is aos:
+                    done[id(orb)] = orb
+                else:
+                    done[id(orb)] = orb.replace(aos_data=new) if isinstance(orb, MOs_data) else new
+            return done[id(orb)]
+
+        up, dn = canonical(self.orb_data_up_spin), canonical(self.orb_data_dn_spin)
+        if up is self.orb_data_up_spin and dn is self.orb_data_dn_spin:
+            return self
+        return self.replace(orb_data_up_spin=up, orb_data_dn_spin=dn)
+
+    def _pairing_metric_up(self) -> "_GramMetric":
+        """Metric of the up orbitals that index the pairing coefficients.
+
+        The structured AO overlap for an AO leaf or implicit identity MOs, and
+        the MO Gram ``conj(C) S C^T`` for dense MOs.
+        """
+        orb = self.orb_data_up_spin
+        if not isinstance(orb, MOs_data):
+            return _mo_metric_overlap(orb)
+        ao_metric = _mo_metric_overlap(orb.aos_data)
+        if orb.identity:
+            return ao_metric
+        C = np.asarray(orb.mo_coefficients)
+        return lambda bra, ket: ao_metric(np.asarray(bra) @ C, np.asarray(ket) @ C)
+
+    def _open_shell_pairing(self) -> "tuple[npt.NDArray, npt.NDArray, _GramMetric] | None":
+        """``(L, U, S)`` of the open-shell canonical form in the up orbitals of the geminal, ``None`` for a closed shell.
+
+        ``L`` is the paired block, ``U`` the unpaired columns and ``S`` the
+        metric of the up orbitals (see :func:`open_shell_canonical_residual`).
+        """
+        raise NotImplementedError(f"{type(self).__name__} does not define _open_shell_pairing().")
+
+    def _mo_orthonormality_overlaps(self) -> tuple["_GramMetric", "_GramMetric"]:
+        """``(S_up, S_dn)`` Gram metrics of the MO-backed spin channels; ``S_dn = conj(S_up)`` with time reversal.
+
+        Each metric maps ``(bra, ket)`` to ``conj(bra) S ket^T`` through the AO
+        leaf's structured overlap (:func:`_mo_metric_overlap`). With time
+        reversal the dn AO basis is the opposite-twist image of the up basis,
+        whose overlap is ``conj(S_up)``.
+        """
+        if self.orb_data_up_spin.identity or self.orb_data_dn_spin.identity:
+            raise NotImplementedError(
+                f"{type(self).__name__}.orthonormalized() needs dense MO coefficients; implicit identity MOs "
+                "have no coefficient matrix to re-express."
+            )
+        S_up = _mo_metric_overlap(self.orb_data_up_spin.aos_data)
+        if self.time_reversal:
+            return S_up, _conjugate_metric(S_up)
+        return S_up, _mo_metric_overlap(self.orb_data_dn_spin.aos_data)
 
     def symmetrize_lambda(self, mat: npt.NDArray) -> npt.NDArray:
         """Symmetrize a lambda matrix according to the ``time_reversal`` flag.
@@ -854,7 +974,10 @@ class _GeminalBase:
         """Convert spherical orbitals to Cartesian and transform the lambda matrix.
 
         If the underlying orbitals are MOs, defer to ``MOs_data.to_cartesian``
-        (the lambda matrix is unchanged). For canonical ``SD_data``, convert
+        (the lambda matrix is unchanged, and the geminal keeps its type: an
+        ``AGPn_data`` stays an ``AGPn_data``). The spherical functions are exact
+        combinations of the Cartesian ones, so orthonormal MOs stay
+        orthonormal and ``<G|G>`` is kept. For canonical ``SD_data``, convert
         the two occupied-MO objects and preserve the lambda-free SD subtype.
         For Cartesian inputs, return self.
         """
@@ -868,13 +991,11 @@ class _GeminalBase:
         if isinstance(self.orb_data_up_spin, MOs_data) or isinstance(self.orb_data_dn_spin, MOs_data):
             if not (isinstance(self.orb_data_up_spin, MOs_data) and isinstance(self.orb_data_dn_spin, MOs_data)):
                 raise ValueError("Cartesian conversion requires both spin channels to use MOs or both to use AOs.")
-            return AGP_data(
-                num_electron_up=self.num_electron_up,
-                num_electron_dn=self.num_electron_dn,
+            # The spherical functions are exact combinations of the Cartesian
+            # ones, so the MO Gram, the orthonormality and <G|G> are kept.
+            return self.replace(
                 orb_data_up_spin=self.orb_data_up_spin.to_cartesian(),
                 orb_data_dn_spin=self.orb_data_dn_spin.to_cartesian(),
-                lambda_matrix=self.lambda_matrix,
-                time_reversal=self.time_reversal,
             )
 
         if isinstance(self.orb_data_up_spin, AOs_cart_gto_data) and isinstance(self.orb_data_dn_spin, AOs_cart_gto_data):
@@ -913,10 +1034,32 @@ class _GeminalBase:
         Raw-AO coefficients use the complete molecular overlap metric or the
         periodic Bloch metric ``S(k)``; the same global reverse maps are
         applied to the paired and unpaired lambda blocks.
-        If the underlying orbitals are MOs, defer to ``MOs_data.to_spherical``
-        (the lambda matrix is unchanged). For canonical ``SD_data``, convert
+        If the underlying orbitals are MOs, each channel is projected with
+        ``MOs_data.to_spherical``. A lossy projection leaves the projected MO
+        rows non-orthonormal, so they are re-orthonormalized with the AO
+        geminal kept (issue #1315): an ``AGPn_data`` stays an ``AGPn_data``
+        and is re-expressed in natural orbitals
+        (:meth:`AGPn_data.orthonormalized`); an MO-basis ``AGP_data`` takes
+        the Loewdin rows ``C' = conj(M^{-1/2}) C`` (``M = conj(C) S C^T``) and
+        the pairing matrix ``lambda_p' = M_up^{1/2} lambda_p conj(M_dn^{1/2})``,
+        ``lambda_u' = M_up^{1/2} lambda_u``. For canonical ``SD_data``, convert
         the two occupied-MO objects and preserve the lambda-free SD subtype.
-        For spherical inputs, return self.
+        For spherical inputs (AOs, or MOs over spherical AOs, dense or
+        implicit identity, in both channels), return self. When only one
+        channel is Cartesian, each channel is converted on its own: an
+        implicit-identity spherical channel is written out as its exact dense
+        identity, the Cartesian channel is projected. An open-shell AGP or AGPn is
+        returned in the open-shell canonical form (``orthonormalized``), since
+        the projection can leave it, and every AGP or AGPn with its paired
+        block normalized to ``<G|G> = N_pairs``. The projected state is kept
+        up to a constant factor: a closed-shell AO geminal up to a scalar, an
+        open-shell determinant (whose AO blocks the canonical form changes)
+        up to a constant factor at every configuration.
+
+        Raises:
+            ValueError: the projected MO rows of a channel are linearly
+                dependent in the spherical basis (for example more rows than
+                spherical functions), so they cannot be stored orthonormal.
         """
         if isinstance(self, SD_data):
             converted = self.replace(
@@ -928,14 +1071,22 @@ class _GeminalBase:
         if isinstance(self.orb_data_up_spin, MOs_data) or isinstance(self.orb_data_dn_spin, MOs_data):
             if not (isinstance(self.orb_data_up_spin, MOs_data) and isinstance(self.orb_data_dn_spin, MOs_data)):
                 raise ValueError("Spherical conversion requires both spin channels to use MOs or both to use AOs.")
-            return AGP_data(
-                num_electron_up=self.num_electron_up,
-                num_electron_dn=self.num_electron_dn,
-                orb_data_up_spin=self.orb_data_up_spin.to_spherical(),
-                orb_data_dn_spin=self.orb_data_dn_spin.to_spherical(),
-                lambda_matrix=self.lambda_matrix,
-                time_reversal=self.time_reversal,
+            if isinstance(self.orb_data_up_spin.aos_data, AOs_sphe_gto_data) and isinstance(
+                self.orb_data_dn_spin.aos_data, AOs_sphe_gto_data
+            ):
+                return self  # already in the target basis (dense or implicit-identity MOs)
+            # Each channel is projected on its own; the result is dense, as the
+            # projection of a Cartesian implicit-identity channel already is.
+            projected = self.replace(
+                orb_data_up_spin=_dense_spherical_mos(self.orb_data_up_spin),
+                orb_data_dn_spin=_dense_spherical_mos(self.orb_data_dn_spin),
             )
+            context = f"{type(self).__name__}.to_spherical"
+            _require_projected_rows_independent(projected, context=context)
+            if not isinstance(projected, AGPn_data):
+                projected = _mo_agp_lowdin_reexpressed(projected, context=context)
+            # Natural orbitals (AGPn) or the open-shell canonical form (AGP), then the pair normalization.
+            return projected.orthonormalized().normalized()
 
         if isinstance(self.orb_data_up_spin, AOs_sphe_gto_data) and isinstance(self.orb_data_dn_spin, AOs_sphe_gto_data):
             return self
@@ -963,13 +1114,17 @@ class _GeminalBase:
         )
         lambda_sph = lambda_sph.astype(storage_dtype, copy=False)
 
-        return AGP_data(
-            num_electron_up=self.num_electron_up,
-            num_electron_dn=self.num_electron_dn,
-            orb_data_up_spin=aos_up_sphe,
-            orb_data_dn_spin=aos_dn_sphe,
-            lambda_matrix=lambda_sph,
-            time_reversal=self.time_reversal,
+        return (
+            AGP_data(
+                num_electron_up=self.num_electron_up,
+                num_electron_dn=self.num_electron_dn,
+                orb_data_up_spin=aos_up_sphe,
+                orb_data_dn_spin=aos_dn_sphe,
+                lambda_matrix=lambda_sph,
+                time_reversal=self.time_reversal,
+            )
+            .orthonormalized()  # project out the open-shell gauge first,
+            .normalized()  # then normalize the projected paired block
         )
 
     @classmethod
@@ -1245,8 +1400,10 @@ class _GeminalBase:
 
         p_matrix_cols_up = inv_sqrt_overlap_up @ selected_vectors_up
         p_matrix_cols_dn = inv_sqrt_overlap_dn @ selected_vectors_dn
-        mo_coefficients_up = p_matrix_cols_up.T
-        mo_coefficients_dn = p_matrix_cols_dn.T
+        # Row-oriented storage must be C-ordered: the bare ``.T`` is an
+        # F-ordered view, which the native context rejects (issue #1205).
+        mo_coefficients_up = np.ascontiguousarray(p_matrix_cols_up.T)
+        mo_coefficients_dn = np.ascontiguousarray(p_matrix_cols_dn.T)
 
         mo_lambda_matrix_paired = np.diag(selected_evals)
         mo_lambda_matrix_unpaired = mo_coefficients_up.conj() @ overlap_up @ ao_lambda_matrix_unpaired
@@ -1268,11 +1425,11 @@ class _GeminalBase:
 
         up_frob_norm = float(np.linalg.norm(psp_up_diff))
         up_max_abs_diff = float(np.max(np.abs(psp_up_diff))) if psp_up_diff.size else 0.0
-        up_is_orthonormal = bool(np.allclose(psp_up, identity, atol=atol_consistency, rtol=rtol_consistency))
+        up_is_orthonormal = bool(mo_orthonormality_residual(psp_up) <= mo_orthonormality_atol())
 
         dn_frob_norm = float(np.linalg.norm(psp_dn_diff))
         dn_max_abs_diff = float(np.max(np.abs(psp_dn_diff))) if psp_dn_diff.size else 0.0
-        dn_is_orthonormal = bool(np.allclose(psp_dn, identity, atol=atol_consistency, rtol=rtol_consistency))
+        dn_is_orthonormal = bool(mo_orthonormality_residual(psp_dn) <= mo_orthonormality_atol())
 
         logger.debug(
             "[MOOPT-TRACE] AO->MO orthogonality check (up): allclose(C*SC^T, I)=%s, ||C*SC^T-I||_F=%.3e, max|C*SC^T-I|=%.3e",
@@ -1291,7 +1448,7 @@ class _GeminalBase:
                 f"AO->MO conversion failed S-orthonormality: up residual={up_frob_norm:.3e}, dn residual={dn_frob_norm:.3e}."
             )
 
-        return AGP_data(
+        factored = AGP_data(
             num_electron_up=geminal_data.num_electron_up,
             num_electron_dn=geminal_data.num_electron_dn,
             orb_data_up_spin=mos_data_up_spin,
@@ -1299,6 +1456,8 @@ class _GeminalBase:
             lambda_matrix=mo_lambda_matrix,
             time_reversal=geminal_data.time_reversal,
         )
+        # The full factorization is exact; a truncated one changes <G|G>.
+        return factored.normalized() if use_truncated_mode else factored
 
 
 # ---------------------------------------------------------------------------
@@ -1495,15 +1654,20 @@ class AGP_data(_GeminalBase):
         """Return a list of strings containing the information stored in the attributes."""
         info_lines = []
         info_lines.append("**" + self.__class__.__name__)
-        info_lines.append(f"  dim. of lambda_matrix = {self.lambda_matrix.shape}")
+        info_lines.append(jsonl.LAMBDA_SHAPE(shape=self.lambda_matrix.shape))
         info_lines.append(
-            f"  lambda_matrix is symmetric? = {np.allclose(self.lambda_matrix[: self.orb_num_up, : self.orb_num_up], self.lambda_matrix[: self.orb_num_up, : self.orb_num_up].T)}"
+            jsonl.LAMBDA_SYMMETRIC(
+                symmetric=np.allclose(
+                    self.lambda_matrix[: self.orb_num_up, : self.orb_num_up],
+                    self.lambda_matrix[: self.orb_num_up, : self.orb_num_up].T,
+                )
+            )
         )
         lambda_matrix_paired, lambda_matrix_unpaired = np.hsplit(self.lambda_matrix, [self.orb_num_dn])
-        info_lines.append(f"  lambda_matrix_paired.shape = {lambda_matrix_paired.shape}")
-        info_lines.append(f"  lambda_matrix_unpaired.shape = {lambda_matrix_unpaired.shape}")
-        info_lines.append(f"  num_electron_up = {self.num_electron_up}")
-        info_lines.append(f"  num_electron_dn = {self.num_electron_dn}")
+        info_lines.append(jsonl.LAMBDA_PAIRED_SHAPE(paired_shape=lambda_matrix_paired.shape))
+        info_lines.append(jsonl.LAMBDA_UNPAIRED_SHAPE(unpaired_shape=lambda_matrix_unpaired.shape))
+        info_lines.append(jsonl.NUM_ELECTRON_UP(num_electron_up=self.num_electron_up))
+        info_lines.append(jsonl.NUM_ELECTRON_DN(num_electron_dn=self.num_electron_dn))
         info_lines.extend(self.orb_data_up_spin._get_info())
         info_lines.extend(self.orb_data_dn_spin._get_info())
 
@@ -1544,8 +1708,8 @@ class AGP_data(_GeminalBase):
 
         Responsibilities of this method are:
 
-        * Map the block name (currently ``"lambda_matrix"``) to the internal
-          geminal parameters.
+        * Map the block names ``"lambda_matrix"``, ``"lambda_basis_exp"`` and
+          ``"lambda_basis_coeff"`` to the internal geminal parameters.
         * Handle the splitting of a rectangular lambda matrix into paired and
           unpaired parts when needed.
         * Enforce Geminal-specific structural constraints from the declared
@@ -1578,6 +1742,12 @@ class AGP_data(_GeminalBase):
 
             # Symmetrize unconditionally -- the method is a no-op for non-symmetric matrices.
             lambda_new = self.symmetrize_lambda(lambda_new)
+            if not self.time_reversal and np.iscomplexobj(lambda_new) and int(self.num_electron_dn) > 0:
+                # Without time reversal a complex pairing matrix has a global
+                # U(1) phase gauge (e^{i theta} lambda changes Psi by a
+                # constant only). The step keeps the phase of the preceding
+                # state: <G_old|G_new> is made real and positive (issue #1218).
+                lambda_new = lambda_new * self._phase_continuity_factor(lambda_new)
 
             return Geminal_data(
                 num_electron_up=self.num_electron_up,
@@ -1593,6 +1763,82 @@ class AGP_data(_GeminalBase):
             return self._apply_basis_block_delegated(block, kind="coeff")
 
         return self
+
+    def _phase_continuity_factor(self, lambda_new: npt.NDArray) -> complex:
+        """Unit ``z`` such that ``<G_self|G(z lambda_new)>`` is real and positive (same orbitals).
+
+        Raises:
+            FloatingPointError: the overlap is zero or not finite, so no phase is defined.
+        """
+        overlap = _pair_overlap(
+            _paired_block(self),
+            np.asarray(lambda_new)[:, : self.orb_num_dn],
+            _orbital_gram(self.orb_data_up_spin),
+            _orbital_gram(self.orb_data_dn_spin),
+        )
+        if not (np.isfinite(overlap) and abs(overlap) > 0.0):
+            raise FloatingPointError(
+                f"AGP_data lambda step: the overlap <G_old|G_new> = {overlap!r} of the pairing matrices before and "
+                "after the step is zero or not finite, so the global phase of the step is undefined."
+            )
+        return np.conj(overlap) / abs(overlap)
+
+    def normalized(self) -> "AGP_data":
+        """Return the same geminal with the paired block scaled to ``<G|G> = N_pairs``.
+
+        ``<G|G> = Tr(lambda_p^H M_up lambda_p M_dn^T)`` with ``M`` the Gram
+        matrix of the orbitals (the AO overlap or ``conj(C) S C^T``) and
+        ``N_pairs = num_electron_dn``. The wave function changes by the
+        constant factor ``s^N_pairs`` only. The unpaired columns are kept.
+        Without down-spin electrons the paired block does not enter the wave
+        function and ``self`` is returned.
+
+        Raises:
+            FloatingPointError: the paired block has a vanishing or non-finite norm.
+        """
+        if int(self.num_electron_dn) == 0:
+            return self
+        scale = _pair_normalization_scale(self)
+        lam = np.array(self.lambda_matrix, copy=True)
+        lam[:, : self.orb_num_dn] *= scale
+        return self.replace(lambda_matrix=np.ascontiguousarray(lam, dtype=np.asarray(self.lambda_matrix).dtype))
+
+    def orthonormalized(self) -> "AGP_data":
+        """Bring the unpaired columns of an open-shell pairing matrix to the open-shell canonical form.
+
+        The pairing matrix is general in whatever orbitals it uses, so no
+        orbital orthonormality is assumed and a closed shell is returned as
+        ``self``. For an open shell, in the orbitals of ``lambda_matrix`` (AOs,
+        or MOs with their Gram ``conj(C) S C^T``), the unpaired columns are
+        Loewdin-orthonormalized and the paired block is projected with the
+        shared rule of :func:`_open_shell_canonical_pairing`. The wave function
+        changes by a constant factor only. A pairing matrix already in that
+        form to round-off is returned as ``self``. See
+        :meth:`_GeminalBase.orthonormalized`.
+        """
+        pairing = self._open_shell_pairing()
+        if pairing is None:
+            return self
+        context = "AGP_data.orthonormalized"
+        lam = np.asarray(self.lambda_matrix)
+        paired, unpaired, S = pairing
+        tr = bool(self.time_reversal)
+        if open_shell_canonical_residual(paired, unpaired, S, time_reversal=tr) <= MO_ROWS_ORTHONORMAL_ROUNDOFF:
+            return self
+        work = np.result_type(lam.dtype, np.float64)
+        new_paired, new_unpaired = _open_shell_canonical_pairing(
+            paired.astype(work), unpaired.astype(work), S, time_reversal=tr, context=context
+        )
+        _require_open_shell_canonical(new_paired, new_unpaired, S, time_reversal=tr, context=context)
+        return self.replace(lambda_matrix=_same_storage(np.hstack([new_paired, new_unpaired]), lam))
+
+    def _open_shell_pairing(self) -> "tuple[npt.NDArray, npt.NDArray, _GramMetric] | None":
+        """The paired block and unpaired columns of ``lambda_matrix`` in its own orbitals; see :meth:`_GeminalBase._open_shell_pairing`."""
+        if int(self.num_electron_up) <= int(self.num_electron_dn):
+            return None
+        lam = np.asarray(self.lambda_matrix)
+        n_paired = int(self.orb_num_dn)
+        return lam[:, :n_paired], lam[:, n_paired:], self._pairing_metric_up()
 
     @property
     def orb_num_up(self) -> int:
@@ -1911,9 +2157,8 @@ Geminal_data = AGP_data
 
 
 # ---------------------------------------------------------------------------
-# S-metric polar retraction. Used by ``AGPn_data.apply_block_update`` and
-# ``SD_data.apply_block_update`` to bring MO coefficients back onto the
-# Stiefel manifold after a raw SR / LM step.
+# S-metric polar retraction (Loewdin orthonormalization of rows in a metric),
+# a building block of the orthonormalization helpers below.
 # ---------------------------------------------------------------------------
 
 
@@ -1943,8 +2188,7 @@ def _smetric_polar_retract(
         Same-shape MO coefficient matrix, S-orthonormalised.
     """
     if metric_sqrt is None:
-        S = np.asarray(cast_to_zone(compute_overlap_matrix(aos_data), "det_eval"))
-        S = 0.5 * (S + S.conj().T)  # Hermitian symmetrise (round-off guard)
+        S = _dense_mo_overlap(aos_data)
     else:
         sqrt = np.asarray(metric_sqrt)
         S = sqrt @ sqrt
@@ -1953,27 +2197,469 @@ def _smetric_polar_retract(
     # Promote to a common working dtype: complex if either S or C is complex.
     work_dtype = np.result_type(C_arr.dtype, S.dtype)
     C_arr = C_arr.astype(work_dtype, copy=False)
-    S = S.astype(work_dtype, copy=False)
+    S = _dense_metric(S.astype(work_dtype, copy=False))
 
-    M = C_arr.conj() @ S @ C_arr.T
-    # Numerical guard: enforce Hermitian and a tiny positive floor on the
-    # eigenvalues before inversion (matches the discipline elsewhere in
-    # this module, see :py:func:`_hermitian_sqrt`).
-    M = 0.5 * (M + M.conj().T)
-    _, M_inv_sqrt = _hermitian_sqrt(M)
-    C_new = M_inv_sqrt.conj() @ C_arr
-
-    # Independent postcondition: row-oriented complex coefficients use
-    # C* S C^T = I.  This assertion catches transpose/adjoint mistakes even
-    # when a Gamma-point fixture makes every quantity accidentally real.
-    gram = C_new.conj() @ S @ C_new.T
-    identity = np.eye(C_new.shape[0], dtype=gram.dtype)
-    if not np.allclose(gram, identity, atol=atol_consistency, rtol=rtol_consistency):
-        residual = float(np.linalg.norm(gram - identity))
-        raise FloatingPointError(
-            f"S-metric polar retraction failed to restore row orthonormality; ||C* S C^T - I||={residual:.3e}."
-        )
+    # The polar retraction is the Loewdin orthonormalization of the rows in S
+    # (one implementation, shared with ``orthonormalized``). The postcondition
+    # catches transpose/adjoint mistakes even when a Gamma-point fixture makes
+    # every quantity accidentally real.
+    context = "S-metric polar retraction"
+    C_new = _lowdin_rows(C_arr, S, context=context)
+    _require_rows_orthonormal(C_new, S, context=context)
     return C_new.astype(C_arr.dtype, copy=False)
+
+
+# ---------------------------------------------------------------------------
+# MO orthonormalization of MO-backed geminals (``orthonormalized``). The MO
+# rows are re-expressed so that they are orthonormal in the overlap S of their
+# own AO leaf, whatever the AO kind, while the wavefunction is kept: an SD
+# changes only by a constant factor, an AGPn geminal matrix is unchanged. Used
+# by the S-metric polar retraction, by the SD re-expression after a basis step
+# (issue #1198) and by ``jqmc-tool vmc average-wf`` (issue #1214).
+# ---------------------------------------------------------------------------
+
+
+#: ``(bra, ket) -> conj(bra) S ket^T``: the AO-overlap metric of MO orthonormality.
+_GramMetric = Callable[[npt.NDArray, npt.NDArray], npt.NDArray]
+
+
+def _dense_mo_overlap(aos_data: AOs_base_data) -> npt.NDArray:
+    """Hermitian ``det_eval`` dense overlap ``S`` of an AO leaf."""
+    S = np.asarray(cast_to_zone(compute_overlap_matrix(aos_data), "det_eval"))
+    return 0.5 * (S + S.conj().T)
+
+
+def _dense_metric(S: npt.NDArray) -> _GramMetric:
+    """The Gram metric of an explicit overlap matrix ``S``."""
+    return lambda bra, ket: np.asarray(bra).conj() @ S @ np.asarray(ket).T
+
+
+def _conjugate_metric(metric: _GramMetric) -> _GramMetric:
+    """The metric of ``conj(S)``: ``conj(B) conj(S) K^T = conj(conj(conj B) S (conj K)^T)``."""
+    return lambda bra, ket: np.conj(metric(np.conj(bra), np.conj(ket)))
+
+
+def _mo_metric_overlap(aos_data: AOs_base_data) -> _GramMetric:
+    """Gram metric of an AO leaf through its structured overlap (``AOs_base_data._overlap_gram``).
+
+    Plane-wave leaves and the plane-wave blocks of composites use their closed
+    form and composites their exact cross blocks, so no dense plane-wave or
+    composite overlap is formed; other leaves use the Hermitian ``det_eval``
+    dense overlap, computed once per leaf object.
+    """
+    dense: dict[int, npt.NDArray] = {}
+
+    def dense_overlap(leaf: AOs_base_data) -> npt.NDArray:
+        if id(leaf) not in dense:
+            dense[id(leaf)] = _dense_mo_overlap(leaf)
+        return dense[id(leaf)]
+
+    return lambda bra, ket: np.asarray(aos_data._overlap_gram(np.asarray(bra), np.asarray(ket), dense_overlap))
+
+
+def _same_storage(new: npt.NDArray, old: npt.NDArray) -> npt.NDArray:
+    """C-contiguous ``new`` in the storage dtype of ``old`` (a real input stays real)."""
+    if not np.iscomplexobj(old):
+        if np.iscomplexobj(new) and np.any(np.imag(new) != 0.0):
+            raise FloatingPointError("a real MO-backed geminal acquired an imaginary part in its MO orthonormalization.")
+        new = np.real(new)
+    return np.ascontiguousarray(new, dtype=np.asarray(old).dtype)
+
+
+def _rows_orthonormal_to_roundoff(C: npt.NDArray, S: _GramMetric) -> bool:
+    """Whether the rows of ``C`` are orthonormal in ``S`` to round-off (:data:`MO_ROWS_ORTHONORMAL_ROUNDOFF`)."""
+    if not C.shape[0]:
+        return True
+    gram = S(C, C)
+    return bool(np.max(np.abs(gram - np.eye(C.shape[0]))) <= MO_ROWS_ORTHONORMAL_ROUNDOFF)
+
+
+def _row_gram(C: npt.NDArray, S: _GramMetric) -> npt.NDArray:
+    """``conj(C) S C^T`` (Hermitian part) of row-oriented coefficients."""
+    M = S(C, C)
+    return 0.5 * (M + M.conj().T)
+
+
+def _gram_eigenvalues_dependent(eigvals: npt.NDArray) -> bool:
+    """Whether real Gram eigenvalues mark linearly dependent rows (non-finite, or ``min <= max * eps(det_eval)``)."""
+    largest = float(np.max(eigvals, initial=0.0))
+    eps = float(np.finfo(get_dtype_np("det_eval")).eps)
+    return not np.all(np.isfinite(eigvals)) or largest <= 0.0 or float(np.min(eigvals)) <= largest * eps
+
+
+def _require_projected_rows_independent(geminal: "AGP_data | AGPn_data", *, context: str) -> None:
+    """Refuse a spherical projection whose MO rows are linearly dependent in the spherical basis.
+
+    Such a projected MO set cannot be stored orthonormal, so the input has no
+    representation in the spherical basis; the row and function counts are
+    named (more rows than spherical functions is the common cause).
+
+    Raises:
+        ValueError: the projected rows of a channel are linearly dependent in its overlap.
+    """
+    metrics = geminal._mo_orthonormality_overlaps()
+    for spin, orb, S in zip(("up", "dn"), (geminal.orb_data_up_spin, geminal.orb_data_dn_spin), metrics, strict=True):
+        C = np.asarray(orb.mo_coefficients)
+        eigvals = np.real(np.linalg.eigvalsh(_row_gram(C, S)))
+        if _gram_eigenvalues_dependent(eigvals):
+            raise ValueError(
+                f"{context}: the projected spin-{spin} MO set is linearly dependent in the spherical basis "
+                f"({C.shape[0]} rows against {C.shape[1]} spherical functions; Gram eigenvalues "
+                f"{float(np.min(eigvals)):.3e} .. {float(np.max(eigvals, initial=0.0)):.3e}), so it cannot be "
+                "stored orthonormal."
+            )
+
+
+def _positive_definite_powers(M: npt.NDArray, *, context: str, subject: str = "the MO rows") -> tuple[npt.NDArray, npt.NDArray]:
+    """``(M^{1/2}, M^{-1/2})`` of a Hermitian positive-definite Gram matrix of ``subject``, or raise."""
+    eigvals, eigvecs = np.linalg.eigh(M)
+    eigvals = np.real(eigvals)
+    if _gram_eigenvalues_dependent(eigvals):
+        raise FloatingPointError(
+            f"{context}: {subject} are linearly dependent in the AO overlap "
+            f"(Gram eigenvalues {float(np.min(eigvals)):.3e} .. {float(np.max(eigvals, initial=0.0)):.3e})."
+        )
+    root = np.sqrt(eigvals)
+    # ``eigvecs * (1 / root)`` is bitwise ``eigvecs @ diag(1 / root)``, the
+    # form the polar retraction has always used.
+    return (eigvecs * root) @ eigvecs.conj().T, (eigvecs * (1.0 / root)) @ eigvecs.conj().T
+
+
+def _lowdin_rows_and_gram_root(C: npt.NDArray, S: _GramMetric, *, context: str) -> tuple[npt.NDArray, npt.NDArray]:
+    """``(conj(M^{-1/2}) C, M^{1/2})`` with the row Gram ``M = conj(C) S C^T``."""
+    sqrt, inv_sqrt = _positive_definite_powers(_row_gram(C, S), context=context)
+    return inv_sqrt.conj() @ C, sqrt
+
+
+def _lowdin_rows(C: npt.NDArray, S: _GramMetric, *, context: str) -> npt.NDArray:
+    """``conj(M^{-1/2}) C``: the S-orthonormal rows closest to ``C`` spanning the same space."""
+    return _lowdin_rows_and_gram_root(C, S, context=context)[0]
+
+
+def mo_orthonormality_atol() -> float:
+    """Bound on ``max|M - I|`` (every entry of the MO Gram ``M = conj(C) S C^T``) for orthonormal MOs.
+
+    The production constant ``PRODUCTION_ORTHONORMALITY_ATOL`` of
+    :mod:`jqmc._setting` (the check is fp64 in both precision modes; it reads no
+    test tolerance table, issue #1384). It applies to the diagonal and the
+    off-diagonal entries alike, with no relative slack.
+    Producers check their output against it and
+    :py:meth:`jqmc.hamiltonians.Hamiltonian_data.sanity_check` refuses MO sets
+    beyond it.
+    """
+    return PRODUCTION_ORTHONORMALITY_ATOL
+
+
+def mo_orthonormality_residual(gram: npt.ArrayLike) -> float:
+    """``max|M - I|`` over every entry of an MO Gram matrix (``0`` when empty; NaN stays NaN)."""
+    gram = np.asarray(gram)
+    if gram.size == 0:
+        return 0.0
+    return float(np.max(np.abs(gram - np.eye(gram.shape[0], dtype=gram.dtype))))
+
+
+def _require_rows_orthonormal(C: npt.NDArray, S: _GramMetric, *, context: str) -> None:
+    residual = mo_orthonormality_residual(_row_gram(C, S))
+    if not residual <= mo_orthonormality_atol():
+        raise FloatingPointError(
+            f"{context}: the MO rows are not orthonormal in the AO overlap after re-expression; "
+            f"max|C* S C^T - I| = {residual:.3e} exceeds {mo_orthonormality_atol():.1e}."
+        )
+
+
+# ---------------------------------------------------------------------------
+# Open-shell canonical form of the pairing coefficients (issue #1218). In the
+# orbitals a geminal is written in, with the up-orbital metric ``S``, the
+# unpaired columns ``U`` and the paired block ``L`` satisfy
+#
+#     U^H S U = 1   and   U^H S L Q^H = 0,
+#
+# with ``Q = 1`` without time reversal and ``Q = P = U U^H S`` (the S-projector
+# onto ``U`` on the up index) with time reversal. The Loewdin step changes the
+# wave function by the constant ``det((U^H S U)^{-1/2})``; the projection
+# ``L <- L - P L Q^H`` is a column operation of the determinant (it adds the
+# unpaired columns to the paired ones), so it keeps the wave function exactly.
+# With time reversal only the two-sided shift ``U A U^H`` keeps ``L``
+# Hermitian; the mixed block ``P L (1 - P)^H`` is physical and stays.
+# ---------------------------------------------------------------------------
+
+
+def _open_shell_shift(
+    lambda_paired: npt.NDArray, lambda_unpaired: npt.NDArray, S: _GramMetric, *, time_reversal: bool
+) -> npt.NDArray:
+    """``P L Q^H`` for S-orthonormal unpaired columns ``U``: ``U (U^H S L)`` or, with time reversal, ``U (U^H S L S U) U^H``."""
+    X = S(lambda_unpaired.T, lambda_paired.T)  # U^H S L
+    if time_reversal:
+        return lambda_unpaired @ S(np.conj(X), lambda_unpaired.T) @ lambda_unpaired.conj().T
+    return lambda_unpaired @ X
+
+
+def open_shell_canonical_residual(
+    lambda_paired: npt.ArrayLike, lambda_unpaired: npt.ArrayLike, S: _GramMetric, *, time_reversal: bool
+) -> float:
+    """Deviation of ``(L, U)`` from the open-shell canonical form, ``0`` when it holds exactly.
+
+    The larger of ``max|U^H S U - 1|`` and ``max|Y| / ||S^{1/2} L||_F`` with
+    ``Y = U^H S L`` without time reversal and ``Y = U^H S L S U`` with it;
+    ``Y`` vanishes exactly when ``U^H S L Q^H`` does (see the section comment
+    above). ``S`` maps ``(bra, ket)`` to ``conj(bra) S ket^T`` in the orbitals
+    the coefficients refer to. A closed shell (no unpaired columns) gives ``0``.
+    Non-finite coefficients, overlaps or scales give a non-finite residual.
+    """
+    L = np.asarray(lambda_paired)
+    U = np.asarray(lambda_unpaired)
+    if not U.size:
+        return 0.0
+    if not (np.all(np.isfinite(L)) and np.all(np.isfinite(U))):
+        return float("nan")  # the form cannot be evaluated; the refusal rejects a non-finite residual
+    terms = [np.max(np.abs(S(U.T, U.T) - np.eye(U.shape[1])))]
+    if L.size:
+        scale = np.sqrt(np.abs(np.real(np.trace(S(L.T, L.T)))))
+        X = S(U.T, L.T)
+        if time_reversal:
+            X = S(np.conj(X), U.T)
+        shift = np.max(np.abs(X))
+        # A non-finite scale (for example from a non-finite overlap) propagates instead of vanishing.
+        terms.append(np.nan if not np.isfinite(scale) else shift / scale if scale > 0.0 else shift)
+    return float(np.max(terms))  # np.max propagates NaN
+
+
+def _open_shell_canonical_pairing(
+    lambda_paired: npt.NDArray,
+    lambda_unpaired: npt.NDArray,
+    S: _GramMetric,
+    *,
+    time_reversal: bool,
+    context: str,
+) -> tuple[npt.NDArray, npt.NDArray]:
+    """``(L - P L Q^H, U (U^H S U)^{-1/2})``: Loewdin of the unpaired columns, then the projection.
+
+    Raises ``FloatingPointError`` when the unpaired columns are linearly
+    dependent in ``S``.
+    """
+    gram = S(lambda_unpaired.T, lambda_unpaired.T)
+    _, inv_sqrt = _positive_definite_powers(0.5 * (gram + gram.conj().T), context=context, subject="the unpaired orbitals")
+    unpaired = lambda_unpaired @ inv_sqrt
+    paired = lambda_paired - _open_shell_shift(lambda_paired, unpaired, S, time_reversal=time_reversal)
+    return paired, unpaired
+
+
+def _require_open_shell_canonical(
+    lambda_paired: npt.NDArray, lambda_unpaired: npt.NDArray, S: _GramMetric, *, time_reversal: bool, context: str
+) -> None:
+    residual = open_shell_canonical_residual(lambda_paired, lambda_unpaired, S, time_reversal=time_reversal)
+    if not residual <= mo_orthonormality_atol():
+        raise FloatingPointError(
+            f"{context}: the unpaired orbitals do not reach the open-shell canonical form after re-expression; "
+            f"residual {residual:.3e} exceeds {mo_orthonormality_atol():.1e}."
+        )
+
+
+# ---------------------------------------------------------------------------
+# Pairing-matrix normalization (issue #1218): <G|G> = Tr(lambda_p^H M_up
+# lambda_p M_dn^T) = N_pairs, with M the Gram matrix <phi_a|phi_b> of the
+# orbitals the geminal is written in (the AO overlap for an AO-basis AGP,
+# conj(C) S C^T otherwise) and lambda_p the paired block.
+# ---------------------------------------------------------------------------
+
+
+def _orbital_gram(orb_data: AOs_base_data | MOs_data) -> npt.NDArray:
+    """Gram matrix ``<phi_a|phi_b>`` of the orbitals of one geminal spin channel (structured AO overlap)."""
+    aos_data = orb_data.aos_data if isinstance(orb_data, MOs_data) else orb_data
+    if isinstance(orb_data, MOs_data) and not orb_data.identity:
+        coefficients = np.asarray(orb_data.mo_coefficients)
+    else:
+        coefficients = np.eye(int(aos_data.num_ao))
+    return _row_gram(coefficients, _mo_metric_overlap(aos_data))
+
+
+def _pair_overlap(bra_paired: npt.NDArray, ket_paired: npt.NDArray, gram_up: npt.NDArray, gram_dn: npt.NDArray) -> complex:
+    """``<G_bra|G_ket> = Tr(bra^H M_up ket M_dn^T)`` of two paired blocks in the same orbitals."""
+    return complex(np.sum(np.conj(bra_paired) * (gram_up @ ket_paired @ gram_dn.T)))
+
+
+def _paired_block(geminal: "AGP_data | AGPn_data") -> npt.NDArray:
+    return np.asarray(geminal.lambda_matrix)[:, : geminal.orb_num_dn]
+
+
+def geminal_pair_norm(geminal: "AGP_data | AGPn_data") -> float:
+    """``<G|G>`` of the paired geminal ``G(r_1, r_2) = sum_ab phi_a(r_1) lambda_ab psi_b(r_2)``."""
+    paired = _paired_block(geminal)
+    gram_up = _orbital_gram(geminal.orb_data_up_spin)
+    gram_dn = _orbital_gram(geminal.orb_data_dn_spin)
+    return float(np.real(_pair_overlap(paired, paired, gram_up, gram_dn)))
+
+
+def lambda_normalization_atol() -> float:
+    """Bound on ``|<G|G> / N_pairs - 1|`` for a normalized pairing matrix.
+
+    The production constant ``PRODUCTION_ORTHONORMALITY_ATOL`` of
+    :mod:`jqmc._setting`, the bound of :func:`mo_orthonormality_atol`.
+    """
+    return PRODUCTION_ORTHONORMALITY_ATOL
+
+
+def lambda_normalization_residual(geminal: "AGP_data | AGPn_data") -> float:
+    """``|<G|G> / N_pairs - 1|`` with ``N_pairs = num_electron_dn`` (``0`` without pairs; NaN stays NaN).
+
+    Without down-spin electrons the paired block does not enter the wave
+    function, so it carries no condition.
+    """
+    n_pairs = int(geminal.num_electron_dn)
+    if n_pairs == 0:
+        return 0.0
+    return abs(geminal_pair_norm(geminal) / n_pairs - 1.0)
+
+
+def _pair_normalization_scale(geminal: "AGP_data | AGPn_data") -> float:
+    """``sqrt(N_pairs / <G|G>)``: the factor of the paired block that gives ``<G|G> = N_pairs``."""
+    norm = geminal_pair_norm(geminal)
+    if not (np.isfinite(norm) and norm > 0.0):
+        raise FloatingPointError(
+            f"{type(geminal).__name__}.normalized(): the paired geminal has <G|G> = {norm!r}; "
+            "a vanishing or non-finite pairing matrix cannot be normalized."
+        )
+    return float(np.sqrt(int(geminal.num_electron_dn) / norm))
+
+
+def _sd_orthonormal_rows(
+    C_up: npt.NDArray,
+    C_dn: npt.NDArray,
+    S_up: _GramMetric,
+    S_dn: _GramMetric,
+    *,
+    time_reversal: bool,
+    num_paired: int,
+    context: str,
+) -> tuple[npt.NDArray, npt.NDArray]:
+    """Loewdin orthonormalization of the occupied SD rows in the overlaps ``S_up`` / ``S_dn``.
+
+    Each determinant changes by a constant factor only. With time reversal the
+    dn rows are ``conj(C_up[:num_paired])``, so an open shell uses a two-stage
+    Loewdin: the paired rows first, then the unpaired rows projected out of them.
+    The paired span, and hence the dn determinant, is kept. Rows already
+    orthonormal to round-off keep their bits.
+    """
+    if not time_reversal:
+        new_up = C_up if _rows_orthonormal_to_roundoff(C_up, S_up) else _lowdin_rows(C_up, S_up, context=context)
+        new_dn = C_dn if _rows_orthonormal_to_roundoff(C_dn, S_dn) else _lowdin_rows(C_dn, S_dn, context=context)
+        return new_up, new_dn
+    if _rows_orthonormal_to_roundoff(C_up, S_up):
+        return C_up, C_dn
+    paired = _lowdin_rows(C_up[:num_paired], S_up, context=context) if num_paired else C_up[:0]
+    unpaired = C_up[num_paired:]
+    if unpaired.shape[0]:
+        if num_paired:
+            unpaired = unpaired - S_up(paired, unpaired).T @ paired
+        unpaired = _lowdin_rows(unpaired, S_up, context=context)
+    new_up = np.vstack([paired, unpaired])
+    return new_up, np.conj(new_up[:num_paired])
+
+
+def _dense_spherical_mos(orb: MOs_data) -> MOs_data:
+    """``MOs_data.to_spherical`` of one channel with dense coefficients.
+
+    A channel already over spherical AOs is unchanged by the projection; when
+    it holds implicit-identity MOs (``C = I``) the identity is written out
+    exactly, so both channels of a geminal with one projected channel carry
+    coefficient matrices to re-express.
+    """
+    projected = orb.to_spherical()
+    if not projected.identity:
+        return projected
+    dtype = np.asarray(projected.mo_coefficients).dtype
+    return MOs_data(
+        num_mo=projected.num_mo,
+        aos_data=projected.aos_data,
+        mo_coefficients=np.eye(int(projected.num_mo), int(projected.aos_data.num_ao), dtype=dtype),
+    )
+
+
+def _mo_agp_lowdin_reexpressed(geminal: "AGP_data", *, context: str) -> "AGP_data":
+    r"""MO-basis AGP with Loewdin rows orthonormal in the overlap ``S`` and the AO geminal unchanged.
+
+    With ``M = conj(C) S C^T`` and the Loewdin rows ``C' = conj(M^{-1/2}) C``,
+    ``C = conj(M^{1/2}) C'``, so the AO geminal ``C_up^T lambda_p C_dn`` equals
+    ``C'_up^T lambda_p' C'_dn`` with ``lambda_p' = M_up^{1/2} lambda_p
+    conj(M_dn^{1/2})`` and the unpaired columns ``C_up^T lambda_u`` equal
+    ``C'_up^T lambda_u'`` with ``lambda_u' = M_up^{1/2} lambda_u``.
+
+    Raises:
+        FloatingPointError: the MO rows are linearly dependent in ``S``, or the
+            result fails the orthonormality postcondition.
+    """
+    S_up, S_dn = geminal._mo_orthonormality_overlaps()
+    C_up = np.asarray(geminal.orb_data_up_spin.mo_coefficients)
+    C_dn = np.asarray(geminal.orb_data_dn_spin.mo_coefficients)
+    lam = np.asarray(geminal.lambda_matrix)
+    new_up, sqrt_up = _lowdin_rows_and_gram_root(C_up, S_up, context=context)
+    new_dn, sqrt_dn = _lowdin_rows_and_gram_root(C_dn, S_dn, context=context)
+    _require_rows_orthonormal(new_up, S_up, context=context)
+    _require_rows_orthonormal(new_dn, S_dn, context=context)
+    paired, unpaired = np.hsplit(lam, [int(geminal.orb_num_dn)])
+    new_lam = np.hstack([sqrt_up @ paired @ sqrt_dn.conj(), sqrt_up @ unpaired])
+    return geminal.replace(
+        orb_data_up_spin=geminal.orb_data_up_spin.replace(mo_coefficients=_same_storage(new_up, C_up)),
+        orb_data_dn_spin=geminal.orb_data_dn_spin.replace(mo_coefficients=_same_storage(new_dn, C_dn)),
+        lambda_matrix=_same_storage(new_lam, lam),
+    )
+
+
+def _agpn_orthonormal_natural_orbitals(
+    C_up: npt.NDArray,
+    C_dn: npt.NDArray,
+    lambda_diag: npt.NDArray,
+    lambda_unpaired: npt.NDArray,
+    S_up: _GramMetric,
+    S_dn: _GramMetric,
+    *,
+    time_reversal: bool,
+    context: str,
+) -> tuple[npt.NDArray, npt.NDArray, npt.NDArray, npt.NDArray]:
+    r"""Exact AGPn re-expression in natural orbitals orthonormal in the overlap ``S``.
+
+    With ``M = conj(C) S C^T`` and the Loewdin rows ``C' = conj(M^{-1/2}) C``,
+    the AO geminal ``C_up^T diag(lambda) C_dn`` equals ``C'_up^T G C'_dn`` with
+    ``G = M_up^{1/2} diag(lambda) conj(M_dn^{1/2})``, and the unpaired columns
+    become ``M_up^{1/2} U``. ``G`` is diagonalized by a Hermitian
+    eigendecomposition (time reversal) or an SVD. The orbital order, phases and
+    the basis inside degenerate occupations are those of the decomposition:
+    no continuity with the input orbitals is attempted.
+
+    An open shell is first brought to the open-shell canonical form with the
+    shared rule of :func:`_open_shell_canonical_pairing` in these orthonormal
+    orbitals (``S = 1``, so ``P = U U^H``): after the Loewdin step of ``U``,
+    ``G <- (1 - P) G`` without time reversal and ``G <- G - P G P`` with it.
+    The wave function changes by a constant factor only. Without time reversal
+    the range of ``U`` becomes the last ``m`` natural orbitals, with zero
+    occupation and ``U = [0; 1]``, and the SVD runs in the orthogonal
+    complement of that range.
+    """
+    lowdin_up, sqrt_up = _lowdin_rows_and_gram_root(C_up, S_up, context=context)
+    lowdin_dn, sqrt_dn = _lowdin_rows_and_gram_root(C_dn, S_dn, context=context)
+    core = (sqrt_up * np.asarray(lambda_diag)[None, :]) @ sqrt_dn.conj()
+    unpaired = sqrt_up @ lambda_unpaired if lambda_unpaired.size else lambda_unpaired
+    if unpaired.size:
+        identity = _dense_metric(np.eye(core.shape[0], dtype=core.dtype))
+        core, unpaired = _open_shell_canonical_pairing(core, unpaired, identity, time_reversal=time_reversal, context=context)
+    if time_reversal:
+        values, V = np.linalg.eigh(0.5 * (core + core.conj().T))
+        new_up = V.T @ lowdin_up
+        new_unpaired = V.conj().T @ unpaired if unpaired.size else unpaired
+        return new_up, np.conj(new_up), np.asarray(np.real(values), dtype=np.float64), new_unpaired
+    if not unpaired.size:
+        P, values, Q = np.linalg.svd(core)
+        return P.T @ lowdin_up, Q @ lowdin_dn, np.asarray(values, dtype=np.float64), unpaired
+    # ``core = B B^H core`` with ``B`` an orthonormal basis of the complement
+    # of ``range(U)``; the SVD of ``B^H core`` gives the occupied natural orbitals.
+    num_unpaired = unpaired.shape[1]
+    complement = np.linalg.qr(unpaired, mode="complete")[0][:, num_unpaired:]
+    P, values, Q = np.linalg.svd(complement.conj().T @ core)
+    natural = np.hstack([complement @ P, unpaired])
+    num_paired = values.size
+    values = np.concatenate([np.asarray(values, dtype=np.float64), np.zeros(num_unpaired)])
+    new_unpaired = np.vstack([np.zeros((num_paired, num_unpaired)), np.eye(num_unpaired)]).astype(unpaired.dtype)
+    return natural.T @ lowdin_up, Q @ lowdin_dn, values, new_unpaired
 
 
 # ---------------------------------------------------------------------------
@@ -2354,9 +3040,9 @@ class AGPn_data(_GeminalBase):
             "**" + self.__class__.__name__,
             f"  num_mo = {self.num_mo}",
             f"  lambda_diag (head 5) = {np.asarray(self.lambda_diag)[:5]}",
-            f"  num_electron_up = {self.num_electron_up}",
-            f"  num_electron_dn = {self.num_electron_dn}",
-            f"  time_reversal = {self.time_reversal}",
+            jsonl.NUM_ELECTRON_UP(num_electron_up=self.num_electron_up),
+            jsonl.NUM_ELECTRON_DN(num_electron_dn=self.num_electron_dn),
+            jsonl.TIME_REVERSAL(time_reversal=self.time_reversal),
         ]
         info_lines.extend(self.orb_data_up_spin._get_info())
         info_lines.extend(self.orb_data_dn_spin._get_info())
@@ -2389,36 +3075,29 @@ class AGPn_data(_GeminalBase):
         Recognised blocks:
 
         * ``"mo_coefficients_up"``: the SR / LM driver supplies the
-          post-step MO coefficient values for the up-spin channel. This
-          method retracts them to preserve orthonormality and, when
-          ``time_reversal=True``, derives the dn-spin coefficients as
-          ``conj(C_up)``.
+          post-step MO coefficient values for the up-spin channel, stored as
+          given; when ``time_reversal=True`` the dn-spin coefficients are
+          ``conj(C_up)``. :meth:`Wavefunction_data.canonicalized` restores the
+          canonical form after the step.
         * ``"mo_coefficients_dn"``: open-shell / UHF only
-          (``time_reversal=False``). Independent orthonormality-preserving
-          retraction on the dn-channel coefficients using
-          ``orb_data_dn_spin.aos_data`` for the overlap matrix. A no-op
-          when ``time_reversal=True`` (the dn channel is derived from
-          the up channel via the ``mo_coefficients_up`` block and the
-          dn block should never be exposed by ``get_variational_blocks``
-          in that regime).
+          (``time_reversal=False``), stored as given. A no-op when
+          ``time_reversal=True`` (the dn channel is derived from the up
+          channel and the dn block is never exposed by
+          ``get_variational_blocks`` in that regime).
         * ``"lambda_diag"``: unconstrained Euclidean step on R^n. The
           block.values is the post-step occupation vector.
         * ``"lambda_unpaired"``: unconstrained Euclidean step on
           ``(num_mo, n_unpaired)``. Same treatment as
           ``lambda_diag`` -- no projection, no constraint.
+        * ``"lambda_basis_exp"`` / ``"lambda_basis_coeff"``: refused with
+          ``NotImplementedError``. ``run_optimize`` rejects the request before
+          sampling; this guard keeps a direct block update from being dropped.
 
         Other block names are no-ops (this geminal does not own them).
-
-        Notes:
-            The detailed retraction construction is work in progress.
         """
         if block.name == "mo_coefficients_up":
+            # Stored as given; Wavefunction_data.canonicalized follows the step.
             new_C_up = np.asarray(block.values)
-            new_C_up = _smetric_polar_retract(
-                new_C_up,
-                self.orb_data_up_spin.aos_data,
-                metric_sqrt=block.tangent_spec.metric_sqrt,
-            )
             new_mos_up = self.orb_data_up_spin.replace(
                 mo_coefficients=new_C_up,
             )
@@ -2438,12 +3117,8 @@ class AGPn_data(_GeminalBase):
                 # Defensive no-op: get_variational_blocks should not
                 # have exposed this block when time_reversal=True.
                 return self
+            # Stored as given; Wavefunction_data.canonicalized follows the step.
             new_C_dn = np.asarray(block.values)
-            new_C_dn = _smetric_polar_retract(
-                new_C_dn,
-                self.orb_data_dn_spin.aos_data,
-                metric_sqrt=block.tangent_spec.metric_sqrt,
-            )
             new_mos_dn = self.orb_data_dn_spin.replace(mo_coefficients=new_C_dn)
             return self.replace(orb_data_dn_spin=new_mos_dn)
         if block.name == "lambda_diag":
@@ -2454,7 +3129,70 @@ class AGPn_data(_GeminalBase):
             return self.replace(lambda_diag=new_diag)
         if block.name == "lambda_unpaired":
             return self.replace(lambda_unpaired=np.asarray(block.values))
+        if block.name in ("lambda_basis_exp", "lambda_basis_coeff"):
+            raise NotImplementedError(
+                f"{block.name}: the Gaussian basis of an AGPn_data geminal cannot be optimized; "
+                "optimize the basis of an SD or AGP geminal instead."
+            )
         return self
+
+    def _open_shell_pairing(self) -> "tuple[npt.NDArray, npt.NDArray, _GramMetric] | None":
+        """``(diag(lambda_diag), lambda_unpaired)`` in the stored natural orbitals; see :meth:`_GeminalBase._open_shell_pairing`."""
+        if int(self.num_electron_up) <= int(self.num_electron_dn):
+            return None
+        unpaired = np.asarray(self.lambda_unpaired)
+        return np.diag(np.asarray(self.lambda_diag, dtype=np.float64)), unpaired, self._pairing_metric_up()
+
+    def orthonormalized(self) -> "AGPn_data":
+        """Re-express the geminal in natural orbitals orthonormal in the overlap of their AO leaf.
+
+        A closed-shell AO geminal matrix is unchanged; an open shell is brought
+        to the open-shell canonical form, which changes the wave function by a
+        constant factor only. See :meth:`_GeminalBase.orthonormalized` and
+        :func:`_agpn_orthonormal_natural_orbitals`.
+        """
+        context = "AGPn_data.orthonormalized"
+        S_up, S_dn = self._mo_orthonormality_overlaps()
+        C_up = np.asarray(self.orb_data_up_spin.mo_coefficients)
+        C_dn = np.asarray(self.orb_data_dn_spin.mo_coefficients)
+        unpaired = np.asarray(self.lambda_unpaired)
+        tr = bool(self.time_reversal)
+        if _rows_orthonormal_to_roundoff(C_up, S_up) and _rows_orthonormal_to_roundoff(C_dn, S_dn):
+            diag = np.diag(np.asarray(self.lambda_diag, dtype=np.float64))
+            identity = _dense_metric(np.eye(C_up.shape[0]))
+            if open_shell_canonical_residual(diag, unpaired, identity, time_reversal=tr) <= MO_ROWS_ORTHONORMAL_ROUNDOFF:
+                return self  # orthonormal natural orbitals already in the open-shell canonical form
+        new_up, new_dn, new_diag, new_unpaired = _agpn_orthonormal_natural_orbitals(
+            C_up,
+            C_dn,
+            np.asarray(self.lambda_diag, dtype=np.float64),
+            unpaired,
+            S_up,
+            S_dn,
+            time_reversal=tr,
+            context=context,
+        )
+        _require_rows_orthonormal(new_up, S_up, context=context)
+        _require_rows_orthonormal(new_dn, S_dn, context=context)
+        identity = _dense_metric(np.eye(new_up.shape[0]))
+        _require_open_shell_canonical(np.diag(new_diag), new_unpaired, identity, time_reversal=tr, context=context)
+        return self.replace(
+            orb_data_up_spin=self.orb_data_up_spin.replace(mo_coefficients=_same_storage(new_up, C_up)),
+            orb_data_dn_spin=self.orb_data_dn_spin.replace(mo_coefficients=_same_storage(new_dn, C_dn)),
+            lambda_diag=np.ascontiguousarray(new_diag, dtype=np.float64),
+            lambda_unpaired=_same_storage(new_unpaired, unpaired) if unpaired.size else unpaired,
+        )
+
+    def normalized(self) -> "AGPn_data":
+        """Return the same geminal with ``lambda_diag`` scaled to ``<G|G> = N_pairs``.
+
+        See :meth:`AGP_data.normalized`; with orthonormal natural orbitals
+        ``<G|G> = sum_k lambda_k^2``. The unpaired block is kept.
+        """
+        if int(self.num_electron_dn) == 0:
+            return self
+        scale = _pair_normalization_scale(self)
+        return self.replace(lambda_diag=np.ascontiguousarray(np.asarray(self.lambda_diag, dtype=np.float64) * scale))
 
 
 # ---------------------------------------------------------------------------
@@ -2810,10 +3548,10 @@ class SD_data(_GeminalBase):
     def _get_info(self) -> list[str]:
         info_lines = [
             "**" + self.__class__.__name__,
-            f"  occupied MO rows (up, dn) = ({self.num_occ_up}, {self.num_occ_dn})",
-            f"  num_electron_up = {self.num_electron_up}",
-            f"  num_electron_dn = {self.num_electron_dn}",
-            f"  time_reversal = {self.time_reversal}",
+            jsonl.OCCUPIED_MO_ROWS(occupied_mo_rows=(self.num_occ_up, self.num_occ_dn)),
+            jsonl.NUM_ELECTRON_UP(num_electron_up=self.num_electron_up),
+            jsonl.NUM_ELECTRON_DN(num_electron_dn=self.num_electron_dn),
+            jsonl.TIME_REVERSAL(time_reversal=self.time_reversal),
         ]
         info_lines.extend(self.orb_data_up_spin._get_info())
         info_lines.extend(self.orb_data_dn_spin._get_info())
@@ -2891,18 +3629,19 @@ class SD_data(_GeminalBase):
 
         Recognised blocks:
 
-        * ``"mo_coefficients_up"``: orthonormality-preserving retraction on
-          the up-channel coefficients. When ``time_reversal=True`` the
-          dn-channel is auto-derived as ``conj(C_up)``.
+        * ``"mo_coefficients_up"``: the up-channel coefficients, stored as
+          given. When ``time_reversal=True`` the dn-channel is ``conj(C_up)``.
         * ``"mo_coefficients_dn"``: open-shell / UHF only
-          (``time_reversal=False``). Independent orthonormality-preserving
-          retraction on the dn-channel coefficients. A no-op when
+          (``time_reversal=False``), stored as given. A no-op when
           ``time_reversal=True``.
+        * ``"lambda_basis_exp"`` / ``"lambda_basis_coeff"``: the AO-basis
+          step, applied with the MO coefficients fixed. Implicit identity MOs
+          and, with time reversal, up and dn bases that differ are refused.
 
-        ``SD_data`` exposes no lambda blocks. Other block names are no-ops.
-
-        Notes:
-            The detailed retraction construction is work in progress.
+        :meth:`Wavefunction_data.canonicalized` follows every such step: the
+        occupied rows are orthonormalized in the (new) AO overlap, which
+        changes each determinant by a constant factor only.
+        ``SD_data`` exposes no lambda-matrix blocks. Other block names are no-ops.
         """
         if self.is_tiled_representation:
             if block.name in (
@@ -2915,12 +3654,8 @@ class SD_data(_GeminalBase):
                 raise NotImplementedError("tiled orbital/geminal optimization is frozen in this release.")
             return self
         if block.name == "mo_coefficients_up":
+            # Stored as given; Wavefunction_data.canonicalized follows the step.
             new_C_up = np.asarray(block.values)
-            new_C_up = _smetric_polar_retract(
-                new_C_up,
-                self.orb_data_up_spin.aos_data,
-                metric_sqrt=block.tangent_spec.metric_sqrt,
-            )
             new_mos_up = self.orb_data_up_spin.replace(
                 mo_coefficients=new_C_up,
             )
@@ -2940,15 +3675,87 @@ class SD_data(_GeminalBase):
                 # Defensive no-op: get_variational_blocks should not
                 # have exposed this block when time_reversal=True.
                 return self
+            # Stored as given; Wavefunction_data.canonicalized follows the step.
             new_C_dn = np.asarray(block.values)
-            new_C_dn = _smetric_polar_retract(
-                new_C_dn,
-                self.orb_data_dn_spin.aos_data,
-                metric_sqrt=block.tangent_spec.metric_sqrt,
-            )
             new_mos_dn = self.orb_data_dn_spin.replace(mo_coefficients=new_C_dn)
             return self.replace(orb_data_dn_spin=new_mos_dn)
+        if block.name in ("lambda_basis_exp", "lambda_basis_coeff"):
+            moved = self._apply_basis_block_delegated(block, kind="exp" if block.name == "lambda_basis_exp" else "coeff")
+            return moved._checked_after_basis_step()
         return self
+
+    def _checked_after_basis_step(self) -> "SD_data":
+        """Refuse a basis step the MO rows cannot follow.
+
+        Implicit identity MOs cannot be re-expressed in the new AO basis, and
+        with time reversal both spins must keep one Gaussian basis.
+        """
+        if self.orb_data_up_spin.identity or self.orb_data_dn_spin.identity:
+            raise NotImplementedError(
+                "opt_lambda_basis_exp / opt_lambda_basis_coeff need dense MO coefficients; "
+                "implicit identity MOs cannot be re-expressed in the updated AO basis."
+            )
+        if self.time_reversal and not (
+            np.array_equal(np.asarray(self.ao_exponents_up), np.asarray(self.ao_exponents_dn))
+            and np.array_equal(np.asarray(self.ao_coefficients_up), np.asarray(self.ao_coefficients_dn))
+        ):
+            raise ValueError(
+                "time_reversal=True requires one AO basis for both spins, but the up- and dn-spin Gaussian "
+                "parameters differ after the basis update."
+            )
+        return self
+
+    def _open_shell_pairing(self) -> "tuple[npt.NDArray, npt.NDArray, _GramMetric] | None":
+        """``([1 0; 0 0], [0; 1])`` in the occupied up orbitals; see :meth:`_GeminalBase._open_shell_pairing`.
+
+        The dn orbitals are the first ``N_dn`` up orbitals in these
+        coordinates (exactly so with time reversal), so the paired block is the
+        square ``diag(1, ..., 1, 0, ..., 0)``. A tiled set has no global
+        coefficient matrix; its per-block orthonormality already orthogonalizes
+        the unpaired rows to the paired ones, and it returns ``None`` like a
+        closed shell.
+        """
+        num_up, num_dn = int(self.num_electron_up), int(self.num_electron_dn)
+        if num_up <= num_dn or self.is_tiled_representation:
+            return None
+        paired = np.diag(np.concatenate([np.ones(num_dn), np.zeros(num_up - num_dn)]))
+        unpaired = np.vstack([np.zeros((num_dn, num_up - num_dn)), np.eye(num_up - num_dn)])
+        return paired, unpaired, self._pairing_metric_up()
+
+    def normalized(self) -> "SD_data":
+        """Return ``self``: an SD has no pairing matrix to normalize (see :meth:`AGP_data.normalized`)."""
+        return self
+
+    def orthonormalized(self) -> "SD_data":
+        """Loewdin-orthonormalize the occupied rows in the overlap of their AO leaf.
+
+        Each determinant changes by a constant factor only; with time reversal
+        an open shell is orthonormalized in two stages (see
+        :func:`_sd_orthonormal_rows`). See :meth:`_GeminalBase.orthonormalized`.
+        """
+        if self.is_tiled_representation:
+            raise NotImplementedError("tiled SD orbitals have no global MO coefficient matrix to orthonormalize.")
+        context = "SD_data.orthonormalized"
+        S_up, S_dn = self._mo_orthonormality_overlaps()
+        C_up = np.asarray(self.orb_data_up_spin.mo_coefficients)
+        C_dn = np.asarray(self.orb_data_dn_spin.mo_coefficients)
+        new_up, new_dn = _sd_orthonormal_rows(
+            C_up,
+            C_dn,
+            S_up,
+            S_dn,
+            time_reversal=bool(self.time_reversal),
+            num_paired=self.num_occ_dn,
+            context=context,
+        )
+        if new_up.shape[0]:
+            _require_rows_orthonormal(new_up, S_up, context=context)
+        if new_dn.shape[0]:
+            _require_rows_orthonormal(new_dn, S_dn, context=context)
+        return self.replace(
+            orb_data_up_spin=self.orb_data_up_spin.replace(mo_coefficients=_same_storage(new_up, C_up)),
+            orb_data_dn_spin=self.orb_data_dn_spin.replace(mo_coefficients=_same_storage(new_dn, C_dn)),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -2967,7 +3774,7 @@ def to_AGP(geminal: AGP_data | AGPn_data | SD_data) -> AGP_data:
     Dispatches on the concrete subtype:
 
     * ``AGP_data``: returned as-is (no copy).
-    * ``AGPn_data``: ``lambda_matrix = diag(lambda_diag)``.
+    * ``AGPn_data``: ``lambda_matrix = hstack([diag(lambda_diag), lambda_unpaired])``.
     * ``SD_data``: directly contracts occupied factors into an AO-basis
       ``AGP_data``. No lambda is created or retained on the source SD.
     """
@@ -3120,7 +3927,7 @@ def to_AGPn(
             aos_data=geminal.orb_data_dn_spin.aos_data,
             mo_coefficients=new_C_dn,
         )
-        return AGPn_data.build(
+        agpn = AGPn_data.build(
             num_electron_up=n_up,
             num_electron_dn=n_dn,
             mos_up=new_mos_up,
@@ -3129,6 +3936,8 @@ def to_AGPn(
             lambda_unpaired=(np.ascontiguousarray(new_unpaired) if new_unpaired is not None else None),
             time_reversal=time_reversal,
         )
+        # The full-rank diagonalization is exact; a rank truncation changes <G|G>.
+        return agpn.normalized() if n_target < int(s_vals.size) else agpn
     if isinstance(geminal, SD_data):
         agpn = geminal.to_AGPn()
         if n is None or int(n) == agpn.num_mo:
@@ -3183,7 +3992,7 @@ def to_AGPn(
             lambda_diag=new_lambda,
             lambda_unpaired=new_unp,
             time_reversal=geminal.time_reversal,
-        )
+        ).normalized()  # the truncation changes <G|G>
     raise TypeError(f"to_AGPn: unsupported geminal type {type(geminal).__name__}. Expected AGP_data, AGPn_data, or SD_data.")
 
 
@@ -3654,6 +4463,112 @@ compute_ln_det_geminal_all_elements_fast.defvjp(_ln_det_fast_fwd, _ln_det_fast_b
 
 
 # ---------------------------------------------------------------------------
+# LU determinant of every geminal size: an unrolled pivoted LU for n <= 3.
+# ---------------------------------------------------------------------------
+
+
+def _pivot_magnitude(x: jax.Array) -> jax.Array:
+    """Pivot measure of LAPACK ``getrf``: ``|x|`` for real, ``|Re x| + |Im x|`` for complex entries."""
+    if jnp.iscomplexobj(x):
+        return jnp.abs(x.real) + jnp.abs(x.imag)
+    return jnp.abs(x)
+
+
+def _cofactor_matrix_small(a: jax.Array) -> jax.Array:
+    """Cofactor matrix ``C`` (``d det A = sum_ij C_ij dA_ij``) of an ``n x n`` matrix, ``n <= 3``."""
+    n = a.shape[-1]
+    if n == 1:
+        return jnp.ones_like(a)
+    rows = []
+    for i in range(n):
+        row = []
+        for j in range(n):
+            if n == 2:
+                minor = a[..., 1 - i, 1 - j]
+            else:
+                i1, i2 = (k for k in range(3) if k != i)
+                j1, j2 = (k for k in range(3) if k != j)
+                minor = a[..., i1, j1] * a[..., i2, j2] - a[..., i1, j2] * a[..., i2, j1]
+            row.append(minor if (i + j) % 2 == 0 else -minor)
+        rows.append(jnp.stack(row, axis=-1))
+    return jnp.stack(rows, axis=-2)
+
+
+@jax.custom_jvp
+def _det_small_lu(a: jax.Array) -> jax.Array:
+    r"""Determinant of an ``n x n`` matrix, ``1 <= n <= 3``, by an unrolled LU with partial pivoting.
+
+    ``jnp.linalg.det`` evaluates ``n = 2, 3`` by closed-form cofactor rules. The
+    3 x 3 rule is not backward stable: on the 3 x 3 Li_pbc geminals its error
+    is 100-350 times ``eps * cond(G)`` (issue #1395). This is the elimination
+    of LAPACK ``getrf`` (row with the largest pivot measure, first one on
+    ties), so its error is of order ``eps * cond(G)``. The multipliers are
+    divided by the pivot, not scaled by its reciprocal, so a row equal to the
+    pivot row is eliminated exactly. It lowers to elementwise operations only,
+    so the ``n <= 3`` programs contain no LAPACK custom call.
+
+    * A zero pivot gives an exact zero: the multipliers of that column are
+      set to zero instead of dividing by it. A matrix with a zero row or
+      column (an orbital node) therefore gives an exact zero, never NaN, and
+      so does a real matrix with two equal rows (coincident electrons); a
+      complex one gives zero up to rounding, since a complex quotient ``x / x``
+      need not round to 1.
+    * The JVP is the cofactor rule ``d det A = sum_ij C_ij dA_ij``, a
+      polynomial in the entries. It is finite and exact at every matrix,
+      singular ones included, which keeps the whole-determinant ratio
+      node-safe (issue #1253).
+    """
+    n = a.shape[-1]
+    rows = [[a[..., i, j] for j in range(n)] for i in range(n)]
+    one = jnp.ones_like(a[..., 0, 0])
+    zero = jnp.zeros_like(one)
+    det = one
+    for k in range(n):
+        candidates = range(k, n)
+        magnitude = {i: _pivot_magnitude(rows[i][k]) for i in candidates}
+        taken = jnp.zeros(magnitude[k].shape, dtype=bool)
+        selected = {}
+        for i in candidates:
+            best = ~taken
+            for later in range(i + 1, n):
+                best = best & (magnitude[i] >= magnitude[later])
+            selected[i] = best
+            taken = taken | best
+        pivot_row = rows[k]
+        for i in range(k + 1, n):
+            pivot_row = [jnp.where(selected[i], rows[i][j], pivot_row[j]) for j in range(n)]
+            rows[i] = [jnp.where(selected[i], rows[k][j], rows[i][j]) for j in range(n)]
+            det = jnp.where(selected[i], -det, det)
+        rows[k] = pivot_row
+        pivot = pivot_row[k]
+        nonzero = pivot != 0
+        safe_pivot = jnp.where(nonzero, pivot, one)
+        for i in range(k + 1, n):
+            multiplier = jnp.where(nonzero, rows[i][k] / safe_pivot, zero)
+            rows[i] = rows[i][: k + 1] + [rows[i][j] - multiplier * pivot_row[j] for j in range(k + 1, n)]
+        det = det * pivot
+    return det
+
+
+@_det_small_lu.defjvp
+def _det_small_lu_jvp(primals: tuple[jax.Array], tangents: tuple[jax.Array]) -> tuple[jax.Array, jax.Array]:
+    (a,), (a_dot,) = primals, tangents
+    return _det_small_lu(a), jnp.sum(_cofactor_matrix_small(a) * a_dot, axis=(-2, -1))
+
+
+def _det_lu(a: jax.Array) -> jax.Array:
+    """Determinant through an LU factorization for every geminal size ``n``.
+
+    ``1 <= n <= 3``: :func:`_det_small_lu`. Otherwise ``jnp.linalg.det``, which
+    is an LU (LAPACK ``getrf``) with JAX's cofactor-solve JVP for ``n >= 4``
+    and ``1`` for ``n = 0``.
+    """
+    if 1 <= a.shape[-1] <= 3:
+        return _det_small_lu(a)
+    return jnp.linalg.det(a)
+
+
+# ---------------------------------------------------------------------------
 # det (non-log) of the geminal + _compute_det_geminal_all_elements_debug oracle.
 # ---------------------------------------------------------------------------
 
@@ -3676,9 +4591,9 @@ def compute_det_geminal_all_elements(
     """
     G = compute_geminal_all_elements(geminal_data=geminal_data, r_up_carts=r_up_carts, r_dn_carts=r_dn_carts)
     # Dtype promotion -- a complex geminal must keep ``Im`` for
-    # ``jax.linalg.det`` to return the genuine complex determinant.
+    # the LU determinant to return the genuine complex determinant.
     G = cast_to_zone(G, "det_eval")
-    return jnp.linalg.det(G)
+    return _det_lu(G)
 
 
 def _compute_det_geminal_all_elements_debug(
@@ -3703,6 +4618,92 @@ def _compute_det_geminal_all_elements_debug(
     dtype_np = np.result_type(get_dtype_np("det_eval"), np.asarray(G).dtype)
     G = np.asarray(G, dtype=dtype_np)
     return np.linalg.det(G)
+
+
+# ---------------------------------------------------------------------------
+# Scale-free, node-safe whole-determinant ratio (the single ratio path of every
+# whole-determinant ratio site) + the NumPy log-determinant pair of the _debug
+# ratio oracles.
+# ---------------------------------------------------------------------------
+
+
+@jit
+def compute_det_ratio_geminal_all_elements(
+    geminal_data: Geminal_data,
+    r_up_carts: jax.Array,
+    r_dn_carts: jax.Array,
+    new_r_up_carts: jax.Array,
+    new_r_dn_carts: jax.Array,
+) -> jax.Array:
+    r"""Determinant ratio :math:`\det G(\mathbf r') / \det G(\mathbf r)` for one proposal.
+
+    ``ratio = det(G'/c) / det(G/c)`` with ``c = |det G|^(1/n)`` of the reference
+    (held constant under differentiation). The identity holds for any ``c``, so
+    value and derivatives are exact. Every whole-determinant ratio is computed
+    through this helper (issue #1253); ``vmap`` it over proposals with the
+    reference coordinates unbatched, so the reference is evaluated once.
+
+    * Scale-free. ``|det(G/c)| = 1``, so neither determinant under- or
+      overflows for a large system or a small/large lambda scale, whereas
+      ``det G`` and ``det G'`` separately do in fp64.
+    * Accurate. Both determinants are LU determinants (:func:`_det_lu`) for
+      every ``n``, so the ratio errs by about ``eps * (cond(G) + cond(G'))``;
+      the closed-form 3 x 3 rule of ``jnp.linalg.det`` is not (issue #1395).
+    * Node-safe. The determinants differentiate through a cofactor rule
+      (:func:`_det_small_lu` for ``n <= 3``, JAX's for ``n >= 4``), which stays
+      finite at a nodal proposal (``det G' = 0``), where a ``slogdet``
+      differential would use a singular inverse.
+    * Phase-preserving. A complex geminal gives a complex ratio.
+    * No LAPACK for ``n <= 2``; for ``n = 3`` only the ``getrf`` of ``slogdet``
+      that computes ``c``.
+
+    Args:
+        geminal_data: Geminal parameters and orbital references.
+        r_up_carts: Reference spin-up coordinates with shape ``(N_up, 3)``.
+        r_dn_carts: Reference spin-down coordinates with shape ``(N_dn, 3)``.
+        new_r_up_carts: Proposed spin-up coordinates with shape ``(N_up, 3)``.
+        new_r_dn_carts: Proposed spin-down coordinates with shape ``(N_dn, 3)``.
+
+    Returns:
+        jax.Array: Scalar ratio. The reference must be nonsingular; a ratio
+        against a singular reference is undefined.
+    """
+    G = compute_geminal_all_elements(geminal_data=geminal_data, r_up_carts=r_up_carts, r_dn_carts=r_dn_carts)
+    G_new = compute_geminal_all_elements(geminal_data=geminal_data, r_up_carts=new_r_up_carts, r_dn_carts=new_r_dn_carts)
+    # Same promotion as compute_det_geminal_all_elements: a complex geminal keeps ``Im``.
+    G = cast_to_zone(G, "det_eval", G_new.dtype)
+    G_new = cast_to_zone(G_new, "det_eval", G.dtype)
+    c = lax.stop_gradient(jnp.exp(jnp.linalg.slogdet(G)[1] / G.shape[-1]))
+    return _det_lu(G_new / c) / _det_lu(G / c)
+
+
+def _compute_slogdet_geminal_all_elements_debug(
+    geminal_data: Geminal_data,
+    r_up_carts: npt.NDArray[np.float64],
+    r_dn_carts: npt.NDArray[np.float64],
+) -> tuple[np.float64 | np.complex128, np.float64]:
+    """Test-only NumPy ``(phase, ln|det G|)`` of the geminal matrix.
+
+    The ``_debug`` ratio oracles take their whole-determinant ratios from this
+    pair with :func:`_compute_det_ratio_from_slogdet_debug`, so that they are
+    scale-free like the production path while staying independent of
+    :func:`compute_det_ratio_geminal_all_elements` (NumPy ``slogdet``). They are
+    not differentiated.
+    The matrix is the geminal the oracles' determinants always used; the
+    complex phase is kept.
+    """
+    G = np.asarray(compute_geminal_all_elements(geminal_data=geminal_data, r_up_carts=r_up_carts, r_dn_carts=r_dn_carts))
+    G = np.asarray(G, dtype=np.result_type(get_dtype_np("det_eval"), G.dtype))
+    phase, ln_abs_det = np.linalg.slogdet(G)
+    return phase, ln_abs_det
+
+
+def _compute_det_ratio_from_slogdet_debug(
+    slogdet_new: tuple[np.float64 | np.complex128, np.float64],
+    slogdet_old: tuple[np.float64 | np.complex128, np.float64],
+) -> np.float64 | np.complex128:
+    """Test-only NumPy ``det G' / det G`` from two ``(phase, ln|det|)`` pairs."""
+    return slogdet_new[0] / slogdet_old[0] * np.exp(slogdet_new[1] - slogdet_old[1])
 
 
 # ---------------------------------------------------------------------------
@@ -3797,7 +4798,29 @@ def _as_factor_linear_or_log(
 def _compute_AS_regularization_factor_debug(
     geminal_data: Geminal_data, r_up_carts: npt.NDArray[np.float64], r_dn_carts: npt.NDArray[np.float64]
 ) -> npt.NDArray[np.float64]:
-    """See compute_AS_regularization_factor_jax."""
+    """Test-only NumPy reference for the Attaccalite-Sorella factor.
+
+    Rebuild the square geminal from independent orbital values and invert it
+    directly. The factor is the product of the inverse's squared Frobenius
+    norm and the smallest squared row or column norm, raised to ``-3/8``.
+    All columns participate, including unpaired orbitals. Magnitude squares
+    preserve complex inputs while producing a real, dimensionless scalar.
+
+    The reference shares geminal data and precision settings with production,
+    but uses NumPy orbital evaluation and inversion instead of the production
+    value evaluator and SVD. Use nonsingular geminals whose squared norms and
+    their product remain representable: this reference has no singular-value
+    cutoff or logarithmic stabilization. NumPy inversion errors and non-finite
+    arithmetic are not intercepted.
+
+    Args:
+        geminal_data: Geminal parameters and orbital references.
+        r_up_carts: Spin-up Cartesian coordinates in Bohr, shape ``(N_up, 3)``.
+        r_dn_carts: Spin-down Cartesian coordinates in Bohr, shape ``(N_dn, 3)``.
+
+    Returns:
+        Scalar AS regularization factor in the configured determinant precision.
+    """
     geminal = _compute_geminal_all_elements_debug(geminal_data, r_up_carts, r_dn_carts)
     # Promote against the input dtype so
     # ``complex128`` survives at non-Gamma (the ``det_eval`` zone is strictly
@@ -3805,24 +4828,21 @@ def _compute_AS_regularization_factor_debug(
     dtype_np = np.result_type(get_dtype_np("det_eval"), np.asarray(geminal).dtype)
     geminal = np.asarray(geminal, dtype=dtype_np)
 
-    # compute the AS factor
-    theta = 3.0 / 8.0
+    regularization_exponent = 3.0 / 8.0
 
-    # compute F \equiv the square of Frobenius norm of geminal_inv
     geminal_inv = np.linalg.inv(geminal)
-    F = np.sum(np.abs(geminal_inv) ** 2)
+    inverse_squared_norm = np.sum(np.abs(geminal_inv) ** 2)
 
     # Compute the scale factor over every row and every column of the full
     # square determinant matrix.  Unpaired-orbital columns are included.
-    S = min(
+    minimum_squared_norm = min(
         np.min(np.sum(np.abs(geminal) ** 2, axis=1)),  # minimum full-row norm
         np.min(np.sum(np.abs(geminal) ** 2, axis=0)),  # minimum full-column norm
     )
 
-    # compute R_AS
-    R_AS = (S * F) ** (-theta)
+    regularization_factor = (minimum_squared_norm * inverse_squared_norm) ** (-regularization_exponent)
 
-    return R_AS
+    return regularization_factor
 
 
 @jit
@@ -4077,6 +5097,27 @@ def compute_geminal_all_elements(geminal_data: Geminal_data, r_up_carts: jax.Arr
     return geminal
 
 
+def fresh_geminal_inverse(geminal_data: Geminal_data, r_up_carts: jax.Array, r_dn_carts: jax.Array) -> jax.Array:
+    """Fresh ``G^{-1}`` of the fused-table geminal at the given positions.
+
+    The equilibrated SVD pseudo-inverse (``rcond_svd`` of the ``det_eval``
+    zone) of :func:`_geminal_for_grads_lap`: the inverse an analytic derivative
+    kernel builds for itself when no inverse is supplied
+    (``derivatives.fast.geminal_value_tables``). It depends on the positions
+    only, never on a walker's carried inverse.
+    """
+    G = _geminal_for_grads_lap(geminal_data, r_up_carts, r_dn_carts)
+    return _equilibrated_geminal_pinv(G, get_eps("rcond_svd", get_dtype_jnp("det_eval")))
+
+
+#: :func:`fresh_geminal_inverse` as its own compiled program. A caller that
+#: passes its result to an analytic derivative as ``geminal_inv`` gets the
+#: values of a call without an inverse up to rounding amplified by the
+#: condition number of ``G``, while the derivative program itself contains no
+#: pseudo-inverse (no LAPACK custom call).
+fresh_geminal_inverse_program = jit(fresh_geminal_inverse)
+
+
 @jit
 def _compute_geminal_all_elements(
     geminal_data: Geminal_data,
@@ -4301,7 +5342,7 @@ def _compute_ratio_determinant_part_rank1_update(
         per grid point by construction.
     """
     # Forward A_old_inv and old/new r_up/dn_carts as-is (Principle 3a -- no
-    # parameter rebind). Module-level forwards (compute_det_geminal_all_elements,
+    # parameter rebind). Module-level forwards (compute_det_ratio_geminal_all_elements,
     # compute_orb_api) handle their own use-site casts. Inline arithmetic below
     # casts at the use site (Principle 3b) -- see jnp.dot with A_old_inv.
     # Promotion against the lambda storage dtype
@@ -4315,13 +5356,11 @@ def _compute_ratio_determinant_part_rank1_update(
     num_up = old_r_up_carts.shape[0]
     num_dn = old_r_dn_carts.shape[0]
 
-    # Degenerate cases (no up or no down) fall back to full determinant evaluation.
+    # Degenerate cases (no up or no down) use the whole-determinant ratio.
     if num_up == 0 or num_dn == 0:
-        det_x = compute_det_geminal_all_elements(geminal_data, old_r_up_carts, old_r_dn_carts)
-        det_xp = vmap(compute_det_geminal_all_elements, in_axes=(None, 0, 0))(
-            geminal_data, new_r_up_carts_arr, new_r_dn_carts_arr
+        return vmap(compute_det_ratio_geminal_all_elements, in_axes=(None, None, None, 0, 0))(
+            geminal_data, old_r_up_carts, old_r_dn_carts, new_r_up_carts_arr, new_r_dn_carts_arr
         )
-        return det_xp / det_x
 
     # Which electron moved on each grid? Only one electron moves per grid by construction.
     delta_up = new_r_up_carts_arr - old_r_up_carts
@@ -4442,9 +5481,8 @@ class Det_winv_state:
     own Sherman--Morrison advance chain would compound that chain's rounding
     against the driver's ``A_old_inv`` chain and, amplified by small
     accepted-ratio (``1/rho``) events, diverge from the oracle over
-    production-length hop chains (6.5e-3 in fp64, 4.2e-2 in mixed at 150
-    adversarial hops), inflating the LRDMC hopping rate and exploding hop
-    counts (pinned by ``test_lrdmc_mesh_chain_consistency.py``).  Deriving the weights fresh
+    production-length hop chains, inflating the LRDMC hopping rate and
+    exploding hop counts.  Deriving the weights fresh
     each evaluation keeps the winv ratio kernel's per-candidate speedup while
     making divergence structurally impossible; no advance function exists.
     """
@@ -4803,10 +5841,13 @@ def _compute_ratio_determinant_part_debug(
     old_r_dn_carts = np.asarray(old_r_dn_carts, dtype=dtype_np)
     new_r_up_carts_arr = np.asarray(new_r_up_carts_arr, dtype=dtype_np)
     new_r_dn_carts_arr = np.asarray(new_r_dn_carts_arr, dtype=dtype_np)
+    slogdet_old = _compute_slogdet_geminal_all_elements_debug(geminal_data, old_r_up_carts, old_r_dn_carts)
     return np.array(
         [
-            compute_det_geminal_all_elements(geminal_data, new_r_up_carts, new_r_dn_carts)
-            / compute_det_geminal_all_elements(geminal_data, old_r_up_carts, old_r_dn_carts)
+            _compute_det_ratio_from_slogdet_debug(
+                _compute_slogdet_geminal_all_elements_debug(geminal_data, new_r_up_carts, new_r_dn_carts),
+                slogdet_old,
+            )
             for new_r_up_carts, new_r_dn_carts in zip(new_r_up_carts_arr, new_r_dn_carts_arr, strict=True)
         ]
     )
@@ -4856,7 +5897,26 @@ def _geminal_for_grads_lap(
     return _assemble_geminal_from_orbitals(geminal_data, orb_up, orb_dn)
 
 
-def _grads_lap_from_orbital_tables(
+def _ln_det_laplacian_from_ratio(grad_ln_D: jax.Array, lap_ratio_D: jax.Array) -> jax.Array:
+    r"""Return :math:`\nabla_i^2 \ln D = \nabla_i^2 D / D - \nabla_i \ln D \cdot \nabla_i \ln D` per electron.
+
+    The square is algebraic (no conjugate), as the local-energy ratio requires
+    on complex Bloch orbitals. Near a node (smallest singular value
+    :math:`\sigma` of ``G``) the result is of order :math:`1/\sigma^2` (pole
+    order 2) and carries a rounding error of order ``eps / sigma**2``, which is
+    accurate for this quantity. The kinetic energy is of order
+    :math:`1/\sigma` only: assembling it from this form and adding
+    :math:`|\nabla \ln \Psi|^2` back would cancel the :math:`1/\sigma^2`
+    parts and leave that ``eps / sigma**2`` rounding, an ``eps * cond(G)``
+    relative error that no scale removes. The kinetic energy is therefore
+    assembled from :math:`\nabla_i^2 D / D` directly (``wavefunction.py``,
+    issue #1384).
+    """
+    gx, gy, gz = grad_ln_D[:, 0], grad_ln_D[:, 1], grad_ln_D[:, 2]
+    return -(gx * gx + gy * gy + gz * gz) + lap_ratio_D
+
+
+def _grads_lap_ratio_from_orbital_tables(
     geminal_data: Geminal_data,
     geminal_inverse: jax.Array,
     orb_up: jax.Array,
@@ -4866,7 +5926,12 @@ def _grads_lap_from_orbital_tables(
     grads_dn: jax.Array,
     lap_dn: jax.Array,
 ) -> _GradLapResult:
-    """Assemble determinant log-gradients from precomputed fused tables."""
+    r"""Contract precomputed fused tables into :math:`\nabla_i \ln D` and :math:`\nabla_i^2 D / D`.
+
+    :math:`\nabla_i \ln D = \mathrm{tr}(G^{-1} \nabla_i G)` and
+    :math:`\nabla_i^2 D / D = \mathrm{tr}(G^{-1} \nabla_i^2 G)`; both carry one
+    factor of :math:`G^{-1}` (pole order 1).
+    """
     dtype_jnp = jnp.result_type(get_dtype_jnp("det_grad_lap"), geminal_data._determinant_dtype_jnp)
     tables = _geminal_spatial_derivative_tables(
         geminal_data,
@@ -4888,17 +5953,33 @@ def _grads_lap_from_orbital_tables(
     grad_ln_D_up = grad_ln_D_up_stack.T
     grad_ln_D_dn = grad_ln_D_dn_stack.T
 
-    grad_ln_D_up_x, grad_ln_D_up_y, grad_ln_D_up_z = grad_ln_D_up_stack
-    grad_ln_D_dn_x, grad_ln_D_dn_y, grad_ln_D_dn_z = grad_ln_D_dn_stack
-    lap_ln_D_up = -(
-        grad_ln_D_up_x * grad_ln_D_up_x + grad_ln_D_up_y * grad_ln_D_up_y + grad_ln_D_up_z * grad_ln_D_up_z
-    ) + jnp.einsum("ij,ji->i", geminal_laplacian_up, geminal_inverse)
-    lap_ln_D_dn = -(
-        grad_ln_D_dn_x * grad_ln_D_dn_x + grad_ln_D_dn_y * grad_ln_D_dn_y + grad_ln_D_dn_z * grad_ln_D_dn_z
-    ) + jnp.einsum("ij,ji->i", geminal_inverse, geminal_laplacian_dn)
+    lap_ratio_D_up = jnp.einsum("ij,ji->i", geminal_laplacian_up, geminal_inverse)
+    lap_ratio_D_dn = jnp.einsum("ij,ji->i", geminal_inverse, geminal_laplacian_dn)
 
     n_dn = geminal_data.num_electron_dn
-    return grad_ln_D_up, grad_ln_D_dn[:n_dn], lap_ln_D_up, lap_ln_D_dn[:n_dn]
+    return grad_ln_D_up, grad_ln_D_dn[:n_dn], lap_ratio_D_up, lap_ratio_D_dn[:n_dn]
+
+
+def _grads_lap_from_orbital_tables(
+    geminal_data: Geminal_data,
+    geminal_inverse: jax.Array,
+    orb_up: jax.Array,
+    grads_up: jax.Array,
+    lap_up: jax.Array,
+    orb_dn: jax.Array,
+    grads_dn: jax.Array,
+    lap_dn: jax.Array,
+) -> _GradLapResult:
+    """Assemble determinant log-gradients and log-Laplacians from precomputed fused tables."""
+    grad_ln_D_up, grad_ln_D_dn, lap_ratio_D_up, lap_ratio_D_dn = _grads_lap_ratio_from_orbital_tables(
+        geminal_data, geminal_inverse, orb_up, grads_up, lap_up, orb_dn, grads_dn, lap_dn
+    )
+    return (
+        grad_ln_D_up,
+        grad_ln_D_dn,
+        _ln_det_laplacian_from_ratio(grad_ln_D_up, lap_ratio_D_up),
+        _ln_det_laplacian_from_ratio(grad_ln_D_dn, lap_ratio_D_dn),
+    )
 
 
 @jax.custom_vjp
@@ -5016,12 +6097,25 @@ def _grads_lap_body(
     return _grads_lap_from_orbital_tables(geminal_data, geminal_inverse, *orbital_tables)
 
 
-def _grads_lap_fwd(
+def _grads_lap_ratio_body(
+    geminal_data: Geminal_data,
+    r_up_carts: jax.Array,
+    r_dn_carts: jax.Array,
+    geminal_inverse: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Pure functional core of :func:`_compute_grads_and_laplacian_ratio_Det` (see :func:`_grads_lap_body`)."""
+    geminal_inverse = cast_to_zone(geminal_inverse, "det_grad_lap", geminal_data._determinant_dtype_jnp)
+    orbital_tables = _orbital_value_grad_lap_tables(geminal_data, r_up_carts, r_dn_carts)
+    return _grads_lap_ratio_from_orbital_tables(geminal_data, geminal_inverse, *orbital_tables)
+
+
+def _det_derivative_fwd(
+    tail: Callable[..., _GradLapResult],
     geminal_data: Geminal_data,
     r_up_carts: jax.Array,
     r_dn_carts: jax.Array,
 ) -> tuple[_GradLapResult, tuple[_GeminalLike, jax.Array, jax.Array, jax.Array]]:
-    """Forward pass: compute stable G_inv and primal outputs."""
+    """Forward pass shared by the two determinant derivative custom VJPs: stable G_inv, then ``tail``."""
     dtype_jnp = jnp.result_type(get_dtype_jnp("det_grad_lap"), geminal_data._determinant_dtype_jnp)
     # r_*_carts are only forwarded; do not pre-cast (see
     # ``compute_grads_and_laplacian_ln_Det`` for the rationale).
@@ -5029,20 +6123,25 @@ def _grads_lap_fwd(
     orb_up, _grads_up, _lap_up, orb_dn, _grads_dn, _lap_dn = orbital_tables
     G = _assemble_geminal_from_orbitals(geminal_data, orb_up, orb_dn)
     G_inv_stable = _equilibrated_geminal_pinv(G, get_eps("rcond_svd", dtype_jnp))
-    primals = _grads_lap_from_orbital_tables(geminal_data, G_inv_stable, *orbital_tables)
+    primals = tail(geminal_data, G_inv_stable, *orbital_tables)
     return primals, (geminal_data, r_up_carts, r_dn_carts, G_inv_stable)
 
 
-def _grads_lap_bwd(
+def _det_derivative_bwd(
+    body: Callable[..., _GradLapResult],
     res: tuple[_GeminalLike, jax.Array, jax.Array, jax.Array],
     g: _GradLapResult,
 ) -> tuple[_GeminalLike, jax.Array, jax.Array]:
     r"""Backward pass using the matrix identity ``d(G^{-1}) = -G^{-1} dG G^{-1}``.
 
+    Shared by the two determinant derivative custom VJPs; ``body`` is the pure
+    functional core of the forward output (:func:`_grads_lap_body` or
+    :func:`_grads_lap_ratio_body`).
+
     The gradient has two contributions:
 
     1. **Direct**: ``d/d(\lambda)`` via ``\lambda -> AO matrices -> G_grad/G_lap -> output``.
-       Obtained by differentiating :func:`_grads_lap_body` w.r.t.
+       Obtained by differentiating ``body`` w.r.t.
        all inputs (including ``G_inv_stable`` as an explicit argument).
     2. **Inverse**: ``d/d(\lambda)`` via ``\lambda -> G -> G^{-1} -> output``.
        Obtained by converting ``G_inv_bar -> G_bar`` via
@@ -5065,17 +6164,17 @@ def _grads_lap_bwd(
     geminal_data, r_up_carts, r_dn_carts, G_inv_stable = res
     G_inv_stable = cast_to_zone(G_inv_stable, "det_grad_lap", geminal_data._determinant_dtype_jnp)
 
-    # Step 1: differentiate _grads_lap_body w.r.t. all args.
+    # Step 1: differentiate the body w.r.t. all args.
     # This gives direct gradients (AO path) and G_inv_bar (cotangent for G_inv).
     _, vjp_fn = jax.vjp(
-        _grads_lap_body,
+        body,
         geminal_data,
         r_up_carts,
         r_dn_carts,
         G_inv_stable,
     )
     # Complex Bloch: when the geminal is complex, JAX's
-    # auto-VJP of _grads_lap_body casts the complex intermediate
+    # auto-VJP of the body casts the complex intermediate
     # cotangents to real for the real-input slots (r_up_carts, r_dn_carts).
     # This cast IS the physical Re(de_L/dR) projection of the
     # Hellmann-Feynman force estimator and is
@@ -5103,7 +6202,94 @@ def _grads_lap_bwd(
     return d_geminal, d_r_up_direct + d_r_up_inv, d_r_dn_direct + d_r_dn_inv
 
 
+def _grads_lap_fwd(
+    geminal_data: Geminal_data,
+    r_up_carts: jax.Array,
+    r_dn_carts: jax.Array,
+) -> tuple[_GradLapResult, tuple[_GeminalLike, jax.Array, jax.Array, jax.Array]]:
+    """Forward pass of :func:`compute_grads_and_laplacian_ln_Det`: compute stable G_inv and primal outputs."""
+    return _det_derivative_fwd(_grads_lap_from_orbital_tables, geminal_data, r_up_carts, r_dn_carts)
+
+
+def _grads_lap_bwd(
+    res: tuple[_GeminalLike, jax.Array, jax.Array, jax.Array],
+    g: _GradLapResult,
+) -> tuple[_GeminalLike, jax.Array, jax.Array]:
+    """Backward pass of :func:`compute_grads_and_laplacian_ln_Det` (see :func:`_det_derivative_bwd`)."""
+    return _det_derivative_bwd(_grads_lap_body, res, g)
+
+
 compute_grads_and_laplacian_ln_Det.defvjp(_grads_lap_fwd, _grads_lap_bwd)
+
+
+@jax.custom_vjp
+def _compute_grads_and_laplacian_ratio_Det(
+    geminal_data: Geminal_data,
+    r_up_carts: jax.Array,
+    r_dn_carts: jax.Array,
+) -> tuple[
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+]:
+    r"""Gradients of :math:`\ln|\det G|` and Laplacian ratios :math:`\nabla_i^2 \det G / \det G` per electron.
+
+    .. math::
+
+        \nabla_i \ln|\det G| &= \mathrm{tr}(G^{-1} \nabla_i G) \\
+        \nabla_i^2 \det G / \det G &= \mathrm{tr}(G^{-1} \nabla_i^2 G)
+
+    The determinant input of the kinetic energy. Unlike
+    :func:`compute_grads_and_laplacian_ln_Det`, the second output is not
+    reduced by :math:`|\nabla_i \ln|\det G||^2`, so the kinetic energy can be
+    assembled without subtracting and re-adding that :math:`1/\sigma^2` term
+    near a node (issue #1384). The inverse, the fused orbital tables
+    and the custom VJP (no differentiation through the SVD) are those of
+    :func:`compute_grads_and_laplacian_ln_Det`; its docstring states the
+    pseudo-inverse caveat, which applies here unchanged.
+
+    Args:
+        geminal_data: Geminal parameters and orbital references.
+        r_up_carts: Cartesian coordinates of spin-up electrons with shape ``(N_up, 3)``.
+        r_dn_carts: Cartesian coordinates of spin-down electrons with shape ``(N_dn, 3)``.
+
+    Returns:
+        tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+            - Gradients for spin-up electrons with shape ``(N_up, 3)``.
+            - Gradients for spin-down electrons with shape ``(N_dn, 3)``.
+            - Laplacian ratios for spin-up electrons with shape ``(N_up,)``.
+            - Laplacian ratios for spin-down electrons with shape ``(N_dn,)``.
+    """
+    dtype_jnp = jnp.result_type(
+        get_dtype_jnp("det_grad_lap"),
+        geminal_data._determinant_dtype_jnp,
+    )
+    orbital_tables = _orbital_value_grad_lap_tables(geminal_data, r_up_carts, r_dn_carts)
+    orb_up, _grads_up, _lap_up, orb_dn, _grads_dn, _lap_dn = orbital_tables
+    G = _assemble_geminal_from_orbitals(geminal_data, orb_up, orb_dn)
+    geminal_inverse = _equilibrated_geminal_pinv(G, get_eps("rcond_svd", dtype_jnp))
+    return _grads_lap_ratio_from_orbital_tables(geminal_data, geminal_inverse, *orbital_tables)
+
+
+def _grads_lap_ratio_fwd(
+    geminal_data: Geminal_data,
+    r_up_carts: jax.Array,
+    r_dn_carts: jax.Array,
+) -> tuple[_GradLapResult, tuple[_GeminalLike, jax.Array, jax.Array, jax.Array]]:
+    """Forward pass of :func:`_compute_grads_and_laplacian_ratio_Det`."""
+    return _det_derivative_fwd(_grads_lap_ratio_from_orbital_tables, geminal_data, r_up_carts, r_dn_carts)
+
+
+def _grads_lap_ratio_bwd(
+    res: tuple[_GeminalLike, jax.Array, jax.Array, jax.Array],
+    g: _GradLapResult,
+) -> tuple[_GeminalLike, jax.Array, jax.Array]:
+    """Backward pass of :func:`_compute_grads_and_laplacian_ratio_Det` (see :func:`_det_derivative_bwd`)."""
+    return _det_derivative_bwd(_grads_lap_ratio_body, res, g)
+
+
+_compute_grads_and_laplacian_ratio_Det.defvjp(_grads_lap_ratio_fwd, _grads_lap_ratio_bwd)
 
 
 # ---------------------------------------------------------------------------
@@ -5126,6 +6312,10 @@ def compute_grads_and_laplacian_ln_Det_fast(
 ]:
     """Gradients and Laplacians of ln det G using a precomputed inverse.
 
+    The Laplacian is ``nabla^2 det / det - |nabla ln det|^2`` formed from
+    :func:`_compute_grads_and_laplacian_ratio_Det_fast`; the inverse contract
+    and its warning are those of that function.
+
     Args:
         geminal_data: Geminal parameters and orbital references.
         r_up_carts: Cartesian coordinates of spin-up electrons with shape ``(N_up, 3)``.
@@ -5135,6 +6325,42 @@ def compute_grads_and_laplacian_ln_Det_fast(
 
     Returns:
         Gradients (up/down) and Laplacians (up/down) of ln det G per electron.
+    """
+    grad_ln_D_up, grad_ln_D_dn, lap_ratio_D_up, lap_ratio_D_dn = _compute_grads_and_laplacian_ratio_Det_fast(
+        geminal_data, r_up_carts, r_dn_carts, geminal_inverse
+    )
+    lap_ln_D_up = lap_ratio_D_up - jnp.sum(grad_ln_D_up**2, axis=1)
+    lap_ln_D_dn = lap_ratio_D_dn - jnp.sum(grad_ln_D_dn**2, axis=1)
+    return grad_ln_D_up, grad_ln_D_dn, lap_ln_D_up, lap_ln_D_dn
+
+
+@jit
+def _compute_grads_and_laplacian_ratio_Det_fast(
+    geminal_data: Geminal_data,
+    r_up_carts: jax.Array,
+    r_dn_carts: jax.Array,
+    geminal_inverse: jax.Array,
+) -> tuple[
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+]:
+    """Gradients of ln det G and Laplacian ratios ``nabla^2 det G / det G`` using a precomputed inverse.
+
+    The determinant input of the fast kinetic energy: the second output is
+    ``tr(G^-1 nabla^2 G)``, not reduced by ``|nabla ln det G|^2`` (see
+    :func:`_compute_grads_and_laplacian_ratio_Det`).
+
+    Args:
+        geminal_data: Geminal parameters and orbital references.
+        r_up_carts: Cartesian coordinates of spin-up electrons with shape ``(N_up, 3)``.
+        r_dn_carts: Cartesian coordinates of spin-down electrons with shape ``(N_dn, 3)``.
+        geminal_inverse: Precomputed inverse of the geminal matrix ``G`` at the
+            supplied ``(r_up_carts, r_dn_carts)``.
+
+    Returns:
+        Gradients (up/down) of ln det G and Laplacian ratios (up/down) per electron.
 
     Warning:
         ``geminal_inverse`` **must** equal ``G(r_up_carts, r_dn_carts)^{-1}``
@@ -5190,9 +6416,9 @@ def compute_grads_and_laplacian_ln_Det_fast(
 
     grad_ln_D_up = jnp.einsum("gan,an->ng", ao_up_grads, weights_up)
     grad_ln_D_dn = jnp.einsum("gan,an->ng", ao_dn_grads, weights_dn)
-    lap_ln_D_up = jnp.einsum("an,an->n", ao_matrix_laplacian_up, weights_up) - jnp.sum(grad_ln_D_up**2, axis=1)
-    lap_ln_D_dn = jnp.einsum("an,an->n", ao_matrix_laplacian_dn, weights_dn) - jnp.sum(grad_ln_D_dn**2, axis=1)
-    return grad_ln_D_up, grad_ln_D_dn, lap_ln_D_up, lap_ln_D_dn
+    lap_ratio_D_up = jnp.einsum("an,an->n", ao_matrix_laplacian_up, weights_up)
+    lap_ratio_D_dn = jnp.einsum("an,an->n", ao_matrix_laplacian_dn, weights_dn)
+    return grad_ln_D_up, grad_ln_D_dn, lap_ratio_D_up, lap_ratio_D_dn
 
 
 # ---------------------------------------------------------------------------
@@ -5234,8 +6460,20 @@ class Det_streaming_state:
     geminal_lap_dn: jax.Array
     grad_ln_D_up: jax.Array
     grad_ln_D_dn: jax.Array
-    lap_ln_D_up: jax.Array
-    lap_ln_D_dn: jax.Array
+    # Laplacian ratios nabla^2 det / det = tr(G^-1 nabla^2 G): the kinetic
+    # energy consumes them directly (issue #1384).
+    lap_ratio_D_up: jax.Array
+    lap_ratio_D_dn: jax.Array
+
+    @property
+    def lap_ln_D_up(self) -> jax.Array:
+        """Laplacians of ln det for the up electrons, ``lap_ratio_D_up - |grad_ln_D_up|^2``."""
+        return _ln_det_laplacian_from_ratio(self.grad_ln_D_up, self.lap_ratio_D_up)
+
+    @property
+    def lap_ln_D_dn(self) -> jax.Array:
+        """Laplacians of ln det for the down electrons, ``lap_ratio_D_dn - |grad_ln_D_dn|^2``."""
+        return _ln_det_laplacian_from_ratio(self.grad_ln_D_dn, self.lap_ratio_D_dn)
 
 
 def _det_streaming_finalize(
@@ -5248,9 +6486,11 @@ def _det_streaming_finalize(
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Contract the fast-path ``geminal_*`` fields with ``G_inv``.
 
-    Mirrors the tail of ``compute_grads_and_laplacian_ln_Det_fast`` so the
-    streaming and fresh paths produce bit-comparable results when fed
-    identical ``geminal_*`` and ``G_inv``.
+    Returns the gradients of ln det and the Laplacian ratios
+    ``tr(G^-1 nabla^2 G)``. Mirrors the tail of
+    ``_compute_grads_and_laplacian_ratio_Det_fast`` so the streaming and fresh
+    paths produce bit-comparable results when fed identical ``geminal_*`` and
+    ``G_inv``.
     """
     grad_ln_D_up_stack = jnp.einsum("gij,ji->gi", geminal_grad_up, G_inv)
     grad_ln_D_dn_stack = jnp.einsum("ij,gji->gi", G_inv, geminal_grad_dn)
@@ -5258,19 +6498,12 @@ def _det_streaming_finalize(
     grad_ln_D_up = grad_ln_D_up_stack.T
     grad_ln_D_dn_full = grad_ln_D_dn_stack.T
 
-    grad_ln_D_up_x, grad_ln_D_up_y, grad_ln_D_up_z = grad_ln_D_up_stack
-    grad_ln_D_dn_x, grad_ln_D_dn_y, grad_ln_D_dn_z = grad_ln_D_dn_stack
-
-    lap_ln_D_up = -(
-        grad_ln_D_up_x * grad_ln_D_up_x + grad_ln_D_up_y * grad_ln_D_up_y + grad_ln_D_up_z * grad_ln_D_up_z
-    ) + jnp.einsum("ij,ji->i", geminal_lap_up, G_inv)
-    lap_ln_D_dn_full = -(
-        grad_ln_D_dn_x * grad_ln_D_dn_x + grad_ln_D_dn_y * grad_ln_D_dn_y + grad_ln_D_dn_z * grad_ln_D_dn_z
-    ) + jnp.einsum("ij,ji->i", G_inv, geminal_lap_dn)
+    lap_ratio_D_up = jnp.einsum("ij,ji->i", geminal_lap_up, G_inv)
+    lap_ratio_D_dn_full = jnp.einsum("ij,ji->i", G_inv, geminal_lap_dn)
 
     grad_ln_D_dn = grad_ln_D_dn_full[:n_dn]
-    lap_ln_D_dn = lap_ln_D_dn_full[:n_dn]
-    return grad_ln_D_up, grad_ln_D_dn, lap_ln_D_up, lap_ln_D_dn
+    lap_ratio_D_dn = lap_ratio_D_dn_full[:n_dn]
+    return grad_ln_D_up, grad_ln_D_dn, lap_ratio_D_up, lap_ratio_D_dn
 
 
 @jit
@@ -5339,7 +6572,7 @@ def _init_grads_laplacian_ln_Det_streaming_state(
 
     # Contract with G_inv to expose per-electron gradients and Laplacians.
     G_inv = geminal_inverse.astype(dtype_jnp)
-    grad_ln_D_up, grad_ln_D_dn, lap_ln_D_up, lap_ln_D_dn = _det_streaming_finalize(
+    grad_ln_D_up, grad_ln_D_dn, lap_ratio_D_up, lap_ratio_D_dn = _det_streaming_finalize(
         geminal_grad_up,
         geminal_grad_dn,
         geminal_lap_up,
@@ -5365,8 +6598,8 @@ def _init_grads_laplacian_ln_Det_streaming_state(
         geminal_lap_dn=geminal_lap_dn,
         grad_ln_D_up=grad_ln_D_up,
         grad_ln_D_dn=grad_ln_D_dn,
-        lap_ln_D_up=lap_ln_D_up,
-        lap_ln_D_dn=lap_ln_D_dn,
+        lap_ratio_D_up=lap_ratio_D_up,
+        lap_ratio_D_dn=lap_ratio_D_dn,
     )
 
 
@@ -5416,7 +6649,7 @@ def _advance_sd_grads_laplacian_ln_Det_streaming_state(
         return val, grad, lap
 
     def _finalize(new_state: Det_streaming_state) -> Det_streaming_state:
-        grad_ln_D_up, grad_ln_D_dn, lap_ln_D_up, lap_ln_D_dn = _det_streaming_finalize(
+        grad_ln_D_up, grad_ln_D_dn, lap_ratio_D_up, lap_ratio_D_dn = _det_streaming_finalize(
             new_state.geminal_grad_up,
             new_state.geminal_grad_dn,
             new_state.geminal_lap_up,
@@ -5427,8 +6660,8 @@ def _advance_sd_grads_laplacian_ln_Det_streaming_state(
         return new_state.replace(
             grad_ln_D_up=grad_ln_D_up,
             grad_ln_D_dn=grad_ln_D_dn,
-            lap_ln_D_up=lap_ln_D_up,
-            lap_ln_D_dn=lap_ln_D_dn,
+            lap_ratio_D_up=lap_ratio_D_up,
+            lap_ratio_D_dn=lap_ratio_D_dn,
         )
 
     def _branch_up(_: None) -> Det_streaming_state:
@@ -5582,7 +6815,7 @@ def _advance_grads_laplacian_ln_Det_streaming_state(
         row_lap_dn = jnp.concatenate([row_lap_dn_paired, row_lap_dn_unpaired], axis=0)
         new_geminal_lap_dn = _complex_update.at_set(state.geminal_lap_dn, jnp.s_[moved_index, :], row_lap_dn)
 
-        grad_ln_D_up, grad_ln_D_dn, lap_ln_D_up, lap_ln_D_dn = _det_streaming_finalize(
+        grad_ln_D_up, grad_ln_D_dn, lap_ratio_D_up, lap_ratio_D_dn = _det_streaming_finalize(
             new_geminal_grad_up,
             new_geminal_grad_dn,
             new_geminal_lap_up,
@@ -5602,8 +6835,8 @@ def _advance_grads_laplacian_ln_Det_streaming_state(
             geminal_lap_dn=new_geminal_lap_dn,
             grad_ln_D_up=grad_ln_D_up,
             grad_ln_D_dn=grad_ln_D_dn,
-            lap_ln_D_up=lap_ln_D_up,
-            lap_ln_D_dn=lap_ln_D_dn,
+            lap_ratio_D_up=lap_ratio_D_up,
+            lap_ratio_D_dn=lap_ratio_D_dn,
         )
 
     def _branch_dn(_: None) -> Det_streaming_state:
@@ -5649,7 +6882,7 @@ def _advance_grads_laplacian_ln_Det_streaming_state(
         col_lap_dn = state.ao_up.T @ new_paired_dn_lap_col
         new_geminal_lap_dn = _complex_update.at_set(state.geminal_lap_dn, jnp.s_[:, moved_index], col_lap_dn)
 
-        grad_ln_D_up, grad_ln_D_dn, lap_ln_D_up, lap_ln_D_dn = _det_streaming_finalize(
+        grad_ln_D_up, grad_ln_D_dn, lap_ratio_D_up, lap_ratio_D_dn = _det_streaming_finalize(
             new_geminal_grad_up,
             new_geminal_grad_dn,
             new_geminal_lap_up,
@@ -5671,8 +6904,8 @@ def _advance_grads_laplacian_ln_Det_streaming_state(
             geminal_lap_dn=new_geminal_lap_dn,
             grad_ln_D_up=grad_ln_D_up,
             grad_ln_D_dn=grad_ln_D_dn,
-            lap_ln_D_up=lap_ln_D_up,
-            lap_ln_D_dn=lap_ln_D_dn,
+            lap_ratio_D_up=lap_ratio_D_up,
+            lap_ratio_D_dn=lap_ratio_D_dn,
         )
 
     # Edge case: zero-electron spin sectors collapse the cond.
@@ -6151,14 +7384,40 @@ def _compute_grads_and_laplacian_ln_Det_auto(
 ]:
     """Auto-diff version of grads and laplacian of ln Det.
 
-    Uses autodiff on ln|det(G)| to compute gradients w.r.t. electron positions
-    and per-electron Laplacians.
+    Uses autodiff on ln|det(G)| for a real determinant.  For a complex
+    determinant, differentiates ``log(det(G))`` with respect to the real
+    electron coordinates so the oracle retains both the amplitude and phase
+    derivatives.
     """
     # Forward r_up/dn_carts as-is (Principle 3a -- no parameter rebind). Cast
     # to the det_grad_lap zone at the use site before passing as the
     # differentiation operand to grad/jacfwd (Principle 3b).
-    r_up_z = cast_to_zone(r_up_carts, "det_grad_lap", geminal_data._determinant_dtype_jnp)
-    r_dn_z = cast_to_zone(r_dn_carts, "det_grad_lap", geminal_data._determinant_dtype_jnp)
+    coordinate_dtype = get_dtype_jnp("det_grad_lap")
+    r_up_z = cast_to_zone(r_up_carts, "det_grad_lap", coordinate_dtype)
+    r_dn_z = cast_to_zone(r_dn_carts, "det_grad_lap", coordinate_dtype)
+
+    if np.issubdtype(np.dtype(geminal_data._determinant_dtype_jnp), np.complexfloating):
+
+        def ln_det_fn(r_up: jax.Array, r_dn: jax.Array) -> jax.Array:
+            geminal = compute_geminal_all_elements(geminal_data, r_up, r_dn)
+            geminal = cast_to_zone(geminal, "det_eval", geminal_data._determinant_dtype_jnp)
+            phase, log_abs_det = jnp.linalg.slogdet(geminal)
+            return log_abs_det + jnp.log(phase)
+
+        grad_ln_D_up = jax.jacfwd(ln_det_fn, argnums=0)(r_up_z, r_dn_z)
+        grad_ln_D_dn = jax.jacfwd(ln_det_fn, argnums=1)(r_up_z, r_dn_z)
+
+        def grad_up_fn(r_up: jax.Array) -> jax.Array:
+            return jax.jacfwd(ln_det_fn, argnums=0)(r_up, r_dn_z)
+
+        def grad_dn_fn(r_dn: jax.Array) -> jax.Array:
+            return jax.jacfwd(ln_det_fn, argnums=1)(r_up_z, r_dn)
+
+        jac_up = jax.jacfwd(grad_up_fn)(r_up_z)
+        jac_dn = jax.jacfwd(grad_dn_fn)(r_dn_z)
+        laplacian_ln_D_up = jnp.einsum("ijij->i", jac_up)
+        laplacian_ln_D_dn = jnp.einsum("ijij->i", jac_dn)
+        return grad_ln_D_up, grad_ln_D_dn, laplacian_ln_D_up, laplacian_ln_D_dn
 
     def ln_det_fn(r_up: jax.Array, r_dn: jax.Array) -> jax.Array:
         return compute_ln_det_geminal_all_elements(geminal_data, r_up, r_dn)

@@ -249,7 +249,7 @@ def build_pipeline() -> tuple[
             number_of_walkers=256,
             num_opt_steps=NUM_OPT_STEPS,
             wf_dump_freq=WF_DUMP_FREQ,
-            # Code minimums: 30 warmup measurements and 10 bins.
+            # Recommended minimums (not enforced): 30 warmup measurements and 10 bins.
             num_mcmc_warmup_steps=30,
             num_mcmc_bin_blocks=10,
             pilot_mcmc_steps=50,
@@ -372,7 +372,7 @@ def print_summary_table(
             mcmc_e, mcmc_err = None, None
         mcmc_e_str = format_energy(mcmc_e, mcmc_err)
 
-        # MCMC net time (from output_parser)
+        # MCMC net time (parse_mcmc_output reads jqmc_output.jsonl)
         mcmc_dir = os.path.join(base_dir, f"03_mcmc/w{nw:05d}")
         mcmc_time = parse_mcmc_output(mcmc_dir).net_time_sec
         mcmc_t_str = f"{mcmc_time:.1f}" if mcmc_time is not None else "N/A"
@@ -386,7 +386,7 @@ def print_summary_table(
             lrdmc_e, lrdmc_err = None, None
         lrdmc_e_str = format_energy(lrdmc_e, lrdmc_err)
 
-        # LRDMC net time (from output_parser)
+        # LRDMC net time (parse_lrdmc_output reads jqmc_output.jsonl)
         lrdmc_dir = os.path.join(base_dir, f"04_lrdmc/w{nw:05d}")
         lrdmc_time = parse_lrdmc_output(lrdmc_dir).net_time_sec
         lrdmc_t_str = f"{lrdmc_time:.1f}" if lrdmc_time is not None else "N/A"

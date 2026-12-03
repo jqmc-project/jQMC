@@ -50,7 +50,6 @@ if str(ROOT) not in sys.path:
 
 from gdd.engine.coverage import missing_requirements
 from gdd.engine.pinned_fixtures import fixture_exists
-from gdd.engine.wavefunction_fixtures import classify_cell_metric
 
 CONTRACT_PATH = ROOT / "gdd/ssot/fixtures/wavefunctions.yaml"
 SOURCE_PATH = ROOT / "gdd/ssot/fixtures/sources.yaml"
@@ -454,9 +453,35 @@ def _validate_suite(contract: dict[str, Any], errors: list[str]) -> None:
     # that same authored list added only a manual re-pin when fixtures changed.
 
 
-def _validate_cell_classifier(contract: dict[str, Any], errors: list[str]) -> None:
-    import math
+def _classifier_tolerance_symbols(reference: str) -> dict[str, str]:
+    """Each keyword-only tolerance of the classifier and the module symbol it defaults to (AST, no import).
 
+    ``reference`` is the dotted name of the classifier function.
+    """
+    module, _, function_name = reference.rpartition(".")
+    path = ROOT / f"{module.replace('.', '/')}.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == function_name]
+    if len(functions) != 1:
+        raise ValueError(f"{path.relative_to(ROOT)} must define exactly one {function_name}")
+    assigned = {
+        target.id
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        for target in node.targets
+        if isinstance(target, ast.Name)
+    }
+    symbols: dict[str, str] = {}
+    arguments = functions[0].args
+    for argument, default in zip(arguments.kwonlyargs, arguments.kw_defaults, strict=True):
+        if not isinstance(default, ast.Name) or default.id not in assigned:
+            raise ValueError(f"{function_name}: keyword {argument.arg} must default to a module-level symbol")
+        symbols[argument.arg] = f"{module}.{default.id}"
+    return symbols
+
+
+def _validate_cell_classifier(contract: dict[str, Any], errors: list[str]) -> None:
+    """Table checks only; the classifier's behaviour is tested by pytest."""
     classifier = contract["cell_metric_classifier"]
     periodic_families = set(contract["validity_rules"]["boundary_conditions"]["periodic"]["cell_metric_family"])
     precedence = classifier.get("precedence", [])
@@ -465,43 +490,20 @@ def _validate_cell_classifier(contract: dict[str, Any], errors: list[str]) -> No
         errors.append("cell classifier precedence must contain each periodic metric family exactly once")
     if set(classes) != periodic_families:
         errors.append("cell classifier definitions must contain each periodic metric family exactly once")
-    expected_tolerances = {"length_rtol", "length_atol", "cosine_atol"}
-    tolerances = classifier.get("tolerance_symbols", {})
-    if set(tolerances) != expected_tolerances:
-        errors.append("cell classifier must declare length_rtol, length_atol, and cosine_atol symbols")
-    expected_symbols = {
-        "length_rtol": "gdd.engine.wavefunction_fixtures.CELL_METRIC_LENGTH_RTOL",
-        "length_atol": "gdd.engine.wavefunction_fixtures.CELL_METRIC_LENGTH_ATOL",
-        "cosine_atol": "gdd.engine.wavefunction_fixtures.CELL_METRIC_COSINE_ATOL",
-    }
-    if tolerances != expected_symbols:
-        errors.append("cell classifier tolerance symbols do not name the executable GDD classifier policy")
+    # The reviewed tolerance symbols are the ones in the contract; they must be
+    # the keyword defaults of the classifier the contract names.
+    try:
+        executable_symbols = _classifier_tolerance_symbols(contract["enforcement_map"]["cell_metric_classifier"])
+    except (OSError, SyntaxError, ValueError, KeyError) as exc:
+        errors.append(f"cell classifier: {type(exc).__name__}: {exc}")
+    else:
+        if classifier.get("tolerance_symbols") != executable_symbols:
+            errors.append(
+                "cell classifier tolerance symbols differ from the keyword defaults of the executable classifier: "
+                f"declared={classifier.get('tolerance_symbols')}, executable={executable_symbols}"
+            )
     if classifier.get("implementation_state") != "statically-verified":
         errors.append("cell classifier must remain statically verified")
-    root_three_over_two = math.sqrt(3.0) / 2.0
-    samples = {
-        "cubic": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-        "tetragonal": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 2.0]],
-        "orthorhombic": [[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 3.0]],
-        "hexagonal": [[1.0, 0.0, 0.0], [-0.5, root_three_over_two, 0.0], [0.0, 0.0, 2.0]],
-        "rhombohedral": [
-            [1.0, 0.0, 0.0],
-            [0.5, root_three_over_two, 0.0],
-            [0.5, 1.0 / (2.0 * math.sqrt(3.0)), math.sqrt(2.0 / 3.0)],
-        ],
-        "monoclinic": [[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.5, 0.0, 3.0]],
-        "triclinic": [[1.0, 0.0, 0.0], [0.2, 1.0, 0.0], [0.3, 0.4, 1.0]],
-    }
-    for expected, cell in samples.items():
-        actual = classify_cell_metric(cell)
-        if actual != expected:
-            errors.append(f"cell classifier returned {actual!r} for reviewed {expected!r} metric")
-    try:
-        classify_cell_metric([[0.0, 0.0, 0.0]] * 3)
-    except ValueError:
-        pass
-    else:
-        errors.append("cell classifier must reject singular cells")
 
 
 def _validate_sources(errors: list[str]) -> int:

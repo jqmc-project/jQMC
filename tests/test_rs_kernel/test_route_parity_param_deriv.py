@@ -82,7 +82,7 @@ import pytest
 
 pytestmark = [pytest.mark.with_chdir]
 
-from jqmc._precision import get_tolerance_xla_rust_consistency, precision_policy_snapshot
+from jqmc._precision import get_tolerance_xla_rust_consistency
 from jqmc._setting import (
     MCMC_MIN_STEPS,
 )
@@ -505,7 +505,7 @@ def test_route_parity_complex_basis_opt(pattern, monkeypatch):
 
 
 @pytest.mark.heavy
-@pytest.mark.parametrize("pattern", ["mol_cart_sd_j123", "mol_ecp_cart_j123", "pbc_composite_j123"])
+@pytest.mark.parametrize("pattern", ["mol_cart_sd_j123", "mol_ecp_cart_j123"])
 def test_route_parity_j3_basis_parameter_derivatives(pattern, monkeypatch):
     """Required Rust/XLA comparison for the J3 AO-radial derivatives.
 
@@ -513,8 +513,6 @@ def test_route_parity_j3_basis_parameter_derivatives(pattern, monkeypatch):
     run both legs on JAX and report parity without exercising Rust.  This test
     therefore requires a successful Rust production run, observes the native J3-radial
     methods, and then compares the public O_k and dE_L/dc blocks against the XLA run.
-    The composite row additionally requires child-qualified
-    ``j3_child0_basis_{exp,coeff}`` publication.
     """
     ham = _ham(pattern)
     spy = install_ctx_spy(monkeypatch)
@@ -525,8 +523,8 @@ def test_route_parity_j3_basis_parameter_derivatives(pattern, monkeypatch):
     _assert_blocks_and_values(m_rust, m_jax, ham, f"{pattern}/j3-basis")
 
 
-# main's P01-P15 evidence uses deliberately nonzero leaves, including correlated
-# AGPn occupations and child-qualified composite-J3 radial blocks.  Mirror those
+# main's P01-P13 evidence uses deliberately nonzero leaves, including correlated
+# AGPn occupations.  Mirror those
 # exact scenarios through the production Rust c-parameter assembler so broad tree
 # equality cannot hide an omitted write behind a zero fixture.
 _MAIN_LEAF_FAMILIES = ("ln_Psi", "e_L")
@@ -537,7 +535,6 @@ _MAIN_LEAF_SCENARIOS = (
     "lambda-basis",
     "legacy-jastrow",
     "dtn",
-    "composite-j3",
 )
 
 
@@ -548,7 +545,7 @@ _MAIN_LEAF_SCENARIOS = (
     _MAIN_LEAF_SCENARIOS,
 )
 def test_parameter_leaf_liveness_matches_main_oracle(family, scenario):
-    """Every main P01-P15 leaf is declared, live, and XLA-autograd == Rust."""
+    """Every main P01-P13 leaf is declared, live, and XLA-autograd == Rust."""
     from jqmc import derivatives
     from jqmc.coulomb_potential import icosahedron_sym_mesh_Nv12
     from jqmc.derivatives.bridge import _reduce_c_param_grads
@@ -592,7 +589,6 @@ def test_parameter_leaf_liveness_matches_main_oracle(family, scenario):
             False,
             False,
             True,
-            precision_policy=precision_policy_snapshot(),
         )
         mesh = icosahedron_sym_mesh_Nv12
         native = _rs_native_c_param_grads(
@@ -654,13 +650,6 @@ def test_parameter_leaf_liveness_matches_main_oracle(family, scenario):
             for actual, reference, atol, rtol in compared_by_name.get(name, ()):
                 pairs.append((actual, reference))
                 tolerances.append((atol, rtol))
-        if source_id in {"P14", "P15"}:
-            suffix = "basis_exp" if source_id == "P14" else "basis_coeff"
-            for name, rows in compared_by_name.items():
-                if name.endswith(suffix):
-                    for actual, reference, atol, rtol in rows:
-                        pairs.append((actual, reference))
-                        tolerances.append((atol, rtol))
         assert pairs and len(set(tolerances)) == 1
         atol, rtol = tolerances[0]
         obligation_id = evidence.leaf_obligation_id(family, source_id)
@@ -684,7 +673,6 @@ def test_parameter_leaf_liveness_matches_main_oracle(family, scenario):
 _MAIN_VALIDITY_FAMILIES = ("ln_Psi", "e_L")
 _MAIN_VALIDITY_DISPOSITIONS = (
     "geminal-parameterless-basis",
-    "j3-parameterless-basis",
     "unknown-j1-form",
     "unknown-j2-form",
 )
@@ -720,7 +708,6 @@ def test_parameter_validity_disposition_matches_main(family, disposition):
             False,
             False,
             True,
-            precision_policy=precision_policy_snapshot(),
         )
         mesh = icosahedron_sym_mesh_Nv12
         return _rs_native_c_param_grads(
@@ -805,7 +792,6 @@ def test_v1_potential_independence_native_contract():
             False,
             False,
             True,
-            precision_policy=precision_policy_snapshot(),
         )
         return _rs_native_c_param_grads(
             ctx,
@@ -864,3 +850,145 @@ def test_v1_potential_independence_native_contract():
         exact_pairs=tuple((left[name], right[name]) for name in sorted(left))
         + tuple(zip(geometry_left, geometry_right, strict=True)),
     )
+
+
+def _time_reversal_open_shell_ham(ansatz):
+    """Time-reversal open-shell N (5 up / 2 dn) with J1/J2: an ROHF-type SD or its AGPn.
+
+    The SD keeps its occupied rows only, so the tied down-spin MO block has two rows
+    and the up-spin block five; the AGPn has common-rank channels.
+    """
+    from jqmc.determinant import SD_data
+    from tests.test_jqmc_kernel._grad_fidelity_harness import _build_ham
+    from tests.test_jqmc_kernel.optimizer_metadata_helpers import build_explicit_common_rank_agpn_from_sd
+
+    ham = _build_ham("N_ae_ccpvdz_cart.h5", True)
+    source = ham.wavefunction_data.geminal_data
+    geminal = SD_data.build(num_electron_up=5, num_electron_dn=2, mos_up=source.orb_data_up_spin, time_reversal=True)
+    if ansatz == "agpn":
+        geminal = build_explicit_common_rank_agpn_from_sd(geminal)
+    assert geminal.time_reversal and (geminal.num_electron_up, geminal.num_electron_dn) == (5, 2)
+    ham = ham.replace(wavefunction_data=ham.wavefunction_data.replace(geminal_data=geminal))
+    ham.sanity_check()
+    return ham
+
+
+@pytest.mark.heavy
+@pytest.mark.parametrize("quantity", ["ln_Psi", "e_L"])
+@pytest.mark.parametrize("ansatz", ["sd", "agpn"])
+def test_time_reversal_open_shell_mo_derivative_matches_xla(ansatz, quantity):
+    """Rust tied-MO derivative (folded block and exact sources) == XLA on a time-reversal open shell."""
+    import jqmc_rs
+    from jqmc import derivatives
+    from jqmc.coulomb_potential import icosahedron_sym_mesh_Nv12
+    from jqmc.derivatives.bridge import _collect_c_param_derivative_sources, _reduce_c_param_grads
+    from jqmc.jqmc_mcmc import _rs_native_c_param_grads
+    from tests.test_jqmc_kernel._grad_fidelity_harness import _draw
+
+    ham = _time_reversal_open_shell_ham(ansatz)
+    wf = ham.wavefunction_data
+    rows = (wf.geminal_data.orb_data_up_spin.num_mo, wf.geminal_data.orb_data_dn_spin.num_mo)
+    assert rows == ((5, 2) if ansatz == "sd" else (5, 5))
+    flags = dict.fromkeys(derivatives._PARAM_FLAG_KEYS, False)
+    flags["opt_geminal"] = True
+    blocks = wf.get_variational_blocks(state_token=("rust-tied-mo-parity", 0), **flags)
+    names = {block.name for block in blocks}
+    assert "mo_coefficients_up" in names and "mo_coefficients_dn" not in names
+    r_up, r_dn = _draw(ham, seed=23)
+
+    if quantity == "ln_Psi":
+        grad = derivatives.compute_grad_ln_Psi(ham, r_up, r_dn, flags, analytic=False)["c"]
+    else:
+        grad = derivatives.compute_grad_e_L(ham, r_up, r_dn, jnp.eye(3), flags, analytic=False)["c"]
+    grad = jax.tree_util.tree_map(lambda value: jnp.expand_dims(value, 0), grad)
+    xla_flat = _reduce_c_param_grads(wf, grad, 1, flags)
+    xla_sources = _collect_c_param_derivative_sources(wf, grad, blocks, 1, flags)
+
+    mesh = icosahedron_sym_mesh_Nv12
+
+    def rust(source_blocks):
+        ctx = jqmc_rs.build_obs_ctx(
+            wf.geminal_data, wf.jastrow_data, ham.coulomb_potential_data, False, False, False, False, False, True
+        )
+        return _rs_native_c_param_grads(
+            ctx,
+            ham,
+            [np.asarray(r_up)],
+            [np.asarray(r_dn)],
+            flags,
+            1,
+            quantity=quantity,
+            ecp_flag=False,
+            ecp_w=np.asarray(mesh.weights),
+            ecp_gp=np.asarray(mesh.grid_points),
+            rts_b=[np.eye(3)],
+            complex_twist=False,
+            source_blocks=source_blocks,
+        )
+
+    rust_flat = rust(None)
+    rust_sources = rust(blocks)
+
+    atol, rtol = get_tolerance_xla_rust_consistency(_ZONES, level="strict")
+    # The paired rows carry the down-spin contribution; the reference is live there.
+    assert float(np.max(np.abs(np.asarray(xla_flat["mo_coefficients_up"])[:, :2]))) > 1.0e-12
+    for name in sorted(names):
+        np.testing.assert_allclose(
+            np.asarray(rust_flat[name]),
+            np.asarray(xla_flat[name]),
+            atol=atol,
+            rtol=rtol,
+            err_msg=f"{ansatz}/{quantity}/{name}: folded Rust vs XLA",
+        )
+    for rust_source, xla_source in zip(rust_sources, xla_sources, strict=True):
+        assert rust_source.name == xla_source.name
+        for component in ("direct", "d_p", "d_pbar"):
+            got, reference = getattr(rust_source, component), getattr(xla_source, component)
+            assert (got is None) == (reference is None)
+            if reference is not None:
+                np.testing.assert_allclose(
+                    np.asarray(got),
+                    np.asarray(reference),
+                    atol=atol,
+                    rtol=rtol,
+                    err_msg=f"{ansatz}/{quantity}/{rust_source.name}.{component}: Rust vs XLA source",
+                )
+
+
+@pytest.mark.heavy
+def test_time_reversal_open_shell_mo_optimization_completes_one_step_on_rust():
+    """A one-step ROHF-type SD MO optimization on the CPU (Rust) route completes."""
+    from tests.test_rs_kernel.conftest import assert_native_ran, native_ctx_spy
+
+    ham = _time_reversal_open_shell_ham("sd")
+    sampler = MCMC(
+        hamiltonian_data=ham,
+        num_walkers=4,
+        mcmc_seed=11,
+        random_discretized_mesh=True,
+        Dt=1.0,
+        epsilon_AS=1.0e-6,
+        num_mcmc_per_measurement=2,
+        comput_log_WF_param_deriv=True,
+        comput_e_L_param_deriv=True,
+    )
+    with native_ctx_spy() as counts:
+        sampler.run_optimize(
+            num_mcmc_steps=20,
+            num_opt_steps=1,
+            num_mcmc_warmup_steps=2,
+            num_mcmc_bin_blocks=2,
+            opt_J1_param=False,
+            opt_J2_param=False,
+            opt_J3_param=False,
+            opt_geminal=True,
+            dump_wavefunction=False,
+        )
+    assert_native_ran(counts, "time-reversal open-shell SD optimization")
+    assert sampler.optimization_step_index == 1
+    geminal = sampler.hamiltonian_data.wavefunction_data.geminal_data
+    up = np.asarray(geminal.orb_data_up_spin.mo_coefficients)
+    dn = np.asarray(geminal.orb_data_dn_spin.mo_coefficients)
+    assert up.shape == (5, 15) and dn.shape == (2, 15)
+    assert np.all(np.isfinite(up))
+    assert not np.array_equal(up, np.asarray(ham.wavefunction_data.geminal_data.orb_data_up_spin.mo_coefficients))

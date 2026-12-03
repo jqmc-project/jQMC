@@ -1,0 +1,28 @@
+id: IMPL-WORKFLOW-REMOTE-WORK-DIR-CONTAINMENT-001
+kind: implementation
+name: A work directory maps to the remote workspace only when it lies under the local workspace root by path components
+plain_language: >-
+  For a server machine with machine_type remote, Data_transfer.put_objects, get_objects and
+  remove_objects map a local work directory to the server by its path below the localhost
+  workspace root, joined onto the remote workspace root. A work directory whose path merely
+  contains the local root's path string but lies outside the root by its path components (a
+  sibling whose name starts with the root's name, or a directory whose path contains the whole
+  root path below another directory) is not mapped: put_objects and get_objects, for the whole
+  directory or for listed objects, raise ValueError naming the work directory as not under the
+  local root, and no file or directory changes on either side; remove_objects deletes the
+  matching local files and skips the remote cleanup, so every remote file is left
+  byte-identical. A work directory that is the root itself or is nested below it, also one
+  whose relative path repeats the whole root path, maps to the directory at the same relative
+  path below the remote workspace root: put_objects copies the work directory (whole, or a
+  listed file and directory) there, get_objects copies it back, remove_objects deletes the
+  matching files at every depth on both sides, and nothing else changes on either side. The
+  reference is the file system: every file and directory below the test's temporary directory,
+  read before and after the call, with the remote side served by an in-process paramiko
+  SSH/SFTP server on a socket pair (no network). This is a precision-independent Python
+  workflow contract, judged in full and mixed precision.
+verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001]
+required_evidence:
+- verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
+  nodes:
+  - pytest_node: tests/test_jqmc_workflow/test_transfer_work_dir_containment.py::test_work_dir_outside_the_local_root_by_path_components_is_not_mapped
+  - pytest_node: tests/test_jqmc_workflow/test_transfer_work_dir_containment.py::test_work_dir_under_the_local_root_maps_to_the_same_relative_remote_dir

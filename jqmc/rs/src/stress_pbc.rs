@@ -40,20 +40,22 @@ use numpy::ndarray::{Array2, ArrayView2, Axis};
 use crate::ao_cart_deriv::{pgto_deriv, pgto_derivs, pgto_strain_tables, DerivScreens};
 use crate::atomic_orbital::{compute_pw, compute_pw_value_grad_lap, AosGtoData, AosPwData};
 use crate::data::{JastrowOneBodyData, JastrowTwoBodyData};
-use crate::determinant::{compute_geminal_all_elements, det_sign_lnabs, GeminalData};
+use crate::determinant::{moved_numerator_base, moved_ratio_weighted_inverse, GeminalData};
 use crate::ewald::{inv3, min_image};
-use crate::forces_pbc::J3Extra;
 use crate::jastrow_factor::{min_image_disp, CellInfo};
 use crate::mcmc::wrap_rows;
-use crate::param_grad_el::{det_grad_field, gem_forward};
+use crate::param_grad_el::{det_grad_field_from_fwd, gem_forward_gi};
 
 /// One pgto stress leaf: cart AO leaf, cart coeff block, home-atom map, kernel-atom map.
 pub type StressLeaf = (AosGtoData, Array2<f64>, Vec<usize>, Vec<usize>);
 
-/// PBC det Pulay stress `dln|detG|/deps` (3x3) at a config, jnone. Cotangent =
-/// `gem_forward` wg/gq projected over the pgto leaves (1:1 grad_lnPsi_pbc det part).
+/// PBC det Pulay stress `dln|detG|/deps` (3x3) at a config, jnone, from its geminal forward
+/// `f` (`gem_forward_gi`): cotangent = wg/gq projected over the pgto leaves (1:1
+/// grad_lnPsi_pbc det part). Linear in the forward's inverse: the ratio-weighted inverse
+/// `R G'^{-1}` of a mesh candidate gives `R` times its Pulay stress. A mesh candidate shares
+/// one forward between its drift and this Pulay stress.
 fn pbc_pulay_det(
-    gem: &GeminalData,
+    f: &crate::param_grad_el::GemFwd,
     leaves_up: &[StressLeaf],
     leaves_dn: &[StressLeaf],
     r_up: &ArrayView2<f64>,
@@ -61,7 +63,6 @@ fn pbc_pulay_det(
     cell: &ArrayView2<f64>,
     positions: &ArrayView2<f64>,
 ) -> Array2<f64> {
-    let f = gem_forward(gem, r_up, r_dn);
     let bar_up = f.wg.clone();
     let bar_dn = f.gq.slice(numpy::ndarray::s![0..f.n_dn, ..]).t().to_owned();
     let mut out = Array2::<f64>::zeros((3, 3));
@@ -103,6 +104,8 @@ fn leg_d(l: i64, x: f64) -> (f64, f64) {
 /// (atom I, l, electron e) and mesh point g: explicit `dA/deps` (min-image V_l/P_l/costheta)
 /// + wf-ratio `A*[pulay_mesh + mesh-motion - pulay_base]`, weighted by the det ratio.
 ///   Derivation verified vs jax.grad (RT-fixed quadrature). 1:1 the Python reference.
+///   Each mesh candidate's determinant fields are numerators (`R` times the field) from the
+///   ratio-weighted inverse `R G'^{-1}` off the base inverse (issue #1332, D3).
 #[allow(clippy::too_many_arguments)]
 pub fn grad_v_ecp_nonlocal_strain(
     gem: &GeminalData,
@@ -124,32 +127,24 @@ pub fn grad_v_ecp_nonlocal_strain(
     j1: Option<&JastrowOneBodyData>,
     j2: Option<&JastrowTwoBodyData>,
 ) -> Array2<f64> {
-    use crate::dtn::{compute_dtn_value_in_zone, compute_grads_and_laplacian_dtn};
+    use crate::dtn::{compute_dtn_value, compute_grads_and_laplacian_dtn};
     use crate::jastrow_factor::{
-        compute_jastrow_one_body_in_zone, compute_jastrow_two_body_in_zone, j1_grad_lap_one_spin,
-        j2_grad_lap,
+        compute_jastrow_one_body, compute_jastrow_two_body, j1_grad_lap_one_spin, j2_grad_lap,
     };
-    // The mesh wf ratio `exp(J(R') - J(R))` is formed from two whole values; both are
-    // evaluated in the `jastrow_ratio` zone that owns the ratio, never in `jastrow_eval`
-    // (float32 in mixed), whose rounding of `|J|` the difference would keep (issue #781).
-    const RATIO_ZONE: &str = "jastrow_ratio";
-    let compute_dtn_value =
-        |d: &crate::dtn::JastrowDtnData, ru: &ArrayView2<f64>, rd: &ArrayView2<f64>| {
-            compute_dtn_value_in_zone(d, RATIO_ZONE, ru, rd)
-        };
-    let compute_jastrow_one_body =
-        |o: &JastrowOneBodyData, ru: &ArrayView2<f64>, rd: &ArrayView2<f64>| {
-            compute_jastrow_one_body_in_zone(o, RATIO_ZONE, ru, rd)
-        };
-    let compute_jastrow_two_body =
-        |t: &JastrowTwoBodyData, ru: &ArrayView2<f64>, rd: &ArrayView2<f64>| {
-            compute_jastrow_two_body_in_zone(t, RATIO_ZONE, ru, rd)
-        };
     let inv = inv3(cell);
     let nv = weights.len();
     let n_up = r_up.nrows();
-    let (s0, l0) = det_sign_lnabs(&compute_geminal_all_elements(gem, r_up, r_dn).view());
-    let mut pulay_base = pbc_pulay_det(gem, leaves_up, leaves_dn, r_up, r_dn, cell, positions);
+    // Base `(G, X)` of the ratio-weighted inverses of the mesh candidates.
+    let numerator_base = moved_numerator_base(gem, r_up, r_dn, None);
+    let mut pulay_base = pbc_pulay_det(
+        &gem_forward_gi(gem, r_up, r_dn, None),
+        leaves_up,
+        leaves_dn,
+        r_up,
+        r_dn,
+        cell,
+        positions,
+    );
     // DTN (u+chi) contribution to the wf ratio: J_DTN value ratio + Pulay + drift.
     let jval_base = dtn.map(|d| compute_dtn_value(d, r_up, r_dn));
     if let Some(d) = dtn {
@@ -215,18 +210,28 @@ pub fn grad_v_ecp_nonlocal_strain(
                         m[[i, 2]] = rp[2];
                         (r_up.to_owned(), m)
                     };
-                    let (sm, lm) = det_sign_lnabs(
-                        &compute_geminal_all_elements(gem, &mu.view(), &md.view()).view(),
+                    // `drift` and `pulay_m` are `det_ratio` times the candidate fields (the
+                    // determinant numerators plus `det_ratio` times the Jastrow fields); `jfac`
+                    // is the Jastrow value ratio.
+                    let (det_ratio, num) = moved_ratio_weighted_inverse(
+                        gem,
+                        &numerator_base,
+                        &mu.view(),
+                        &md.view(),
+                        is_up,
+                        i,
                     );
-                    let mut ratio = sm * s0 * (lm - l0).exp();
-                    let (gdu, gdd) = det_grad_field(gem, &mu.view(), &md.view());
+                    let mut jfac = 1.0_f64;
+                    // One forward at `N'` serves the candidate's drift and Pulay stress.
+                    let fwd = gem_forward_gi(gem, &mu.view(), &md.view(), Some(&num.view()));
+                    let (gdu, gdd) = det_grad_field_from_fwd(&fwd);
                     let mut drift = if is_up {
                         [gdu[[i, 0]], gdu[[i, 1]], gdu[[i, 2]]]
                     } else {
                         [gdd[[i, 0]], gdd[[i, 1]], gdd[[i, 2]]]
                     };
                     let mut pulay_m = pbc_pulay_det(
-                        gem,
+                        &fwd,
                         leaves_up,
                         leaves_dn,
                         &mu.view(),
@@ -235,15 +240,14 @@ pub fn grad_v_ecp_nonlocal_strain(
                         positions,
                     );
                     if let Some(d) = dtn {
-                        ratio *= (compute_dtn_value(d, &mu.view(), &md.view())
-                            - jval_base.unwrap())
-                        .exp();
+                        jfac *= (compute_dtn_value(d, &mu.view(), &md.view()) - jval_base.unwrap())
+                            .exp();
                         let (jgu, jgd, _, _) =
                             compute_grads_and_laplacian_dtn(d, &mu.view(), &md.view());
                         for c in 0..3 {
-                            drift[c] += if is_up { jgu[[i, c]] } else { jgd[[i, c]] };
+                            drift[c] += det_ratio * if is_up { jgu[[i, c]] } else { jgd[[i, c]] };
                         }
-                        pulay_m += &dtn_value_strain(d, &mu.view(), &md.view());
+                        pulay_m += &(dtn_value_strain(d, &mu.view(), &md.view()) * det_ratio);
                     }
                     if j1.is_some() || j2.is_some() {
                         let j12_val_m = j1
@@ -251,23 +255,27 @@ pub fn grad_v_ecp_nonlocal_strain(
                             + j2.map_or(0.0, |t| {
                                 compute_jastrow_two_body(t, &mu.view(), &md.view())
                             });
-                        ratio *= (j12_val_m - j12_val_base).exp();
+                        jfac *= (j12_val_m - j12_val_base).exp();
                         if let Some(o) = j1 {
                             let mv = mu.view();
                             let dv = md.view();
                             let (jg, _) = j1_grad_lap_one_spin(o, if is_up { &mv } else { &dv });
                             for c in 0..3 {
-                                drift[c] += jg[[i, c]];
+                                drift[c] += det_ratio * jg[[i, c]];
                             }
                         }
                         if let Some(t) = j2 {
                             let (jgu, jgd, _, _) = j2_grad_lap(t, &mu.view(), &md.view());
                             for c in 0..3 {
-                                drift[c] += if is_up { jgu[[i, c]] } else { jgd[[i, c]] };
+                                drift[c] +=
+                                    det_ratio * if is_up { jgu[[i, c]] } else { jgd[[i, c]] };
                             }
                         }
-                        jastrow_strain(j1, j2, &mu.view(), &md.view(), &mut pulay_m);
+                        let mut js = Array2::<f64>::zeros((3, 3));
+                        jastrow_strain(j1, j2, &mu.view(), &md.view(), &mut js);
+                        pulay_m += &(js * det_ratio);
                     }
+                    let ratio = det_ratio * jfac;
                     let drift_vg = drift[0] * vg[0] + drift[1] * vg[1] + drift[2] * vg[2];
                     let a = vl * ((2 * l + 1) as f64) * pl * weights[v];
                     for c in 0..3 {
@@ -278,11 +286,12 @@ pub fn grad_v_ecp_nonlocal_strain(
                             let da = ((2 * l + 1) as f64)
                                 * weights[v]
                                 * (vlp * pl * rel[c] * rel[d] / nrm + vl * dpl * dcth);
-                            // wf-ratio dln(ratio)/deps = mesh_wf - pulay_base
-                            let mesh_wf = pulay_m[[c, d]] - drift[c] * nrm * vg[d]
-                                + (rel[c] * rel[d] / nrm) * drift_vg;
-                            let dln_ratio = mesh_wf - pulay_base[[c, d]];
-                            out[[c, d]] += ratio * (da + a * dln_ratio);
+                            // `det_ratio` times the wf-ratio dln(ratio)/deps =
+                            // mesh_wf - pulay_base
+                            let r_dln_ratio = pulay_m[[c, d]] - drift[c] * nrm * vg[d]
+                                + (rel[c] * rel[d] / nrm) * drift_vg
+                                - det_ratio * pulay_base[[c, d]];
+                            out[[c, d]] += ratio * da + a * jfac * r_dln_ratio;
                         }
                     }
                 }
@@ -392,42 +401,32 @@ pub(crate) fn pgto_det_stress_side_screened(
     let cm = c_cart.t().dot(bar_orb);
     let r_w = wrap_rows(r, cell, &inv3(cell));
     // Fused contraction (no kernel-rank gradient tables) when the leaf is covered.
-    if std::env::var("JQMC_RS_MESH_TABLES").is_err() {
-        if let Some(geom) =
-            crate::mesh_vgs::ShellGeom::new(cart_aos, home_atom, Some((kernel_atom, positions)))
-        {
-            let cm = cm.as_standard_layout().to_owned();
-            let pts: Vec<[f64; 3]> = (0..r_w.nrows())
-                .map(|k| [r_w[[k, 0]], r_w[[k, 1]], r_w[[k, 2]]])
-                .collect();
-            let w = crate::mesh_vgs::KinWeights {
-                orb: cm.as_slice().unwrap(),
-                lap: None,
-                gou: None,
-                kscale: None,
-            };
-            let mut o = crate::mesh_vgs::KinOut {
-                elec: vec![[0.0; 3]; pts.len()],
-                atom: Vec::new(),
-                strain: Some([[0.0; 3]; 3]),
-            };
-            crate::mesh_vgs::kin_contract(
-                cart_aos,
-                &pts,
-                &w,
-                scr.value,
-                scr.high,
-                Some(&geom),
-                &mut o,
-            );
-            let st = o.strain.unwrap();
-            for c in 0..3 {
-                for d in 0..3 {
-                    out[[c, d]] += st[c][d];
-                }
+    if let Some(geom) =
+        crate::mesh_vgs::ShellGeom::new(cart_aos, home_atom, Some((kernel_atom, positions)))
+    {
+        let cm = cm.as_standard_layout().to_owned();
+        let pts: Vec<[f64; 3]> = (0..r_w.nrows())
+            .map(|k| [r_w[[k, 0]], r_w[[k, 1]], r_w[[k, 2]]])
+            .collect();
+        let w = crate::mesh_vgs::KinWeights {
+            orb: cm.as_slice().unwrap(),
+            lap: None,
+            gou: None,
+            kscale: None,
+        };
+        let mut o = crate::mesh_vgs::KinOut {
+            elec: vec![[0.0; 3]; pts.len()],
+            atom: Vec::new(),
+            strain: Some([[0.0; 3]; 3]),
+        };
+        crate::mesh_vgs::kin_contract(cart_aos, &pts, &w, scr.deriv, Some(&geom), &mut o);
+        let st = o.strain.unwrap();
+        for c in 0..3 {
+            for d in 0..3 {
+                out[[c, d]] += st[c][d];
             }
-            return;
         }
+        return;
     }
     // one fused sweep: kernel-rank grad + its fold (== pgto_grad at the raw electrons)
     let tab = pgto_strain_tables(cart_aos, &r_w.view(), false, false, scr);
@@ -494,57 +493,47 @@ pub(crate) fn pgto_kstress_side_screened(
 ) {
     let r_w = wrap_rows(r, cell, &inv3(cell));
     // Fused contraction (no kernel-rank derivative tables) when the leaf is covered.
-    if std::env::var("JQMC_RS_MESH_TABLES").is_err() {
-        if let Some(geom) =
-            crate::mesh_vgs::ShellGeom::new(cart_aos, home_atom, Some((kernel_atom, positions)))
-        {
-            let std_c = |a: Array2<f64>| a.as_standard_layout().to_owned();
-            let cm_orb = std_c(c_cart.t().dot(bar_orb));
-            let cm_lap = std_c(c_cart.t().dot(bar_lap));
-            let cm_gou = bar_gou.map(|bg| {
+    if let Some(geom) =
+        crate::mesh_vgs::ShellGeom::new(cart_aos, home_atom, Some((kernel_atom, positions)))
+    {
+        let std_c = |a: Array2<f64>| a.as_standard_layout().to_owned();
+        let cm_orb = std_c(c_cart.t().dot(bar_orb));
+        let cm_lap = std_c(c_cart.t().dot(bar_lap));
+        let cm_gou = bar_gou.map(|bg| {
+            [
+                std_c(c_cart.t().dot(&bg[0])),
+                std_c(c_cart.t().dot(&bg[1])),
+                std_c(c_cart.t().dot(&bg[2])),
+            ]
+        });
+        let pts: Vec<[f64; 3]> = (0..r_w.nrows())
+            .map(|k| [r_w[[k, 0]], r_w[[k, 1]], r_w[[k, 2]]])
+            .collect();
+        let w = crate::mesh_vgs::KinWeights {
+            orb: cm_orb.as_slice().unwrap(),
+            lap: Some(cm_lap.as_slice().unwrap()),
+            gou: cm_gou.as_ref().map(|g| {
                 [
-                    std_c(c_cart.t().dot(&bg[0])),
-                    std_c(c_cart.t().dot(&bg[1])),
-                    std_c(c_cart.t().dot(&bg[2])),
+                    g[0].as_slice().unwrap(),
+                    g[1].as_slice().unwrap(),
+                    g[2].as_slice().unwrap(),
                 ]
-            });
-            let pts: Vec<[f64; 3]> = (0..r_w.nrows())
-                .map(|k| [r_w[[k, 0]], r_w[[k, 1]], r_w[[k, 2]]])
-                .collect();
-            let w = crate::mesh_vgs::KinWeights {
-                orb: cm_orb.as_slice().unwrap(),
-                lap: Some(cm_lap.as_slice().unwrap()),
-                gou: cm_gou.as_ref().map(|g| {
-                    [
-                        g[0].as_slice().unwrap(),
-                        g[1].as_slice().unwrap(),
-                        g[2].as_slice().unwrap(),
-                    ]
-                }),
-                kscale: None,
-            };
-            let mut o = crate::mesh_vgs::KinOut {
-                elec: vec![[0.0; 3]; pts.len()],
-                atom: Vec::new(),
-                strain: Some([[0.0; 3]; 3]),
-            };
-            crate::mesh_vgs::kin_contract(
-                cart_aos,
-                &pts,
-                &w,
-                scr.value,
-                scr.high,
-                Some(&geom),
-                &mut o,
-            );
-            let st = o.strain.unwrap();
-            for c in 0..3 {
-                for d in 0..3 {
-                    out[[c, d]] += st[c][d];
-                }
+            }),
+            kscale: None,
+        };
+        let mut o = crate::mesh_vgs::KinOut {
+            elec: vec![[0.0; 3]; pts.len()],
+            atom: Vec::new(),
+            strain: Some([[0.0; 3]; 3]),
+        };
+        crate::mesh_vgs::kin_contract(cart_aos, &pts, &w, scr.deriv, Some(&geom), &mut o);
+        let st = o.strain.unwrap();
+        for c in 0..3 {
+            for d in 0..3 {
+                out[[c, d]] += st[c][d];
             }
-            return;
         }
+        return;
     }
     // ONE fused sweep for every field below (kernel rank + folds).
     let tab = pgto_strain_tables(cart_aos, &r_w.view(), bar_gou.is_some(), true, scr);
@@ -1434,7 +1423,7 @@ struct DistStrain {
 /// `g_pos` and every other electron at its configuration position: the moved row of
 /// [`crate::dtn::dtn_drift_move_delta`] is `dtn_drift_row(new) - dtn_drift_row(old)` (the
 /// same u / chi / f terms that touch `g_idx`, in the same per-term arithmetic), without the
-/// other electrons' rows. fp64 lane (the caller keeps the full delta under an f32 policy).
+/// other electrons' rows.
 pub(crate) fn dtn_drift_row(
     d: &crate::dtn::JastrowDtnData,
     r_up: &ArrayView2<f64>,
@@ -2195,16 +2184,8 @@ pub fn j3_pbc_kstress(
         home_atom,
         kernel_atom,
         positions,
-        None,
-        true,
         out,
     )
-}
-
-/// Vertically stack the GTO block over the PW block in `gto_first` order.
-fn stack_rows(gto: &Array2<f64>, pw: &Array2<f64>, gto_first: bool) -> Array2<f64> {
-    let (top, bot) = if gto_first { (gto, pw) } else { (pw, gto) };
-    numpy::ndarray::concatenate(Axis(0), &[top.view(), bot.view()]).unwrap()
 }
 
 /// Per-electron **weighted** [`j3_pbc_kstress`] (S' masked J3 kinetic). J3 is
@@ -2226,44 +2207,18 @@ pub fn j3_pbc_kstress_w(
     home_atom: &[usize],
     kernel_atom: &[usize],
     positions: &ArrayView2<f64>,
-    pw: Option<J3Extra<'_>>,
-    gto_first: bool,
     out: &mut Array2<f64>,
 ) {
     let n_up_w = r_up.nrows();
     let w_up: Option<Vec<f64>> = w.map(|w| w[0..n_up_w].to_vec());
     let w_dn: Option<Vec<f64>> = w.map(|w| w[n_up_w..].to_vec());
-    // COMPOSITE (pgto(+)pw) J3: append the PW child's value/grad/lap to the AO basis in
-    // gto_first order (j_matrix couples all rows through the cotangents). PW value is
-    // strain-INVARIANT (fractional coords fixed under affine strain), so only its lap
-    // (`pw_lap_stress`) + gradient (`pw_gou_stress`) fields respond; the pGTO block goes
-    // through `pgto_kstress_side` as before. `pw = None` => byte-identical single leaf. A
-    // B-spline child (`J3Extra::Bspline`) is strain-invariant in value too (see below).
-    let num_gto = t_mol.nrows();
-    let num_pw = pw.map_or(0, |p| p.num_ao());
-    let gto0 = if gto_first { 0 } else { num_pw };
-    let pw0 = if gto_first { num_gto } else { 0 };
     let basis = |r: &ArrayView2<f64>| -> (Array2<f64>, [Array2<f64>; 3], Array2<f64>) {
         let dv = pgto_derivs(cart_j3, r, cell, true, true, false);
         let ag = t_mol.dot(dv.val.as_ref().unwrap());
         let g = &dv.grad;
         let gog = [t_mol.dot(&g[0]), t_mol.dot(&g[1]), t_mol.dot(&g[2])];
         let log = t_mol.dot(dv.lap.as_ref().unwrap());
-        match pw {
-            None => (ag, gog, log),
-            Some(pw) => {
-                let (pv, pgx, pgy, pgz, pl) = pw.vgl(r);
-                (
-                    stack_rows(&ag, &pv, gto_first),
-                    [
-                        stack_rows(&gog[0], &pgx, gto_first),
-                        stack_rows(&gog[1], &pgy, gto_first),
-                        stack_rows(&gog[2], &pgz, gto_first),
-                    ],
-                    stack_rows(&log, &pl, gto_first),
-                )
-            }
-        }
+        (ag, gog, log)
     };
     let (a_up, go_u, lo_u) = basis(r_up);
     let (a_dn, go_d, lo_d) = basis(r_dn);
@@ -2340,19 +2295,13 @@ pub fn j3_pbc_kstress_w(
     };
     let bar_a_up = bar_a(&bcoef_u, &ku, &m.dot(&bcoef_d_sum), n_up);
     let bar_a_dn = bar_a(&bcoef_d, &kd, &m.t().dot(&bcoef_u_sum), n_dn);
-    // GTO block: value (bar_A) + lap (bar_lO) + gou (bar_gO) field strain through the cart
-    // J3 leaf. Slice the composite cotangents to the gto row range [gto0, gto0+num_gto).
-    let g_rows = |x: &Array2<f64>| {
-        x.slice(numpy::ndarray::s![gto0..gto0 + num_gto, ..])
-            .to_owned()
-    };
-    let g_rows3 = |x: &[Array2<f64>; 3]| [g_rows(&x[0]), g_rows(&x[1]), g_rows(&x[2])];
+    // Value (bar_A) + lap (bar_lO) + gou (bar_gO) field strain through the cart J3 leaf.
     pgto_kstress_side(
         cart_j3,
         t_mol,
-        &g_rows(&bar_a_up),
-        &g_rows(&blo_u),
-        Some(&g_rows3(&bgo_u)),
+        &bar_a_up,
+        &blo_u,
+        Some(&bgo_u),
         r_up,
         cell,
         home_atom,
@@ -2363,9 +2312,9 @@ pub fn j3_pbc_kstress_w(
     pgto_kstress_side(
         cart_j3,
         t_mol,
-        &g_rows(&bar_a_dn),
-        &g_rows(&blo_d),
-        Some(&g_rows3(&bgo_d)),
+        &bar_a_dn,
+        &blo_d,
+        Some(&bgo_d),
         r_dn,
         cell,
         home_atom,
@@ -2373,31 +2322,6 @@ pub fn j3_pbc_kstress_w(
         positions,
         out,
     );
-    // PW block: value strain-invariant (skip bar_A); lap field `2*kappa_c*kappa_d*val` and
-    // gradient field `d(grad_d)/deps` respond via the reciprocal-vector metric response.
-    // A B-spline child (pGTO(+)B-spline) takes the same lap/grad field responses through its
-    // t-space metric (`bspline_ao_kstress`, the AO-rank core of the determinant
-    // `bspline_kstress_side`).
-    if let Some(extra) = pw {
-        let p_rows = |x: &Array2<f64>| {
-            x.slice(numpy::ndarray::s![pw0..pw0 + num_pw, ..])
-                .to_owned()
-        };
-        let sides = [(&blo_u, &bgo_u, r_up.view()), (&blo_d, &bgo_d, r_dn.view())];
-        for (blo, bgo, r) in sides {
-            let r = &r;
-            let cm_gou = [p_rows(&bgo[0]), p_rows(&bgo[1]), p_rows(&bgo[2])];
-            match extra {
-                J3Extra::Pw(pw) => {
-                    pw_lap_stress(pw, &p_rows(blo), r, out);
-                    pw_gou_stress(pw, &cm_gou, r, out);
-                }
-                J3Extra::Bspline(bs) => {
-                    bspline_ao_kstress(bs, &p_rows(blo), Some(&cm_gou), r, out);
-                }
-            }
-        }
-    }
 }
 
 /// PBC J3 **value** strain `d(lnJ3)/deps` (3x3). The J3 value cotangent on the AO
@@ -2416,20 +2340,9 @@ pub fn j3_pbc_value_strain(
     home_atom: &[usize],
     kernel_atom: &[usize],
     positions: &ArrayView2<f64>,
-    pw: Option<J3Extra<'_>>,
-    gto_first: bool,
     out: &mut Array2<f64>,
 ) {
-    let num_gto = t_mol.nrows();
-    let num_pw = pw.map_or(0, |p| p.num_ao());
-    let gto0 = if gto_first { 0 } else { num_pw };
-    let basis = |r: &ArrayView2<f64>| {
-        let gto = t_mol.dot(&pgto_deriv(cart_j3, r, cell, (0, 0, 0)));
-        match pw {
-            None => gto,
-            Some(pw) => stack_rows(&gto, &pw.value(r), gto_first),
-        }
-    };
+    let basis = |r: &ArrayView2<f64>| t_mol.dot(&pgto_deriv(cart_j3, r, cell, (0, 0, 0)));
     let a_up = basis(r_up);
     let a_dn = basis(r_dn);
     let orb = a_up.nrows();
@@ -2457,16 +2370,10 @@ pub fn j3_pbc_value_strain(
         };
     let coef_up = coef(&a_up, &ku, &m_s_dn);
     let coef_dn = coef(&a_dn, &kd, &mt_s_up);
-    let gto_rows = |x: &Array2<f64>| {
-        x.slice(numpy::ndarray::s![gto0..gto0 + num_gto, ..])
-            .to_owned()
-    };
-    // Plane-wave AO values are invariant under the affine strain convention, but their
-    // rows still change the J3 cotangent on the atom-centred GTO rows through j_matrix.
     pgto_det_stress_side(
         cart_j3,
         t_mol,
-        &gto_rows(&coef_up),
+        &coef_up,
         r_up,
         cell,
         home_atom,
@@ -2477,7 +2384,7 @@ pub fn j3_pbc_value_strain(
     pgto_det_stress_side(
         cart_j3,
         t_mol,
-        &gto_rows(&coef_dn),
+        &coef_dn,
         r_dn,
         cell,
         home_atom,
@@ -2763,28 +2670,24 @@ pub fn bspline_kstress_side(
     out: &mut Array2<f64>,
 ) {
     use crate::determinant::matmul;
-    let bs = orb
-        .bspline
-        .as_ref()
-        .expect("bspline_kstress_side: not a B-spline leaf");
-    // Cotangent -> B-spline AO rank via the B-spline MO block (the composite-safe slice; == the
-    // full C for a pure B-spline). `None` MO => raw-AO passthrough.
-    let block = orb.bspline_mo_block();
-    let proj = |bar: &Array2<f64>| -> Array2<f64> {
-        match &block {
-            Some(c) => matmul(&c.t(), &bar.view()),
-            None => bar.clone(),
-        }
-    };
-    let cm_lap = proj(bar_lap);
-    let has_gou = bar_gou.is_some_and(|bg| bg.iter().any(|m| m.iter().any(|&x| x != 0.0)));
-    let cm_gou = if has_gou {
-        let bg = bar_gou.unwrap();
-        Some([proj(&bg[0]), proj(&bg[1]), proj(&bg[2])])
-    } else {
-        None
-    };
-    bspline_ao_kstress(bs, &cm_lap, cm_gou.as_ref(), r, out);
+    for (child, bs) in orb.bspline_children() {
+        let block = orb.child_coeff_block(child);
+        let proj = |bar: &Array2<f64>| -> Array2<f64> {
+            match &block {
+                Some(c) => matmul(&c.t(), &bar.view()),
+                None => bar.clone(),
+            }
+        };
+        let cm_lap = proj(bar_lap);
+        let has_gou = bar_gou.is_some_and(|bg| bg.iter().any(|m| m.iter().any(|&x| x != 0.0)));
+        let cm_gou = if has_gou {
+            let bg = bar_gou.unwrap();
+            Some([proj(&bg[0]), proj(&bg[1]), proj(&bg[2])])
+        } else {
+            None
+        };
+        bspline_ao_kstress(bs, &cm_lap, cm_gou.as_ref(), r, out);
+    }
 }
 
 /// AO-rank B-spline KINETIC stress accumulation: the metric (inv, N) response of the
@@ -2884,13 +2787,6 @@ pub fn grad_t_bspline_dcell(
     use crate::determinant::matmul;
     let (gj_up, gj_dn) = crate::param_grad_el::jastrow_grads(jastrow, j3_orb, j3_jm, r_up, r_dn);
     let rev = crate::param_grad_el::geminal_reverse(gem, r_up, r_dn, &gj_up, &gj_dn);
-    // Cotangent -> AO rank: cm = CT*bar (identity passthrough when no MO).
-    let proj = |orb: &crate::determinant::OrbData, bar: &Array2<f64>| -> Array2<f64> {
-        match &orb.mo_coefficients {
-            Some(c) => matmul(&c.t(), &bar.view()),
-            None => bar.clone(),
-        }
-    };
     let dot = |a: &Array2<f64>, b: &Array2<f64>| -> f64 {
         a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
     };
@@ -2900,23 +2796,30 @@ pub fn grad_t_bspline_dcell(
                 bar_g: &[Array2<f64>; 3],
                 r: &ArrayView2<f64>|
      -> f64 {
-        let bs = orb
-            .bspline
-            .as_ref()
-            .expect("grad_t_bspline_dcell: orbital is not a B-spline leaf");
-        let (dv, dgx, dgy, dgz, dl) = bs.value_grad_lap_dcell(r, dcell);
-        let cm_orb = proj(orb, bar_orb);
-        let cm_lap = proj(orb, bar_lap);
-        let mut s = dot(&cm_orb, &dv) + dot(&cm_lap, &dl);
-        if bar_g.iter().any(|m| m.iter().any(|&x| x != 0.0)) {
-            let cmg = [
-                proj(orb, &bar_g[0]),
-                proj(orb, &bar_g[1]),
-                proj(orb, &bar_g[2]),
-            ];
-            s += dot(&cmg[0], &dgx) + dot(&cmg[1], &dgy) + dot(&cmg[2], &dgz);
-        }
-        s
+        orb.bspline_children()
+            .map(|(child, bs)| {
+                let (dv, dgx, dgy, dgz, dl) = bs.value_grad_lap_dcell(r, dcell);
+                let block = orb.child_coeff_block(child);
+                let child_proj = |bar: &Array2<f64>| -> Array2<f64> {
+                    match &block {
+                        Some(c) => matmul(&c.t(), &bar.view()),
+                        None => bar.clone(),
+                    }
+                };
+                let cm_orb = child_proj(bar_orb);
+                let cm_lap = child_proj(bar_lap);
+                let mut s = dot(&cm_orb, &dv) + dot(&cm_lap, &dl);
+                if bar_g.iter().any(|m| m.iter().any(|&x| x != 0.0)) {
+                    let cmg = [
+                        child_proj(&bar_g[0]),
+                        child_proj(&bar_g[1]),
+                        child_proj(&bar_g[2]),
+                    ];
+                    s += dot(&cmg[0], &dgx) + dot(&cmg[1], &dgy) + dot(&cmg[2], &dgz);
+                }
+                s
+            })
+            .sum()
     };
     side(
         &gem.orb_up,
@@ -2938,7 +2841,8 @@ pub fn grad_t_bspline_dcell(
 /// lies on the sphere of the strained electron-nucleus distance), so the rotation
 /// average is the exact strain derivative of the angular integral; no grid-stretch
 /// term. jnone (dtn=None). Returns the periodic NN ECP non-local stress
-/// `d(Sum V_nl)/deps (3x3)`.
+/// `d(Sum V_nl)/deps (3x3)`. Each mesh candidate's determinant fields are numerators from
+/// the ratio-weighted inverse `R G'^{-1}` off the base inverse (issue #1332, D3).
 #[allow(clippy::too_many_arguments)]
 pub fn grad_v_ecp_nonlocal_strain_gfmc(
     gem: &GeminalData,
@@ -2961,8 +2865,17 @@ pub fn grad_v_ecp_nonlocal_strain_gfmc(
     let inv = inv3(cell);
     let nv = weights.len();
     let n_up = r_up.nrows();
-    let (s0, l0) = det_sign_lnabs(&compute_geminal_all_elements(gem, r_up, r_dn).view());
-    let pulay_base = pbc_pulay_det(gem, leaves_up, leaves_dn, r_up, r_dn, cell, positions);
+    // Base `(G, X)` of the ratio-weighted inverses of the mesh candidates.
+    let numerator_base = moved_numerator_base(gem, r_up, r_dn, None);
+    let pulay_base = pbc_pulay_det(
+        &gem_forward_gi(gem, r_up, r_dn, None),
+        leaves_up,
+        leaves_dn,
+        r_up,
+        r_dn,
+        cell,
+        positions,
+    );
     let uniq: Vec<usize> = {
         let mut u: Vec<usize> = nucleus_index.iter().map(|&x| x as usize).collect();
         u.sort_unstable();
@@ -3047,18 +2960,25 @@ pub fn grad_v_ecp_nonlocal_strain_gfmc(
                         m[[i, 2]] = rp[2];
                         (r_up.to_owned(), m)
                     };
-                    let (sm, lm) = det_sign_lnabs(
-                        &compute_geminal_all_elements(gem, &mu.view(), &md.view()).view(),
+                    // numerators: `ratio` times the moved drift row and the Pulay stress.
+                    let (ratio, num) = moved_ratio_weighted_inverse(
+                        gem,
+                        &numerator_base,
+                        &mu.view(),
+                        &md.view(),
+                        is_up,
+                        i,
                     );
-                    let ratio = sm * s0 * (lm - l0).exp();
-                    let (gdu, gdd) = det_grad_field(gem, &mu.view(), &md.view());
+                    // One forward at `N'` serves the candidate's drift and Pulay stress.
+                    let fwd = gem_forward_gi(gem, &mu.view(), &md.view(), Some(&num.view()));
+                    let (gdu, gdd) = det_grad_field_from_fwd(&fwd);
                     let drift = if is_up {
                         [gdu[[i, 0]], gdu[[i, 1]], gdu[[i, 2]]]
                     } else {
                         [gdd[[i, 0]], gdd[[i, 1]], gdd[[i, 2]]]
                     };
                     let pulay_m = pbc_pulay_det(
-                        gem,
+                        &fwd,
                         leaves_up,
                         leaves_dn,
                         &mu.view(),
@@ -3075,10 +2995,10 @@ pub fn grad_v_ecp_nonlocal_strain_gfmc(
                             let da = ((2 * l + 1) as f64)
                                 * weights[v]
                                 * (vlp * pl * rel[c] * rel[d] / nrm + vl * dpl * dcth);
-                            let mesh_wf = pulay_m[[c, d]] - drift[c] * nrm * vg[d]
-                                + (rel[c] * rel[d] / nrm) * drift_vg;
-                            let dln_ratio = mesh_wf - pulay_base[[c, d]];
-                            out[[c, d]] += ratio * (da + a * dln_ratio);
+                            let r_dln_ratio = pulay_m[[c, d]] - drift[c] * nrm * vg[d]
+                                + (rel[c] * rel[d] / nrm) * drift_vg
+                                - ratio * pulay_base[[c, d]];
+                            out[[c, d]] += ratio * da + a * r_dln_ratio;
                         }
                     }
                 }

@@ -15,7 +15,7 @@ required_evidence:
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_twist_geminal_driver_twins.py::test_twist_geminal_mcmc_matches_debug_twin
     executable_checks:
-      d8-n-150:
+      pair-n-150:
         site: tests/test_jqmc_kernel/test_twist_geminal_driver_twins.py::_assert_walk#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -31,7 +31,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-MEDIUM-ZERO-001
-      d8-n-151:
+      pair-n-151:
         site: tests/test_jqmc_kernel/test_twist_geminal_driver_twins.py::_assert_walk#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -80,7 +80,7 @@ required_evidence:
     - {case: sd_untied}
   - pytest_node: tests/test_jqmc_kernel/test_twist_geminal_driver_twins.py::test_twist_geminal_gfmc_matches_debug_twin
     executable_checks:
-      d8-n-152:
+      pair-n-152:
         site: tests/test_jqmc_kernel/test_twist_geminal_driver_twins.py::_assert_walk#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -96,7 +96,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-MEDIUM-ZERO-001
-      d8-n-153:
+      pair-n-153:
         site: tests/test_jqmc_kernel/test_twist_geminal_driver_twins.py::_assert_walk#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:

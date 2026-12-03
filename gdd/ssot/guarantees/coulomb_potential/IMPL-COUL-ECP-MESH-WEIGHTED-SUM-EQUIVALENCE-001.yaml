@@ -11,9 +11,19 @@ plain_language: >-
   All comparisons use the strict zone policy of the AO, determinant and Jastrow zones.
   The cases are molecular ECP H2 and N2 with J1, J2 and J3, periodic Gamma Li with J1, J2 and J3, and complex-twist
   H2 with complex weights. Full and mixed are judged separately.
+  The ECP parameter source derivatives.one_move_mesh.dV_ecp_dc_fast equals the per-configuration recompute
+  sum_g W_g [O_k(r'_g) - O_k(r)] of the source-form O_k, real and imaginary parts of every leaf, for a twist
+  determinant (Li k=1/4) with the real periodic J3 pGTO basis that a twist average shares, where the weights are
+  complex; the imaginary part of the J3 basis exponent block is nonzero. Full only, strict zone policy of the AO,
+  Jastrow, determinant and local-energy zones; its mixed side is judged by NUM-ORBITAL-ELEMENTARY-DERIVATIVE-MIXED-FIDELITY-001.
 verdict_methods:
 - VM-IMPL-ROUTE-PARITY-001
 required_evidence:
 - verdict_method: VM-IMPL-ROUTE-PARITY-001
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_one_move_mesh_weighted_sums.py::test_weighted_mesh_sums_match_dense_fields
+  - pytest_node: tests/test_jqmc_kernel/test_jqmc_derivatives.py::test_twist_real_j3_ecp_c_source_matches_per_config_recompute
+    required_precision_modes:
+    - full
+    required_parameter_cases:
+    - {}

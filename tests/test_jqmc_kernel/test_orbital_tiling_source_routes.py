@@ -66,6 +66,8 @@ from tests.test_rs_kernel._rs_fixtures import draw_well_conditioned_cfg
 
 pytestmark = [pytest.mark.heavy, pytest.mark.without_chdir]
 _ROOT = Path(__file__).parents[1]
+# The QE pgto+bspline route runs these checks from
+# tests/test_rs_kernel/test_orbital_tiling_pgto_bspline.py, under the native precision policy.
 _BACKENDS = [("qe", "pw"), ("qe", "bspline"), ("qe", "pgto"), ("qe", "pgto+pw"), ("trexio", "sphe"), ("trexio", "cart")]
 
 
@@ -133,9 +135,12 @@ def _active_jastrow(ham, family):
 
 def _reference(ham, backend):
     sd = ham.wavefunction_data.geminal_data
-    builder = {"pw": explicit_supercell_pw, "bspline": explicit_supercell_bspline, "pgto+pw": explicit_supercell_composite}.get(
-        backend, explicit_supercell_pgto
-    )
+    builder = {
+        "pw": explicit_supercell_pw,
+        "bspline": explicit_supercell_bspline,
+        "pgto+pw": explicit_supercell_composite,
+        "pgto+bspline": explicit_supercell_composite,
+    }.get(backend, explicit_supercell_pgto)
     plain = SD_data.build(
         num_electron_up=sd.num_electron_up,
         num_electron_dn=sd.num_electron_dn,
@@ -218,7 +223,7 @@ def test_six_source_routes_energy_force_stress(tmp_path, source, backend, mode, 
                 assert all(
                     block.backend._image_truncation_tol <= TILING_PGTO_IMAGE_TRUNCATION_ATOL for block in provider.blocks
                 )
-        if backend == "pgto+pw":
+        if backend in ("pgto+pw", "pgto+bspline"):
             # Neither a zero residual nor a zero GTO component may masquerade
             # as coverage of a composite source conversion.
             for provider in (
@@ -230,6 +235,8 @@ def test_six_source_routes_energy_force_stress(tmp_path, source, backend, mode, 
                     assert pgto.num_ao > 0 and pw.num_ao > 0
                     assert np.linalg.norm(block.coefficients[:, : pgto.num_ao]) > atol
                     assert np.linalg.norm(block.coefficients[:, pgto.num_ao :]) > atol
+                    if backend == "pgto+bspline":
+                        assert np.linalg.norm(np.asarray(pw.spline_coefficients)) > atol
         plain = _reference(ham, backend)
         up, dn = draw_well_conditioned_cfg(ham, seed=31 + index, scale=0.6)
         actual, wanted = _energy_components(ham, up, dn), _energy_components(plain, up, dn)

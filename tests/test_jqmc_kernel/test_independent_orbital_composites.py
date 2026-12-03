@@ -120,7 +120,7 @@ def test_geminal_and_as_use_independent_orbital_values(pattern):
 @pytest.mark.parametrize("pattern", _J3_PATTERNS)
 @pytest.mark.gdd_electron_configuration(mode="required", position_source="seeded-random")
 def test_j3_uses_independent_orbital_values(pattern):
-    """AO/MO J3 equals independent NumPy orbital values and explicit pair sums on all 12 J3 canonical inputs.
+    """AO J3 equals independent NumPy orbital values and explicit pair sums on all 12 J3 canonical inputs.
 
     No files are read. Preserve each canonical wavefunction's orbital/spin/cell
     signature and seed-864 normal(scale=0.6) electron configuration without
@@ -169,7 +169,7 @@ def test_independent_ao_values_preserve_active_precision(pattern):
 def test_independent_composites_reject_production_operand_fault(monkeypatch, target):
     """A perturbed production orbital/geminal cannot move the independent composite reference with it.
 
-    On canonical 007 (AGP/PW with MO J3), scale only the first orbital row or
+    On canonical 007 (AGP/PW with a pGTO J3), scale only the first orbital row or
     first geminal entry by 1.01 in the actual callable used by production.
     Baseline same-mode comparison must pass first, then the same comparison
     must fail, while the independent reference remains bit-identical. The
@@ -183,7 +183,7 @@ def test_independent_composites_reject_production_operand_fault(monkeypatch, tar
         module, name = determinant, "compute_AOs"
         reference_function = lambda: determinant._compute_geminal_all_elements_debug(wf.geminal_data, r_up, r_dn)
     elif target == "jastrow":
-        module, name = jastrow_factor, "compute_MOs"
+        module, name = jastrow_factor, "compute_AOs"
         reference_function = lambda: jastrow_factor._compute_Jastrow_three_body_debug(
             wf.jastrow_data.jastrow_three_body_data, r_up, r_dn
         )

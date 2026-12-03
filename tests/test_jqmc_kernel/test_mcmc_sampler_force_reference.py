@@ -43,12 +43,15 @@ from tests.test_rs_kernel.conftest import assert_native_ran, assert_no_native_ra
 from tests.test_rs_kernel.test_gfmc_projection import _backend_env
 
 
+_RUST_FP64_ONLY = pytest.mark.skip_mixed_precision(
+    reason="the Rust route computes in fp64 only; mixed precision on it is refused",
+    alternative_guarantee_ref="IMPL-DRVH-RUST-ROUTE-MIXED-REFUSAL-001",
+)
+
 pytestmark = [pytest.mark.heavy, pytest.mark.without_chdir]
 
 
-@pytest.mark.parametrize("backend", ["xla", "rust"])
-@pytest.mark.parametrize("use_swct", [False, True])
-def test_mcmc_sampler_force_buffers_match_primal_derivatives(backend, use_swct):
+def _mcmc_sampler_force_buffers_match_primal_derivatives(backend, use_swct):
     """Every measured MCMC force component equals AD of the same sampled primal input.
 
     Committed H2_ae_ccpvdz_cart.h5: molecular AE Cartesian-GTO SD with one
@@ -104,3 +107,16 @@ def test_mcmc_sampler_force_buffers_match_primal_derivatives(backend, use_swct):
         assert_native_ran(counts, "MCMC sampler force reference")
     else:
         assert_no_native_ran(counts, "MCMC sampler force reference")
+
+
+@pytest.mark.parametrize("use_swct", [False, True])
+def test_mcmc_sampler_force_buffers_match_primal_derivatives(use_swct):
+    """XLA route of ``_mcmc_sampler_force_buffers_match_primal_derivatives``."""
+    _mcmc_sampler_force_buffers_match_primal_derivatives(backend="xla", use_swct=use_swct)
+
+
+@_RUST_FP64_ONLY
+@pytest.mark.parametrize("use_swct", [False, True])
+def test_mcmc_sampler_force_buffers_match_primal_derivatives_rust(use_swct):
+    """Rust route of ``_mcmc_sampler_force_buffers_match_primal_derivatives``; the Rust route computes in fp64 only."""
+    _mcmc_sampler_force_buffers_match_primal_derivatives(backend="rust", use_swct=use_swct)

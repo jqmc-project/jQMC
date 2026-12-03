@@ -20,7 +20,7 @@ required_evidence:
 - verdict_method: VM-IMPL-BACKEND-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_fast_cut_derivative_screen_high_l.py::test_fast_cut_ao_derivative_screen_absolute_for_high_angular_momentum
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases: [{}]
     executable_checks:
       fast-cut-ao-derivatives-high-l-vs-closed-form:
@@ -30,4 +30,3 @@ required_evidence:
         reference: {role: independent-closed-form-ao-grad-lap, expression: ref}
         precision:
           full: {policy: CMP-XLA-RUST-STRICT-001, zones: [ao_grad_lap]}
-          mixed: {policy: CMP-XLA-RUST-STRICT-001, zones: [ao_grad_lap]}

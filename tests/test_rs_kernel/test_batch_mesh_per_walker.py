@@ -27,19 +27,9 @@ rotation:
 Non-vacuity is asserted per observable: the XLA value obtained when every
 walker uses walker 0's rotation (exactly what a walker-index defect computes)
 must differ from the per-walker reference beyond the comparison tolerance.
-Full and mixed precision are judged separately with the dedicated XLA--Rust
-consistency tolerances already used by the per-walker observable suite.
-
-dE_L/dc (issue #717): full precision compares native and XLA directly. In mixed
-precision each route is compared, at the same budget, with an independently
-rebuilt full-precision reference: the XLA route evaluated on a Hamiltonian
-reloaded under the full policy from the serialized full-precision input
-(``full_source_hamiltonian_factory`` + ``mixed_vs_full``), at the same walkers
-and rotations. The mixed values come from a Hamiltonian reloaded under the mixed
-policy from the same source. Native and XLA evaluate the fp32 Jastrow drift with
-separate implementations, so their mixed values can differ by twice one route's
-fp32 error while each route stays within its budget of the fp64 value; comparing
-each route with fp64 also identifies which route is wrong.
+The comparisons use the dedicated XLA--Rust consistency tolerances already used
+by the per-walker observable suite; dE_L/dc (issue #717) compares native and XLA
+directly.
 """
 
 # Copyright (C) 2024- Kosuke Nakano
@@ -84,7 +74,7 @@ import pytest
 jax.config.update("jax_enable_x64", True)
 
 import jqmc_rs
-from jqmc._precision import get_tolerance_xla_rust_consistency, is_mixed_precision_enabled, precision_policy_snapshot
+from jqmc._precision import get_tolerance_xla_rust_consistency, is_mixed_precision_enabled
 from jqmc._setting import ATOL_PYTHON_FP64_LOOSE, RTOL_PYTHON_FP64_ZERO
 from jqmc.derivatives import assemble
 from jqmc.derivatives.bridge import _MASK_DEFAULTS, _reduce_c_param_grads
@@ -97,9 +87,6 @@ from jqmc.jqmc_mcmc import (
     _jit_vmap_generate_RTs,
     _rs_native_c_param_grads,
 )
-from tests._precision_fidelity import mixed_vs_full
-from tests.test_rs_kernel._native_precision_fidelity import full_source_hamiltonian_factory
-from tests.test_rs_kernel._rs_fixtures import rs_energy_ham
 from tests.test_rs_kernel.test_mcmc_observables import _geminal_inv, _ham, _is_complex, _walker_batch
 
 pytestmark = [pytest.mark.with_chdir]
@@ -214,7 +201,6 @@ def _c_param_grads(ham, ru_b, rd_b, rts, mask):
         want_force=True,
         want_gfmc=False,
         want_param_deriv=True,
-        precision_policy=precision_policy_snapshot(),
     )
     param_ctx = _RsComplexPdCtx(wf.geminal_data, wf.jastrow_data, cp, ctx) if cplx else ctx
     native = _rs_native_c_param_grads(
@@ -267,7 +253,6 @@ def test_native_batch_entries_use_each_walkers_rotated_mesh(pattern):
         want_force=True,
         want_gfmc=False,
         want_param_deriv=True,
-        precision_policy=precision_policy_snapshot(),
     )
 
     # ---- e_L ----------------------------------------------------------------
@@ -325,11 +310,7 @@ def test_native_batch_entries_use_each_walkers_rotated_mesh(pattern):
         _assert_parts_close(stress, ref_eps, atol, rtol, f"{pattern} HF stress")
 
     # ---- dE_L/dc through the production assembler --------------------------
-    # Full: direct native-vs-XLA parity. Mixed: each route against an independently
-    # rebuilt full-precision (fp64) reference of the same serialized input and the same
-    # walkers / rotations, at the same budget (#717). Two separate fp32 implementations
-    # of the Jastrow drift differ by up to twice one route's fp32 error, so comparing them
-    # with each other cannot tell which route is wrong; each route against fp64 can.
+    # Direct native-vs-XLA parity.
     if cplx:
         # Fixed positions and quadrature allow the strict parity policy here.
         atol, rtol = get_tolerance_xla_rust_consistency(_ZONES_GRAD, level="strict")
@@ -354,21 +335,5 @@ def test_native_batch_entries_use_each_walkers_rotated_mesh(pattern):
             assert np.isfinite(got).all(), f"{pattern} {block}: non-finite native derivative"
             _assert_detects_shared_mesh(ref_c[block], shared_c[block], atol, rtol, f"{pattern} dE_L/dc block={block}")
 
-    if not is_mixed_precision_enabled():
-        for block in blocks:
-            _assert_parts_close(native_c[block], ref_c[block], atol, rtol, f"{pattern} dE_L/dc block={block}")
-        return
-
-    mixed, full = mixed_vs_full(
-        full_source_hamiltonian_factory(lambda: rs_energy_ham(pattern)),
-        lambda fresh: _c_param_grads(fresh, ru_b, rd_b, rts, mask),
-        configure_native=jqmc_rs.configure_native_precision,
-        native_policy_snapshot=jqmc_rs.native_precision_support,
-    )
-    mixed_native, mixed_xla = mixed
-    full_native, full_xla = full
-    assert set(mixed_native) == set(mixed_xla) == set(full_native) == set(full_xla) == set(blocks)
     for block in blocks:
-        assert np.isfinite(full_xla[block]).all(), f"{pattern} {block}: non-finite fp64 reference"
-        for route, value in (("native", mixed_native[block]), ("XLA", mixed_xla[block])):
-            _assert_parts_close(value, full_xla[block], atol, rtol, f"{pattern} mixed {route} dE_L/dc vs fp64 block={block}")
+        _assert_parts_close(native_c[block], ref_c[block], atol, rtol, f"{pattern} dE_L/dc block={block}")

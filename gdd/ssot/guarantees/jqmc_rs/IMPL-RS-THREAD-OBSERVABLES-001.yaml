@@ -19,7 +19,7 @@ required_evidence:
 - verdict_method: VM-IMPL-ROUTE-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_native_thread_values.py::test_molecular_native_observables_match_across_thread_counts
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {filename: H2_ae_ccpvdz_cart.h5}
     - {filename: water_ccecp_ccpvqz.h5}
@@ -34,9 +34,8 @@ required_evidence:
           required_values: [energy, force-R, force-up, force-down, pulay-R, pulay-up, pulay-down]
         precision:
           full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, det_eval, wf_eval, wf_kinetic, coulomb, jastrow_eval]}
-          mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, det_eval, wf_eval, wf_kinetic, coulomb, jastrow_eval]}
   - pytest_node: tests/test_rs_kernel/test_native_thread_values.py::test_periodic_native_observables_match_across_thread_counts
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {filename: lithium.h5}
     - {filename: lithium_k025.h5}
@@ -51,4 +50,3 @@ required_evidence:
           required_values: [energy, force-R, force-up, force-down, pulay-R, pulay-up, pulay-down, stress, stress-pulay]
         precision:
           full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, det_eval, wf_eval, wf_kinetic, coulomb, jastrow_eval]}
-          mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, det_eval, wf_eval, wf_kinetic, coulomb, jastrow_eval]}

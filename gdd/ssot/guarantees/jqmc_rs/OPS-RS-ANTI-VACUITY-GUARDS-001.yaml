@@ -2,7 +2,7 @@ id: OPS-RS-ANTI-VACUITY-GUARDS-001
 kind: operational
 name: Anti-vacuity guards of the Rust evidence set
 plain_language: 'No capability gate or skip/xfail conversion can silently drop Rust evidence, mutation controls prove the
-  detectors fire, the imported extension matches Rust/build/generator/central-setting inputs, compiled numerical policies equal their central Python literals, Rust test budgets cannot introduce local literals, and production
+  detectors fire, the imported extension matches Rust/build/generator/central-setting inputs, compiled numerical policies equal their central Python literals, a literal tolerance passed to a named Rust test comparator is rejected, and production
   drivers use no optimized-away asserts (operational set closure).'
 verdict_methods:
 - VM-OPS-SET-CLOSURE-001
@@ -13,10 +13,9 @@ required_evidence:
   - pytest_node: tests/test_rs_kernel/test_no_capability_gates.py::test_no_capability_gate_expression_reappears
   - pytest_node: tests/test_rs_kernel/test_no_capability_gates.py::test_guard_detects_a_reintroduced_gate
   - pytest_node: tests/test_rs_kernel/test_no_capability_gates.py::test_rs_tests_do_not_turn_exceptions_into_skip_or_xfail
-  - pytest_node: tests/test_rs_kernel/test_no_capability_gates.py::test_rust_route_predicate_detector_catches_a_new_gate
   - pytest_node: tests/test_rs_kernel/test_mutation_b_dropped_block.py::test_baseline_block_set_is_complete
   - pytest_node: tests/test_rs_kernel/test_mutation_b_dropped_block.py::test_dropping_a_return_block_is_detected
-  - pytest_node: tests/test_gdd_simplification/test_rust_central_settings.py::test_rust_inline_budget_cli_rejects_literals_and_aliases
+  - pytest_node: tests/test_gdd_simplification/test_rust_central_settings.py::test_literal_tolerance_of_a_named_rust_comparator_is_rejected
   - pytest_node: tests/test_gdd_simplification/test_rust_central_settings.py::test_native_setting_generator_preserves_literal_binary64_bits
   - pytest_node: tests/test_rs_kernel/test_build_identity.py::test_source_tree_is_present
   - pytest_node: tests/test_rs_kernel/test_build_identity.py::test_imported_extension_matches_current_source

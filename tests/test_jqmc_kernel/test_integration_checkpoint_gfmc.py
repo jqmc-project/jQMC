@@ -63,6 +63,12 @@ from jqmc.jastrow_factor import (
 from jqmc.trexio_wrapper import read_trexio_file
 from jqmc.wavefunction import Wavefunction_data
 
+
+_RUST_FP64_ONLY = pytest.mark.skip_mixed_precision(
+    reason="the Rust route computes in fp64 only; mixed precision on it is refused",
+    alternative_guarantee_ref="IMPL-DRVH-RUST-ROUTE-MIXED-REFUSAL-001",
+)
+
 # ---------------------------------------------------------------------------
 # Test parameters
 # ---------------------------------------------------------------------------
@@ -306,11 +312,7 @@ def test_gfmc_rejects_invalid_alat(tmp_path, driver_name, boundary, alat):
             type(driver).load_from_hdf5(merged, rank=0)
 
 
-@pytest.mark.light
-@pytest.mark.parametrize("job_type", ["lrdmc-tau", "lrdmc-bra"])
-@pytest.mark.parametrize("rust_on_cpu", [pytest.param("1", id="rust"), pytest.param("0", id="xla")])
-@pytest.mark.parametrize("alat", [pytest.param(0.0, id="zero"), pytest.param(-0.3, id="negative")])
-def test_lrdmc_cli_rejects_nonpositive_alat(tmp_path, job_type, rust_on_cpu, alat):
+def _lrdmc_cli_rejects_nonpositive_alat(tmp_path, job_type, rust_on_cpu, alat):
     """The console entry refuses a non-positive lattice spacing on both backends and writes no checkpoint.
 
     A native lrdmc-tau projection that never returns at ``alat = 0`` would hang,
@@ -358,6 +360,23 @@ alat = {alat}
     assert completed.returncode != 0, completed.stdout
     assert "alat must be finite and > 0" in completed.stderr, completed.stderr[-2000:]
     assert not (tmp_path / "restart.h5").exists()
+
+
+@pytest.mark.light
+@pytest.mark.parametrize("job_type", ["lrdmc-tau", "lrdmc-bra"])
+@pytest.mark.parametrize("alat", [pytest.param(0.0, id="zero"), pytest.param(-0.3, id="negative")])
+def test_lrdmc_cli_rejects_nonpositive_alat(tmp_path, job_type, alat):
+    """XLA route of ``_lrdmc_cli_rejects_nonpositive_alat``."""
+    _lrdmc_cli_rejects_nonpositive_alat(tmp_path=tmp_path, job_type=job_type, rust_on_cpu="0", alat=alat)
+
+
+@_RUST_FP64_ONLY
+@pytest.mark.light
+@pytest.mark.parametrize("job_type", ["lrdmc-tau", "lrdmc-bra"])
+@pytest.mark.parametrize("alat", [pytest.param(0.0, id="zero"), pytest.param(-0.3, id="negative")])
+def test_lrdmc_cli_rejects_nonpositive_alat_rust(tmp_path, job_type, alat):
+    """Rust route of ``_lrdmc_cli_rejects_nonpositive_alat``; the Rust route computes in fp64 only."""
+    _lrdmc_cli_rejects_nonpositive_alat(tmp_path=tmp_path, job_type=job_type, rust_on_cpu="1", alat=alat)
 
 
 @pytest.mark.light

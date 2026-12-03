@@ -75,6 +75,32 @@ substituted tests.
 5. Commit the authored changes; leave generated Markdown and bindings out
    of Git.
 
+## Declared execution lanes
+
+The lanes a registered test owes come from declarations, checked by table.
+Nothing is inferred from a test name, a file name, a reason text or a call.
+
+| Declaration | Where | Meaning |
+| --- | --- | --- |
+| neither precision marker | | owes full and mixed precision |
+| `skip_mixed_precision(reason, alternative_guarantee_ref=...)` | test, class, module `pytestmark` or `pytest.param` | owes full precision only; the reference names an existing guarantee that owes mixed precision, unless the case is one of the reviewed full-only entries |
+| `skip_full_precision(reason)` | same | owes mixed precision only |
+| `required_execution_profiles` | guarantee registration | `[{name: serial, world_size: 1}]` (the default) or `[{name: mpi, world_size: 2}]` |
+| `skip_serial`, `mpi_only` | test, class or module | require the MPI profile |
+| `skip_mpi` | test, class or module | refuses the MPI profile |
+| `gdd_electron_configuration(mode, position_source, reason)` | test, class, module or `pytest.param` | rendered documentation only: `mode` is `required` or `not-required` (with a reason), `position_source` is `explicit`, `seeded-random` or `production-driver-generated` |
+
+Both precision markers together are refused. Marker names are matched
+exactly; a decorator bound to a module-level `pytest.mark` name counts. Every
+registration of one test declares the same execution profile, and a test file
+with an MPI profile must be listed in `MPI2_FILES` of
+`scripts/ci_mpi2_files.py`, the test files the CI runs under `mpirun -np 2`.
+
+The derived bindings record each test's concrete cases, registered sources,
+declared lanes and an inventory of its source decision sites (asserts, raise
+guards, comparator calls and comparison-helper calls with their execution
+scope). Authored `executable_checks` bind to those sites exactly.
+
 ## Running the checks locally
 
 The repository's `.pre-commit-config.yaml` runs the GDD checks as commit
@@ -88,8 +114,8 @@ hooks once `pre-commit install` has been run:
   medium-tolerance sites, symbol ownership and bound comparisons.
 - `gdd-deleted-path-hooks` runs the same checks when a commit only deletes a
   GDD input.
-- `no-inline-tolerances-in-tests` rejects numerical tolerance literals in
-  tests and production comparisons.
+- `no-inline-tolerances-in-tests` rejects a numeric literal in a tolerance
+  keyword or tolerance slot of a comparator call, in tests and production.
 
 The same commands can be run directly:
 
@@ -115,12 +141,21 @@ text, adding a skip, or loosening an effective tolerance is reported and the
 check stays red; such a change needs its own review before it is merged.
 Adding evidence, adding a requirement, tightening a tolerance, or renaming
 an ordinary helper needs no count, digest, order or symbol-list update.
+A skip is a declaration that is compared exactly with the base: a
+`pytest.skip`, `pytest.xfail` or `pytest.importorskip` name, a
+`pytest.mark.skip`, `skipif`, `xfail` or `skip_mixed_precision` mark, or a
+decorator, `pytestmark` element or `pytest.param` mark that is a module-level
+name bound to one of those marks. A skip reached in any other way is judged
+by review.
 
 ## Enforced properties
 
 - **Mapping:** authored registrations against discovered tests, with the
-  actual pytest and Cargo collections. Pure GDD framework self-tests are
-  checked separately; the `jqmc_workflow` package is outside the scope.
+  actual pytest and Cargo collections. A test is identified by its fully
+  qualified definition `file::Class::function`, so a registration never
+  covers the same function name in another class. Pure GDD framework
+  self-tests are checked separately; the `jqmc_workflow` package is outside
+  the scope.
 - **Required conditions:** declared parameter, precision, execution and
   fixture interactions must be covered. Separate cases cannot be combined
   to pretend that one required interaction was exercised.
@@ -139,8 +174,12 @@ an ordinary helper needs no count, digest, order or symbol-list update.
   The table is `global_enforcement` in
   `gdd/ssot/schemas/guarantee-ledger-governed.v1.yaml`. A ledger's
   `enforcement_map` names only a check specific to that ledger.
-- **Central tolerances:** numerical tolerance literals are forbidden in
-  tests and production comparisons; values come from `jqmc/_setting.py`.
+- **Central tolerances:** tolerance values come from `jqmc/_setting.py`.
+  The static check rejects a numeric literal in a tolerance keyword (`atol`,
+  `rtol`, `abs`, `rel`, `decimal`, `maxulp`, ...) or in the tolerance slot of
+  a listed comparator, a literal tolerance argument of a named Rust test
+  comparator, and a NaN-agreement opt-in outside the reviewed allowlist. A
+  bound written in any other form is judged by the test and by review.
 - **Execution:** every collected required case must pass setup, call and
   teardown in its required precision, profile and MPI ranks. Missing cases
   and unexpected skips are not successes.

@@ -20,8 +20,8 @@ plain_language: >-
   non-zero non-local term per O: 3.2e-10 Ha). The exact (non-FAST) mesh never cuts. The test-only hook
   JQMC_RS_GFMC_ECP_NO_RADIAL_CUT disables the cut for an A/B comparison. Evidence: on the water ccECP fixture, six
   seeded wide configurations with random mesh rotations, the single-configuration FAST LRDMC local energy with and
-  without the cut (tmove and dltmove): the kept and dropped pair counts (jqmc_rs.gfmc_route_counters indices 70 and
-  71) equal those of an independent NumPy evaluation of |v_t| and the uncut run counts none; for tmove, |delta e_L|
+  without the cut (tmove and dltmove): the kept and dropped pair counts (jqmc_rs.gfmc_route_counters indices 67 and
+  68) equal those of an independent NumPy evaluation of |v_t| and the uncut run counts none; for tmove, |delta e_L|
   and |delta b_L| are within B (wavefunction ratios evaluated independently by jqmc.wavefunction) plus the central
   reduction-order pair, and B is within the EPS bound; pairs with 0 < |v_t| < EPS are dropped and pairs are kept.
   Full and mixed are judged separately.
@@ -30,7 +30,7 @@ required_evidence:
 - verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_gfmc_fast_ecp_radial_cut.py::test_gfmc_fast_ecp_radial_cut_within_a_posteriori_bound
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {pattern: mol_ecp_sphe_j12, dltmove: false}
     - {pattern: mol_ecp_sphe_j12, dltmove: true}

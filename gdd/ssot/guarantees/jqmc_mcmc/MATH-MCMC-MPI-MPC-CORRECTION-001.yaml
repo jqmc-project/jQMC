@@ -1,0 +1,27 @@
+id: MATH-MCMC-MPI-MPC-CORRECTION-001
+kind: mathematical
+name: Two-rank MCMC MPC correction and MPC energy against a raw-ensemble jackknife
+plain_language: >-
+  Two actual MPI ranks, each holding ten fixed time slices of three unequal walkers with
+  their own weights, real or complex local energies and explicit real per-walker
+  MPC-minus-Ewald differences dV (the ranks differ), must give get_dE_mpc mean and error and
+  get_E_mpc mean and error equal to an independent reference. The reference deletes one
+  (rank, time block, walker) cell from the concatenated ensemble of both ranks, normalizes
+  sum(w v) / sum(w) over the remaining cells with v = dV and v = e_L + dV (real part), and
+  returns the replicate mean and sqrt((M-1)/M sum (r - mean)^2); it uses no production
+  helper and no collective. Warmup and block counts 0/4 and 1/3, real and complex energies,
+  and both precision modes are required. Deterministic values are compared on every rank at
+  same-mode local_energy strict tolerances, not statistical confidence bands. This is
+  stored-buffer aggregation, not sampling or MPC potential correctness.
+verdict_methods: [VM-MATH-REFERENCE-001]
+required_evidence:
+- verdict_method: VM-MATH-REFERENCE-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_mpc_correction_mpi.py::test_mcmc_mpi_mpc_correction_matches_raw_ensemble_jackknife
+    required_execution_profiles: [{name: mpi, world_size: 2}]
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {complex_values: false, warmup: 0, bins: 4}
+    - {complex_values: false, warmup: 1, bins: 3}
+    - {complex_values: true, warmup: 0, bins: 4}
+    - {complex_values: true, warmup: 1, bins: 3}

@@ -9,9 +9,10 @@ driver / assemble actually branch on:
 
   * ``jit_ao_serveable`` -- the jit-bridge may only serve the AO leaves in
     ``SUPPORTED_AO_TYPES_JIT``; other leaves route through the eager dispatch.
-  * ``_orb_no_radial_basis`` / ``_j3_basis_opt_orb_ok`` -- the assemble J3
-    basis-opt guard uses these with ``SUPPORTED_J3_BASIS_OPT_AO``,
-    ``NO_BASIS_PARAM_AO``, and ``COMPOSITE_BASIS_OPT_GTO_AO`` to distinguish a
+  * ``_j3_basis_opt_orb_ok`` -- the assemble J3 basis-opt guard checks the
+    GTO/pGTO J3 leaf against ``SUPPORTED_J3_BASIS_OPT_AO``.
+  * ``_orb_no_radial_basis`` -- the geminal basis-opt guard uses it with
+    ``NO_BASIS_PARAM_AO`` and ``COMPOSITE_BASIS_OPT_GTO_AO`` to distinguish a
     legitimately empty basis gradient from an unsupported radial basis.
 
 Analytic coverage is not tracked here. It is checked behaviorally through strict
@@ -53,20 +54,14 @@ the assemble module at import time.
 
 from __future__ import annotations
 
-from logging import getLogger
-
 from jqmc.atomic_orbital import AOs_base_data
 from jqmc.hamiltonians import Hamiltonian_data
 from jqmc.molecular_orbital import MOs_data
-
-logger = getLogger("jqmc").getChild(__name__)
 
 # Extended by assemble at import time. AO types outside the JIT-safe set use the
 # eager analytic dispatch.
 SUPPORTED_AO_TYPES_JIT: set[str] = set()
 # AO leaf types whose J3 radial exponent/coefficient gradients are analytic.
-# MO-backed leaves are unwrapped by _j3_basis_opt_orb_ok. Composite leaves use
-# COMPOSITE_BASIS_OPT_GTO_AO with parameter-free PW/B-spline siblings.
 SUPPORTED_J3_BASIS_OPT_AO: set[str] = set()
 SUPPORTS_FAST: bool = False
 SUPPORTS_NONORTHO: bool = True
@@ -120,37 +115,25 @@ def _orb_no_radial_basis(orb_data: AOs_base_data | MOs_data) -> bool:
     return all(t in NO_BASIS_PARAM_AO for t in _ao_type_names(aos))
 
 
-def _j3_basis_opt_orb_ok(orb_data: AOs_base_data | MOs_data) -> bool:
+def _j3_basis_opt_orb_ok(orb_data: AOs_base_data) -> bool:
     """True iff the three-body Jastrow orbital's basis-parameter grad is analytic.
 
-    MO-backed orbitals are checked through their AO container. A single leaf must
-    belong to ``SUPPORTED_J3_BASIS_OPT_AO``. A composite must contain at least
-    one child in ``COMPOSITE_BASIS_OPT_GTO_AO``; every remaining child must be
-    either another supported GTO/pGTO child or a parameter-free plane-wave or
-    B-spline child. Real and complex pGTO children follow the same rule.
+    The J3 orbital is a single GTO/pGTO leaf; it must belong to
+    ``SUPPORTED_J3_BASIS_OPT_AO``.
     """
-    aos = orb_data.aos_data if type(orb_data).__name__ == "MOs_data" else orb_data
-    if type(aos).__name__ == "AOs_composite_data":
-        names = _ao_type_names(aos)
-        if not any(t in COMPOSITE_BASIS_OPT_GTO_AO for t in names):
-            return False
-        return all((t in COMPOSITE_BASIS_OPT_GTO_AO) or (t in NO_BASIS_PARAM_AO) for t in names)
-    return type(aos).__name__ in SUPPORTED_J3_BASIS_OPT_AO
+    return type(orb_data).__name__ in SUPPORTED_J3_BASIS_OPT_AO
 
 
 def jit_ao_serveable(hamiltonian_data: Hamiltonian_data) -> bool:
     """True iff every AO leaf is in the JIT-SAFE SUPPORTED_AO_TYPES_JIT. The production MCMC driver
     runs the analytic backend through the jit bridge, which has only been verified for that AO set;
-    other leaves (exotic PW/bspline analytic kernels are eager) route through the eager dispatch."""
-    try:
-        gd = hamiltonian_data.wavefunction_data.geminal_data
-        for od in (gd.orb_data_up_spin, gd.orb_data_dn_spin):
-            aos = od.aos_data if type(od).__name__ == "MOs_data" else od
-            if any(t not in SUPPORTED_AO_TYPES_JIT for t in _ao_type_names(aos)):
-                return False
-        return True
-    except Exception:
-        # Keep the probe non-raising, but surface structural regressions before
-        # using the eager fallback.
-        logger.warning("jit_ao_serveable probe raised; falling back to the eager (non-jit) route.", exc_info=True)
-        return False
+    other leaves (exotic PW/bspline analytic kernels are eager) route through the eager dispatch.
+
+    An error while reading the AO leaves propagates: it never selects the eager route.
+    """
+    gd = hamiltonian_data.wavefunction_data.geminal_data
+    for od in (gd.orb_data_up_spin, gd.orb_data_dn_spin):
+        aos = od.aos_data if type(od).__name__ == "MOs_data" else od
+        if any(t not in SUPPORTED_AO_TYPES_JIT for t in _ao_type_names(aos)):
+            return False
+    return True

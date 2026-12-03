@@ -74,7 +74,7 @@ jax.config.update("jax_enable_x64", True)
 
 import jqmc_rs  # noqa: E402
 
-from jqmc._precision import get_tolerance_xla_rust_consistency, is_mixed_precision_enabled  # noqa: E402
+from jqmc._precision import get_tolerance_min, get_tolerance_xla_rust_consistency, is_mixed_precision_enabled  # noqa: E402
 from jqmc._setting import (  # noqa: E402
     AO_IMAGE_TRUNCATION_ATOL,
     ATOL_FLOOR_MEDIUM,
@@ -108,6 +108,8 @@ from tests.test_rs_kernel.test_vmc_forces import (  # noqa: E402
 )
 from tests.test_rs_kernel.test_vmc_stress import _jax_stress  # noqa: E402
 from tests._ecp_core_electrons import core_electrons_of
+from tests._orthonormal_fixture_mos import ao_overlap, loewdin_rows
+from tests._pairing_matrix_norm import normalized_pairing, orbital_gram
 
 pytestmark = pytest.mark.with_chdir
 
@@ -160,20 +162,36 @@ def _slab_pgto_leaf(structure: Structure_data):
     return _apply_image_expansion(base, structure, AO_IMAGE_TRUNCATION_ATOL)
 
 
-def _slab_ham() -> Hamiltonian_data:
-    """H4-layer slab Hamiltonian: MO-wrapped AGP over sphe pGTOs + J1/J2 exp."""
+def _slab_ham() -> tuple[Hamiltonian_data, float]:
+    """H4-layer slab Hamiltonian (MO-wrapped AGP over sphe pGTOs + J1/J2 exp) and its Psi scale ``c``.
+
+    The random MO rows and pairing matrix are constructed in the canonical
+    form (orthonormal rows, ``<G|G> = N_dn``). With two MOs for two up and two
+    down electrons, ``det G = det(Phi_up) det(lambda) det(Phi_dn)``, so the
+    construction multiplies Psi by the configuration-independent constant
+    ``c = det(lambda) / (det(lambda_raw) det(M_raw))`` relative to the raw
+    rows and ``lambda_raw`` (``M_raw`` their AO-overlap Gram matrix).
+    """
     structure = _slab_structure()
     aos_data = _slab_pgto_leaf(structure)
     aos_data.sanity_check()
 
     num_mo = 2
     rng = np.random.default_rng(2026)
-    mo_coefficients = rng.standard_normal((num_mo, aos_data.num_ao)).astype(np.float64)
+    # Random rows, constructed orthonormal in the AO overlap (NumPy Loewdin).
+    overlap = ao_overlap(aos_data)
+    raw_rows = rng.standard_normal((num_mo, aos_data.num_ao)).astype(np.float64)
+    mo_coefficients = loewdin_rows(raw_rows, overlap)
     mos_data = MOs_data(num_mo=num_mo, aos_data=aos_data, mo_coefficients=mo_coefficients)
     mos_data.sanity_check()
 
     lambda_paired = rng.uniform(-0.2, 0.2, size=(num_mo, num_mo))
-    lambda_paired = 0.5 * (lambda_paired + lambda_paired.T) + np.eye(num_mo)
+    raw_lambda = 0.5 * (lambda_paired + lambda_paired.T) + np.eye(num_mo)
+    # Constructed normalized in the MO Gram: <G|G> = N_dn.
+    gram = orbital_gram(mos_data)
+    lambda_paired = normalized_pairing(raw_lambda, num_mo, 2, gram, gram)
+    raw_gram = raw_rows @ overlap @ raw_rows.T
+    psi_scale = float(np.linalg.det(lambda_paired) / (np.linalg.det(raw_lambda) * np.linalg.det(raw_gram)))
     geminal_data = Geminal_data(
         num_electron_up=2,
         num_electron_dn=2,
@@ -199,7 +217,21 @@ def _slab_ham() -> Hamiltonian_data:
 
     ham = Hamiltonian_data(structure_data=structure, coulomb_potential_data=coulomb, wavefunction_data=wf)
     ham.sanity_check()
-    return ham
+
+    # Input validity of c: Psi / Psi_raw equals c at two unrelated configurations.
+    raw_mos = mos_data.replace(mo_coefficients=raw_rows)
+    raw_wf = wf.replace(
+        geminal_data=geminal_data.replace(
+            orb_data_up_spin=raw_mos, orb_data_dn_spin=raw_mos, lambda_matrix=np.hstack([raw_lambda, np.zeros((num_mo, 0))])
+        )
+    )
+    positions = np.asarray(structure.positions, dtype=np.float64)
+    atol, rtol = get_tolerance_min(("ao_eval", "det_eval", "jastrow_eval"), "strict")
+    for shift in (0.3, -0.7):
+        ru, rd = jnp.asarray(positions[:2] + shift), jnp.asarray(positions[2:] - 0.5 * shift)
+        ratio = float(evaluate_wavefunction(wf, ru, rd)) / float(evaluate_wavefunction(raw_wf, ru, rd))
+        np.testing.assert_allclose(ratio, psi_scale, atol=atol, rtol=rtol)
+    return ham, psi_scale
 
 
 #: Far-scatter scale: same 4.0 the bulk force/stress far rows use -- electrons
@@ -209,8 +241,13 @@ def _slab_ham() -> Hamiltonian_data:
 _FAR_SCALE = 4.0
 
 
-def _slab_cfg(ham, seed, scale=0.6):
-    """Node-far electron draw near the layer atoms (or scattered when far)."""
+def _slab_cfg(ham, psi_scale, seed, scale=0.6):
+    """Node-far electron draw near the layer atoms (or scattered when far).
+
+    The floor is rescaled by ``psi_scale`` because the canonical form of the
+    fixture multiplies Psi by that constant (:func:`_slab_ham`): it accepts
+    exactly the configurations the raw fixture accepted at 1e-10.
+    """
     gd = ham.wavefunction_data.geminal_data
     nu, nd = int(gd.num_electron_up), int(gd.num_electron_dn)
     R = np.asarray(ham.structure_data.positions, float)
@@ -219,7 +256,7 @@ def _slab_cfg(ham, seed, scale=0.6):
         ru = R[rng.integers(0, len(R), nu)] + rng.normal(scale=scale, size=(nu, 3))
         rd = R[rng.integers(0, len(R), nd)] + rng.normal(scale=scale, size=(nd, 3))
         psi = evaluate_wavefunction(ham.wavefunction_data, jnp.asarray(ru), jnp.asarray(rd))
-        if abs(float(psi)) > 1.0e-10:  # tol-ok: node-far acceptance floor, not a tolerance
+        if abs(float(psi)) > 1.0e-10 * abs(psi_scale):  # tol-ok: node-far acceptance floor, not a tolerance
             return ru, rd
     pytest.fail("could not find a node-far slab configuration; wavefunction evaluation regressed")
 
@@ -260,9 +297,9 @@ def test_slab_local_energy_fast_parity(seed, scale):
     """Native ``compute_local_energy_fast`` == jqmc's on the slab cell, reusing a
     sweep-consistent SM inverse, with electrons near the layer AND scattered into
     the vacuum / neighbouring copies (far rows: documented LEPSBAS floor above)."""
-    ham = _slab_ham()
+    ham, psi_scale = _slab_ham()
     gem = ham.wavefunction_data.geminal_data
-    ru, rd = _slab_cfg(ham, seed, scale=scale)
+    ru, rd = _slab_cfg(ham, psi_scale, seed, scale=scale)
     RT = np.eye(3)
     w = np.asarray(icosahedron_sym_mesh_Nv12.weights, float)
     gp = np.asarray(icosahedron_sym_mesh_Nv12.grid_points, float) @ RT
@@ -283,10 +320,10 @@ def test_slab_local_energy_fast_parity(seed, scale):
 def test_slab_vmc_force_parity(seed, scale):
     """``vmc_grad_e_L_pbc`` / ``vmc_grad_ln_psi_pbc`` == the JAX assemble oracles
     on the slab cell (HF dR/dr and Pulay dR/dr), near and vacuum-scattered."""
-    ham = _slab_ham()
+    ham, psi_scale = _slab_ham()
     wf = ham.wavefunction_data
     gd, jd, cp = wf.geminal_data, wf.jastrow_data, ham.coulomb_potential_data
-    ru, rd = _slab_cfg(ham, seed, scale=scale)
+    ru, rd = _slab_cfg(ham, psi_scale, seed, scale=scale)
     ginv = _pbc_geminv(ham, ru, rd, False)
     dR_j, dru_j, drd_j = _jax_ref(ham, ru, rd, ginv)
     nR, nu, nd = jqmc_rs.vmc_grad_e_L_pbc(gd, jd, cp, ru, rd, _W, _GP, ginv)
@@ -311,10 +348,10 @@ def test_slab_vmc_force_parity(seed, scale):
 def test_slab_vmc_stress_parity(seed, scale):
     """``vmc_grad_e_L_eps_pbc`` / ``vmc_grad_ln_psi_eps_pbc`` == the JAX strain
     oracles on the slab cell, near and vacuum-scattered."""
-    ham = _slab_ham()
+    ham, psi_scale = _slab_ham()
     wf = ham.wavefunction_data
     gd, jd, cp = wf.geminal_data, wf.jastrow_data, ham.coulomb_potential_data
-    ru, rd = _slab_cfg(ham, seed, scale=scale)
+    ru, rd = _slab_cfg(ham, psi_scale, seed, scale=scale)
     ginv = _pbc_geminv(ham, ru, rd, False)
     RT = np.eye(3)
     hf_j, pp_j = _jax_stress(ham, ru, rd, RT, ginv)
@@ -340,9 +377,9 @@ def test_slab_gfmc_step_components_parity(seed, scale):
     """Slab GFMC step components parity."""
     from tests.test_rs_kernel.test_gfmc_projection import _rs_step_eL, _xla_step
 
-    ham = _slab_ham()
+    ham, psi_scale = _slab_ham()
     wf = ham.wavefunction_data
-    ru, rd = _slab_cfg(ham, seed, scale=scale)
+    ru, rd = _slab_cfg(ham, psi_scale, seed, scale=scale)
     alat = 0.40
     ref = _xla_step(ham, ru, rd, alat, np.eye(3), "tmove")
     els = np.asarray(jqmc_rs._gfmc_discretized_kinetic_elements(wf.geminal_data, wf.jastrow_data, ru, rd, alat, np.eye(3)))
@@ -385,7 +422,7 @@ def test_slab_mcmc_driver_route_parity(monkeypatch):
         _run_flag_on_with_native_spy,
     )
 
-    ham = _slab_ham()
+    ham, _ = _slab_ham()
     m_rust, counts = _run_flag_on_with_native_spy(ham, monkeypatch)
     m_jax = _run(ham, rust_on=False)
     # e_L block at "medium": the bitexact chain walks identical walkers, but the

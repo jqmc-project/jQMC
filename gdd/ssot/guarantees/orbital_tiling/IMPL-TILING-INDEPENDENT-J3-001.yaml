@@ -2,7 +2,7 @@ id: IMPL-TILING-INDEPENDENT-J3-001
 kind: implementation
 name: Independent supercell J3 is admitted, sampled, converted and selected on the command line with tiled determinants
 plain_language: >-
-  With a frozen tiled determinant, independent AO and MO supercell J3 providers admit both basis-optimization flags at
+  With a frozen tiled determinant, an independent pGTO supercell J3 admits both basis-optimization flags at
   the gradient-mask, block-publication and MCMC parameter-selection boundaries; this admission contract does not certify
   basis-update or persistence correctness. Single-rank XLA MCMC with a nonzero supercell J3 performs a J3-only SR update
   and resumes its RNG streams from the checkpoint. The QE tiling converter, on synthetic source and UPF seeds, assembles
@@ -19,10 +19,8 @@ required_evidence:
   - pytest_node: tests/test_jqmc_kernel/test_orbital_tiling_j3.py::test_tiled_j3_basis_flags_are_admitted
     required_precision_modes: [full, mixed]
     required_parameter_cases:
-    - {flag: opt_J3_basis_exp, mo: false}
-    - {flag: opt_J3_basis_coeff, mo: false}
-    - {flag: opt_J3_basis_exp, mo: true}
-    - {flag: opt_J3_basis_coeff, mo: true}
+    - {flag: opt_J3_basis_exp}
+    - {flag: opt_J3_basis_coeff}
   - pytest_node: tests/test_jqmc_kernel/test_orbital_tiling_j3.py::test_j3_tiled_mcmc_checkpoint_continuation
     required_precision_modes: [full, mixed]
     required_parameter_cases: [{}]

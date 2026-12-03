@@ -59,38 +59,19 @@ from .workflow import (
 logger = getLogger("jqmc-workflow").getChild(__name__)
 _loggers_initialized = {}
 
-from jqmc._build_info import build_info
+from jqmc._build_info import _HEADER_ART_LINES, _HEADER_LICENSE_LINES, build_info
 
 
 def _print_header() -> None:
     """Print Header."""
     logger.info(f"Program starts {datetime.today().strftime('%Y-%m-%d %H:%M:%S')}")
-    logger.info("")
-    logger.info("-" * 48)
-    logger.info("      d8b  .d88888b.  888b     d888  .d8888b.   ")
-    logger.info('      Y8P d88P" "Y88b 8888b   d8888 d88P  Y88b  ')
-    logger.info("          888     888 88888b.d88888 888    888  ")
-    logger.info("     8888 888     888 888Y88888P888 888         ")
-    logger.info("      888 888     888 888 Y888P 888 888         ")
-    logger.info("      888 888 Y8b 888 888  Y8P  888 888    888  ")
-    logger.info("      888 Y88b.Y8b88P 888       888 Y88b  d88P  ")
-    logger.info('      888  "Y888888"  888       888   Y8888P    ')
-    logger.info("      888        Y8b                            ")
-    logger.info("     d88P                                       ")
-    logger.info("   888P                           Made on earth ")
-    logger.info("-" * 48)
-    logger.info("")
+    for line in _HEADER_ART_LINES:
+        logger.info(line)
     logger.info("jqmc_workflow: Python-based workflow package for jQMC")
     for line in build_info().banner_lines():
         logger.info(line)
-    logger.info("")
-    logger.info("Authors: Kosuke Nakano [kousuke_1123@icloud.com]")
-    logger.info("")
-    logger.info("***The 3-Clause BSD License***")
-    logger.info("")
-    logger.info("Copyright (C) 2024- Kosuke Nakano")
-    logger.info("All rights reserved.")
-    logger.info("")
+    for line in _HEADER_LICENSE_LINES:
+        logger.info(line)
 
 
 def _print_footer() -> None:
@@ -169,8 +150,9 @@ class Launcher:
             launcher.launch()
 
     Notes:
-        * The launcher changes the working directory during execution and
-          restores it afterwards.
+        * Relative :class:`Container` ``dirname`` values resolve against
+          the working directory at :class:`Container` construction; the
+          process working directory is not changed.
         * If a workflow fails, all downstream dependents are automatically
           skipped.
 
@@ -323,12 +305,12 @@ class Launcher:
         G.render("dependency_graph", cleanup=True)
         logger.info("Dependency graph saved to dependency_graph.png")
 
-    # -- Session / job queries (MCP adapter layer) ---------------
+    # -- Session / job queries (for an external driver) -----------
 
     def get_session_state(self) -> dict:
         """Aggregate the status of all workflows, dependency graph, and progress.
 
-        Returns a dict suitable for the ``workflow/current_state`` MCP resource.
+        Returns a dict suitable for an external driver or monitoring tool.
         """
         from .state import get_workflow_summary
 

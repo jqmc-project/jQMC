@@ -1,0 +1,23 @@
+id: IMPL-DRVH-RUST-ROUTE-MIXED-REFUSAL-001
+kind: implementation
+name: Mixed precision requested on the CPU Rust route is refused before the run starts
+plain_language: >-
+  The Rust route computes in fp64 only; mixed precision is a mode of the XLA route. One resolver,
+  _driver_helpers.rust_route_active, decides the route (the JQMC_FLAG_RUST_ON_CPU override if set, else
+  _setting.flag_rust_on_CPU, and the CPU JAX backend) for the CLI backend banner, the heads of MCMC.run,
+  GFMC_t.run and GFMC_n.run, the native check of MCMC.save_to_hdf5 and the optimizer host kernels. With
+  mixed precision configured, the Rust flag on and the CPU backend, the CLI banner and each driver entry
+  raise a ValueError naming the fp64-only Rust route before any step (the step counter is unchanged), so no
+  run silently computes in fp64. The XLA route (flag off or a GPU) keeps mixed precision.
+verdict_methods: [VM-ERROR-DISPOSITION-001]
+required_evidence:
+- verdict_method: VM-ERROR-DISPOSITION-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_rust_route_mixed_refusal.py::test_mixed_precision_on_the_rust_route_is_refused_before_any_step
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {entry: cli}
+    - {entry: MCMC.run}
+    - {entry: GFMC_t.run}
+    - {entry: GFMC_n.run}
+    - {entry: MCMC.save_to_hdf5}

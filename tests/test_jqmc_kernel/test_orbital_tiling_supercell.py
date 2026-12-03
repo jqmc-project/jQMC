@@ -49,14 +49,34 @@ from jqmc.molecular_orbital import MOs_data, compute_MOs_value_grad_lap
 from jqmc.orbital_tiling import OrbitalKBlock_data, TiledOrbitalSet_data, compute_tiled_orbitals_value_grad_lap
 from jqmc.qe_to_jqmc import build_hamiltonian_from_wavefunction
 from jqmc.wavefunction import compute_kinetic_energy
+from tests._orthonormal_fixture_mos import orthonormal_tiled_blocks
 from tests.test_jqmc_kernel.test_orbital_tiling import _primitive
 
 pytestmark = [pytest.mark.without_chdir, pytest.mark.heavy]
 
 
 def _gto_basis(structure, k, spherical):
-    """Place s, p and d functions on every physical atom, then sum supercell images."""
+    """Place s, p and d functions on every physical atom, then sum supercell images.
+
+    The spherical basis carries complete s, p and d shells (nine AOs per atom), so
+    its AO overlap, which the MO orthonormality check needs, can be evaluated.
+    """
     atoms = structure.natom
+    if spherical:
+        return build_AOs_sphe_pgto_complex_data(
+            structure_data=structure,
+            k_point=tuple(k),
+            nucleus_index=tuple(np.repeat(np.arange(atoms), 9)),
+            num_ao=9 * atoms,
+            num_ao_prim=9 * atoms,
+            orbital_indices=tuple(range(9 * atoms)),
+            exponents=np.tile(np.repeat([0.8, 1.1, 1.3], [1, 3, 5]), atoms),
+            coefficients=np.ones(9 * atoms),
+            angular_momentums=((0,) + (1,) * 3 + (2,) * 5) * atoms,
+            magnetic_quantum_numbers=(0, -1, 0, 1, -2, -1, 0, 1, 2) * atoms,
+            # See the Cartesian branch: tightened image-sum construction error.
+            tol=AO_IMAGE_TRUNCATION_ATOL**2,
+        )
     common = dict(
         structure_data=structure,
         k_point=tuple(k),
@@ -71,8 +91,6 @@ def _gto_basis(structure, k, spherical):
         # construction error, rather than weakening the equality tolerance.
         tol=AO_IMAGE_TRUNCATION_ATOL**2,
     )
-    if spherical:
-        return build_AOs_sphe_pgto_complex_data(**common, magnetic_quantum_numbers=(0, 1, -2) * atoms)
     return build_AOs_cart_pgto_complex_data(
         **common,
         polynominal_order_x=(0, 1, 1) * atoms,
@@ -82,6 +100,10 @@ def _gto_basis(structure, k, spherical):
 
 
 def _source(backend, sector, independent_down=False):
+    if backend == "composite_bspline":
+        from tests.test_jqmc_kernel._orbital_tiling_reference import add_bspline_component
+
+        return add_bspline_component(_source("pgto_sphe_diagonal", sector, independent_down), reverse=True)
     if backend.startswith("composite"):
         from tests.test_jqmc_kernel._orbital_tiling_reference import add_pw_component
 
@@ -90,7 +112,8 @@ def _source(backend, sector, independent_down=False):
         )
     primitive = _primitive()
     spline = backend.startswith("bspline")
-    matrix = np.array([[2, 0 if spline else 1, 0], [0, 1, 0], [0, 0, 1]])
+    # A replicated spline child requires diagonal tiling.
+    matrix = np.array([[2, 0 if spline or backend.endswith("_diagonal") else 1, 0], [0, 1, 0], [0, 0, 1]])
     twist = np.zeros(3) if sector == "gamma" else np.array([0.23, -0.17, 0.31])
     # Independently specify this two-coset mesh; do not ask the tiling matcher
     # to generate its own expected k set.
@@ -104,7 +127,7 @@ def _source(backend, sector, independent_down=False):
             table = rng.normal(size=(2, np.prod(shape))) + 1j * rng.normal(size=(2, np.prod(shape)))
             basis = AOs_bspline_complex_data.build(primitive, table, shape, spline_order=order, k_point=tuple(k))
         else:
-            basis = _gto_basis(primitive, k, backend == "pgto_sphe")
+            basis = _gto_basis(primitive, k, backend.startswith("pgto_sphe"))
         local = rng.normal(size=(1, basis.num_ao)) + 1j * rng.normal(size=(1, basis.num_ao))
         blocks.append(OrbitalKBlock_data.build(backend=basis, coefficients=local, source_band_indices=(2,)))
     return TiledOrbitalSet_data.build(blocks=blocks[::-1], tiling_matrix=matrix, supertwist=twist)
@@ -164,17 +187,20 @@ def _expanded_mos(orbitals, backend):
             local = block.coefficients.conj() if block.conjugate else block.coefficients
             coefficients.append(np.concatenate([phase * local for phase in phases], axis=1) / np.sqrt(count))
         coefficients = np.concatenate(coefficients)
-        assert basis.num_ao == count * 3
+        assert basis.num_ao == count * orbitals.blocks[0].backend.num_ao
     return MOs_data.build(aos_data=basis, mo_coefficients=coefficients)
 
 
-@pytest.mark.parametrize("backend", ["bspline3", "bspline5", "pgto_cart", "pgto_sphe", "composite_cart", "composite_sphe"])
+@pytest.mark.parametrize(
+    "backend", ["bspline3", "bspline5", "pgto_cart", "pgto_sphe", "composite_cart", "composite_sphe", "composite_bspline"]
+)
 @pytest.mark.parametrize("sector", ["gamma", "general"])
 @pytest.mark.parametrize("restricted", [True, False])
 def test_expanded_supercell_matches_tiled_vgl_determinant_and_energy(backend, sector, restricted):
     """Same finite orbital model and physical Hamiltonian agree at fixed electron positions."""
-    source = _source(backend, sector)
-    down = None if restricted else _source(backend, sector, independent_down=True)
+    # Every k block constructed orthonormal in its primitive-cell overlap (NumPy Loewdin).
+    source = orthonormal_tiled_blocks(_source(backend, sector))
+    down = None if restricted else orthonormal_tiled_blocks(_source(backend, sector, independent_down=True))
     sd = SD_data.build_tiled(up_source=source, down_source=down)
     up_mos = _expanded_mos(sd.orb_data_up_spin, backend)
     dn_mos = _expanded_mos(sd.orb_data_dn_spin, backend)

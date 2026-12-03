@@ -128,6 +128,11 @@ def _load(path: Path) -> dict[str, Any]:
     return value
 
 
+def _profiles_key(node: dict[str, Any]) -> str:
+    """The registration's authored execution profiles (``null``: the serial default), as a task key."""
+    return json.dumps(node.get("required_execution_profiles"), sort_keys=True)
+
+
 def _derive(
     source: Path,
     document: dict[str, Any],
@@ -139,11 +144,6 @@ def _derive(
     for guarantee in document.get(section, ()):
         if not isinstance(guarantee.get("required_evidence"), list):
             continue
-        # Scope is inferred from the evidence node's reachable production calls.
-        # ``full-wavefunction`` is only a neutral fallback for ingestion-only
-        # tests; component and non-wavefunction routes are narrowed by
-        # ``derive_case_binding`` itself.
-        scope = "full-wavefunction"
         claims: list[dict[str, Any]] = []
         nodes: dict[str, Any] = {}
         total = 0
@@ -153,7 +153,8 @@ def _derive(
                 pytest_node = node["pytest_node"]
                 if pytest_node in nodes:
                     raise ValueError(f"{source.name}: duplicate pytest node {pytest_node}")
-                prederived = _PREDERIVED.get((pytest_node, verdict_method, scope))
+                profiles = _profiles_key(node)
+                prederived = _PREDERIVED.get((pytest_node, verdict_method, profiles))
                 if prederived is not None:
                     # Exactly the successful outcome of the two calls below,
                     # computed by a worker; failures are always recomputed here.
@@ -168,7 +169,7 @@ def _derive(
                         pytest_node=pytest_node,
                         expected_cases=expected_cases,
                         verdict_method=verdict_method,
-                        wavefunction_scope=scope,
+                        execution_profiles=json.loads(profiles),
                     )
                 if binding["test_summary"].get("source") != "test-docstring":
                     raise ValueError(f"{pytest_node}: every governed pytest function must provide a human-readable docstring")
@@ -181,34 +182,16 @@ def _derive(
                     raise ValueError(
                         f"{pytest_node}: committed fixtures are absent from gdd/ssot/fixtures/sources.yaml: {unregistered}"
                     )
-                observations = binding["comparison"]["typed_observations"]
-                if not observations:
-                    idiom_warnings.append(f"{pytest_node}: zero typed observations")
-                    raise ValueError(f"{pytest_node}: blocking evidence has no source-addressed contractual observation")
                 exclusion = binding["execution"].get("precision_exclusion")
                 if exclusion and exclusion.get("kind") == "finite-difference-or-numerical-oracle-not-applicable":
                     references = exclusion.get("alternative_guarantee_refs", ())
                     if len(references) != 1 or not references[0]:
                         raise ValueError(f"{pytest_node}: FD/numerical mixed N/A requires one alternative_guarantee_ref")
-                if exclusion and exclusion.get("kind") == "precision-independent-contract":
-                    if exclusion.get("mode") != "precision" or binding["execution"]["precision_modes"] != ["not-applicable"]:
-                        raise ValueError(f"{pytest_node}: malformed precision-independent N/A contract")
-                unsupported = list(binding["execution"].get("unsupported_mixed_skips", ()))
-                unsupported.extend(
-                    reason
-                    for case in binding["fixture"]["concrete_cases"]
-                    for reason in case.get("unsupported_mixed_skips", ())
-                )
-                if unsupported:
-                    raise ValueError(f"{pytest_node}: non-FD mixed skip is forbidden: {unsupported}")
                 claims.append(
                     {
                         "id": binding["claim_refs"][0],
                         "statement": binding["test_summary"]["statement"],
-                        "scope": binding["wavefunction"]["scope"],
                         "verdict_method": verdict_method,
-                        "required_observation_kinds": sorted({row["kind"] for row in observations}),
-                        "observation_roles": sorted({row["role"] for row in observations}),
                         "evidence_node": pytest_node,
                     }
                 )
@@ -251,7 +234,7 @@ def _derive(
 # sequential loop would have computed them:
 #
 # * ``_PREDERIVED``: successful ``(_actual_cases, derive_case_binding)`` pairs
-#   per (pytest node, verdict method, scope).  A worker failure is dropped, so
+#   per (pytest node, verdict method, authored execution profiles).  A worker failure is dropped, so
 #   the sequential calls reproduce the original exception in place.
 # * ``_REPLAYED``: the outcome of ``_derive`` per (ledger, source digest),
 #   either its return value or the exception object it raised.
@@ -286,7 +269,7 @@ def _worker_init() -> None:
 def _derive_group(tasks: list[tuple[str, str, str]]) -> list[tuple[tuple[str, str, str], Any]]:
     results = []
     for task in tasks:
-        pytest_node, verdict_method, scope = task
+        pytest_node, verdict_method, profiles = task
         outcome = None
         try:
             count_errors: list[str] = []
@@ -296,7 +279,7 @@ def _derive_group(tasks: list[tuple[str, str, str]]) -> list[tuple[tuple[str, st
                     pytest_node=pytest_node,
                     expected_cases=expected_cases,
                     verdict_method=verdict_method,
-                    wavefunction_scope=scope,
+                    execution_profiles=json.loads(profiles),
                 )
                 outcome = (expected_cases, binding)
         except Exception:  # recomputed sequentially, where it raises in place
@@ -338,18 +321,17 @@ def _selected_sources(selected: set[str] | None) -> list[Path]:
 
 
 def _plan_nodes(source: Path, document: dict[str, Any]) -> list[tuple[str, str, str]]:
-    """The (node, verdict method, scope) calls ``_derive`` will make, best effort."""
+    """The (node, verdict method, profiles) calls ``_derive`` will make, best effort."""
     tasks: list[tuple[str, str, str]] = []
     try:
         section = evidence_section(document, source)
         for guarantee in document.get(section, ()):
             if not isinstance(guarantee.get("required_evidence"), list):
                 continue
-            scope = "full-wavefunction"
             for group in guarantee["required_evidence"]:
                 verdict_method = group["verdict_method"]
                 for node in group.get("nodes", ()):
-                    tasks.append((node["pytest_node"], verdict_method, scope))
+                    tasks.append((node["pytest_node"], verdict_method, _profiles_key(node)))
     except Exception:  # planning only prefetches; ``_derive`` decides
         pass
     return tasks

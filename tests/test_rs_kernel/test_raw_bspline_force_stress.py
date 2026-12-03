@@ -49,6 +49,7 @@ from jqmc._precision import get_tolerance_xla_rust_consistency
 from jqmc.derivatives.bridge import batched_grad_e_L, batched_grad_ln_Psi
 from jqmc.jqmc_gfmc import GFMC_n, GFMC_t
 from jqmc.jqmc_mcmc import MCMC
+from tests._pairing_matrix_norm import normalized_pairing, orbital_gram
 from tests.canonical_wavefunction_fixtures import build_canonical_hamiltonian
 
 pytestmark = [pytest.mark.heavy, pytest.mark.with_chdir]
@@ -77,6 +78,8 @@ def _hamiltonian(order):
     elif order == "pure-bspline":
         up, down = up.children[1], down.children[1]
         matrix = np.column_stack((matrix[4:8, 4:8], matrix[4:8, 8:]))
+        # The B-spline sub-block, constructed normalized in its own AO Gram: <G|G> = N_dn.
+        matrix = normalized_pairing(matrix, 4, int(geminal.num_electron_dn), orbital_gram(up), orbital_gram(down))
     else:
         assert order == "pgto-first"
     geminal = geminal.replace(orb_data_up_spin=up, orb_data_dn_spin=down, lambda_matrix=matrix)
@@ -351,7 +354,7 @@ def test_native_pure_bspline_force_stress_matches_xla(monkeypatch):
     native_R, native_up, native_down = context.grad_e_L_pbc_batch(r_up, r_dn, weights, grid, inverse)
     native_eps = context.grad_e_L_eps_pbc_batch(r_up, r_dn, weights, grid, inverse)
     monkeypatch.setenv("JQMC_FLAG_RUST_ON_CPU", "0")
-    production = batched_grad_e_L(wrt=("r", "R", "eps"), with_geminal_inv=True, analytic=mcmc_module._ANALYTIC_GRAD_ENABLED)
+    production = batched_grad_e_L(wrt=("r", "R", "eps"), with_geminal_inv=True)
     xla_up, xla_down, xla_R, xla_eps = production(
         ham, jnp.asarray(r_up), jnp.asarray(r_dn), jnp.asarray(np.eye(3)[None]), jnp.asarray(inverse)
     )

@@ -14,28 +14,18 @@ verdict_methods:
 required_evidence:
 - verdict_method: VM-NUM-MIXED-FIDELITY-001
   nodes:
-  - pytest_node: tests/test_rs_kernel/test_polarized_sd_variational_blocks.py::test_polarized_sd_mcmc_parameters_match_raw_full_fd_or_mixed_fidelity
-    required_precision_modes:
-    - mixed
+  - pytest_node: tests/test_jqmc_kernel/test_polarized_sd_variational_blocks_xla.py::test_polarized_sd_mcmc_parameters_match_raw_full_fd_or_mixed_fidelity
+    required_precision_modes: [mixed]
     required_parameter_cases:
-    - rust_on: false
-    - rust_on: true
+    - {rust_on: false}
     executable_checks:
       same-route-mo-parameter-fidelity:
-        site: tests/test_rs_kernel/test_polarized_sd_variational_blocks.py::test_polarized_sd_mcmc_parameters_match_raw_full_fd_or_mixed_fidelity#helper-inequality-5
+        site: tests/test_jqmc_kernel/test_polarized_sd_variational_blocks_xla.py::test_polarized_sd_mcmc_parameters_match_raw_full_fd_or_mixed_fidelity#helper-inequality-1
         comparator: python.inequality
-        actual:
-          role: mixed-stored-or-direct-production-mo-gradient-block
-          expression: mixed_block
-        reference:
-          role: independently-rebuilt-full-same-backend-production-mo-gradient-block
-          expression: full_block
+        actual: {role: mixed-stored-or-direct-production-mo-gradient-block, expression: mixed_block}
+        reference: {role: independently-rebuilt-full-same-backend-production-mo-gradient-block, expression: full_block}
         precision:
-          mixed:
-            policy: CMP-MIXED-FULL-FIDELITY-001
-            quantity_class: parameter_derivative
+          mixed: {policy: CMP-MIXED-FULL-FIDELITY-001, quantity_class: parameter_derivative}
         iterations:
           variable: derivative_source
-          required_values:
-          - stored-driver
-          - mixed-production
+          required_values: [stored-driver, mixed-production]

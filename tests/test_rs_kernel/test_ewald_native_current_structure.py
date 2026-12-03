@@ -1,10 +1,9 @@
 """Native Rust Ewald energy follows the CURRENT structure of a Hamiltonian (issue #373).
 
-``build_ewald_data`` caches Cartesian tables (``real_image_list``, ``g_vectors``,
-``g_factors``) and the ion-ion energy ``ii_energy`` for the structure it is given. The
-XLA kernels never read those caches at runtime: they rebuild the tables in-trace from
-the static integer index sets and ``ewald_data.structure_data`` and evaluate the
-ion-ion energy at its positions. A native route that read the caches would, after a
+``Ewald_data`` stores no Cartesian table and no ion-ion energy. The XLA kernels build
+the tables in-trace from the static integer index sets and ``ewald_data.structure_data``
+and evaluate the ion-ion energy at its positions. A native route that used values of
+the structure the data was built for would, after a
 Python-API change of the structure (an ion displaced in every ``Structure_data`` leaf
 with the repository's ``tree_map`` idiom, or the cell strained with
 ``Hamiltonian_data._apply_strain``), differ silently from XLA by the change of E_ii
@@ -12,15 +11,15 @@ with the repository's ``tree_map`` idiom, or the cell strained with
 
 For both changes, on the committed periodic lithium fixture ``pbc_gamma_sphepgto_j12``:
 
-1. the stale cached ``ii_energy`` differs from the ion-ion energy of the changed
-   structure (non-vacuity: the cache really is stale);
+1. the ion-ion energy of the structure the data was built for differs from the ion-ion
+   energy of the changed structure (non-vacuity: a build-time value would be stale);
 2. the XLA Ewald energy ``ii + ei + ee`` of the changed Hamiltonian equals
    ``ref.numpy_ewald_energy``, a textbook Ewald sum of the ion and electron point
    charges with its own eta, cutoffs and image lists (independent anchor of the
    reference backend on the changed structure);
 3. the Rust-minus-XLA local-energy gap of the changed Hamiltonian equals the gap of the
    same Hamiltonian after the checkpoint-load Ewald rebuild
-   (``_apply_ewald_rebuild_post_load``, which rebuilds every cache from the current
+   (``_apply_ewald_rebuild_post_load``, which selects the index sets again for the current
    structure; Rust/XLA parity of freshly built Hamiltonians is pinned by
    ``test_ecp_local.py`` / ``test_ewald.py``), for the native free local energy and
    for the production native observable context (``build_obs_ctx(...).e_L``, the
@@ -73,7 +72,7 @@ import pytest
 jax.config.update("jax_enable_x64", True)
 
 import jqmc_rs  # noqa: E402
-from jqmc._precision import get_tolerance_xla_rust_consistency, precision_policy_snapshot  # noqa: E402
+from jqmc._precision import get_tolerance_xla_rust_consistency  # noqa: E402
 from jqmc._setting import (  # noqa: E402
     ATOL_EWALD_VS_EXTERNAL_REFERENCE,
     ATOL_NONVACUITY_DISTINCTION,
@@ -81,6 +80,7 @@ from jqmc._setting import (  # noqa: E402
     RTOL_NONVACUITY_DISTINCTION,
 )
 from jqmc.coulomb_potential import (  # noqa: E402
+    _ewald_ii_energy_np,
     compute_ewald_potential_ee,
     compute_ewald_potential_ei,
     compute_ewald_potential_ii,
@@ -152,7 +152,6 @@ def _rust_ctx_e_L(ham, r_up, r_dn):
         False,
         True,
         False,
-        precision_policy=precision_policy_snapshot(),
     )
     _, ginv, _, _ = _geminal_inv_batched(gd, jnp.asarray(r_up)[None], jnp.asarray(r_dn)[None])
     w = np.asarray(_MESH.weights, dtype=np.float64)
@@ -162,16 +161,17 @@ def _rust_ctx_e_L(ham, r_up, r_dn):
 
 @pytest.mark.parametrize("case", ["displaced_ion", "strained_cell"])
 def test_native_local_energy_follows_current_structure(case):
-    """The Rust-XLA e_L gap of a displaced/strained Hamiltonian equals the gap with rebuilt Ewald caches."""
+    """The Rust-XLA e_L gap of a displaced/strained Hamiltonian equals the gap with rebuilt Ewald data."""
     base = rs_ham(_PATTERN)
     ham, to_changed = _changed(base, case)
     r_up, r_dn = (to_changed(r) for r in _electrons(base))
     cp = ham.coulomb_potential_data
     ed = cp.ewald_data
 
-    # (1) Non-vacuity: the cached ion-ion energy is that of the unchanged structure.
+    # (1) Non-vacuity: the ion-ion energy of the unchanged structure is stale.
     e_ii = float(compute_ewald_potential_ii(cp, ed))
-    stale = float(ed.ii_energy)
+    base_cp = base.coulomb_potential_data
+    stale = float(_ewald_ii_energy_np(base_cp._effective_charges, base_cp.ewald_data))
     assert abs(stale - e_ii) > ATOL_NONVACUITY_DISTINCTION + RTOL_NONVACUITY_DISTINCTION * abs(e_ii), (stale, e_ii)
 
     # (2) Independent anchor: XLA ii + ei + ee of the changed Hamiltonian equals a textbook Ewald sum.
@@ -190,10 +190,10 @@ def test_native_local_energy_follows_current_structure(case):
     )
 
     # (3) Backend parity on the changed Hamiltonian, free native e_L and the production ctx e_L:
-    # the Rust - XLA gap must not depend on whether the Ewald caches were rebuilt for the
+    # the Rust - XLA gap must not depend on whether the Ewald data was rebuilt for the
     # current structure. Identical wavefunction/electron inputs on both sides cancel the
     # mixed-lane kinetic rounding; the residual lives in the fp64 ewald zone.
-    rebuilt = _host(_apply_ewald_rebuild_post_load(ham))
+    rebuilt = _host(_apply_ewald_rebuild_post_load(ham, from_hdf5=False))
     e_L_xla = float(compute_local_energy(ham, r_up, r_dn, jnp.eye(3)))
     e_L_xla_rebuilt = float(compute_local_energy(rebuilt, r_up, r_dn, jnp.eye(3)))
     gap_free = _rust_free_e_L(ham, r_up, r_dn) - e_L_xla

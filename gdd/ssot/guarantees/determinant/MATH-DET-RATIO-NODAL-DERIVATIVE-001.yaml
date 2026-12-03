@@ -1,0 +1,23 @@
+id: MATH-DET-RATIO-NODAL-DERIVATIVE-001
+kind: mathematical
+name: Whole-determinant ratio derivatives are finite at a nodal proposal
+plain_language: >-
+  A proposal with det G(r') = 0 against a nonsingular reference has ratio 0 and the finite cofactor derivative; the
+  shared ratio helper compute_det_ratio_geminal_all_elements (det(G(r')/c) / det(G(r)/c) through LU determinants whose
+  derivative is a cofactor rule, with c = |det G(r)|^(1/n) held constant) differentiates to it, so consumers stay finite
+  there.
+  Evidence: the synthetic one-electron p_x Gaussian with an explicit ECP and no Jastrow. The reverse-mode gradient of the
+  nearest-neighbour ECP non-local total at r = (0.31, -0.27, 0.49), Nv = 18, identity rotation (eight exactly nodal
+  quadrature proposals) equals the analytic p-channel gradient -V (1/rho^2 + 1.8) r with V = 2.1 exp(-0.9 rho^2) / rho
+  at the coulomb strict pair; the gradient of the discretized-kinetic -x hop element at x = alat = 0.3 (zero value)
+  equals its fourth-order central finite difference at the ao_eval strict pair. Full and mixed are judged separately.
+verdict_methods: [VM-MATH-REFERENCE-001]
+required_evidence:
+- verdict_method: VM-MATH-REFERENCE-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_det_ratio_nodal_derivative.py::test_nn_ecp_gradient_is_finite_at_nodal_proposals
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]
+  - pytest_node: tests/test_jqmc_kernel/test_det_ratio_nodal_derivative.py::test_discretized_kinetic_gradient_is_finite_at_a_nodal_hop
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]

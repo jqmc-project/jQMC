@@ -1,6 +1,6 @@
 """Derivative requirement expansion (GDD engine, requirement side).
 
-Implements ``derivatives.required_cases.v1`` and the reviewed P01-P15 leaf,
+Implements ``derivatives.required_cases.v1`` and the reviewed P01-P13 leaf,
 R01-R10 numerical-regime, B20/B24/B31 and C08/C09/C10 disposition inventories:
 the complete 1019-obligation analytical-derivative universe, its reviewed
 matrix/GFMC digests, and the requirement lookup.  Pytest-side evidence
@@ -194,7 +194,7 @@ class RegistrationDiff:
 
 # This is the human-review lock for the existing pairwise/selective-strength-3
 # matrix.  Changing the matrix is allowed, but must update this digest explicitly.
-APPROVED_MATRIX_SHA256 = "96397978efbb1c3ad288a94346f4c3358cc2f2e7c7a00af95d35b39733c3b735"
+APPROVED_MATRIX_SHA256 = "6c0d1928db1104048da5f224423aae00c03cc70047787d89bb2d00d92120e9dc"
 
 # Review lock for the expanded GFMC pytest cases below.  Unlike the ln_Psi/e_L
 # covering array, GFMC has several independently parametrized direct-AD and
@@ -513,18 +513,6 @@ _LEAF_CONTRACTS = (
     _LeafContract("P11", "opt_JDTN_u_param", "DTN u", ("j3_poly_alpha",)),
     _LeafContract("P12", "opt_JDTN_chi_param", "DTN chi", ("j3_poly_beta",)),
     _LeafContract("P13", "opt_JDTN_f_param", "DTN f", ("j3_poly_gamma",)),
-    _LeafContract(
-        "P14",
-        "opt_J3_basis_exp",
-        "composite J3 GTO/pGTO child",
-        ("children[i].radial.exponents", "j3_child{i}_basis_exp"),
-    ),
-    _LeafContract(
-        "P15",
-        "opt_J3_basis_coeff",
-        "composite J3 GTO/pGTO child",
-        ("children[i].radial.coefficients", "j3_child{i}_basis_coeff"),
-    ),
 )
 
 
@@ -617,16 +605,6 @@ def _disposition_requirements() -> tuple[Requirement, ...]:
                     required_precision=("full", "mixed"),
                 ),
                 Requirement(
-                    id=f"{family}|n-a|C09|j3-parameterless-basis",
-                    family=family,
-                    category="validity",
-                    source_id="C09",
-                    description="PW/B-spline J3 leaves expose no radial basis parameter block",
-                    expected_outcome=ExpectedOutcome.NOT_APPLICABLE,
-                    proof=None,
-                    required_precision=("full", "mixed"),
-                ),
-                Requirement(
                     id=f"{family}|error|C08|unknown-j1-form",
                     family=family,
                     category="validity",
@@ -695,7 +673,6 @@ REQUIRED_CASES = (
 
 _VALIDITY_REQUIREMENT_PARTS = {
     "geminal-parameterless-basis": ("n-a", "C09"),
-    "j3-parameterless-basis": ("n-a", "C09"),
     "unknown-j1-form": ("error", "C08"),
     "unknown-j2-form": ("error", "C08"),
 }

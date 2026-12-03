@@ -12,10 +12,9 @@ plain_language: >-
   before any boundary refresh, has a probe residual of at most the threshold for every walker; its geminal equals
   the geminal rebuilt at the boundary positions (ao_eval/det_eval strict), and the fast Coulomb energy computed
   from it (det_eval/wf/coulomb strict; on this all-electron input the route does not consume the inverse) equals
-  that of the fresh route, the pseudo-inverse of that geminal; GFMC_t also keeps the stored e_L and w_L equal to
-  the GFMC_T_OBS_FRESH_INV run.
+  that of the fresh route, the pseudo-inverse of that geminal.
   Rust: every force fold-in takes the projection-inverse handoff and none is screened out (the boundary residual
-  is at most the threshold for every walker, route counters 64/65), and the stored e_L and w_L equal those of the
+  is at most the threshold for every walker, route counters 61/62), and the stored e_L and w_L equal those of the
   fresh-factorization route (threshold 0 at the boundary). Without the in-interval refresh the boundary residual is
   2e-9 to 9e-2 and every one of these nodes fails. Raw inverse entries and the force/stress estimators are not
   compared at the strict pair: at cond(G) ~ 1e5-1e6 they amplify the admitted residual. Neither
@@ -38,5 +37,5 @@ required_evidence:
     required_precision_modes: [full, mixed]
     required_parameter_cases: [{}]
   - pytest_node: tests/test_rs_kernel/test_sm_inverse_refresh_gfmc_native.py::test_native_gfmc_projection_inverse_handoff_matches_fresh_route
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases: [{algorithm: t}, {algorithm: n}]

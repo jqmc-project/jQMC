@@ -12,8 +12,8 @@ plain_language: 'The native complex-twist kinetic MO-coefficient derivative d Re
   derivatives from the free kernel grad_T_mo_withJ_complex and from the MCMC driver adapter _RsComplexPdCtx.pd_el_mo
   equal reverse-mode AD of the XLA Re kinetic energy with respect to the MO coefficients (dT/dRe C - i dT/dIm C),
   in the same precision. Every reference must be finite and distinguishable from zero. Full is judged against the
-  independent AD reference. This mathematical guarantee applies only to full precision at strict; paired mixed
-  numerical coverage is owned by NUM-RS-COMPLEX-EXTRA-FIRST-COMPOSITE-DERIVATIVE-MIXED-FIDELITY-001.'
+  independent AD reference. The Rust route computes in fp64 only;
+  this guarantee is judged in full precision at strict.'
 verdict_methods: [VM-MATH-AD-ORACLE-001]
 required_evidence:
 - verdict_method: VM-MATH-AD-ORACLE-001
@@ -27,7 +27,7 @@ required_evidence:
     - {pattern: pgto_bspline_twist_jnone, order: extra_first}
     executable_checks:
       kinetic-mo-derivative-vs-ad:
-        site: tests/test_rs_kernel/test_complex_extra_first_mo_param_deriv.py::test_complex_composite_kinetic_mo_derivative_matches_ad_in_both_child_orders#comparison-2
+        site: tests/test_rs_kernel/test_complex_extra_first_mo_param_deriv.py::test_complex_composite_kinetic_mo_derivative_matches_ad_in_both_child_orders#comparison-1
         comparator: numpy.testing.assert_allclose
         actual: {role: rust-complex-kinetic-mo-coefficient-derivative, expression: value}
         reference: {role: same-precision-autodiff-of-kinetic-energy, expression: reference}

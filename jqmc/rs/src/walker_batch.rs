@@ -60,7 +60,7 @@ use rayon::prelude::*;
 ///     leaked into `f`; fix the sharing rather than loosening the comparison.
 ///
 /// # GIL rule
-/// `f` runs while the GIL is **released** (`py.allow_threads`). Callers MUST extract
+/// `f` runs while the GIL is **released** (`py.detach`). Callers MUST extract
 /// every `PyReadonlyArray` into an owned array / ndarray view (which are `Send`)
 /// **before** calling `for_each_walker` -- `PyReadonlyArray` is not `Send` and must
 /// not be captured by `f`. Big read-only statics belong in `NativeObsCtx`, which is
@@ -72,5 +72,5 @@ pub fn for_each_walker<T: Send>(
     nw: usize,
     f: impl Fn(usize) -> T + Sync + Send,
 ) -> Vec<T> {
-    py.allow_threads(|| (0..nw).into_par_iter().map(f).collect())
+    py.detach(|| (0..nw).into_par_iter().map(f).collect())
 }

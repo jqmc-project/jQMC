@@ -39,7 +39,7 @@ import pytest
 
 import jqmc_rs
 
-from jqmc._precision import get_tolerance_min, get_tolerance_xla_rust_consistency, precision_policy_snapshot
+from jqmc._precision import get_tolerance_min, get_tolerance_xla_rust_consistency
 from jqmc.coulomb_potential import compute_ecp_non_local_parts_nearest_neighbors, icosahedron_sym_mesh_Nv12
 from jqmc.derivatives.assemble import _dV_ecp_dc
 from jqmc.jastrow_factor import Jastrow_data
@@ -167,7 +167,6 @@ def test_native_ecp_j3_radial_matches_nearest_projector_gradient(monkeypatch):
     distances = np.linalg.norm(np.concatenate([up, dn])[:, None] - positions[None, :], axis=2)
     assert set(np.argmin(distances, axis=1)) == {0, 1}
 
-    policy = precision_policy_snapshot()
     ctx = jqmc_rs.build_obs_ctx(
         geminal,
         jastrow,
@@ -178,9 +177,7 @@ def test_native_ecp_j3_radial_matches_nearest_projector_gradient(monkeypatch):
         want_force=False,
         want_gfmc=False,
         want_param_deriv=True,
-        precision_policy=policy,
     )
-    assert ctx.precision_policy() == policy
     mesh = icosahedron_sym_mesh_Nv12
     native = ctx.pd_el_ecp_j3_basis(up, dn, np.asarray(mesh.weights), np.asarray(mesh.grid_points))
 

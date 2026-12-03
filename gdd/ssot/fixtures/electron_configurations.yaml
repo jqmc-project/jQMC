@@ -46,8 +46,8 @@ binding_contract:
     kappa(x) = sum|t_i(x)| / |sum t_i(x)| of a polynomial-type quantity against
     the central cap jqmc._precision.get_evaluation_kappa_max (rtol / ((4 l + 4) eps)).
     It declares cond(G) not-applicable, never uses a cond(G) threshold,
-    observation, or comparator field, and is derived, observed, and completed
-    by gdd.engine.evaluation_conditioning. Its rejection-screen uses that
+    observation, or comparator field; its receipt fields are validated by
+    gdd.engine.evidence (ElectronConfigurationBinding). Its rejection-screen uses that
     central cap with an explicit upper comparator in place of constrained
     cond_2(G); seeded-random origin, deterministic-resample, and a positive
     maximum attempt count are required exactly as for cond(G).

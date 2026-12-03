@@ -14,7 +14,7 @@ plain_language: >-
   route forced by the same sources cast to complex128 with a zero imaginary part, within the host coordinate-map pair,
   both for the full columns and for the blockwise right= contraction of reduced LM. Downstream, the device SR (dense
   direct and streaming CG, wide and tall) and the reduced and full device LM pencils run in real arithmetic and match
-  the complex route at the C9 SR-update tolerances (direct, and CG converged to an ATOL_PYTHON_FP64_LOOSE residual)
+  the complex route at the SR-update tolerances (direct, and CG converged to an ATOL_PYTHON_FP64_LOOSE residual)
   and the fp64 accumulator tolerances (jackknife, pencils); the device tall SR kernels omit the zero imaginary dual
   block for real X and F (the twin of the host tall layout): every production tall route (local and sharded,
   dense and chunked CG, local and sharded direct) hands its CG loop or direct solve an S-row dual for real samples

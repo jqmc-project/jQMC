@@ -35,8 +35,9 @@ fp32 ``ao_eval`` zone (route ``single_f32``):
    distinct shell exponent, i.e. across the band where the shell-relative
    LEPSBAS cut switches shells off;
 2. against an independent closed form for one accepted Cartesian ``l = 82`` AO
-   (``x^82 exp(-r^2)``), whose value is below the bound at the LEPSBAS start
-   ``r^2 = LEPSBAS`` and rises far above it farther out (the high-l
+   ``x^82`` with the unit-norm contraction of the exponents ``(1, 10)`` with
+   coefficients ``(1e-9, 1)``, whose value is below the bound at the LEPSBAS
+   start ``r^2 = LEPSBAS`` and rises far above it farther out (the high-l
    monotone-start case of PR #97).
 
 Assertions per kernel: every value the kernel keeps equals the reference within
@@ -118,13 +119,23 @@ _INPUTS = (
     ("water_ccecp_ccpvqz.h5", "sphe"),
     ("CuBr_ecp_ccpvtz_cart.h5", "cart"),
 )
-# Accepted high-l Cartesian AO (closed form): x^82 exp(-zeta r^2).
+# Accepted high-l Cartesian AO (closed form): x^82 times the unit-norm
+# contraction of exp(-r^2) (coefficient 1e-9) and exp(-10 r^2) (coefficient 1).
+# Every AO has unit norm, so an absolute coefficient no longer scales it; the
+# relative coefficient of the diffuse primitive does. The two primitives overlap
+# by S_12 = (2 sqrt(10) / 11)^(83.5) = 8.5e-21, so the contraction norm is 1 to
+# fp64 and the far field is 1e-9 times the unit-norm exp(-r^2) primitive: on
+# the x axis 2.7e-13 at the LEPSBAS start r^2 = LEPSBAS = 20.72 (below the 1e-12
+# bound; the value bound of this single Cartesian AO is the value on the x
+# axis) and its peak 6.0e-10 at r^2 = 41. The tight primitive is below 2e-43 at
+# every r^2 >= LEPSBAS (10 r^2 >= 207, five times its own maximum at 10 r^2 = 41),
+# so the shell screen, which starts at pz_min * r^2 = LEPSBAS with pz_min = 1,
+# acts on the diffuse primitive alone. Both exponents stay in the range where
+# the Rust primitive normalization is exact.
 _HIGH_L_POWER = 82
 _HIGH_L_ZETA = 1.0
-# Chosen so the value at the LEPSBAS start r^2 = LEPSBAS is ~2.9e-13 (below the
-# 1e-12 bound; for this single Cartesian AO the value bound is the value on the
-# x axis) while the AO value peaks near r^2 = 41 at ~9e-10.
-_HIGH_L_COEF = 1.0e-9
+_HIGH_L_EXPONENTS = (1.0, 10.0)
+_HIGH_L_COEFS = (1.0e-9, 1.0)
 _HIGH_L_R2 = (10.0, 15.0, 20.0, 20.72, 25.0, 30.0, 35.0, 41.0, 47.0, 55.0, 60.0, 70.0, 80.0, 90.0, 110.0, 130.0)
 _HIGH_L_TILTS = ((0.0, 0.0), (0.08, 0.0), (0.0, -0.05))
 
@@ -218,10 +229,10 @@ def _build_high_l_aos():
         structure_data=structure,
         nucleus_index=[0],
         num_ao=1,
-        num_ao_prim=1,
-        orbital_indices=[0],
-        exponents=np.asarray([_HIGH_L_ZETA], dtype=np.float64),
-        coefficients=np.asarray([_HIGH_L_COEF], dtype=np.float64),
+        num_ao_prim=2,
+        orbital_indices=[0, 0],
+        exponents=np.asarray(_HIGH_L_EXPONENTS, dtype=np.float64),
+        coefficients=np.asarray(_HIGH_L_COEFS, dtype=np.float64),
         angular_momentums=[_HIGH_L_POWER],
         polynominal_order_x=[_HIGH_L_POWER],
         polynominal_order_y=[0],
@@ -241,16 +252,27 @@ def _high_l_points():
     return np.ascontiguousarray(np.asarray(pts), dtype=np.float64), np.asarray(nominal)
 
 
-def _high_l_closed_form(r, coef):
-    """Independent value of c N x^n exp(-zeta r^2), N^2 = (2 zeta / pi)^(3/2) (4 zeta)^n / (2n-1)!!."""
-    n, z = _HIGH_L_POWER, _HIGH_L_ZETA
+def _high_l_closed_form(r):
+    """Independent value of N_c sum_p c_p N_p x^n exp(-zeta_p r^2).
+
+    N_p^2 = (2 zeta_p / pi)^(3/2) (4 zeta_p)^n / (2n-1)!!, and the contraction norm
+    N_c^-2 = sum_pq c_p c_q S_pq with S_pq = (2 sqrt(zeta_p zeta_q) / (zeta_p + zeta_q))^(n + 3/2).
+    """
+    n = _HIGH_L_POWER
     log_double_factorial = math.lgamma(2 * n + 1) - n * math.log(2.0) - math.lgamma(n + 1)  # log (2n-1)!!
-    log_norm = 0.5 * (1.5 * math.log(2.0 * z / math.pi) + n * math.log(4.0 * z) - log_double_factorial)
+    overlap = sum(
+        cp * cq * (2.0 * math.sqrt(zp * zq) / (zp + zq)) ** (n + 1.5)
+        for zp, cp in zip(_HIGH_L_EXPONENTS, _HIGH_L_COEFS, strict=True)
+        for zq, cq in zip(_HIGH_L_EXPONENTS, _HIGH_L_COEFS, strict=True)
+    )
     r2 = np.einsum("ij,ij->i", r, r)
     x = r[:, 0]
-    # Assembled in logs so N (~1e-49) and x^82 (~1e54) never meet as separate factors.
-    phi = coef * np.exp(log_norm + n * np.log(np.abs(x)) - z * r2) * np.sign(x) ** n
-    return phi[None, :]
+    phi = np.zeros_like(x)
+    for z, c in zip(_HIGH_L_EXPONENTS, _HIGH_L_COEFS, strict=True):
+        log_norm = 0.5 * (1.5 * math.log(2.0 * z / math.pi) + n * math.log(4.0 * z) - log_double_factorial)
+        # Assembled in logs so N (~1e-49) and x^82 (~1e54) never meet as separate factors.
+        phi += c * np.exp(log_norm + n * np.log(np.abs(x)) - z * r2) * np.sign(x) ** n
+    return (phi / math.sqrt(overlap))[None, :]
 
 
 @pytest.mark.light
@@ -258,8 +280,7 @@ def test_fast_value_screens_absolute_for_high_angular_momentum():
     """Screened FAST AO values of an accepted l=82 Cartesian AO equal its closed form far beyond the LEPSBAS cut."""
     aos = _build_high_l_aos()
     r, nominal_r2 = _high_l_points()
-    coef = float(np.asarray(aos.coefficients, dtype=np.float64)[0])
-    ref = _high_l_closed_form(r, coef)
+    ref = _high_l_closed_form(r)
     assert np.all(np.isfinite(ref))
     atol, rtol = get_tolerance_xla_rust_consistency(_ZONES_VALUE, level="strict")
 

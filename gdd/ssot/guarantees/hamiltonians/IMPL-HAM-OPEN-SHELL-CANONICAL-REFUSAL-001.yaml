@@ -1,0 +1,55 @@
+id: IMPL-HAM-OPEN-SHELL-CANONICAL-REFUSAL-001
+kind: implementation
+name: Hamiltonian sanity check and every HDF5 load route refuse an open-shell geminal off the open-shell canonical form
+plain_language: >-
+  Hamiltonian_data.sanity_check (run by build), Hamiltonian_data.load_from_hdf5, the combined-file loader load_twist
+  and the driver checkpoint loader load_hamiltonian_from_checkpoint evaluate open_shell_canonical_residual of the
+  geminal (U^H M U - 1 and U^H M L Q^H in the up orbitals the geminal is written in) and raise when it exceeds
+  mo_orthonormality_atol() or is not finite; a geminal whose form cannot be evaluated is refused as well, and a closed
+  shell has nothing to check. A complex-twist AGPn (H4, k = 1/4, 3 up / 1 dn, orthonormal natural orbitals) is
+  accepted in the canonical form and refused on every route when its unpaired columns are doubled
+  (U^H M U = 4) or when the natural orbitals that carry them get a non-zero occupation (U^H M L != 0 with U
+  orthonormal), and so is AGPn_data.build with its default lambda_unpaired on occupied natural orbitals, which is
+  stored as built (build does not canonicalize). The message says to pass the unpaired coefficients in the form or to
+  build through a producer or Wavefunction_data.canonicalized(). A molecular AO-basis AGP (Li s, px, py, pz;
+  2 up / 1 dn) with a NaN or an Inf in its paired block is refused by build and by load_from_hdf5, and the same AGP with
+  that entry zero is accepted. The open-shell refusal and the pair-norm refusal are both kept: on the same Li AGP
+  a state that violates only <G|G> = N_dn, or only the open-shell form, is refused by build and by load_from_hdf5
+  with the message of the violated condition. Files written before the convention are refused;
+  there is no conversion. The loaders used by
+  jqmc-tool vmc average-wf before it canonicalizes stay unchecked. Full and mixed are judged separately.
+verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001]
+required_evidence:
+- verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_open_shell_canonical_form.py::test_open_shell_geminal_off_the_canonical_form_is_refused
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {route: sanity_check, violation: unpaired-not-orthonormal}
+    - {route: sanity_check, violation: paired-not-projected}
+    - {route: sanity_check, violation: build-default-unpaired}
+    - {route: load_from_hdf5, violation: unpaired-not-orthonormal}
+    - {route: load_from_hdf5, violation: paired-not-projected}
+    - {route: load_from_hdf5, violation: build-default-unpaired}
+    - {route: load_twist, violation: unpaired-not-orthonormal}
+    - {route: load_twist, violation: paired-not-projected}
+    - {route: load_twist, violation: build-default-unpaired}
+    - {route: checkpoint, violation: unpaired-not-orthonormal}
+    - {route: checkpoint, violation: paired-not-projected}
+    - {route: checkpoint, violation: build-default-unpaired}
+  - pytest_node: tests/test_jqmc_kernel/test_open_shell_canonical_form.py::test_open_shell_geminal_with_a_non_finite_pairing_entry_is_refused
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {route: build, entry: zero}
+    - {route: build, entry: nan}
+    - {route: build, entry: inf}
+    - {route: load_from_hdf5, entry: zero}
+    - {route: load_from_hdf5, entry: nan}
+    - {route: load_from_hdf5, entry: inf}
+  - pytest_node: tests/test_jqmc_kernel/test_open_shell_canonical_form.py::test_each_condition_alone_is_refused
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {route: build, violation: pair-norm-only}
+    - {route: build, violation: open-shell-only}
+    - {route: load_from_hdf5, violation: pair-norm-only}
+    - {route: load_from_hdf5, violation: open-shell-only}

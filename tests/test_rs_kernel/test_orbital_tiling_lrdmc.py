@@ -48,6 +48,7 @@ from jqmc.derivatives import _auto, assemble, gfmc
 from jqmc.determinant import SD_data, compute_geminal_all_elements
 from jqmc.jqmc_gfmc import GFMC_n, GFMC_t
 from jqmc.orbital_tiling import conjugate_tiled_orbitals
+from tests._orthonormal_fixture_mos import orthonormal_tiled_blocks
 from tests.test_jqmc_kernel._orbital_tiling_reference import add_pw_component
 from tests.test_jqmc_kernel.test_gfmc_measurement_fd import _measurement_energy
 from tests.test_jqmc_kernel.test_orbital_tiling_source_routes import _active_jastrow, _convert, _reference
@@ -55,7 +56,7 @@ from tests.test_rs_kernel._route_spy import assert_arg_reached, assert_native_ra
 from tests.test_rs_kernel._rs_fixtures import draw_well_conditioned_cfg
 
 pytestmark = [pytest.mark.heavy, pytest.mark.with_chdir]
-_BACKENDS = ["pw", "bspline", "pgto_cart", "pgto_sphe", "composite_cart", "composite_sphe"]
+_BACKENDS = ["pw", "bspline", "pgto_cart", "pgto_sphe", "composite_cart", "composite_sphe", "composite_bspline"]
 _ZONES = (
     "tiling_eval",
     "tiling_grad",
@@ -92,6 +93,7 @@ def _inputs(tmp_path, backend, mode, independent, family):
         "pgto_sphe": ("trexio", "sphe"),
         "composite_cart": ("trexio", "cart"),
         "composite_sphe": ("qe", "pgto+pw"),
+        "composite_bspline": ("qe", "pgto+bspline"),
     }[backend]
     hams, weights = _convert(tmp_path, source, kind, mode, independent)
     result = []
@@ -100,11 +102,14 @@ def _inputs(tmp_path, backend, mode, independent, family):
             # TREXIO supplies GTOs, not PW data. Add an explicitly nonzero PW
             # component for the Cartesian composite runtime fixture only.
             sd = ham.wavefunction_data.geminal_data
-            up = add_pw_component(sd.orb_data_up_spin, reverse=True)
+            # The composite blocks constructed orthonormal in their overlap (NumPy Loewdin).
+            up = orthonormal_tiled_blocks(add_pw_component(sd.orb_data_up_spin, reverse=True))
             down = (
                 None
                 if not independent
-                else add_pw_component(conjugate_tiled_orbitals(sd.orb_data_dn_spin, spin="up"), reverse=True)
+                else orthonormal_tiled_blocks(
+                    add_pw_component(conjugate_tiled_orbitals(sd.orb_data_dn_spin, spin="up"), reverse=True)
+                )
             )
             sd = SD_data.build_tiled(up_source=up, down_source=down)
             ham = ham.replace(wavefunction_data=ham.wavefunction_data.replace(geminal_data=sd))
@@ -204,6 +209,55 @@ def _measurements(ham, backend, driver, monkeypatch):
         [np.atleast_1d(expected), *(np.asarray(x).real.ravel() for x in (*plain_positions, plain_strain, *pulay))]
     )
     return native, reference
+
+
+def test_native_tiled_gfmc_n_combined_pulay_stress_matches_xla():
+    """The combined complex projection returns the XLA Pulay stress at its final configuration."""
+    from tests.test_jqmc_kernel.test_orbital_tiling_hdf5 import _hamiltonian
+    from tests.test_jqmc_kernel.test_orbital_tiling_j3 import _positions
+
+    ham = _hamiltonian("pgto_sphe", restricted=True)
+    up, down = _positions(ham.structure_data)
+    wf = ham.wavefunction_data
+    mesh = icosahedron_sym_mesh_Nv12
+    ctx = jqmc_rs.build_obs_ctx(
+        wf.geminal_data,
+        wf.jastrow_data,
+        ham.coulomb_potential_data,
+        True,
+        True,
+        True,
+        want_force=False,
+        want_gfmc=True,
+    )
+    result = ctx.run_gfmc_projection_n_complex(
+        up,
+        down,
+        0.3,
+        -1.0,
+        1,
+        1456,
+        1469,
+        np.zeros((0, 3, 3)),
+        np.asarray(mesh.weights, dtype=float),
+        np.asarray(mesh.grid_points, dtype=float),
+        random_mesh=False,
+        nn=1,
+        want_stress=True,
+    )
+    actual = np.asarray(result["stress_PP"])
+    reference = np.real(
+        assemble.compute_grad_ln_Psi(
+            ham,
+            jnp.asarray(result["r_up"]),
+            jnp.asarray(result["r_dn"]),
+            wrt="eps",
+        )
+    )
+    atol, rtol = get_tolerance_xla_rust_consistency(_ZONES, level="strict")
+    assert actual.shape == reference.shape == (3, 3)
+    assert np.all(np.isfinite(actual)) and np.max(np.abs(reference)) > atol
+    np.testing.assert_allclose(actual, reference, atol=atol, rtol=rtol)
 
 
 @pytest.mark.parametrize("driver", ["n", "t"])

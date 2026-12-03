@@ -1,6 +1,6 @@
 # jQMC
 
-![jqmc_logo](https://raw.githubusercontent.com/jqmc-project/jQMC/main/logo/logo_yoko2.jpg)
+![jQMC overview](https://raw.githubusercontent.com/jqmc-project/jQMC/main/logo/jqmc_toc.png)
 
 **jQMC** is an ab initio quantum Monte Carlo (QMC) package for molecular
 and periodic systems, implemented in Python, JAX, and performance-critical
@@ -24,12 +24,11 @@ CPU and GPU execution. The user and developer manual is available from
 ![jax_version](https://img.shields.io/badge/JAX-0.7.0%20%E2%80%93%200.10.2-blue)
 ![pypi_version](https://badge.fury.io/py/jqmc.svg)
 
-The Full Python coverage badge reports the line coverage of `jqmc` and
-`jqmc_workflow` measured for the latest source snapshot submitted to this
-repository, possibly before that snapshot is merged. It is not Rust line
+The Full Python coverage badge reports the line coverage of the Python
+packages of this repository measured for the latest source snapshot submitted
+to this repository, possibly before that snapshot is merged. It is not Rust line
 coverage or a measurement of every branch/release. Click the badge for the
-tested commit and update date. Until the first snapshot is submitted, no
-coverage value is published.
+tested commit and update date.
 
 What sets **jQMC** apart:
 
@@ -54,10 +53,25 @@ What sets **jQMC** apart:
 - Written in `Python`, **jQMC** is designed to be user-friendly for executing simulations and easily extensible for developers implementing and testing new QMC methods.
 - By leveraging `JAX` just-in-time (`jit`) compilation and vectorized mapping (`vmap`) functionalities, the code achieves high-performance computations **especially on GPUs** while remaining portable across CPUs and GPUs.
 - MPI support enables the execution of large-scale computations on HPC facilities.
-- **Automated workflows**: The `jqmc_workflow` package automates the entire simulation pipeline -- from pilot runs and step-count estimation through production runs and convergence monitoring -- allowing users to obtain publication-quality results with minimal manual intervention.
+- **Automated workflows**: the AiiDA plugin
+  [aiida-jQMC](https://github.com/jqmc-project/aiida-jQMC) runs jQMC
+  calculations and conversions as [AiiDA](https://www.aiida.net) workflows
+  with full provenance tracking and checkpoint restarts.
+- **Validation and benchmarks**: validation and benchmark results are
+  collected in [jQMC-benchmark](https://github.com/jqmc-project/jQMC-benchmark).
 - To minimize bugs, the code is written in a loosely coupled manner and includes comprehensive unit tests and regression tests (managed by `pytest`).
 
 This combination of features makes **jQMC** a versatile and powerful tool for both users and developers in the field of quantum Monte Carlo simulations.
+
+## Related repositories
+
+- [aiida-jQMC](https://github.com/jqmc-project/aiida-jQMC): the
+  [AiiDA](https://www.aiida.net) plugin for jQMC. It runs VMC, MCMC and LRDMC
+  calculations and `jqmc-tool` conversions as AiiDA calculations and
+  workflows, with full provenance tracking, checkpoint restarts and
+  structured output, and is the recommended way to automate jQMC studies.
+- [jQMC-benchmark](https://github.com/jqmc-project/jQMC-benchmark): the
+  validation and benchmark results of jQMC.
 
 
 ## Known limitations
@@ -90,8 +104,9 @@ reproducer or suggested fix can help us understand a problem more clearly.
 Such pull requests are not merged as submitted. Instead, the developers
 investigate the problem, implement and test the changes in `jQMC-forge`,
 and then integrate the reviewed and validated changes into the public jQMC
-repository. Maintainer-managed pull requests that bring validated changes
-from `jQMC-forge` into jQMC are part of this process.
+repository through maintainer-managed promotion. See
+[CONTRIBUTING.md](https://github.com/jqmc-project/jQMC/blob/main/CONTRIBUTING.md#pull-requests-and-integration) for the
+integration requirements.
 
 If you would like to take part in development, please contact the developers
 directly. Bug reports, feature requests, and suggestions are also welcome as
@@ -112,7 +127,7 @@ the latest *stable* release instead (pip skips pre-releases unless asked), so
 install the pre-release explicitly:
 
 ```bash
-pip install "jqmc==0.3.0a1"
+pip install "jqmc==0.3.0a2"
 ```
 
 **The latest version of jQMC** can be installed via pip from the cloned GitHub repository.

@@ -72,7 +72,7 @@ AXES = ("c", "r", "R", "eps")
 # precision metadata included), not over Rust's registrations.  A main-side inventory
 # or semantic-contract change therefore requires explicit Rust review before this
 # snapshot may be updated.
-APPROVED_UPSTREAM_REQUIREMENTS_SHA256 = "7c0ec7bfcc22d2b50dcc8ed3f2ee5875cacb17df3b6c9c91b5b1a0be4ae21ebe"
+APPROVED_UPSTREAM_REQUIREMENTS_SHA256 = "93619cfd36bba71e39f693ea742184680a987fce0ef56d3abd5f284f2beefd27"
 
 
 @dataclass(frozen=True)
@@ -166,11 +166,11 @@ def discovered_continuous_case_ids() -> tuple[str, ...]:
 
 
 def _expected_c_blocks(cell: tuple[str, ...]) -> frozenset[str]:
-    """Derive c-axis owners from the upstream P01-P15 parameter inventory.
+    """Derive c-axis owners from the upstream P01-P13 parameter inventory.
 
     In particular, J3 radial leaves are not inferred from Rust's current ``_active_blocks``
-    helper.  P09/P10 require a simple GTO/pGTO J3 owner and P14/P15 require the GTO
-    child of a composite J3 owner; omitting ``J3Basis`` therefore remains visible.
+    helper.  P09/P10 require a GTO/pGTO J3 owner; omitting ``J3Basis`` therefore remains
+    visible.
     """
     ao, jas, _ecp, _bc, _gem = _matrix._split_cell(cell)
     blocks = {"Det"}
@@ -284,7 +284,7 @@ def discovered_v1_v2_regime_case_ids() -> tuple[str, ...]:
         )
     )
     leaf_ids = set(discovered_leaf_case_ids())
-    if all(f"{family}|leaf|P{i:02d}" in leaf_ids for family in FAMILIES for i in range(1, 16)):
+    if all(f"{family}|leaf|P{i:02d}" in leaf_ids for family in FAMILIES for i in range(1, 14)):
         found.extend(f"{family}|regime|R03" for family in FAMILIES)
 
     route_patterns = {pattern for pattern, _basis, _heavy in _rust_route._REAL_CELLS}
@@ -319,7 +319,7 @@ def discovered_gfmc_targeted_case_ids() -> tuple[str, ...]:
 
 
 def rust_required_registration_diff() -> GfmcRegistrationDiff:
-    """One-to-one registration gate for all 979 required Rust obligations."""
+    """One-to-one registration gate for all 941 required Rust obligations."""
     required = set(required_rust_case_ids())
     discovered = (
         discovered_continuous_case_ids()
@@ -349,11 +349,11 @@ def upstream_inventory_is_the_one_reviewed_here() -> bool:
     """
     leaf_ids = tuple(row[0] for row in _inventory.PARAMETER_LEAF_INVENTORY)
     regime_ids = tuple(row[0] for row in _inventory.PRODUCTION_NUMERICAL_REGIMES)
-    return leaf_ids == tuple(f"P{i:02d}" for i in range(1, 16)) and regime_ids == tuple(f"R{i:02d}" for i in range(1, 11))
+    return leaf_ids == tuple(f"P{i:02d}" for i in range(1, 14)) and regime_ids == tuple(f"R{i:02d}" for i in range(1, 11))
 
 
 def rust_gdd_binding_issues() -> tuple[str, ...]:
-    """Return gaps in the runtime-fragment layer for all 979 required Rust obligations."""
+    """Return gaps in the runtime-fragment layer for all 941 required Rust obligations."""
     issues = []
     diff = rust_required_registration_diff()
     if not diff.complete:

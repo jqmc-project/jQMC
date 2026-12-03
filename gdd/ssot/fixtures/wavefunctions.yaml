@@ -129,7 +129,7 @@ vocabularies:
   determinant_representation: [AO, MO]
   j1_form: ["off", exp, pade]
   j2_form: ["off", exp, pade]
-  j3_representation: ["off", AO, MO]
+  j3_representation: ["off", AO]
   dtn_channel_mask: ["off", u, chi, f, u_chi, u_f, chi_f, u_chi_f]
   dtn_en_cusp_target: [not-applicable, ecp-zero, ae-nonzero]
   shell_structure: [closed-shell, open-shell]
@@ -158,8 +158,6 @@ validity_rules:
       orbital_signature: [not-applicable]
     AO:
       allowed_orbital_families: [gto, pgto]
-    MO:
-      allowed_orbital_families: [gto, pgto, plane-wave, bspline, composite]
 
   dtn:
     "off":
@@ -317,10 +315,9 @@ canonical_suite:
           - [AO, chi]
           - [AO, f]
           - [AO, u_chi]
-          - [MO, u_f]
-          - [MO, chi_f]
-          - [MO, u_chi_f]
-          - [MO, "off"]
+          - [AO, u_f]
+          - [AO, chi_f]
+          - [AO, u_chi_f]
           - ["off", u]
           - ["off", f]
           - ["off", u_chi]
@@ -383,7 +380,7 @@ canonical_suite:
     - id: WF-PATTERN-007
       signature:
         determinant: {kind: AGP, representation: AO, orbitals: {up: plane-wave-real, down: plane-wave-real}}
-        jastrow: {j1_form: exp, j2_form: pade, j3_representation: MO, j3_orbital_signature: plane-wave-real, dtn_channel_mask: u_f, dtn_en_cusp_target: ae-nonzero}
+        jastrow: {j1_form: exp, j2_form: pade, j3_representation: AO, j3_orbital_signature: pgto-cartesian-real, dtn_channel_mask: u_f, dtn_en_cusp_target: ae-nonzero}
         electrons: {shell_structure: open-shell, spin_restriction: spin-unrestricted}
         periodicity: periodic
         bloch_k_regime: gamma
@@ -391,7 +388,7 @@ canonical_suite:
     - id: WF-PATTERN-008
       signature:
         determinant: {kind: SD, representation: MO, orbitals: {up: plane-wave-complex, down: not-applicable}}
-        jastrow: {j1_form: "off", j2_form: exp, j3_representation: MO, j3_orbital_signature: plane-wave-complex, dtn_channel_mask: chi_f, dtn_en_cusp_target: ecp-zero}
+        jastrow: {j1_form: "off", j2_form: exp, j3_representation: AO, j3_orbital_signature: pgto-spherical-complex, dtn_channel_mask: chi_f, dtn_en_cusp_target: ecp-zero}
         electrons: {shell_structure: open-shell, spin_restriction: not-applicable}
         periodicity: periodic
         bloch_k_regime: non-gamma
@@ -399,7 +396,7 @@ canonical_suite:
     - id: WF-PATTERN-009
       signature:
         determinant: {kind: AGPn, representation: MO, orbitals: {up: bspline-real, down: bspline-real}}
-        jastrow: {j1_form: pade, j2_form: "off", j3_representation: MO, j3_orbital_signature: bspline-real, dtn_channel_mask: u_chi_f, dtn_en_cusp_target: ae-nonzero}
+        jastrow: {j1_form: pade, j2_form: "off", j3_representation: AO, j3_orbital_signature: pgto-spherical-real, dtn_channel_mask: u_chi_f, dtn_en_cusp_target: ae-nonzero}
         electrons: {shell_structure: closed-shell, spin_restriction: spin-restricted}
         periodicity: periodic
         bloch_k_regime: gamma
@@ -407,7 +404,7 @@ canonical_suite:
     - id: WF-PATTERN-010
       signature:
         determinant: {kind: SD, representation: MO, orbitals: {up: bspline-complex, down: plane-wave-complex}}
-        jastrow: {j1_form: exp, j2_form: exp, j3_representation: MO, j3_orbital_signature: bspline-complex, dtn_channel_mask: "off", dtn_en_cusp_target: not-applicable}
+        jastrow: {j1_form: exp, j2_form: exp, j3_representation: AO, j3_orbital_signature: pgto-cartesian-complex, dtn_channel_mask: "off", dtn_en_cusp_target: not-applicable}
         electrons: {shell_structure: open-shell, spin_restriction: spin-unrestricted}
         periodicity: periodic
         bloch_k_regime: non-gamma
@@ -415,7 +412,7 @@ canonical_suite:
     - id: WF-PATTERN-011
       signature:
         determinant: {kind: AGP, representation: MO, orbitals: {up: pgto-plane-wave-real, down: pgto-plane-wave-real}}
-        jastrow: {j1_form: pade, j2_form: pade, j3_representation: MO, j3_orbital_signature: pgto-plane-wave-real, dtn_channel_mask: "off", dtn_en_cusp_target: not-applicable}
+        jastrow: {j1_form: pade, j2_form: pade, j3_representation: AO, j3_orbital_signature: pgto-cartesian-real, dtn_channel_mask: "off", dtn_en_cusp_target: not-applicable}
         electrons: {shell_structure: closed-shell, spin_restriction: spin-restricted}
         periodicity: periodic
         bloch_k_regime: gamma
@@ -455,7 +452,7 @@ canonical_suite:
     - id: WF-PATTERN-016
       signature:
         determinant: {kind: AGP, representation: MO, orbitals: {up: pgto-spherical-complex, down: pgto-spherical-complex}}
-        jastrow: {j1_form: pade, j2_form: exp, j3_representation: MO, j3_orbital_signature: pgto-bspline-complex, dtn_channel_mask: "off", dtn_en_cusp_target: not-applicable}
+        jastrow: {j1_form: pade, j2_form: exp, j3_representation: AO, j3_orbital_signature: pgto-spherical-complex, dtn_channel_mask: "off", dtn_en_cusp_target: not-applicable}
         electrons: {shell_structure: closed-shell, spin_restriction: spin-restricted}
         periodicity: periodic
         bloch_k_regime: non-gamma

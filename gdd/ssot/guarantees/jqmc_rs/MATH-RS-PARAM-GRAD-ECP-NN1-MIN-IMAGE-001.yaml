@@ -17,5 +17,5 @@ required_evidence:
 - verdict_method: VM-MATH-REFERENCE-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_param_grad_ecp_nn1_min_image.py::test_param_grad_ecp_nn1_selects_min_image_nearest_nucleus
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases: [{route: sd_mo_jnone, shift: shift0}, {route: sd_mo_jnone, shift: shift1}, {route: sd_mo_jnone, shift: shift2}, {route: sd_mo_jnone, shift: shift3}, {route: sd_mo_j12, shift: shift0}, {route: sd_mo_j12, shift: shift1}, {route: sd_mo_j12, shift: shift2}, {route: sd_mo_j12, shift: shift3}, {route: sd_j2_j12, shift: shift0}, {route: sd_j2_j12, shift: shift1}, {route: sd_j2_j12, shift: shift2}, {route: sd_j2_j12, shift: shift3}, {route: agp_lambda, shift: shift0}, {route: agp_lambda, shift: shift1}, {route: agp_lambda, shift: shift2}, {route: agp_lambda, shift: shift3}]

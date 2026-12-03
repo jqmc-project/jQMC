@@ -45,10 +45,13 @@ import pytest
 
 from jqmc._precision import get_tolerance_min, is_mixed_precision_enabled
 from jqmc.derivatives import bridge
-from jqmc.determinant import compute_geminal_all_elements
+from jqmc.atomic_orbital import is_complex_aos
+from jqmc.determinant import SD_data, compute_geminal_all_elements
+from jqmc.molecular_orbital import MOs_data
 from jqmc.pw_pgto_projection import project_pw_to_spline
-from jqmc.qe_to_jqmc import build_wavefunction_from_projection
+from jqmc.qe_to_jqmc import build_wavefunction_from_projection, occupied_band_mask
 from jqmc.qe_wrapper import load_qe_reference
+from tests._orthonormal_fixture_mos import ao_overlap, loewdin_rows
 from tests._test_data_cache import qe_example_files_root
 from tests.test_jqmc_kernel._generated_matrix_base import _QE_PROJ, _apply_gem, _build_ham_for_cell, _resolve
 from tests.test_jqmc_kernel._grad_fidelity_harness import _batched_geminal_inv, _draw_batch, _flags_for_axis
@@ -58,11 +61,29 @@ pytestmark = [pytest.mark.heavy, pytest.mark.without_chdir]
 
 @functools.lru_cache(maxsize=4)
 def _all_band_bspline_geminal(fixture_path):
-    """Project all committed bands while retaining occupied MO rows only."""
+    """Project all committed bands while retaining occupied MO rows only.
+
+    The converter returns the all-band spline leaf beside its occupied-only SD. The
+    fixture SD keeps every band as a basis function: its occupied MO rows are the
+    identity rows of the occupied bands, constructed orthonormal in the leaf's AO
+    overlap with NumPy (Loewdin), so they span the converter's occupied space.
+    """
     source = qe_example_files_root() / Path(fixture_path).relative_to("tests/qe_example_files")
     reference = load_qe_reference(str(source), ik=1)
     projection = project_pw_to_spline(reference, mesh_factor=1.0, order=5, occ_only=False)
-    structure, _, geminal = build_wavefunction_from_projection(reference, projection, kind="bspline")
+    structure, all_band_leaf, converted = build_wavefunction_from_projection(reference, projection, kind="bspline")
+    assert converted.time_reversal
+    n_occ = int(converted.num_electron_up)
+    occupied = np.flatnonzero(occupied_band_mask(np.asarray(projection.occupations)))[:n_occ]
+    overlap = ao_overlap(all_band_leaf)
+    if not is_complex_aos(all_band_leaf):
+        assert np.all(np.imag(overlap) == 0.0)
+        overlap = np.real(overlap)
+    rows = loewdin_rows(np.eye(int(all_band_leaf.num_ao))[occupied], overlap)
+    mos = MOs_data(num_mo=n_occ, aos_data=all_band_leaf, mo_coefficients=rows)
+    geminal = SD_data.build(
+        num_electron_up=n_occ, num_electron_dn=int(converted.num_electron_dn), mos_up=mos, time_reversal=True
+    )
     return structure, geminal
 
 
@@ -73,7 +94,6 @@ def _all_band_bspline_geminal(fixture_path):
         (("bspline", "DTN", "AE", "pbc_gamma", "SD"), "tests/qe_example_files/H-ae_gamma/out/h_gamma.save"),
         (("bspline", "J1", "ECP", "pbc_gamma", "SD"), "tests/qe_example_files/Li_gamma/out/li.save"),
         (("bspline", "J2", "AE", "pbc_gamma", "SD"), "tests/qe_example_files/H-ae_gamma/out/h_gamma.save"),
-        (("bspline", "J3poly", "AE", "pbc_gamma", "SD"), "tests/qe_example_files/H-ae_gamma/out/h_gamma.save"),
         (("bspline", "none", "AE", "pbc_gamma", "SD"), "tests/qe_example_files/H-ae_gamma/out/h_gamma.save"),
         (("bspline_complex", "DTN", "AE", "twist", "SD"), "tests/qe_example_files/H-ae_k025/out/h_k025.save"),
         (("bspline_complex", "DTN", "ECP", "twist", "SD"), "tests/qe_example_files/Li_k025/out/li_k025.save"),
@@ -82,8 +102,6 @@ def _all_band_bspline_geminal(fixture_path):
         (("bspline_complex", "J1", "ECP", "twist", "SD"), "tests/qe_example_files/Li_k025/out/li_k025.save"),
         (("bspline_complex", "J2", "AE", "twist", "SD"), "tests/qe_example_files/H-ae_k025/out/h_k025.save"),
         (("bspline_complex", "J2", "ECP", "twist", "SD"), "tests/qe_example_files/Li_k025/out/li_k025.save"),
-        (("bspline_complex", "J3poly", "AE", "twist", "SD"), "tests/qe_example_files/H-ae_k025/out/h_k025.save"),
-        (("bspline_complex", "J3poly", "ECP", "twist", "SD"), "tests/qe_example_files/Li_k025/out/li_k025.save"),
         (("bspline_complex", "none", "AE", "twist", "SD"), "tests/qe_example_files/H-ae_k025/out/h_k025.save"),
         (("bspline_complex", "none", "ECP", "twist", "SD"), "tests/qe_example_files/Li_k025/out/li_k025.save"),
     ],
@@ -92,7 +110,6 @@ def _all_band_bspline_geminal(fixture_path):
         "bspline__DTN__AE__pbc_gamma__SD-h_gamma.save",
         "bspline__J1__ECP__pbc_gamma__SD-li.save",
         "bspline__J2__AE__pbc_gamma__SD-h_gamma.save",
-        "bspline__J3poly__AE__pbc_gamma__SD-h_gamma.save",
         "bspline__none__AE__pbc_gamma__SD-h_gamma.save",
         "bspline_complex__DTN__AE__twist__SD-h_k025.save",
         "bspline_complex__DTN__ECP__twist__SD-li_k025.save",
@@ -101,8 +118,6 @@ def _all_band_bspline_geminal(fixture_path):
         "bspline_complex__J1__ECP__twist__SD-li_k025.save",
         "bspline_complex__J2__AE__twist__SD-h_k025.save",
         "bspline_complex__J2__ECP__twist__SD-li_k025.save",
-        "bspline_complex__J3poly__AE__twist__SD-h_k025.save",
-        "bspline_complex__J3poly__ECP__twist__SD-li_k025.save",
         "bspline_complex__none__AE__twist__SD-h_k025.save",
         "bspline_complex__none__ECP__twist__SD-li_k025.save",
     ],

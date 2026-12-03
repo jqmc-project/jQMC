@@ -15,6 +15,7 @@ required_evidence:
 - verdict_method: VM-MATH-REFERENCE-001
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_twist_optimize_update_mpi.py::test_actual_mpi_twist_optimizer_matches_sampled_reference
+    required_execution_profiles: [{name: mpi, world_size: 2}]
     required_precision_modes: [full, mixed]
     required_parameter_cases:
     - {case: real-sr-host}
@@ -27,5 +28,6 @@ required_evidence:
     - {case: complex-lm-device}
     - {case: complex-asr-host}
   - pytest_node: tests/test_jqmc_kernel/test_twist_optimize_update_mpi.py::test_actual_mpi_twist_optimizer_rejects_uniform_bz_weights
+    required_execution_profiles: [{name: mpi, world_size: 2}]
     required_parameter_cases: [{}]
     required_precision_modes: [full, mixed]

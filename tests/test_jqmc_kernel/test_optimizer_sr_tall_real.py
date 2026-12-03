@@ -41,11 +41,11 @@ from mpi4py import MPI
 from jqmc._precision import is_mixed_precision_enabled
 from jqmc._setting import (
     ATOL_BIT_EXACT,
-    ATOL_C9_GAMMA_SR_UPDATE,
+    ATOL_GAMMA_SR_UPDATE,
     ATOL_NONVACUITY_DISTINCTION,
     ATOL_PYTHON_FP64_LOOSE,
     ATOL_SR_SOLVER_VS_DENSE_SCALE,
-    RTOL_C9_GAMMA_SR_UPDATE,
+    RTOL_GAMMA_SR_UPDATE,
     RTOL_NONVACUITY_DISTINCTION,
     RTOL_PYTHON_FP64_LOOSE,
     RTOL_SR_SOLVER_VS_DENSE,
@@ -71,6 +71,12 @@ from jqmc.jqmc_optimizer_kernel import (
 from jqmc.wavefunction import ParameterTangentSpec, VariationalParameterBlock, _symmetric_real_linear_tie
 
 from .optimizer_metadata_helpers import TEST_STATE_TOKEN, make_test_block
+
+
+_RUST_FP64_ONLY = pytest.mark.skip_mixed_precision(
+    reason="the Rust route computes in fp64 only; mixed precision on it is refused",
+    alternative_guarantee_ref="IMPL-DRVH-RUST-ROUTE-MIXED-REFUSAL-001",
+)
 
 pytestmark = [pytest.mark.light, pytest.mark.without_chdir]
 
@@ -273,6 +279,7 @@ def _tall_batch(field_mode):
     return blocks, batch
 
 
+@_RUST_FP64_ONLY
 def test_regime_uses_realified_sample_dimension_and_equality_is_tall(monkeypatch):
     """The regime compares the surviving coordinates with the GLOBAL real dual length; equality is tall.
 
@@ -377,8 +384,8 @@ def test_cpu_and_device_tall_routes_match_independent_dense_embedding(field):
         np.testing.assert_allclose(
             actual,
             expected,
-            rtol=RTOL_C9_GAMMA_SR_UPDATE,
-            atol=ATOL_C9_GAMMA_SR_UPDATE,
+            rtol=RTOL_GAMMA_SR_UPDATE,
+            atol=ATOL_GAMMA_SR_UPDATE,
         )
 
 
@@ -458,8 +465,8 @@ def test_internal_tall_target_decodes_once_and_never_persists_sample_dual(
     np.testing.assert_allclose(
         result.q,
         expected_q,
-        rtol=RTOL_C9_GAMMA_SR_UPDATE,
-        atol=ATOL_C9_GAMMA_SR_UPDATE,
+        rtol=RTOL_GAMMA_SR_UPDATE,
+        atol=ATOL_GAMMA_SR_UPDATE,
     )
     np.testing.assert_allclose(
         coordinate_map.encode(result.q), coordinate_map.encode(expected_q), rtol=RTOL_PYTHON_FP64_LOOSE, atol=ATOL_BIT_EXACT

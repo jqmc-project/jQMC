@@ -32,6 +32,7 @@
 # ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
+import math
 from pathlib import Path
 
 import jax
@@ -47,6 +48,7 @@ from jqmc.hamiltonians import Hamiltonian_data
 from jqmc.jastrow_factor import Jastrow_data, Jastrow_three_body_data
 from jqmc.trexio_wrapper import read_trexio_file
 from jqmc.wavefunction import Wavefunction_data
+from tests._orthonormal_fixture_mos import ao_overlap, loewdin_rows
 from tests.test_jqmc_kernel.test_trexio_source_values import _basis_reference, _raw_fields
 
 pytestmark = [pytest.mark.light, pytest.mark.without_chdir]
@@ -99,8 +101,8 @@ def _updated_shells(parameter):
         candidate = candidate.apply_basis_block_update(block.replace(values=values))
     np.testing.assert_array_equal(candidate.exponents, aos.exponents * exp_factors[raw_primitive])
     np.testing.assert_allclose(
-        candidate.coefficients,
-        aos.coefficients * coeff_factors[raw_primitive],
+        candidate._stored_coefficients,
+        aos._stored_coefficients * coeff_factors[raw_primitive],
         atol=ATOL_PYTHON_FP64_LOOSE,
         rtol=RTOL_PYTHON_FP64_LOOSE,
     )
@@ -114,14 +116,30 @@ def _updated_shells(parameter):
     l = np.asarray(raw["shell_l"])[raw_shell[raw_primitive]]
     weights = source * coeff_factors[raw_primitive] * exp_factors[raw_primitive] ** (l / 2 + 0.75)
     exponent = np.asarray(raw["exponents"])[raw_primitive] * exp_factors[raw_primitive]
+    # Every AO has unit norm: divide by the closed-form norm of the updated
+    # contraction, sum_pq w_p w_q prod_i (2n_i - 1)!! / (2 g)^n_i (pi / g)^(3/2), g = a_p + a_q.
+    double_factorial = np.prod([[math.prod(range(1, 2 * n, 2)) for n in row] for row in powers], axis=1)
+    for ao in range(aos.num_ao):
+        k = np.flatnonzero(owner == ao)
+        g = np.add.outer(exponent[k], exponent[k])
+        moments = double_factorial[k[0]] / (2 * g) ** l[k[0]] * (np.pi / g) ** 1.5
+        weights[k] /= np.sqrt(weights[k] @ moments @ weights[k])
     primitives = weights[:, None] * polynomial * np.exp(-exponent[:, None] * np.sum(displacement**2, axis=-1))
     reference_values = np.zeros((aos.num_ao, len(points)))
     np.add.at(reference_values, owner, primitives)
     assert np.any(reference_values)
 
+    # The updated shells change the AO overlap, so the source MO rows are made
+    # orthonormal again in it (NumPy Loewdin), as an optimizer step's canonical
+    # form would; the radial-ownership properties below do not depend on the MOs.
+    overlap = ao_overlap(candidate)
     determinant = determinant.replace(
-        orb_data_up_spin=determinant.orb_data_up_spin.replace(aos_data=candidate),
-        orb_data_dn_spin=determinant.orb_data_dn_spin.replace(aos_data=candidate),
+        orb_data_up_spin=determinant.orb_data_up_spin.replace(
+            aos_data=candidate, mo_coefficients=loewdin_rows(determinant.orb_data_up_spin.mo_coefficients, overlap)
+        ),
+        orb_data_dn_spin=determinant.orb_data_dn_spin.replace(
+            aos_data=candidate, mo_coefficients=loewdin_rows(determinant.orb_data_dn_spin.mo_coefficients, overlap)
+        ),
     )
     j3 = Jastrow_three_body_data.init_jastrow_three_body_data(candidate)
     matrix = np.zeros(j3.j_matrix.shape)
@@ -166,7 +184,7 @@ def test_cartesian_trexio_physical_shell_update(tmp_path, parameter):
     path = tmp_path / "physical-shell.h5"
     ham.save_to_hdf5(path)
     restored = Hamiltonian_data.load_from_hdf5(path).wavefunction_data.geminal_data.orb_data_up_spin.aos_data
-    assert restored.ao_coefficient_scales == aos.ao_coefficient_scales
+    np.testing.assert_array_equal(restored.coefficients, aos.coefficients, strict=True)
     assert restored.ao_prim_to_shell_prim == aos.ao_prim_to_shell_prim
     np.testing.assert_array_equal(restored.radial.exponents, aos.radial.exponents, strict=True)
     np.testing.assert_array_equal(restored.radial.coefficients, aos.radial.coefficients, strict=True)

@@ -80,10 +80,10 @@ def _orb_pieces(orb_data: OrbitalData) -> tuple[AOs_base_data, jax.Array | None]
     return orb_data, None
 
 
-def _prim_sens(aos: AOs_cart_gto_data, r: jax.Array) -> PrimitiveSensitivities:
+def _prim_sens(aos: AOs_cart_gto_data, r: jax.Array, c: jax.Array) -> PrimitiveSensitivities:
     """oi, (value/lap/grad sensitivities) for the cart-GTO primitives. Each spatial (P, N)."""
     Z = jnp.asarray(aos._exponents_jnp, jnp.float64)
-    c = jnp.asarray(aos._coefficients_jnp, jnp.float64)
+    c = jnp.asarray(c, jnp.float64)  # unit-norm coefficients per AO primitive
     Nrm = _prim_norm(aos)
     R = jnp.asarray(aos._atomic_center_carts_prim_jnp, jnp.float64)
     oi = jnp.asarray(aos._orbital_indices_np)
@@ -121,7 +121,8 @@ def _basis_contract(
     """Contract orbital-level cotangents (any may be None) with the basis sensitivities
     -> (d/d radial.exponents, d/d radial.coefficients), each shell-level (n_shell_prim,)."""
     aos, C = _orb_pieces(orb_data)
-    oi, (sZv, scv), (sZl, scl), (sZg, scg) = _prim_sens(aos, r)
+    chain = aos._contraction_normalization_chain_jnp()  # once per leaf and call
+    oi, (sZv, scv), (sZl, scl), (sZg, scg) = _prim_sens(aos, r, aos._expanded_contraction_jnp(chain[3]))
     bo = bar_orb if (C is None or bar_orb is None) else C.T @ bar_orb  # (num_ao, N)
     bl = bar_lap if (C is None or bar_lap is None) else C.T @ bar_lap
     bg = bar_gou if (C is None or bar_gou is None) else jnp.einsum("ma,dmN->daN", C, bar_gou)
@@ -138,16 +139,18 @@ def _basis_contract(
         gc = gc + jnp.sum(bg[:, oi] * scg, axis=(0, 2))
     n_sh = aos.radial.exponents.shape[0]  # static shape (no np.asarray -> jit-safe)
     idx = jnp.asarray(aos.ao_prim_to_shell_prim, jnp.int32)
-    return (
+    # Derivatives of the unit-norm AO: the contraction normalization is part of the AO.
+    return aos._normalized_radial_gradient(
         jax.ops.segment_sum(jnp.real(gZ), idx, num_segments=n_sh),
-        jax.ops.segment_sum(jnp.real(gc) * aos._coefficient_scales_prim_jnp, idx, num_segments=n_sh),
+        jax.ops.segment_sum(jnp.real(gc), idx, num_segments=n_sh),
+        chain,
     )
 
 
-def _cart_prim_value(aos: AOs_base_data, r: jax.Array) -> PrimitiveValueFields:
+def _cart_prim_value(aos: AOs_base_data, r: jax.Array, c: jax.Array) -> PrimitiveValueFields:
     """Per unit-coefficient cart-GTO primitive value (radial x cart-poly) and metadata."""
     Z = jnp.asarray(aos._exponents_jnp, jnp.float64)
-    c = jnp.asarray(aos._coefficients_jnp, jnp.float64)
+    c = jnp.asarray(c, jnp.float64)  # unit-norm coefficients per AO primitive
     Nrm = _prim_norm(aos)
     R = jnp.asarray(aos._atomic_center_carts_prim_jnp, jnp.float64)
     oi = jnp.asarray(aos._orbital_indices_np)
@@ -162,7 +165,7 @@ def _cart_prim_value(aos: AOs_base_data, r: jax.Array) -> PrimitiveValueFields:
     return oi, prim, r2, Z, c, l
 
 
-def _sphe_prim_value(aos: AOs_base_data, r: jax.Array) -> PrimitiveValueFields:
+def _sphe_prim_value(aos: AOs_base_data, r: jax.Array, c: jax.Array) -> PrimitiveValueFields:
     """Per unit-coefficient spherical-GTO primitive value and metadata.
 
     Keep the normalization, radial Gaussian, and AO-level solid harmonic at
@@ -173,7 +176,7 @@ def _sphe_prim_value(aos: AOs_base_data, r: jax.Array) -> PrimitiveValueFields:
     from jqmc.atomic_orbital import _compute_S_l_m
 
     Z = jnp.asarray(aos._exponents_jnp, jnp.float64)
-    c = jnp.asarray(aos._coefficients_jnp, jnp.float64)
+    c = jnp.asarray(c, jnp.float64)  # unit-norm coefficients per AO primitive
     l = jnp.asarray(aos._angular_momentums_prim_jnp, jnp.float64)
     oi = jnp.asarray(aos._orbital_indices_np)
     R_uq = jnp.asarray(aos._atomic_center_carts_unique_jnp, jnp.float64)
@@ -196,7 +199,7 @@ def _sphe_prim_value(aos: AOs_base_data, r: jax.Array) -> PrimitiveValueFields:
     return oi, prim, r2, Z, c, l
 
 
-def _sphe_value_adjoint_fields(aos: AOs_base_data, r: jax.Array) -> tuple[jax.Array, ...]:
+def _sphe_value_adjoint_fields(aos: AOs_base_data, r: jax.Array, c: jax.Array) -> tuple[jax.Array, ...]:
     """Mixed forward-value factors, with angular factors kept at AO rank.
 
     Follow the forward AO precision boundary: subtract storage-precision
@@ -215,7 +218,7 @@ def _sphe_value_adjoint_fields(aos: AOs_base_data, r: jax.Array) -> tuple[jax.Ar
 
     dtype = get_dtype_jnp(aos._value_zone)
     Z = jnp.asarray(aos._exponents_jnp, dtype)
-    c = jnp.asarray(aos._coefficients_jnp, dtype)
+    c = jnp.asarray(c, dtype)  # unit-norm coefficients per AO primitive
     l = jnp.asarray(aos._angular_momentums_prim_jnp, dtype)
     oi = jnp.asarray(aos._orbital_indices_np)
     centers = jnp.asarray(aos._uq_center_carts_jnp, jnp.float64)
@@ -245,7 +248,7 @@ def _sphe_value_adjoint_fields(aos: AOs_base_data, r: jax.Array) -> tuple[jax.Ar
     return oi, radial, r2, Z, c, l, angular
 
 
-def _sphe_prim_sens(aos: AOs_base_data, r: jax.Array) -> PrimitiveSensitivities:
+def _sphe_prim_sens(aos: AOs_base_data, r: jax.Array, c: jax.Array) -> PrimitiveSensitivities:
     """oi, (value/lap/grad sensitivities) for the native SPHERICAL-GTO primitives (kernel rank
     for a sphe-pgto leaf). Each spatial (P, N) / (3, P, N).
 
@@ -265,7 +268,7 @@ def _sphe_prim_sens(aos: AOs_base_data, r: jax.Array) -> PrimitiveSensitivities:
     from jqmc.atomic_orbital import _compute_S_l_m_and_grad_lap
 
     Z = jnp.asarray(aos._exponents_jnp, jnp.float64)
-    c = jnp.asarray(aos._coefficients_jnp, jnp.float64)
+    c = jnp.asarray(c, jnp.float64)  # unit-norm coefficients per AO primitive
     l = jnp.asarray(aos._angular_momentums_prim_jnp, jnp.float64)
     oi = jnp.asarray(aos._orbital_indices_np)
     R_prim = jnp.asarray(aos._atomic_center_carts_prim_jnp, jnp.float64)
@@ -363,11 +366,13 @@ def _value_general_leaf(
     else:
         r_eval = r_j
 
+    chain = native_aos._contraction_normalization_chain_jnp()  # once per leaf and call
+    unit = native_aos._expanded_contraction_jnp(chain[3])
     mixed_sphe = is_sphe and get_dtype_jnp(native_aos._value_zone) == jnp.float32
     if mixed_sphe:
-        oi, sc, r2, Z, c, l, angular = _sphe_value_adjoint_fields(native_aos, r_eval)
+        oi, sc, r2, Z, c, l, angular = _sphe_value_adjoint_fields(native_aos, r_eval, unit)
     else:
-        oi, sc, r2, Z, c, l = (_sphe_prim_value if is_sphe else _cart_prim_value)(native_aos, r_eval)
+        oi, sc, r2, Z, c, l = (_sphe_prim_value if is_sphe else _cart_prim_value)(native_aos, r_eval, unit)
     a = ((2.0 * l + 3.0) / (4.0 * Z))[:, None]
     sZ = (a - r2) * (sc * c[:, None])  # d radial / d exponent
 
@@ -394,9 +399,11 @@ def _value_general_leaf(
     n_sh = native_aos.radial.exponents.shape[0]
     idx = jnp.asarray(native_aos.ao_prim_to_shell_prim, jnp.int32)
     proj = (lambda x: x) if holomorphic else jnp.real  # default Re -> unchanged for every non-ECP caller
-    return (
+    # Derivatives of the unit-norm AO: the contraction normalization is part of the AO.
+    return native_aos._normalized_radial_gradient(
         jax.ops.segment_sum(proj(gZ), idx, num_segments=n_sh),
-        jax.ops.segment_sum(proj(gc) * native_aos._coefficient_scales_prim_jnp, idx, num_segments=n_sh),
+        jax.ops.segment_sum(proj(gc), idx, num_segments=n_sh),
+        chain,
     )
 
 
@@ -459,7 +466,10 @@ def _kinetic_general_leaf(
     else:
         r_eval = r_j
 
-    oi, (sZv, scv), (sZl, scl), (sZg, scg) = (_sphe_prim_sens if is_sphe else _prim_sens)(native_aos, r_eval)
+    chain = native_aos._contraction_normalization_chain_jnp()  # once per leaf and call
+    oi, (sZv, scv), (sZl, scl), (sZg, scg) = (_sphe_prim_sens if is_sphe else _prim_sens)(
+        native_aos, r_eval, native_aos._expanded_contraction_jnp(chain[3])
+    )
 
     # Molecular-AO cotangents (C_mo=None => bare-AO AGP leaf: cotangent already at AO rank).
     bo = bar_orb if (C_mo is None or bar_orb is None) else C_mo.T @ bar_orb  # (num_ao, N)
@@ -496,9 +506,11 @@ def _kinetic_general_leaf(
     n_sh = native_aos.radial.exponents.shape[0]
     idx = jnp.asarray(native_aos.ao_prim_to_shell_prim, jnp.int32)
     project = (lambda x: x) if holomorphic else jnp.real
-    return (
+    # Derivatives of the unit-norm AO: the contraction normalization is part of the AO.
+    return native_aos._normalized_radial_gradient(
         jax.ops.segment_sum(project(gZ), idx, num_segments=n_sh),
-        jax.ops.segment_sum(project(gc) * native_aos._coefficient_scales_prim_jnp, idx, num_segments=n_sh),
+        jax.ops.segment_sum(project(gc), idx, num_segments=n_sh),
+        chain,
     )
 
 
@@ -597,10 +609,10 @@ def grad_ln_det_wrt_basis(
     (also serves the kinetic dT/dc path), while sphe-GTO and (real / complex) pgto leaves fold
     the cart value sensitivities through the c2s / image map in ``_basis_contract_value_sphe_pgto``.
 
-    ``holomorphic`` (default False): Re-project the O_k -- the real d ln|det|/d radial every existing
-    consumer (direct ln_Psi/c, stress, PW) expects. Pass ``True`` ONLY from the ECP non-local
-    dV_nl/dc (assemble._dV_ecp_dc via _O_k) so the complex-Bloch (twist) O_k keeps its Im part for
-    the complex per-grid-weight product. No-op at real Gamma / molecular (cotangents already real).
+    ``holomorphic`` (default False): Re-project the O_k to the real d ln|det|/d radial (the projected
+    diagnostic derivative). ``True`` keeps the complex-Bloch (twist) O_k with its Im part: the
+    optimizer source (``_O_k(source_mode=True)``) and the ECP non-local dV_nl/dc (complex
+    per-grid-weight product) pass it. No-op at real Gamma / molecular (cotangents already real).
     """
 
     def _side(orb_data: OrbitalData, bar: jax.Array, r: jax.Array) -> RadialGradient:
@@ -662,8 +674,7 @@ def grad_T_wrt_basis(
 # J3 three-body-Jastrow ORBITAL radial basis-opt (d/d radial.{exponents,coefficients}
 # of the J3 orbital). The J3 orbital is SHARED across both spins, so each derivative
 # accumulates the up- AND dn-electron contributions of the single orbital leaf.
-# Bare-AO or MO-backed leaf, cart / sphe / real / complex-twist pgto (composite J3 stays on _auto);
-# the MO case contracts through the MO coefficients in _basis_contract_*_general.
+# GTO/pGTO leaf: cart / sphe / real / complex-storage pgto.
 # --------------------------------------------------------------------------- #
 def _j3_value_cotangents(
     j3: Jastrow_three_body_data,
@@ -694,12 +705,13 @@ def _j3_value_cotangents(
 
 
 def _side_j3_value(orb: OrbitalData, bar: jax.Array, r: jax.Array) -> RadialGradient:
-    """VALUE-block basis contraction for the J3 orbital leaf (bare AO / MO, cart / sphe / pgto).
+    """VALUE-block basis contraction for the GTO/pGTO J3 leaf (cart / sphe / pgto).
 
     Always Re-projected (holomorphic=False): unlike the determinant, the three-body Jastrow consumes
     ``Re(orb)`` (jastrow_factor Re-projects each AO leaf so exp(J3) stays a real correlation factor),
-    so ``d J3/d radial`` is a REAL derivative -- there is no Im part to preserve even on the
-    complex-twist ECP dV_nl/dc path (the complex per-grid weight's Re is taken by compute_grad_e_L)."""
+    so ``d J3/d radial`` is a REAL derivative. A complex cotangent (the complex per-grid weight of
+    the twist ECP dV_nl/dc) loses its imaginary part here: such a caller applies this real-linear
+    field to ``Re bar`` and ``Im bar`` separately (one_move_mesh.dV_ecp_dc_fast, issue #1421)."""
     if _is_plain_cart_leaf(orb):
         return _basis_contract(orb, bar, None, None, r)
     return _basis_contract_value_general(orb, bar, r)
@@ -712,7 +724,7 @@ def _side_j3_kinetic(
     bar_gou: jax.Array,
     r: jax.Array,
 ) -> RadialGradient:
-    """KINETIC-block basis contraction for the J3 orbital leaf (bare AO / MO, cart / sphe / pgto)."""
+    """KINETIC-block basis contraction for the GTO/pGTO J3 leaf (cart / sphe / pgto)."""
     if _is_plain_cart_leaf(orb):
         return _basis_contract(orb, bar_orb, bar_lap, bar_gou, r)
     return _basis_contract_kinetic_general(orb, bar_orb, bar_lap, bar_gou, r)
@@ -728,8 +740,8 @@ def grad_J3_wrt_basis(
     d ln|Psi| / d(J3 radial) = d J3 / d(J3 radial) (the determinant is J3-independent). Contract
     the J3 VALUE cotangent ``bar_A`` with the SHARED orbital's radial value sensitivity for each
     electron set and SUM (the one orbital is evaluated at both r_up and r_dn). Returns the single
-    orbital's (d/d exponents, d/d coefficients). Handles a bare-AO or MO-backed J3 leaf (cart /
-    sphe / real / complex-twist pgto) via the shared _basis_contract_value_general kernel.
+    orbital's (d/d exponents, d/d coefficients). Handles the GTO/pGTO J3 leaf (cart / sphe / real /
+    complex-storage pgto) via the shared _basis_contract_value_general kernel.
 
     ALWAYS real (Re-projected): the three-body Jastrow consumes ``Re(orb)``, so d J3/d radial is a
     real derivative -- no holomorphic seam is needed even for the complex-twist ECP dV_nl/dc (that
@@ -749,6 +761,8 @@ def grad_T_wrt_J3_basis(
     r_up: jnpt.ArrayLike,
     r_dn: jnpt.ArrayLike,
     geminal_inv: jnpt.ArrayLike | None = None,
+    *,
+    source_mode: bool = False,
 ) -> RadialGradient:
     """dT/dc basis block for the three-body Jastrow ORBITAL radial exp/coeff.
 
@@ -764,7 +778,12 @@ def grad_T_wrt_J3_basis(
         bar_orb  = M^T bcA Ku^T + M bcA Ku + (M bcA_other.sum) (cotangent on value A;
                     last term = the s = A@1 outer-block cross coupling to the other spin)
 
-    Summed over up + dn (shared orbital). cart/sphe GTO only."""
+    Summed over up + dn (shared orbital). cart/sphe GTO only.
+
+    ``source_mode`` (the e_L c-source, issue #1421): with a complex (twist) drift the complete
+    complex derivative of the real parameter is returned. dT/dc is affine in ``cot`` and the J3
+    fields are real, so the real part is the ``Re(cot)`` contraction and the imaginary part is the
+    ``cot``-linear part alone, contracted with ``Im(cot)``. A real drift returns the real block."""
     from jqmc.jastrow_factor import compute_grads_and_laplacian_Jastrow_part
 
     from .ao_deriv import j3_basis_derivs
@@ -796,19 +815,29 @@ def grad_T_wrt_J3_basis(
     # which consumes the complex orb) but WRONG for a Re(orb)-consuming J3 leaf. Re-project cot so the
     # shared kinetic-basis kernel gets REAL cotangents; its final Re then contracts Re(phase).Re(bar).
     # sens exactly. No-op at real Gamma / molecular (gD already real): real/pgto J3 paths bit-identical.
-    cot_u = jnp.real(jnp.asarray(gJ_up) + gD_up)  # (N_up, 3)
-    cot_d = jnp.real(jnp.asarray(gJ_dn) + gD_dn)
+    # The source form adds i * (the cot-linear part with Im(cot)) below.
+    cot_up = jnp.asarray(gJ_up) + gD_up  # (N_up, 3)
+    cot_dn = jnp.asarray(gJ_dn) + gD_dn
 
-    bcA_up = -0.5 * lO_up - jnp.einsum("kd,dak->ak", cot_u, gO_up)  # (orb, N_up)
-    bcA_dn = -0.5 * lO_dn - jnp.einsum("kd,dak->ak", cot_d, gO_dn)
+    def _contract(cot_u: jax.Array, cot_d: jax.Array, with_lap: bool) -> RadialGradient:
+        drift_up = jnp.einsum("kd,dak->ak", cot_u, gO_up)  # (orb, N_up)
+        drift_dn = jnp.einsum("kd,dak->ak", cot_d, gO_dn)
+        bcA_up = -0.5 * lO_up - drift_up if with_lap else -drift_up
+        bcA_dn = -0.5 * lO_dn - drift_dn if with_lap else -drift_dn
 
-    bar_lap_up = -0.5 * coefA_up
-    bar_lap_dn = -0.5 * coefA_dn
-    bar_gou_up = -jnp.einsum("kd,ak->dak", cot_u, coefA_up)  # (3, orb, N_up)
-    bar_gou_dn = -jnp.einsum("kd,ak->dak", cot_d, coefA_dn)
-    bar_orb_up = M.T @ bcA_up @ Ku.T + M @ bcA_up @ Ku + (M @ bcA_dn.sum(1))[:, None]
-    bar_orb_dn = M.T @ bcA_dn @ Kd.T + M @ bcA_dn @ Kd + (M.T @ bcA_up.sum(1))[:, None]
+        bar_lap_up = -0.5 * coefA_up if with_lap else None
+        bar_lap_dn = -0.5 * coefA_dn if with_lap else None
+        bar_gou_up = -jnp.einsum("kd,ak->dak", cot_u, coefA_up)  # (3, orb, N_up)
+        bar_gou_dn = -jnp.einsum("kd,ak->dak", cot_d, coefA_dn)
+        bar_orb_up = M.T @ bcA_up @ Ku.T + M @ bcA_up @ Ku + (M @ bcA_dn.sum(1))[:, None]
+        bar_orb_dn = M.T @ bcA_dn @ Kd.T + M @ bcA_dn @ Kd + (M.T @ bcA_up.sum(1))[:, None]
 
-    gZu, gcu = _side_j3_kinetic(orb, bar_orb_up, bar_lap_up, bar_gou_up, r_up)
-    gZd, gcd = _side_j3_kinetic(orb, bar_orb_dn, bar_lap_dn, bar_gou_dn, r_dn)
-    return gZu + gZd, gcu + gcd
+        gZu, gcu = _side_j3_kinetic(orb, bar_orb_up, bar_lap_up, bar_gou_up, r_up)
+        gZd, gcd = _side_j3_kinetic(orb, bar_orb_dn, bar_lap_dn, bar_gou_dn, r_dn)
+        return gZu + gZd, gcu + gcd
+
+    gZ, gc = _contract(jnp.real(cot_up), jnp.real(cot_dn), True)
+    if not (source_mode and jnp.iscomplexobj(cot_up)):
+        return gZ, gc
+    gZi, gci = _contract(jnp.imag(cot_up), jnp.imag(cot_dn), False)
+    return gZ + 1j * gZi, gc + 1j * gci

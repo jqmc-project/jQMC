@@ -378,7 +378,7 @@ _FULL_PRECISION: dict[str, str] = {
     "ewald": "float64",  # Ewald lattice sum (PBC); reciprocal-space cancellation is fp32-fragile
     # wavefunction.py
     "wf_eval": "float64",  # Psi, ln Psi evaluators
-    "wf_kinetic": "float64",  # T_L = -1/2 (lap_lnPsi + |grad_lnPsi|^2) assembly
+    "wf_kinetic": "float64",  # T_L = -1/2 ((lap_J + lap_D/D) + grad_J.(grad_J + 2 grad_lnD)) assembly
     "wf_ratio": "float64",  # Psi(R')/Psi(R) = exp(J' - J) * det'/det (LRDMC discretized)
     # hamiltonians.py
     "local_energy": "float64",  # E_L = T + V assembly
@@ -452,7 +452,9 @@ _FULL_PRECISION: dict[str, str] = {
 #                   split) for symmetry with jastrow_grad_lap and because
 #                   the determinant grad/lap functions naturally compute
 #                   both quantities together (``compute_grads_and_laplacian_*``).
-#   wf_kinetic    - sum (lap_J + lap_lnD) + |grad_J + grad_lnD|^2; cancellation.
+#   wf_kinetic    - sum (lap_J + lap_D/D) + grad_J.(grad_J + 2 grad_lnD);
+#                   the terms cancel (most strongly near a node), so the
+#                   assembly stays fp64.
 #   local_energy  - T + V assembly; small differences between large terms.
 #   det_ratio     - SM rank-1 ratio used by MCMC accept/reject AND
 #                   ECP non-local Psi(R')/Psi(R) quadrature.
@@ -498,10 +500,8 @@ _MIXED_PRECISION: dict[str, str] = {
 }
 
 ALL_ZONES = frozenset(_FULL_PRECISION.keys())
-# Stable wire order for the Python -> Rust precision-policy snapshot.  The
-# dictionaries above remain the single source of truth; this tuple only fixes
-# serialization order and is asserted against the Rust schema by the native
-# precision-contract tests.
+# Stable zone order of the precision-policy snapshot.  The dictionaries above
+# remain the single source of truth; this tuple only fixes the order.
 PRECISION_ZONE_ORDER = tuple(_FULL_PRECISION.keys())
 
 # Runtime zone -> dtype string mapping ("float32" or "float64").
@@ -567,17 +567,10 @@ def configure(mode: str = "full") -> None:
 def _get_zone_str(zone: str) -> str:
     """Return the stored dtype string for *zone* (``"float32"`` or ``"float64"``).
 
-    ``"jastrow_two_body"`` is the component-level name used by weighted
-    position-derivative consumers; it follows the owning
-    ``"jastrow_grad_lap"`` zone. The canonical precision-zone policy and Rust wire
-    schema contain only the owning zone.
-
     When :func:`configure` has not been called, ``"float64"`` is returned
     for any zone name (backward compatible).  After :func:`configure` has
     been called, an unknown *zone* raises :class:`ValueError`.
     """
-    if zone == "jastrow_two_body":
-        zone = "jastrow_grad_lap"
     if _zone_dtypes:
         if zone not in ALL_ZONES:
             raise ValueError(f"Unknown precision zone '{zone}'. Available zones: {sorted(ALL_ZONES)}")
@@ -585,11 +578,10 @@ def _get_zone_str(zone: str) -> str:
 
 
 def precision_policy_snapshot() -> dict[str, str]:
-    """Return an immutable-by-convention snapshot for a native run context.
+    """Return a snapshot of the current zone policy (zone -> dtype string).
 
     A fresh dict is returned on every call, so later :func:`configure` calls
-    cannot mutate a policy already handed to Rust. Rust validates the complete
-    zone schema at the PyO3 boundary.
+    cannot mutate a snapshot already taken.
     """
     return {zone: _get_zone_str(zone) for zone in PRECISION_ZONE_ORDER}
 
@@ -889,9 +881,6 @@ def mode_label() -> str:
     return "Full Precision (FP64)"
 
 
-def zone_detail() -> str:
-    """Return a per-zone detail string of the current precision configuration."""
-    lines = []
-    for zone in sorted(ALL_ZONES):
-        lines.append(f"  {zone}: {_get_zone_str(zone)}")
-    return "\n".join(lines)
+def zone_items() -> list[tuple[str, str]]:
+    """Return ``(zone, dtype name)`` of every precision zone, sorted by zone."""
+    return [(zone, _get_zone_str(zone)) for zone in sorted(ALL_ZONES)]

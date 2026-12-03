@@ -1,0 +1,29 @@
+id: IMPL-WORKFLOW-REMOTE-DIRECTORY-TRANSFER-001
+kind: implementation
+name: A directory tree put to or fetched from a remote machine arrives intact at the requested path
+plain_language: >-
+  On a machine with machine_type remote, Machines_handler.put_dir copies a local directory tree
+  to the remote target directory and Machines_handler.get_dir copies a remote directory tree to
+  the local target directory, over the machine's SSH session (remote mkdir -p by an exec
+  request, bytes and remote listings by the shared SFTP client). Every file of the source
+  arrives byte-identical at the same relative path, every directory exists at the target,
+  including empty directories at the top and nested three levels deep, no other entry appears,
+  and the source tree is left unchanged; the target directory and its missing parents are
+  created on the receiving side. A transfer into an existing target merges into it: same-named
+  files are replaced, also inside an existing subdirectory, and target entries that the source
+  lacks are kept. Exclude patterns are matched (re.match) against the name of each entry at
+  every depth: a matching file is not transferred at the top or in a nested directory, a
+  matching directory is not transferred with anything below it, and every other entry arrives.
+  A missing source directory raises FileNotFoundError in both directions and no file appears
+  below the target. The reference is the file system: the tree written at the source compared
+  with the tree read back at the target, with the remote side served by an in-process paramiko
+  SSH/SFTP server on a socket pair (no network). This is a precision-independent Python
+  workflow contract, judged in full and mixed precision.
+verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001]
+required_evidence:
+- verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
+  nodes:
+  - pytest_node: tests/test_jqmc_workflow/test_machine_remote_dir_transfer.py::test_dir_transfer_copies_the_whole_tree
+  - pytest_node: tests/test_jqmc_workflow/test_machine_remote_dir_transfer.py::test_dir_transfer_into_an_existing_target_overwrites_and_keeps_others
+  - pytest_node: tests/test_jqmc_workflow/test_machine_remote_dir_transfer.py::test_dir_transfer_excludes_matching_entries_at_every_depth
+  - pytest_node: tests/test_jqmc_workflow/test_machine_remote_dir_transfer.py::test_dir_transfer_of_a_missing_source_raises_and_copies_nothing

@@ -10,6 +10,7 @@ plain_language: >-
   in full and mixed precision. A partial spin-basis override is rejected.
   Repeated dump/load cycles do not multiply periodic images. Inputs without
   per-twist AO overrides continue to use the shared template.
+  Every twist and spin MO row is prepared orthonormal in its own AO basis.
 verdict_methods:
 - VM-IMPL-REVIEWED-CONTRACT-001
 - VM-ERROR-DISPOSITION-001

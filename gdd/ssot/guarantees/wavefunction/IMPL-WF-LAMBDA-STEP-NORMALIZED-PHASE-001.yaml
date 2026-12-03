@@ -1,0 +1,25 @@
+id: IMPL-WF-LAMBDA-STEP-NORMALIZED-PHASE-001
+kind: implementation
+name: Every optimizer step stores a normalized pairing matrix and keeps the global phase of the preceding state
+plain_language: >-
+  After every production run_optimize step of the geminal the pairing matrix has moved and satisfies
+  <G|G> = N_pairs (a real time-reversal AO-basis AGP of H2 and a complex AO-basis AGP without time reversal of
+  Li k = 1/4, open shell); the geminal optimization of the AGPn of H2 is refused before any step. Without time reversal the global phase of a complex pairing matrix is a gauge; it is fixed
+  relative to the preceding state, not as a property of the stored state alone: each step makes <G_old|G_new> real and
+  positive, so the phase is that of the starting wave function continued along the optimization.
+  The phase-continuous, normalized step of a seeded complex lambda step equals the
+  plain additive step up to one constant factor of the determinant at seeded configurations, while the plain step
+  moves the phase. Full and mixed are judged separately.
+verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001]
+required_evidence:
+- verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_lambda_normalization.py::test_optimizer_steps_store_normalized_lambda_with_a_continuous_phase
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {case: h2-agp}
+    - {case: h2-agpn}
+    - {case: li-k025-agp-independent}
+  - pytest_node: tests/test_jqmc_kernel/test_lambda_normalization.py::test_complex_lambda_step_changes_psi_by_a_constant_only
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]

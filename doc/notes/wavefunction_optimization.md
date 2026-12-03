@@ -109,7 +109,7 @@ Which parameters are optimized is controlled by the `[vmc]` flags:
 | `opt_J1_param` | `true` | J1 parameter $b_{\rm ei}$ |
 | `opt_J2_param` | `true` | J2 parameter $b_{\rm ee}$ |
 | `opt_J3_param` | `true` | J1 inhomogeneous and J3/J4 matrix |
-| `opt_geminal` | `false` | determinant part: `lambda_matrix` (AGP), MO coefficients and `lambda_diag` (AGPn), MO coefficients (SD) |
+| `opt_geminal` | `false` | determinant part: `lambda_matrix` (AGP), MO coefficients (SD); refused for AGPn (MO coefficients and `lambda_diag` and, for open-shell, `lambda_unpaired`) and for an AGP that `fix_geminal_rank` converts to AGPn |
 | `opt_J3_basis_exp`, `opt_J3_basis_coeff` | `false` | exponents / contraction coefficients of the Jastrow AO basis |
 | `opt_lambda_basis_exp`, `opt_lambda_basis_coeff` | `false` | exponents / contraction coefficients of the determinant AO basis |
 | `opt_JDTN_u_param`, `opt_JDTN_chi_param`, `opt_JDTN_f_param` | `true` | DTN u, chi and f polynomial coefficients |
@@ -118,10 +118,91 @@ Which parameters are optimized is controlled by the `[vmc]` flags:
 rank-constrained geminal optimization of
 sec. {ref}`subsec:geminal_optimizer_contract`.
 
+(subsec:opt_parameter_table)=
+
+### Wave-function parameters
+
+Every parameter of a jQMC wave function, whether it can be optimized, and the
+convention it is kept in:
+
+| Parameter | Flag | Optimizable | Kept as |
+|---|---|---|---|
+| J1 parameter $b_{\rm ei}$ | `opt_J1_param` | yes | -- |
+| J2 parameter $b_{\rm ee}$ | `opt_J2_param` | yes | -- |
+| J3 `j_matrix` (with its one-body column) | `opt_J3_param` | yes | symmetric square block |
+| J3 AO exponents | `opt_J3_basis_exp` | yes | unit-norm AOs, stored contractions with $c^{T}S^{(l)}c=1$ |
+| J3 AO contraction coefficients | `opt_J3_basis_coeff` | yes | unit-norm AOs, stored contractions with $c^{T}S^{(l)}c=1$ |
+| DTN u, chi, f coefficients | `opt_JDTN_u_param`, `opt_JDTN_chi_param`, `opt_JDTN_f_param` | yes | cusp conditions; cutoff lengths fixed |
+| AGP `lambda_matrix` | `opt_geminal` | yes | symmetric (Hermitian at a twist) paired block with time reversal; open-shell canonical form of the unpaired orbitals; $\langle G\vert G\rangle=N_{\rm pairs}$; without time reversal, the global phase continued from the preceding step |
+| AGPn `lambda_diag`, `lambda_unpaired` | `opt_geminal` | no (refused) | open-shell canonical form of the unpaired orbitals; $\langle G\vert G\rangle=N_{\rm pairs}$ |
+| SD MO coefficients | `opt_geminal` | yes | orthonormal in the AO overlap |
+| AGPn MO coefficients | `opt_geminal` | no (refused) | orthonormal in the AO overlap |
+| MO coefficients of an AGP in the MO representation | -- | no | fixed |
+| Geminal AO exponents | `opt_lambda_basis_exp` | SD and AGP with a Gaussian basis | unit-norm AOs, stored contractions with $c^{T}S^{(l)}c=1$ |
+| Geminal AO contraction coefficients | `opt_lambda_basis_coeff` | SD and AGP with a Gaussian basis | unit-norm AOs, stored contractions with $c^{T}S^{(l)}c=1$ |
+| Plane-wave and B-spline orbitals, tiled orbitals, implicit identity MOs | -- | no | fixed |
+
+Every Gaussian AO has unit norm for any stored contraction, and the optimizer
+keeps the stored contractions and the MO rows in the canonical form of sec.
+{ref}`subsec:ao_unit_norm`. A shell with one primitive therefore has no free
+contraction coefficient; the J3 bases that
+`jqmc-tool` builds consist of such shells only, so `opt_J3_basis_coeff = true`
+is accepted there but optimizes nothing. The Gaussian basis of an AGPn geminal
+is not optimized. With time reversal the up- and down-spin orbitals share one
+AO basis, so each geminal basis parameter is one parameter for both spins.
+
+The optimizer moves every parameter it optimizes and then restores the
+canonical form with `Wavefunction_data.canonicalized()` (sec.
+{ref}`subsec:ao_unit_norm`). This removes the drift along the gauge
+directions, which change the wave function by a constant factor at most and so
+leave the energy unchanged: the scale of each Gaussian contraction, a
+non-orthonormal mixing of the occupied MO rows of an SD (for an AGPn, a change
+of its MOs and occupations that keeps the geminal), the scale of the pairing
+matrix, its global phase without time reversal (the step is aligned with the
+phase of the preceding state), and the mixing of the unpaired orbitals among
+themselves and their shift into the paired block. A rotation among the
+occupied MOs of an SD (with time reversal and an open shell: among the paired
+MOs or among the unpaired ones) also changes the wave function by a constant
+phase at most; the SD optimizer step contains no such rotation, so the
+occupied MOs do not drift by rotations among themselves. A rotation among
+orthonormal unpaired orbitals of an AGP or AGPn, or among AGPn orbitals of
+equal occupation, is not fixed; it multiplies the wave function by a constant
+phase at most. The optimizer
+never moves the MO coefficients of an AGP in the MO representation, the
+Gaussian basis of an AGPn, plane-wave and B-spline orbitals, tiled orbitals,
+implicit identity MOs, the DTN cutoff lengths, or the contraction coefficient
+of a shell with one primitive, which has no free direction
+(sec. {ref}`subsec:contraction_parameter_derivatives`).
+
+(subsec:opt_known_limitations)=
+
+### Known limitations
+
+**Generally contracted shells.** Some basis sets give several contracted
+shells on one atom, with the same angular momentum, the same primitives
+(general contraction, for example the core and valence $s$ shells of
+all-electron cc-pVXZ or the shells of many transition-metal bases). Replacing
+one such contraction by a combination with the others, and compensating in the
+coefficients that multiply these AOs (`lambda_matrix`, the MO coefficients, or
+`j_matrix`), leaves the wave function unchanged. When the contraction
+coefficients are optimized together with those coefficients, the parameters
+can therefore move along these combinations without changing the energy, and
+the parameter values of different steps are not directly comparable. The
+exponents of such shells are stored and optimized for each shell separately.
+
+**Degenerate AGPn orbitals.** In an AGPn geminal each pair of up- and
+down-spin MOs is weighted by its `lambda_diag` entry. When two or more entries
+are equal, the same orthogonal rotation of the up- and down-spin MOs of that
+block leaves the geminal unchanged; when they are nearly equal, the rotation
+changes it only weakly. MO optimization can therefore rotate these orbitals
+from step to step at little or no cost in energy, and the leaf-wise mean of
+`jqmc-tool vmc average-wf` is not invariant under the rotation.
+
 The plain `jqmc` program always runs `num_opt_steps` optimization steps;
 it has no automatic stopping rule. Each step prints the energy and the
 maximum force signal-to-noise ratio (sec. {ref}`subsec:sr_signal_to_noise`),
-which `jqmc-tool vmc analyze-output` collects into a table. Automatic
+which `jqmc-tool vmc analyze-output` collects from `jqmc_output.jsonl` into a
+table. Automatic
 convergence checks based on this ratio are provided by the
 `jqmc_workflow` VMC workflow (`target_snr`, see {doc}`workflows`).
 Once the energy has reached its plateau, the wave function handed to
@@ -161,8 +242,8 @@ lags behind the last step.
 ### When, and how many steps
 
 Average only steps on the plateau. Read it from
-`jqmc-tool vmc analyze-output out_vmc [out_vmc_cont ...]` (add `-s vmc.jpg`
-for a plot). Over the whole averaging window the `E (Ha)` column must
+`jqmc-tool vmc analyze-output jqmc_output.jsonl`, which holds the run and its
+restarts (add `-s vmc.jpg` for a plot). Over the whole averaging window the `E (Ha)` column must
 fluctuate within its error bars without a trend, and `Max force S/N` must stay
 of order one, below about 4-5 (sec. {ref}`subsec:sr_signal_to_noise`). A window
 that starts before the energy has stopped decreasing biases the average
@@ -213,27 +294,24 @@ In short:
   different optimized parameters), and inputs written by different jQMC
   builds.
 - Root attributes record the provenance: the input paths, their step numbers,
-  their count, the uniform weighting, the averaged leaves and the jQMC
-  version and commit of the tool. The loaders ignore them. The output is
+  their count, the uniform weighting, the averaged leaves, the geminals whose
+  MO rows were orthonormalized and the jQMC version and commit of the tool. The loaders ignore them. The output is
   reloaded with the loaders a `jqmc` run uses before it replaces the
   destination.
 
-### MO coefficients without re-orthonormalization
+### MO coefficients: orthonormalized after the mean
 
-The optimizer keeps the occupied rows $C$ orthonormal in the AO overlap
-metric $S$, $C^\ast S C^{\mathsf T} = I$
-(sec. {ref}`sec:sd_occupied_orbitals`). The mean $\bar C$ of nearby steps
-deviates from orthonormality only at second order in their spread. The
-determinant needs only the coefficients: for any invertible matrix $G$ acting
-on the occupied rows, $\det(G\bar C\,\phi) = \det G\,\det(\bar C\,\phi)$,
-so re-orthonormalizing a single determinant would only multiply $\Psi$ by a
-constant, which no QMC estimator sees. For AGPn the rows are paired with
-`lambda_diag`, and re-orthonormalizing them alone would change the geminal;
-the average is therefore kept as the point of parameter space it is. A
-further optimization started from the average restores the orthonormality at
-its first step. The load
-may log the MO orthonormality diagnostic of `Hamiltonian_data.sanity_check`;
-this has no physical effect for a single determinant.
+A mean of orthonormal MO sets need not be orthonormal. For an SD or AGPn,
+`jqmc-tool vmc average-wf` restores MO orthonormality in the overlap of the
+averaged AO basis. It also writes Gaussian contractions with unit norm and
+restores the pairing-matrix normalization and open-shell canonical form
+where applicable (sec. {ref}`subsec:ao_unit_norm`).
+
+For an SD this changes the averaged wave function by a constant factor
+only; for a closed-shell AGPn it preserves the averaged geminal. These
+conditions also apply when the Gaussian basis parameters were averaged.
+The output records which geminals had their MO rows orthonormalized.
+The detailed re-expression and update methods are work in progress.
 
 ### Complex twists: phase and coherence
 
@@ -249,8 +327,9 @@ refuses the inputs when $\min_k \rho_k$ is below
 `OPT_STEP_AVERAGE_MIN_MO_ROW_COHERENCE` = 0.99 (`jqmc/_setting.py`); the
 smallest value is printed. For example, one sign flip among 20 files gives
 $\rho = 0.9$ and a $\pi/4$ phase jump in one of 20 gives 0.986. A rotation that mixes nearly degenerate occupied orbitals
-while keeping $\rho \ge 0.99$ is not detected; within one optimization the
-same continuity argument excludes it.
+while keeping $\rho \ge 0.99$ is not detected. Within one optimization an SD
+step contains no rotation among the occupied orbitals; for an AGPn, rotations
+among orbitals of equal occupation are not removed.
 
 ### Rollbacks and restarts
 
@@ -286,7 +365,8 @@ about 16 MiB per input, so memory does not grow with the number of files.
 - The weights are uniform. The command gives no error bar for the averaged
   parameters and does not test convergence; a window off the plateau gives a
   biased average.
-- The averaged MO coefficients are not re-orthonormalized (see above).
+- Generally contracted shells and degenerate AGPn orbitals are not averaged in
+  an invariant way (sec. {ref}`subsec:opt_known_limitations`).
 - There is no public Python function; the Python API examples call the
   command-line helper.
 
@@ -1127,8 +1207,9 @@ the accept/reject decision and its reason are written to the output.
 ## Rank-constrained geminals: overview
 
 Rank constraints are available for dense AGP and MO-based representations.
-The dense AO approach was described in the earlier jQMC publication. The detailed
-formulation of the new MO optimization is work in progress.
+The dense AO approach is described by
+[Nakano and Casula (2026)](https://doi.org/10.48550/arXiv.2607.13781). The detailed
+formulation of the MO-based rank-constrained optimization is work in progress.
 
 The MO representation reduces storage for a large AO basis by keeping the retained
 MO coefficients instead of a dense AO geminal matrix. Equivalent retained factors
@@ -1143,7 +1224,7 @@ paired rank; zero occupations can lower it.
 |---|---|---|
 | `AGP_data` | `fix_geminal_rank = 0` (default) | unconstrained dense AGP |
 | `AGP_data` | `fix_geminal_rank = n > 0` | converted once to `AGPn_data` only when `opt_geminal = true`; cannot be combined with `opt_lambda_basis_exp` or `opt_lambda_basis_coeff`; n stored factors cap rank |
-| `AGPn_data` | stored MO factors | paired rank at most stored MO count; exactly that count when every retained occupation is nonzero; a different positive `fix_geminal_rank` only warns and is ignored |
+| `AGPn_data` | stored MO factors | paired rank at most stored MO count; exactly that count when every retained occupation is nonzero; a different positive `fix_geminal_rank` only warns and is ignored; `opt_lambda_basis_exp` / `opt_lambda_basis_coeff` are refused |
 | `SD_data` | occupied MO rows | determinant rank is structural; no lambda or virtual-MO rows; a positive `fix_geminal_rank` different from N_down is an error |
 
 With `time_reversal=True`, down-spin MOs are tied to the up-spin block. Otherwise the spin channels are independent.

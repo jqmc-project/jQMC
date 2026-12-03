@@ -11,11 +11,11 @@ required_evidence:
 - verdict_method: VM-PHY-INVARIANT-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_periodic_invariants.py::test_nonvacuous_two_body_sanity
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {pattern: li_twist_j123}
   - pytest_node: tests/test_rs_kernel/test_periodic_invariants.py::test_single_electron_lattice_translation_invariance
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {pattern: li_twist_j123, n: 1, direction: a1, elec: [up, 0]}
     - {pattern: li_twist_j123, n: 1, direction: a1, elec: [dn, 0]}
@@ -36,7 +36,7 @@ required_evidence:
     - {pattern: li_twist_j123, n: 6, direction: a1+a2-a3, elec: [up, 0]}
     - {pattern: li_twist_j123, n: 6, direction: a1+a2-a3, elec: [dn, 0]}
   - pytest_node: tests/test_rs_kernel/test_periodic_invariants.py::test_per_config_translation_sum_rule
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {pattern: li_twist_j123, seed: 0}
     - {pattern: li_twist_j123, seed: 1}

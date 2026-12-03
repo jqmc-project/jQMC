@@ -1,0 +1,13 @@
+id: IMPL-HAM-HDF5-GTO-OLDER-LAYOUT-REFUSAL-001
+kind: implementation
+name: A Hamiltonian file with a Gaussian AO group of an older layout is refused
+plain_language: >-
+  A Hamiltonian HDF5 file whose Gaussian AO group holds a field this version does not define is refused at load with a
+  message; it is not converted.
+verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001]
+required_evidence:
+- verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_ao_unit_norm.py::test_hdf5_in_an_older_layout_is_refused
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]

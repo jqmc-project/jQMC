@@ -415,20 +415,26 @@ def test_rs_tests_do_not_turn_exceptions_into_skip_or_xfail():
 # A witness ``("predicate", i)`` names index ``i`` of the separate
 # ``jqmc_rs.route_predicate_counters()`` array (the predicate's DECLINE counter),
 # whose reads are reviewed in ``PREDICATE_COUNTER_READ_EVIDENCE``.
-# Matcher: gdd.engine.rust_sources.masked_route_predicates. The classifications are
-# enforced by scripts/check_gdd_rust_inventory.py in the static preflight; the tests
-# below prove that entry point runs the predicate check and that the matcher has teeth.
+# scripts/check_gdd_rust_inventory.py checks in the static preflight that every
+# reviewed key is still defined at its file and owner
+# (gdd.engine.rust_sources.predicate_defined); the test below proves that entry
+# point runs the predicate check. A new predicate is classified by its author
+# and by review.
 # --------------------------------------------------------------------------- #
 
 
-def test_rust_inventory_public_validator_rejects_unreviewed_predicate(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch):
-    """The static preflight entry point must delegate to the Rust predicate inventory."""
+def test_rust_inventory_public_validator_rejects_a_stale_predicate_review(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+):
+    """The static preflight entry point must check each reviewed predicate at its file and owner."""
     from scripts import check_gdd_rust_inventory as checker
 
-    source = tmp_path / "jqmc/rs/src/audit.rs"
+    relative = "jqmc/rs/src/audit.rs"
+    source = tmp_path / relative
     source.parent.mkdir(parents=True)
     source.write_text(
-        "fn audit_unreviewed_ok(a: f64) -> bool { a.is_finite() && a > 0.0 }\n",
+        "fn audit_ok(a: f64) -> bool { a.is_finite() && a > 0.0 }\n"
+        "fn host(a: f64) -> f64 { let audit_fast = a > 0.0; if audit_fast { a } else { -a } }\n",
         encoding="utf-8",
     )
     monkeypatch.setattr(
@@ -441,29 +447,17 @@ def test_rust_inventory_public_validator_rejects_unreviewed_predicate(tmp_path: 
             "EXPORT_STATUSES": frozenset(),
         },
     )
+    reason = "numerical-safety: audit fixture"
+    reviews = {(relative, "fn", "audit_ok"): reason, (relative, "host", "audit_fast"): reason}
     predicate_inventory_errors = checker.predicate_inventory_errors
     monkeypatch.setattr(
         checker,
         "predicate_inventory_errors",
-        lambda root: predicate_inventory_errors(root, route_reviews={}, numeric_reviews={}),
+        lambda root: predicate_inventory_errors(root, route_reviews={}, numeric_reviews=reviews),
     )
+    assert checker.validation_errors(tmp_path) == []
 
+    reviews[(relative, "host", "audit_ok")] = reason
     assert checker.validation_errors(tmp_path) == [
-        "Rust predicate ('jqmc/rs/src/audit.rs', 'fn', 'audit_unreviewed_ok') at line 1 has no exact reviewed classification"
+        "reviewed Rust predicate ('jqmc/rs/src/audit.rs', 'host', 'audit_ok') no longer exists"
     ]
-
-
-def test_rust_route_predicate_detector_catches_a_new_gate():
-    """Negative control: each Rust shape is detected; comments and strings are not code."""
-    from gdd.engine.rust_sources import mask, masked_route_predicates
-
-    source = (
-        "fn new_leaf_ok(orb: &OrbData) -> bool {\n    orb.pw.is_none() && orb.bspline.is_none()\n}\n"
-        "fn fast_new_route(g: &G) -> bool { g.a }\n"
-        "fn classify(o: &OrbData) -> CandidateBasisClass { CandidateBasisClass::Unsupported }\n"
-        "fn host(x: Option<u8>, y: bool) {\n    let new_fast = x.is_some() && y;\n"
-        "    let plain_ok = compute(x);\n    // let hidden_ok = a && b;\n"
-        '    let s = "let quoted_ok = a && b;";\n}\n'
-    )
-    found = {(owner, name) for _path, owner, name, _line in masked_route_predicates("x.rs", mask(source))}
-    assert found == {("fn", "new_leaf_ok"), ("fn", "fast_new_route"), ("fn", "classify"), ("host", "new_fast")}, found

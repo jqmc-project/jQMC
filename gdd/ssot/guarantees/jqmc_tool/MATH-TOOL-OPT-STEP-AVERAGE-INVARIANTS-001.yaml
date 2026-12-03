@@ -1,0 +1,38 @@
+id: MATH-TOOL-OPT-STEP-AVERAGE-INVARIANTS-001
+kind: mathematical
+name: The vmc average-wf output has orthonormal determinant MOs and keeps the linear relations of the ansatz bitwise
+plain_language: >-
+  The output of jqmc-tool vmc average-wf loads for every twist with determinant (SD and AGPn) MO rows orthonormal in the
+  overlap of the averaged AO basis, conj(C) S C^T = 1 with S from compute_overlap_matrix of the loaded AO leaf. The mean
+  MO rows of an SD or AGPn whose MOs or Gaussian basis were averaged are not orthonormal; they are replaced by
+  orthonormalized() of the averaged geminal, so that an SD keeps the row space of each spin (each determinant up to a
+  constant factor) and an AGPn keeps the AO geminal matrix of the NumPy mean, and the rewritten geminal groups are
+  recorded in the opt_step_average_mo_orthonormalized root attribute. An
+  averaged AGP pairing matrix is written as the NumPy mean with its paired block normalized to <G|G> = N_dn in the AO
+  overlap, and the AGPn geminal matrix of the mean is kept with its paired block normalized the same way. Covered are a time-reversal closed shell with
+  averaged MOs and averaged Gaussian exponents and contraction coefficients, independent spins, a time-reversal open
+  shell, molecular, periodic-Gamma and AGPn single-twist files and combined dumps of 8 complex twists. The linear
+  relations hold bitwise in the output: with time reversal the dn MO rows equal conj(C_up[:N_dn]) and the up and dn
+  Gaussian parameters are equal, the paired AGP lambda block is Hermitian, and the J3 j_matrix block is symmetric.
+verdict_methods: [VM-MATH-REFERENCE-001]
+required_evidence:
+- verdict_method: VM-MATH-REFERENCE-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_tool_vmc_average_wf.py::test_average_wf_orthonormalizes_the_averaged_determinant
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {case: molecular-sd-time-reversal-mo-and-basis}
+    - {case: n-independent-spin-sd-mo}
+    - {case: n-time-reversal-open-shell-sd-mo}
+  - pytest_node: tests/test_jqmc_kernel/test_tool_vmc_average_wf.py::test_average_wf_equals_numpy_mean_and_keeps_invariant_leaves
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {case: molecular-sd-j1j2j3-mo}
+    - {case: molecular-agp-j2-lambda}
+    - {case: molecular-agpn-j3-mo-lambda}
+    - {case: molecular-dtn}
+    - {case: molecular-sd-j2-j3basis}
+    - {case: pbc-gamma-sd-j2j3-mo}
+  - pytest_node: tests/test_jqmc_kernel/test_tool_vmc_average_wf.py::test_average_wf_twist_equals_numpy_mean_and_round_trips
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]

@@ -39,6 +39,7 @@ import pytest
 from jqmc._precision import get_tolerance_min
 from jqmc.determinant import SD_data
 from jqmc.mpc import build_mpc_data, compute_mpc_potential_ee
+from tests._orthonormal_fixture_mos import orthonormal_tiled_blocks
 from tests.test_jqmc_kernel._orbital_tiling_reference import explicit_supercell_pgto, explicit_supercell_pw
 from tests.test_jqmc_kernel.test_mpc import _assert_close_mpc_data
 from tests.test_jqmc_kernel.test_orbital_tiling_hdf5 import _hamiltonian
@@ -49,14 +50,17 @@ from tests.test_jqmc_kernel.test_orbital_tiling_supercell import _source
 pytestmark = [pytest.mark.heavy, pytest.mark.without_chdir]
 
 
-@pytest.mark.parametrize("backend", ["pw", "bspline", "pgto_cart", "pgto_sphe", "composite_cart", "composite_sphe"])
+@pytest.mark.parametrize(
+    "backend", ["pw", "bspline", "pgto_cart", "pgto_sphe", "composite_cart", "composite_sphe", "composite_bspline"]
+)
 @pytest.mark.parametrize("restricted", [True, False])
 def test_tiled_mpc_matches_explicit_supercell_without_global_coefficients(backend, restricted, monkeypatch):
     """MPC density, tables and off-grid energy agree for both spin conventions."""
     ham = _hamiltonian(backend, restricted)
     if backend == "bspline":
-        source = _source("bspline3", "general")
-        down = None if restricted else _source("bspline3", "general", independent_down=True)
+        # Every k block constructed orthonormal in its primitive-cell overlap (NumPy Loewdin).
+        source = orthonormal_tiled_blocks(_source("bspline3", "general"))
+        down = None if restricted else orthonormal_tiled_blocks(_source("bspline3", "general", independent_down=True))
         sd = SD_data.build_tiled(up_source=source, down_source=down)
         from jqmc.qe_to_jqmc import build_hamiltonian_from_wavefunction
 
@@ -67,6 +71,7 @@ def test_tiled_mpc_matches_explicit_supercell_without_global_coefficients(backen
     reference = {
         "composite_cart": explicit_supercell_composite,
         "composite_sphe": explicit_supercell_composite,
+        "composite_bspline": explicit_supercell_composite,
         "pw": explicit_supercell_pw,
         "bspline": lambda orb: _expanded_mos(orb, "bspline3"),
         "pgto_cart": explicit_supercell_pgto,

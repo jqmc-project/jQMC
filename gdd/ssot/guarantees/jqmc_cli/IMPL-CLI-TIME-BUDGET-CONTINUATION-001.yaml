@@ -66,6 +66,7 @@ required_evidence:
     required_precision_modes: [full, mixed]
     required_parameter_cases: [{stop_after: 4}, {stop_after: 6}]
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_stop_coordination_mpi.py::test_vmc_budget_stop_is_decided_once_for_all_ranks
+    required_execution_profiles: [{name: mpi, world_size: 2}]
     required_precision_modes: [full, mixed]
     required_parameter_cases: [{late_rank: 0}, {late_rank: 1}]
   - pytest_node: tests/test_jqmc_kernel/test_cli_time_budget.py::test_cli_gfmc_budget_stop_and_restart_matches_continuous_samples

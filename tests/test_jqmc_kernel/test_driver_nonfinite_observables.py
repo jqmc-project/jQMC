@@ -35,7 +35,7 @@
 import numpy as np
 import pytest
 
-from jqmc._driver_helpers import _raise_collective_nonfinite_observables
+from jqmc._driver_helpers import _raise_collective_gfmc_n_projector_gap, _raise_collective_nonfinite_observables
 
 
 pytestmark = [pytest.mark.light, pytest.mark.without_chdir]
@@ -135,4 +135,33 @@ def test_remote_nonfinite_observable_raises_on_a_locally_finite_rank():
             r_up_carts=np.zeros((1, 1, 3)),
             r_dn_carts=np.zeros((1, 1, 3)),
         )
+    assert comm.allgather_calls == 1
+
+
+@pytest.mark.parametrize("num_bad", [9, 20])
+@pytest.mark.parametrize("local_rank_is_bad", [True, False], ids=["bad-rank", "clean-rank"])
+def test_gfmc_n_projector_gap_counts_walkers_beyond_the_per_rank_report(num_bad, local_rank_is_bad):
+    """Two ranks, all bad walkers on one: 8 are listed and the rest are counted as omitted.
+
+    Each rank reports at most its first 8 bad walkers, so the omission count is the
+    global bad count minus the records actually shown, seen alike from both ranks.
+    """
+    bad_gaps = -np.arange(1.0, num_bad + 1.0)
+    bad_rank_records = tuple(
+        f"sampling_rank=1, world_rank=1, step=5, walker={walker}, min(H_diag - E_scf)={bad_gaps[walker]!r}"
+        for walker in range(8)
+    )
+    if local_rank_is_bad:
+        comm = _CollectiveComm(rank=1, size=2)
+        local_gaps = np.concatenate([bad_gaps, [1.0, 2.0]])
+    else:
+        comm = _CollectiveComm(rank=0, size=2, remote_bad_count=num_bad, remote_records=bad_rank_records)
+        local_gaps = np.ones(num_bad + 2)
+    with pytest.raises(ValueError) as exc_info:
+        _raise_collective_gfmc_n_projector_gap(comm, step=5, E_scf=-1.0, min_V_diag_minus_E_scf=local_gaps)
+    message = str(exc_info.value)
+    assert f"but {num_bad} walker(s) had H_diag - E_scf <= 0" in message
+    assert message.count("step=5, walker=") == 8
+    assert "walker=7," in message and "walker=8," not in message
+    assert f"... and {num_bad - 8} more walker(s)" in message
     assert comm.allgather_calls == 1

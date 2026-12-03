@@ -34,7 +34,6 @@
 
 import pytest
 
-from tests.test_jqmc_kernel._generated_matrix_base import _build_ham_for_cell
 from tests.test_rs_kernel import _rs_fixtures as fixtures
 from tests.test_rs_kernel.test_chain_modes import test_rust_vs_jax_energy as _mcmc_energy
 from tests.test_rs_kernel.test_gfmc_chain_modes import (
@@ -50,7 +49,6 @@ pytestmark = [pytest.mark.heavy, pytest.mark.with_chdir]
 
 def _install_patterns(monkeypatch):
     monkeypatch.setitem(fixtures._PATTERNS, "pbc_composite_jdtn", ("QE:Li_gamma_pgto+pw", True, {"dtn": True}, "SD"))
-    monkeypatch.setitem(fixtures._PATTERNS, "bspline_gamma_j123", ("QEPROJ:bspline:Li_gamma:ECP", True, {"j3": "mo"}, "SD"))
 
 
 @pytest.mark.parametrize("pattern", ["pbc_composite_jdtn", "bspline_gamma_j123"])
@@ -58,7 +56,7 @@ def test_richer_mcmc_driver_matches_xla(pattern, monkeypatch):
     """Fixed-seed production MCMC walks and energies agree for real composite/DTN and B-spline/J123.
 
     The committed QE Li Gamma source is built as pGTO+PW with active DTN or
-    B-spline with exp J1/J2 and identity-MO-wrapped active J3. The existing
+    B-spline with exp J1/J2 and an active UPF-seeded periodic pGTO J3. The existing
     production driver parity oracle supplies identical inputs and checks
     native/XLA walks and observables using its unchanged precision policy.
     """
@@ -97,13 +95,12 @@ def test_composite_dtn_conventional_gfmc_driver_matches_xla(monkeypatch):
 def test_bspline_j123_gfmc_values_match_xla(monkeypatch):
     """B-spline/J123 GFMC_t cached values and exact walks agree, without claiming force/stress coverage.
 
-    The committed QE Li Gamma B-spline SD fixture has live exp J1/J2 and
-    identity-MO-wrapped J3. Forty conventional production steps use one
+    The committed QE Li Gamma B-spline SD fixture has live exp J1/J2 and an
+    active UPF-seeded periodic pGTO J3. Forty conventional production steps use one
     walker, seed34356 and the fixed quadrature mesh. Stored energies, squared
     energies and weights plus final positions and keys use the existing
     deterministic driver oracle; this contract intentionally concerns values.
     """
-    _install_patterns(monkeypatch)
     ham = fixtures.rs_ham("bspline_gamma_j123")
     xla = _run_gfmc("t", ham, 34356, "jax", _STEPS_STAT, random_mesh=False, num_walkers=1)
     counts = _install_ctx_spy(monkeypatch)
@@ -118,7 +115,7 @@ def test_grid_j3_gfmc_force_stress_matches_xla(basis, driver, monkeypatch):
     """Both GFMC drivers preserve active PW/B-spline J123 force, stress and SWCT buffers.
 
     The committed QE Li Gamma ccECP fixture becomes PW or B-spline SD with
-    exp J1/J2 and active identity-MO-wrapped J3. One walker, seed 34356 and
+    exp J1/J2 and an active UPF-seeded periodic pGTO J3. One walker, seed 34356 and
     forty fixed-mesh steps are identical between backends. The existing
     production oracle checks stored energies, weights, force/stress and SWCT
     buffers within the central same-mode backend policy, final coordinates
@@ -126,28 +123,48 @@ def test_grid_j3_gfmc_force_stress_matches_xla(basis, driver, monkeypatch):
     No statistical acceptance window or independent chain is used.
     """
     pattern = f"{basis}_gamma_j123"
-    ham = _build_ham_for_cell(f"QEPROJ:{basis}:Li_gamma:ECP", True, {"j3": "mo"}, "SD")
+    ham = fixtures.rs_ham(pattern)
     _assert_gfmc_force_stress_driver_pair(driver, pattern, ham, monkeypatch)
 
 
 # Twist (k != Gamma) rows. Complex
-# B-spline with active DTN, and complex pGTO+PW composite with active MO J3.
+# B-spline with active DTN, and complex pGTO+PW composite with an active J3 on
+# the composite's pGTO child (phase-free, see ``_twist_ham``).
 _TWIST_PATTERNS = {
     "bspline_twist_jdtn": ("QEPROJ:bspline:Li_k025:ECP", True, {"dtn": True}, "SD"),
-    "pgto_pw_twist_j123": ("QEPROJ:pgto+pw:Li_k025:ECP", True, {"j3": "mo"}, "SD"),
+    "pgto_pw_twist_j123": ("QEPROJ:pgto+pw:Li_k025:ECP", True, None, "SD"),
 }
+
+
+def _twist_ham(pattern, monkeypatch):
+    """``rs_ham`` of a twist row; ``pgto_pw_twist_j123`` gains an active J3 on its pGTO child."""
+    from tests.test_jqmc_kernel._generated_matrix_base import _make_j3
+
+    monkeypatch.setitem(fixtures._PATTERNS, pattern, _TWIST_PATTERNS[pattern])
+    ham = fixtures.rs_ham(pattern)
+    if pattern != "pgto_pw_twist_j123":
+        return ham
+    wf = ham.wavefunction_data
+    aos = wf.geminal_data.orb_data_up_spin.aos_data
+    gto = next(child for child in aos.children if "gto" in type(child).__name__)
+    jastrow = wf.jastrow_data.replace(jastrow_three_body_data=_make_j3(gto))
+    ham = ham.replace(wavefunction_data=wf.replace(jastrow_data=jastrow))
+    ham.sanity_check()
+    return ham
+
+
 # Route witnesses (``jqmc_rs.gfmc_route_counters()`` indices): (must be > 0, must be == 0).
-# Common: complex carried state (14) engaged, state gate miss (23), complex det
-# candidate slow route (21) and complex det derivative slow route (30) silent.
-# B-spline+DTN: complex B-spline candidate build/refresh (17/18) and derivative
-# build/refresh (26/27), complex DTN grad cache build/refresh (31/32) with its slow
-# route (33) silent, ECP-mesh DTN table hits (63) with the per-point fallback (34) silent.
-# pGTO+PW+J3: complex pGTO+PW candidate build/refresh (19/20) and derivative
-# build/refresh (28/29), complex J3 grad cache build/refresh (38/39) with the J3 grad
-# slow route (40) and the complex J3 candidate slow fallback (22) silent.
+# Common: complex carried state (13) engaged, complex det candidate slow route (20)
+# and complex det derivative slow route (27) silent.
+# B-spline+DTN: complex B-spline candidate build/refresh (16/17) and derivative
+# build/refresh (23/24), complex DTN grad cache build/refresh (28/29) with its slow
+# route (30) silent, ECP-mesh DTN table hits (60) with the per-point fallback (31) silent.
+# pGTO+PW+J3: complex pGTO+PW candidate build/refresh (18/19) and derivative
+# build/refresh (25/26), complex J3 grad cache build/refresh (35/36) with the J3 grad
+# slow route (37) silent.
 _TWIST_ROUTE_WITNESSES = {
-    "bspline_twist_jdtn": ((14, 17, 18, 26, 27, 31, 32, 63), (21, 23, 30, 33, 34)),
-    "pgto_pw_twist_j123": ((14, 19, 20, 28, 29, 38, 39), (21, 22, 23, 30, 40)),
+    "bspline_twist_jdtn": ((13, 16, 17, 23, 24, 28, 29, 60), (20, 27, 30, 31)),
+    "pgto_pw_twist_j123": ((13, 18, 19, 25, 26, 35, 36), (20, 27, 37)),
 }
 
 
@@ -158,7 +175,7 @@ def test_richer_twist_gfmc_values_match_xla(pattern, driver, monkeypatch):
 
     The committed QE Li k=(1/4,1/4,1/4) ccECP source is realized as a complex
     B-spline SD with exp J1/J2 and an active DTN, or as a complex pGTO+PW
-    composite SD with exp J1/J2 and an identity-MO-wrapped active J3. One-walker
+    composite SD with exp J1/J2 and an active J3 on its pGTO child. One-walker
     production GFMC_n and GFMC_t (seed 34356, fixed quadrature mesh, energy
     only) must run the native complex projection chunk, carry the complex fast
     state and engage the basis-specific complex candidate/derivative caches plus
@@ -169,8 +186,7 @@ def test_richer_twist_gfmc_values_match_xla(pattern, driver, monkeypatch):
     (an open limitation), and whether J3 on a complex Bloch orbital is physically correct is open;
     this row certifies Rust/XLA parity of the shared definition.
     """
-    monkeypatch.setitem(fixtures._PATTERNS, pattern, _TWIST_PATTERNS[pattern])
-    ham = fixtures.rs_ham(pattern)
+    ham = _twist_ham(pattern, monkeypatch)
     jastrow = ham.wavefunction_data.jastrow_data
     assert bool(ham.structure_data.pbc_flag)
     if pattern == "bspline_twist_jdtn":
@@ -253,9 +269,8 @@ def test_richer_twist_mcmc_chunk_energies_match_xla_recompute(pattern, monkeypat
     from jqmc.jqmc_mcmc import MCMC
     from tests.test_rs_kernel.test_chain_modes import _assert_value_parity
 
-    monkeypatch.setitem(fixtures._PATTERNS, pattern, _TWIST_PATTERNS[pattern])
     monkeypatch.delenv("JQMC_FLAG_RUST_ON_CPU", raising=False)
-    ham = fixtures.rs_ham(pattern)
+    ham = _twist_ham(pattern, monkeypatch)
     calls = _complex_chunk_spy(monkeypatch)
     mcmc = MCMC(
         hamiltonian_data=ham,
@@ -402,8 +417,8 @@ def test_pgto_pw_j3_twist_mcmc_chunk_energies_match_xla_recompute(monkeypatch):
     """Production complex-twist pGTO+PW/J123 MCMC stores e_L equal to an XLA from-scratch e_L at its walkers.
 
     The QE Li k=(1/4,1/4,1/4) ccECP source realized as the complex pGTO+PW
-    composite SD with exp J1/J2 and an identity-MO-wrapped active J3 (the
-    phase-free shared J3 convention), i.e. the pGTO+PW/J3 twist cell
+    composite SD with exp J1/J2 and an active phase-free J3 on its pGTO child
+    (the phase-free shared J3 convention), i.e. the pGTO+PW/J3 twist cell
     of the GFMC rows above. The oracle and inputs of the B-spline/DTN MCMC row
     are reused unchanged: two walkers, seed 34356, fixed quadrature mesh,
     energy only, three production calls of six steps on the native complex
@@ -421,15 +436,14 @@ def test_richer_twist_gfmc_force_stress_match_xla(pattern, driver, monkeypatch):
 
     The two twist cells of test_richer_twist_gfmc_values_match_xla (QE Li
     k=(1/4,1/4,1/4) ccECP complex B-spline SD with exp J1/J2 and an active DTN,
-    and complex pGTO+PW composite SD with exp J1/J2 and an identity-MO-wrapped
-    active J3) run one-walker forty-step fixed-mesh GFMC_n and GFMC_t with seed
+    and complex pGTO+PW composite SD with exp J1/J2 and an active J3 on its
+    pGTO child) run one-walker forty-step fixed-mesh GFMC_n and GFMC_t with seed
     34356, SWCT-enabled atomic force and stress, through the shared force/stress
     driver oracle: stored energies, weights, force/stress and SWCT buffers within
     the unchanged same-mode backend policy, final coordinates and RNG keys exact,
     and native projection plus carried-inverse Pulay engagement.
     """
-    monkeypatch.setitem(fixtures._PATTERNS, pattern, _TWIST_PATTERNS[pattern])
-    _assert_gfmc_force_stress_driver_pair(driver, pattern, fixtures.rs_ham(pattern), monkeypatch)
+    _assert_gfmc_force_stress_driver_pair(driver, pattern, _twist_ham(pattern, monkeypatch), monkeypatch)
 
 
 # The two B-spline/DTN twist value rows above carry the XLA DTN
@@ -456,8 +470,7 @@ def test_bspline_dtn_twist_long_interval_gfmc_values_match_xla(driver, monkeypat
     import jqmc_rs
 
     pattern = "bspline_twist_jdtn"
-    monkeypatch.setitem(fixtures._PATTERNS, pattern, _TWIST_PATTERNS[pattern])
-    ham = fixtures.rs_ham(pattern)
+    ham = _twist_ham(pattern, monkeypatch)
     jastrow = ham.wavefunction_data.jastrow_data
     assert bool(ham.structure_data.pbc_flag)
     assert jastrow.jastrow_dtn_data is not None and jastrow.jastrow_three_body_data is None

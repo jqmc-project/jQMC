@@ -47,6 +47,7 @@ import pytest
 import toml
 
 import jqmc.jqmc_cli as jqmc_cli
+from jqmc import _output_json
 from jqmc.jqmc_miscs import cli_parameters
 
 pytestmark = [pytest.mark.with_chdir]
@@ -76,7 +77,10 @@ _STALE_CHECKPOINT_BYTES = b"stale checkpoint of an earlier run\n"
     ],
 )
 def test_non_boolean_value_for_boolean_key_is_rejected(tmp_path, monkeypatch, job_type, section, key, value):
-    """A string or number in a boolean key raises ValueError naming it; no file is read or written."""
+    """A string or number in a boolean key raises ValueError naming it; no file is read or written.
+
+    The one exception is jqmc_output.jsonl, which records the rejected input as a run and its error.
+    """
     tables = {
         "control": {"job_type": job_type, "hamiltonian_h5": str(tmp_path / "missing_hamiltonian.h5")},
         job_type: dict(_JOB_SECTIONS[job_type]),
@@ -99,7 +103,8 @@ def test_non_boolean_value_for_boolean_key_is_rejected(tmp_path, monkeypatch, jo
         jqmc_cli._cli()
 
     assert checkpoint.read_bytes() == _STALE_CHECKPOINT_BYTES
-    assert sorted(p.name for p in tmp_path.iterdir()) == before
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted([*before, _output_json.OUTPUT_FILENAME])
+    assert [[r["record"] for r in run] for run in _output_json.read_runs(_output_json.OUTPUT_FILENAME)] == [["run", "error"]]
 
 
 @pytest.mark.light

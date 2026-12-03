@@ -19,7 +19,7 @@ required_evidence:
   nodes:
   - pytest_node: tests/test_rs_kernel/test_gfmc_projection.py::test_native_projection_n_rejects_shared_kinetic_ecp_rotation
     executable_checks:
-      d8-n-183:
+      pair-n-183:
         site: tests/test_rs_kernel/test_gfmc_projection.py::test_native_projection_n_rejects_shared_kinetic_ecp_rotation#comparison-4
         comparator: numpy.allclose
         actual:
@@ -32,10 +32,7 @@ required_evidence:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-          mixed:
-            policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-      d8-n-184:
+      pair-n-184:
         site: tests/test_rs_kernel/test_gfmc_projection.py::test_native_projection_n_rejects_shared_kinetic_ecp_rotation#comparison-5
         comparator: numpy.allclose
         actual:
@@ -48,9 +45,6 @@ required_evidence:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-          mixed:
-            policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
       gfmc-helper-comparison-1:
         site: tests/test_rs_kernel/test_gfmc_projection.py::test_native_projection_n_rejects_shared_kinetic_ecp_rotation#helper-inequality-7
         comparator: python.inequality
@@ -58,11 +52,6 @@ required_evidence:
         reference: {role: existing-gfmc-reference, expression: 'ref[''w_L'']'}
         precision:
           full:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            case_zones:
-            - selector: {cell: mol_ecp_sphe}
-              zones: [ao_eval, wf_kinetic, coulomb, local_energy, det_ratio, jastrow_eval, jastrow_grad_lap]
-          mixed:
             policy: CMP-XLA-RUST-MEDIUM-001
             case_zones:
             - selector: {cell: mol_ecp_sphe}
@@ -78,14 +67,9 @@ required_evidence:
             case_zones:
             - selector: {cell: mol_ecp_sphe}
               zones: [ao_eval, wf_kinetic, coulomb, local_energy, det_ratio, jastrow_eval, jastrow_grad_lap]
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            case_zones:
-            - selector: {cell: mol_ecp_sphe}
-              zones: [ao_eval, wf_kinetic, coulomb, local_energy, det_ratio, jastrow_eval, jastrow_grad_lap]
   - pytest_node: tests/test_rs_kernel/test_gfmc_projection.py::test_native_projection_t_rejects_shared_kinetic_ecp_rotation
     executable_checks:
-      d8-n-185:
+      pair-n-185:
         site: tests/test_rs_kernel/test_gfmc_projection.py::test_native_projection_t_rejects_shared_kinetic_ecp_rotation#comparison-3
         comparator: numpy.allclose
         actual:
@@ -98,10 +82,7 @@ required_evidence:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-          mixed:
-            policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-      d8-n-186:
+      pair-n-186:
         site: tests/test_rs_kernel/test_gfmc_projection.py::test_native_projection_t_rejects_shared_kinetic_ecp_rotation#comparison-4
         comparator: numpy.allclose
         actual:
@@ -112,9 +93,6 @@ required_evidence:
           expression: ref['r_dn']
         precision:
           full:
-            policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-          mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
       gfmc-helper-comparison-1:
@@ -128,11 +106,6 @@ required_evidence:
             case_zones:
             - selector: {cell: mol_ecp_sphe}
               zones: [ao_eval, wf_kinetic, coulomb, local_energy, det_ratio, jastrow_eval, jastrow_grad_lap]
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            case_zones:
-            - selector: {cell: mol_ecp_sphe}
-              zones: [ao_eval, wf_kinetic, coulomb, local_energy, det_ratio, jastrow_eval, jastrow_grad_lap]
       gfmc-helper-comparison-2:
         site: tests/test_rs_kernel/test_gfmc_projection.py::test_native_projection_t_rejects_shared_kinetic_ecp_rotation#helper-inequality-7
         comparator: python.inequality
@@ -140,11 +113,6 @@ required_evidence:
         reference: {role: existing-gfmc-reference, expression: 'ref[''e_L'']'}
         precision:
           full:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            case_zones:
-            - selector: {cell: mol_ecp_sphe}
-              zones: [ao_eval, wf_kinetic, coulomb, local_energy, det_ratio, jastrow_eval, jastrow_grad_lap]
-          mixed:
             policy: CMP-XLA-RUST-MEDIUM-001
             case_zones:
             - selector: {cell: mol_ecp_sphe}

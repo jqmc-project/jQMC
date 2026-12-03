@@ -452,6 +452,18 @@ JASTROW_DTN_ECP_GRID_BUDGET_BYTES = 16 * 1024**2
 # hoisted out of the chunk loop.
 JASTROW_DTN_ONE_MOVE_MESH_BUDGET_BYTES = 256 * 1024**2
 
+# Plane-wave MO contraction: basis-row (G) axis of ``C @ AO(r)`` for the
+# plane-wave AO leaves (``molecular_orbital`` value / gradient / Laplacian /
+# fused APIs). The MO values are accumulated over chunks of plane-wave rows, so
+# the N_PW x N_points AO matrix is never held at once. Per-walker semantics as
+# for the DTN budgets above: one MO evaluation (one walker's electrons or mesh
+# points) holds at most this much AO-row workspace, and the drivers' walker vmap
+# multiplies it by the walkers processed at once. Sized like the ECP grid budget:
+# on a 48-point ECP mesh a complex PW row measures ~2 KB (CPU memory analysis),
+# so a chunk holds 8192 rows and 256 walkers hold ~4 GiB, where the whole AO
+# operand of a 303,144-PW basis is 55.5 GiB.
+MO_PLANE_WAVE_ROW_BUDGET_BYTES = 16 * 1024**2
+
 # Peak-byte budget for the batched SWCT weight contraction
 # (``swct.evaluate_swct_omega_dot_batched``, used by the driver force blocks).
 # Per batch element the fused kernel holds one ``(N_e, N_a)`` kappa block --
@@ -482,24 +494,62 @@ GFMC_MIN_COLLECT_STEPS = 5
 MCMC_MIN_STEPS = MCMC_MIN_WARMUP_STEPS + MCMC_MIN_BIN_BLOCKS
 GFMC_MIN_STEPS = GFMC_MIN_WARMUP_STEPS + GFMC_MIN_BIN_BLOCKS + GFMC_MIN_COLLECT_STEPS
 
+
+def gfmc_analysis_input_problem(
+    *, num_gfmc_warmup_steps: int, num_gfmc_bin_blocks: int, num_gfmc_collect_steps: int
+) -> str | None:
+    """Return the first GFMC analysis floor violation, or ``None``.
+
+    Check warmup, bin count and collection steps in that order. Callers own
+    how the problem is reported and which exception or exit status is used.
+    """
+    if num_gfmc_warmup_steps < GFMC_MIN_WARMUP_STEPS:
+        return (
+            f"num_gfmc_warmup_steps ({num_gfmc_warmup_steps}) must be "
+            f">= {GFMC_MIN_WARMUP_STEPS}. E_scf is unreliable before "
+            f"step {GFMC_MIN_WARMUP_STEPS}."
+        )
+    if num_gfmc_bin_blocks < GFMC_MIN_BIN_BLOCKS:
+        return f"num_gfmc_bin_blocks ({num_gfmc_bin_blocks}) must be >= {GFMC_MIN_BIN_BLOCKS}."
+    if num_gfmc_collect_steps < GFMC_MIN_COLLECT_STEPS:
+        return f"num_gfmc_collect_steps ({num_gfmc_collect_steps}) must be >= {GFMC_MIN_COLLECT_STEPS}."
+    return None
+
+
+# Restart-checkpoint size limit (``[control] max_restart_chk_size_gb``).
+# The limit bounds the restart checkpoint as a whole: the histories plus the
+# part that does not grow with the steps, summed over all MPI processes and
+# twists, counted in array bytes. One GB is 10**9 bytes: the meaning of the
+# unit, and the reading under which the file is below the limit for a user
+# who thinks in GiB as well.
+MAX_RESTART_CHK_SIZE_GB = 10.0
+RESTART_CHK_BYTES_PER_GB = 10**9
+# The MCMC history is stored as block means over L consecutive measurement
+# steps, and L is the unit in which the warmup can be chosen after the run.
+# A run whose L would exceed this fraction of its total number of steps is
+# refused before sampling. The check and its message both read this constant.
+MCMC_MAX_WARMUP_UNIT_FRACTION = 0.01
+
+# Occupations read from a mean-field source (QE band occupations, TREXIO
+# mo_occupation). QMC fixes the electron numbers at every twist. With
+# orbital_selection="integer" a source is accepted only when every occupation
+# is an integer within this tolerance (0 or 1 per spin channel; 0, 1 or 2 for
+# a restricted TREXIO block); the occupied orbitals are then those whose
+# nearest integer is nonzero. Fractional occupations are never rounded. With
+# orbital_selection="occupation" the same tolerance separates fully occupied
+# orbitals (warnings (a) and (b)), ties at the selection boundary (warning (c))
+# and integer spin populations (jqmc.orbital_selection).
+OCCUPATION_INTEGER_TOL = 1.0e-6
+
 # on the fly statistics param
 GFMC_ON_THE_FLY_COLLECT_STEPS = 10
 GFMC_ON_THE_FLY_BIN_BLOCKS = 10
 
-# Analytic (autograd-free) gradient backend for the PRODUCTION MCMC / GFMC observable
-# gradients (O_k = d ln|Psi|/dc, dE_L/dc, forces de_L/dR, stress de_L/deps), routed through
-# the unified ``jqmc.derivatives`` interface with ``analytic=True``. DEFAULT TRUE: the analytic
-# backend is the PRODUCTION DEFAULT. Set to False to revert production to the ``_auto`` autograd
-# path. The ``_MCMC_debug`` / ``_GFMC_*_debug`` drivers use the SAME selected derivative
-# backend while retaining their independent eager per-walker loops. Production-vs-debug parity
-# therefore checks driver structure, not analytic-vs-autograd correctness; the dedicated
-# ``jqmc.derivatives`` comparison matrix supplies the AD oracle.
-ANALYTIC_GRAD_ENABLED = True
-
 # Native (Rust) production dispatch on CPU.
-# DEFAULT TRUE: on CPU, in both full and mixed precision, production MCMC / GFMC hot
-# loops route through the ``jqmc_rs`` native kernels instead of the JAX vmap
-# kernels. The dispatch is resolved INLINE at each driver's run head as
+# DEFAULT TRUE: on CPU, production MCMC / GFMC hot loops route through the ``jqmc_rs``
+# native kernels instead of the JAX vmap kernels. Rust computes in fp64 only: mixed
+# precision is a mode of the XLA route, and mixed requested while this route is active
+# is refused before the run starts. The dispatch is resolved INLINE at each driver's run head as
 #   active = (env JQMC_FLAG_RUST_ON_CPU if set else flag_rust_on_CPU)
 #            AND jax.default_backend() == "cpu"
 #            AND import jqmc_rs succeeds
@@ -509,8 +559,7 @@ ANALYTIC_GRAD_ENABLED = True
 # ``_MCMC_debug`` / ``_GFMC_*_debug`` oracle drivers are UNAFFECTED (they stay
 # on JAX), so the prod-vs-debug equivalence tests are the integration check.
 # Native input packing may widen fp32/c64 storage without restoring discarded
-# digits. The current zone policy is separately passed to the native context;
-# fp64 transport alone does not select full-precision arithmetic.
+# digits.
 flag_rust_on_CPU: bool = True
 
 # --- Environment-variable ledger -----------------------------------------
@@ -522,27 +571,9 @@ flag_rust_on_CPU: bool = True
 #
 #   JQMC_FLAG_RUST_ON_CPU  -- {0,1}. Overrides ``flag_rust_on_CPU`` above
 #       (documented in full at its definition). Python driver.
-#   GFMC_T_OBS_FRESH_INV   -- {unset,"1"/truthy}. GFMC_t chunk observable
-#       path: default reuses the per-step Sherman-Morrison ``G^-1`` already
-#       computed by the sweep (no fresh per-step SVD-pinv); set to force a
-#       fresh pinv recompute instead. Changes fp-level numerics (not just
-#       performance). Read in ``jqmc_gfmc.py`` (``_obs_use_fresh_inv``).
-#       Python driver, debug/perf lever.
-#   JQMC_RS_ECPF_SLOW      -- {unset,present}. Rust GFMC/LRDMC ECP-force
-#       and VMC periodic-stress kernels: default uses cached Jastrow mesh
-#       candidates; any present value selects recomputation instead. Read in
-#       ``jqmc/rs/src/gfmc_forces.rs``. Rust, debug/perf A-B lever (also
-#       used as a test-only oracle switch in ``tests/test_rs_kernel``).
 #   JQMC_RS_PROFILE        -- {unset,"1"/truthy}. Enables the Rust hot-path
 #       phase profiler (``jqmc/rs/src/prof.rs``); prints ``timed!`` scope
 #       timings via ``_prof_dump``. Rust, perf-debug only, no numeric effect.
-#   JQMC_REQUIRE_MESH_CACHE -- {unset,"1"/truthy}. Makes any projection-scoped
-#       mesh candidate cache that compiles its UNCACHED route raise
-#       ``MeshCacheMissing`` at trace time instead of silently running slower.
-#       Read in ``jqmc/_route_probe.py``. Python driver, test/diagnostic gate;
-#       no numeric effect (both branches return the same values -- that is
-#       precisely why the flag is needed). Off by default: production must not
-#       refuse to run because a cache is missing.
 #   JQMC_RS_NUM_THREADS    -- {unset,positive int}. Overrides the rayon global
 #       thread-pool width for the Rust walker-batch harness.
 #       Precedence inside ``jqmc_rs.configure_threads(n)`` is explicit ``n`` >
@@ -556,62 +587,6 @@ flag_rust_on_CPU: bool = True
 #       no numeric effect (per-walker threefry => thread-schedule-independent
 #       results); the Rust kernel tests pin it to 4 in
 #       ``tests/test_rs_kernel/conftest.py``.
-#   JQMC_ECP_OK_FORCE_REBUILD -- {unset,any}. Rust ECP param-grad rebuild
-#       guard: forces the fresh-rebuild path instead of the cheaper
-#       incremental-update candidate check. Read in
-#       ``jqmc/rs/src/param_grad_ecp.rs``. TEST-ONLY hook (set via
-#       ``monkeypatch.setenv`` in ``tests/test_rs_kernel/test_param_grad_el.py``
-#       to force-exercise the rebuild path); not intended for production use.
-
-# Native-normal statistical sanity bounds (``test_chain_modes`` normal test /
-# the rs-level ``native_normal_moments`` cargo test). Over N ~ 1e6 i.i.d. draws
-# the first four sample moments of a true N(0,1) sit within ~a few sampling-error
-# bars of (0, 1, 0, 0): std(mean)=1/sqrt(N)~1e-3, std(var)=sqrt(2/N)~1.4e-3,
-# std(skew)=sqrt(6/N)~2.4e-3, std(exkurt)=sqrt(24/N)~4.9e-3. Bounds set at ~6-16
-# sampling sigma: loose enough to never flake on a correct generator, tight
-# enough that a broken transform (wrong scale, uniform-not-normal, sign bug)
-# fails macroscopically. The native erfinv's ~1e-7 accuracy shifts these moments
-# by << the bounds.
-RS_NORMAL_SANITY_N = 1_000_000
-RS_NORMAL_MEAN_ATOL = 1.0e-2
-RS_NORMAL_VAR_ATOL = 1.5e-2
-RS_NORMAL_SKEW_ATOL = 3.0e-2
-RS_NORMAL_EXKURT_ATOL = 8.0e-2
-# Kolmogorov-Smirnov statistic vs the standard-normal CDF over N ~ 1e6 draws.
-# Critical value ~ c(alpha)/sqrt(N): at alpha=1e-3, c~1.95 -> ~2.0e-3. Bound set
-# at ~2.5x critical: a correct generator never flakes; a wrong distribution
-# (e.g. a residual uniform component) gives KS ~ 0.1+, orders above this.
-RS_NORMAL_KS_ATOL = 5.0e-3
-
-# Test tolerance settings (gradients, laplacians)
-atol_auto_vs_numerical_deriv = 1.0e-1
-rtol_auto_vs_numerical_deriv = 1.0e-4
-atol_numerical_vs_analytic_deriv = 1.0e-1
-rtol_numerical_vs_analytic_deriv = 1.0e-4
-# auto (autograd of the forward) vs analytic (closed-form) GRADIENT agreement. These two
-# routes evaluate the SAME mathematical quantity by completely different fp64 operation
-# sequences, so they are never bit-identical; the only legitimate difference is fp64
-# accumulation. Crucially this comparison is fp64-ONLY (the c-axis analytic-vs-_auto assert
-# SKIPS mixed precision -- _auto differentiates the fp32 forward there), so a precision-ZONE
-# tolerance (whose purpose is absorbing fp32/mixed error) is the WRONG instrument: it admits
-# a systematic ~1e-6 relative derivation error. Calibrated from the measured
-# analytic-vs-_auto discrepancy over all 858 matrix (cell, quantity, param-block) c-axis
-# comparisons on committed fixtures: p50=1.5e-16, p90=2.9e-15, p99=5.1e-14, worst
-# well-conditioned cell ~1.3e-13 (plane-wave / composite Det/mo, the most cancellation-heavy).
-# atol/rtol set above that floor so a real systematic error (>= ~1e-6 rel) fails loudly while
-# legitimate fp64 route differences pass. The ATOL floor is set by the WORST-CONDITIONED case,
-# not the median: the open-shell (N_cart_J) down-spin ``mo_coefficients_dn`` e_L c-grad has a
-# small-VALUE element (~7.5e-4 -- the sparsely-occupied down channel gives near-decoupled MO
-# gradients) where rtol*|value| ~ 7.5e-14 is negligible, so the comparison is entirely
-# atol-bound. There the analytic-vs-_auto ABSOLUTE agreement is the plain fp64 route floor
-# (~5e-13 locally) but PLATFORM-DEPENDENT: CI runners accumulate up to ~4.8e-12 on that element
-# (10x a local workstation). This is NOT a derivation bug -- analytic matches _auto (the exact autograd
-# derivative) to that absolute floor; a real error would diverge macroscopically (a periodic-ECP
-# derivation error is ~1e-3, 9 orders larger). atol=2e-11 covers the platform-worst fp64 floor with ~4x margin
-# and is still 5 orders below any real derivation error (a 1e-6 rel error on that element = ~7.5e-10
-# abs, 40x atol). rtol stays 1e-10 (governs the well-conditioned O(1)-valued blocks).
-atol_auto_vs_analytic_deriv = 2.0e-11
-rtol_auto_vs_analytic_deriv = 1.0e-10
 
 # Test tolerance settings (others)
 atol_debug_vs_production = 1.0e-8
@@ -718,18 +693,6 @@ def get_tolerance_mixed_fidelity(quantity_class: str) -> tuple[float, float]:
 # to the strict pair below.
 ATOL_XLA_RUST_CONSISTENCY_MEDIUM = 1.0e-4
 RTOL_XLA_RUST_CONSISTENCY_MEDIUM = 2.0e-3
-# ``independent_fp32``: Rust and XLA evaluate the same fp32 zone with separate
-# fp32 implementations (issue #679, DTN grad/lap parity). The strict float32
-# pair is the envelope of ONE fp32 route against the exact value. Two separate
-# routes each carry their own fp32 error of that size, and the two errors are
-# independent and can have opposite signs. Measured at the TestDTNBroadParity
-# 4u1d en-coalescence gradient element (fp64 value 0.19917939): Rust32 -3.95e-7,
-# XLA32 +3.35e-7. Their difference is therefore bounded by the sum of the two
-# single-route envelopes, twice the strict pair. Full precision resolves to the
-# strict fp64 pair; this level does not widen fp64.
-ATOL_XLA_RUST_INDEPENDENT_FP32 = 4.0e-7
-RTOL_XLA_RUST_INDEPENDENT_FP32 = 4.0e-6
-
 # --- Polynomial-evaluation conditioning cap ---
 #
 # A test that evaluates a polynomial-type quantity S(x) = sum_i t_i(x) in a
@@ -800,10 +763,6 @@ RTOL_REDUCTION_ORDER = 1.0e-10
 # tests through ``include_str!`` (jqmc/rs/src/lib.rs ``central_setting_f64``).
 RTOL_FASTMATH_ERFC_VS_LIBM = 1.0e-14
 RTOL_FASTMATH_EXP_VS_LIBM = 1.0e-15
-# fp32 exp / sin-cos cores of the mixed ao_eval zone (fastmath::exp_f32, sincos_f32) versus
-# libm's fp32 functions: 4 fp32 eps relative (exp) and 8 fp32 eps absolute (sin/cos, |x| <= 400).
-RTOL_FASTMATH_F32_VS_LIBM = 4.76837158203125e-7  # 4 * eps(float32)
-ATOL_FASTMATH_F32_SINCOS_VS_LIBM = 9.5367431640625e-7  # 8 * eps(float32)
 ATOL_FASTMATH_EWALD_IMAGE_SUM_VS_LIBM = 1.0e-13
 
 # --- FAST periodic J1/J2 value route (jqmc/rs/src/jastrow_factor.rs) ---
@@ -919,10 +878,6 @@ _XLA_RUST_CONSISTENCY_TOLERANCE: dict[str, dict[str, tuple[float, float]]] = {
         "float64": (1e-8, 1e-6),
         "float32": (ATOL_XLA_RUST_CONSISTENCY_MEDIUM, RTOL_XLA_RUST_CONSISTENCY_MEDIUM),
     },
-    "independent_fp32": {
-        "float64": (1e-8, 1e-6),
-        "float32": (ATOL_XLA_RUST_INDEPENDENT_FP32, RTOL_XLA_RUST_INDEPENDENT_FP32),
-    },
 }
 
 
@@ -939,9 +894,7 @@ def get_tolerance_xla_rust_consistency(zones: str | Iterable[str], level: str = 
         level: ``"strict"`` for ordinary backend parity, or the temporary
             ``"medium"`` envelope for conditionally amplified force/stress or
             parameter-derivative aggregates and deterministic MCMC/GFMC
-            end-to-end parity. ``"independent_fp32"`` is the strict pair
-            summed over two separate fp32 implementations of one zone (see
-            ``ATOL_XLA_RUST_INDEPENDENT_FP32``); in fp64 it equals ``"strict"``.
+            end-to-end parity.
     Returns:
         The maximum ``(atol, rtol)`` required by the listed active zones.
     """
@@ -1014,12 +967,11 @@ def get_tolerance_gfmc_fast_pbc(
 # This rule applies even when the intent is bit-exact: define the bit-exact
 # constant (``ATOL_BIT_EXACT = 0.0``) once here and import it.
 #
-# Why: HDF5 / save-load round-trip tests have been broken multiple times
-# under ``--precision-mode=mixed`` because inline ``abs=1e-14`` cannot survive
-# the post-load active-zone dtype alignment cast. Centralising in this file
-# lets the precision-aware helpers (``get_tol_hdf5_roundtrip``,
-# ``jqmc._precision.get_tolerance``) be swapped in without touching individual
-# tests.
+# Numerical comparisons involving mixed-precision evaluation need tolerances
+# appropriate to the active arithmetic zones, rather than an inline fp64
+# threshold. The precision-aware helpers (``get_tol_hdf5_roundtrip``,
+# ``jqmc._precision.get_tolerance``) resolve those central families. Exact
+# stored-field comparisons remain separate from numerical evaluation budgets.
 
 # --- Bit-exact identity tolerances ---
 # Use when comparing the output of two implementations that MUST produce
@@ -1039,6 +991,11 @@ ATOL_PYTHON_FP64_TIGHT = 1.0e-15  # for direct fp64 ulp comparisons at O(1)
 ATOL_PYTHON_FP64_LOOSE = 1.0e-12  # for accumulators with multiple additions
 ATOL_PYTHON_FP64_BZ_MEAN = 1.0e-14  # for BZ-mean weighted-sum aggregation
 RTOL_PYTHON_FP64_ZERO = 0.0  # paired with the atol above; rtol=0 is intentional
+# A truncated AGPn occupation vector normalized by production against the same
+# vector normalized in NumPy, with five MO rows made orthonormal by a NumPy
+# Loewdin step in an fp64 GTO overlap (fp64 in both precision modes). Measured
+# 7.8e-16 for the fixture seed and at most 6.2e-15 over 30 seeds, full and mixed.
+ATOL_NORMALIZED_TRUNCATED_OCCUPATIONS = 1.0e-14
 # Round-trip bound for the two-significant-digit uncertainty formatting used by
 # ``jqmc-tool compute-force``.  This checks the public text interface, not the
 # unrounded internal force estimator.
@@ -1112,12 +1069,6 @@ RTOL_COMPLEX_GRAD_FD = 1.0e-5
 # small representation-roundoff band; equal weights remain bit exact.
 ATOL_LRDMC_ICOSAHEDRON_GEOMETRY = 1.0e-14
 
-# Deterministic second-moment check over 8192 fixed Threefry samples.  Each
-# component has O(1/sqrt(N)) sampling error; 2.5e-2 is over six standard errors
-# yet still cleanly rejects a uniform-pitch law (diag 1/4,1/4,1/2).
-ATOL_LRDMC_HAAR_MOMENT = 2.5e-2
-RTOL_LRDMC_HAAR_MOMENT = 0.0
-
 # --- GFMC incremental-interval twin (IMPL-GFMC-INCREMENTAL-TWIN-001) ---
 # Use when comparing the incremental projection interval (carried Ewald ee
 # state + per-electron ei / local-ECP rows, one-electron delta per hop)
@@ -1139,25 +1090,6 @@ RTOL_GFMC_INCREMENTAL_TWIN = 0.0
 # fp64 rank-one/GEMM reduction order; 1e-8 still exposes a missing candidate.
 ATOL_RS_GFMC_SPRIME_FAST_VS_FULL = 1.0e-8
 RTOL_RS_GFMC_SPRIME_FAST_VS_FULL = 1.0e-8
-
-# --- Mixed-precision integration tolerances (LRDMC / GFMC end-to-end) ---
-# Use when comparing end-to-end stochastic-driver outputs (energy, force)
-# between two precision modes or between two equivalent drivers. Looser than
-# ``strict`` because the integration path accumulates noise across thousands
-# of MCMC steps.
-ATOL_INTEGRATION_MIXED = 5.0e-3
-RTOL_INTEGRATION_MIXED = 5.0e-2
-
-# --- Numerical-derivative inheritance ---
-# Upper-case aliases for tests. Definitions above
-# (atol_auto_vs_numerical_deriv etc.) remain the canonical entry; the aliases
-# below are convenience for tests that want the upper-case style.
-ATOL_AUTO_VS_NUMERICAL_DERIV = atol_auto_vs_numerical_deriv
-RTOL_AUTO_VS_NUMERICAL_DERIV = rtol_auto_vs_numerical_deriv
-ATOL_NUMERICAL_VS_ANALYTIC_DERIV = atol_numerical_vs_analytic_deriv
-RTOL_NUMERICAL_VS_ANALYTIC_DERIV = rtol_numerical_vs_analytic_deriv
-ATOL_AUTO_VS_ANALYTIC_DERIV = atol_auto_vs_analytic_deriv
-RTOL_AUTO_VS_ANALYTIC_DERIV = rtol_auto_vs_analytic_deriv
 
 # --- Debug-vs-production / consistency ---
 # NOTE: there are no upper-case ATOL_CONSISTENCY / RTOL_CONSISTENCY aliases:
@@ -1183,18 +1115,10 @@ RTOL_PYTHON_FP64_AGGREGATOR_INVARIANT = 1.0e-10
 
 # All-real Gamma and multi-rank SR update checks.  The decoded target update
 # must match the frozen reference update at these values.
-ATOL_C9_GAMMA_SR_UPDATE = 1.0e-12
-RTOL_C9_GAMMA_SR_UPDATE = 1.0e-10
+ATOL_GAMMA_SR_UPDATE = 1.0e-12
+RTOL_GAMMA_SR_UPDATE = 1.0e-10
 ATOL_PYTHON_FP64_AGGREGATOR_LOOSE = 1.0e-9
 RTOL_PYTHON_FP64_AGGREGATOR_LOOSE = 1.0e-9
-
-# Canonical occupied-SD regression floors.  The direct determinant product
-# accumulates two independent LU determinants; the MO directional derivative
-# is bounded by the centred finite-difference cancellation/truncation error.
-ATOL_SD_DIRECT_DET_PRODUCT = 2.0e-12
-RTOL_SD_DIRECT_DET_PRODUCT = 2.0e-9
-ATOL_SD_MO_DIRECTIONAL_FD = 2.0e-6
-RTOL_SD_MO_DIRECTIONAL_FD = 2.0e-5
 
 # --- Route-parity floor (ATOL_FLOOR_MEDIUM / RTOL_FLOOR_MEDIUM) ---
 #
@@ -1279,24 +1203,6 @@ RTOL_FLOOR_MEDIUM = 2.0e-5
 ATOL_RS_PARITY_VALUE = 1.0e-12
 RTOL_RS_PARITY_VALUE = 1.0e-11
 
-# --- fp64-exact identity floor (FLOOR_STRICT) ---
-# For SINGLE-IMPLEMENTATION exact identities (e.g. the per-config translation
-# sum rule Sum_I d/dR_I + Sum_i d/dr_i = 0): the comparison target is ZERO, no
-# cross-implementation accumulation-order difference exists. Both drift channels
-# use the same image set, so the identity closes at the fp64
-# cancellation floor -- measured worst 2.1e-13 (rs) / 4.8e-13 (JAX). 1e-10
-# gives ~400x margin over the measured floor while still detecting image-set
-# asymmetries (which violate at ~1e-7..1e-8, proven by mutation
-# testing: that class PASSES the 2e-5 FLOOR_MEDIUM undetected). NOTE the
-# FLOOR_* family tiers (MEDIUM/STRICT) are named for their magnitude and are a
-# DIFFERENT instrument from the get_tolerance_min zone LEVELS of the same
-# words: FLOOR_MEDIUM = the route-parity floor (two implementations of the
-# same quantity legitimately differ at ~1e-5 on periodic force because the
-# periodic-kinetic fp amplification cannot be eliminated);
-# FLOOR_STRICT = the tightest achievable for identity-vs-zero checks.
-ATOL_FLOOR_STRICT = 1.0e-10
-RTOL_FLOOR_STRICT = 0.0  # identity checks compare against zero; rtol is inert
-
 # --- Non-vacuous e-e Jastrow-channel sanity floor (test_periodic_invariants.py) ---
 # A lower bound on |two-body Jastrow value| at a deliberately-close e-e pair
 # (~0.6-1.4 Bohr), used to assert a translation-invariance config is NOT
@@ -1335,16 +1241,6 @@ RTOL_PBC_TRANSLATION_INVARIANT = 1.0e-9
 # DROPPING a needed neighbour image jumps it to rel ~1.0 (one side falls to
 # ~0). ``1e-2`` cleanly separates the two.
 RTOL_PBC_SEAM_CONTINUITY = 1.0e-2
-
-# --- Per-atom vs cell-cell image-truncation equivalence ---
-# The per-atom (``Omega - R_A``) image set is a subset of the cell-cell
-# (``Omega - Omega``) set, and every dropped image is below
-# ``AO_IMAGE_TRUNCATION_ATOL`` everywhere, so the folded AO difference is
-# bounded by a small multiple of that envelope. The atol margin sits well
-# below an O(1) dropped-NEEDED-image jump, so the equivalence assertion still
-# fails loudly if the per-atom metric is over-aggressive.
-ATOL_PBC_PER_ATOM_IMAGE_EQUIV = 1.0e-4
-RTOL_PBC_PER_ATOM_IMAGE_EQUIV = 1.0e-6
 
 # --- UPF / external-file text-format precision ---
 # Use when comparing a parsed UPF / TREXIO / pseudopotential text-format
@@ -1448,7 +1344,6 @@ ATOL_GAUGE_NULLSPACE_EXACT = 1.0e-12
 # Examples: e-N cusp extrapolation to r=0 (B-spline / pGTO+spline residual);
 # DTN polynomial cusp value at the saddle point.
 ATOL_INTERPOLATION_RELAXED = 5.0e-3
-RTOL_INTERPOLATION_RELAXED = 5.0e-2
 ATOL_INTERPOLATION_TIGHT = 2.0e-3
 # The DTN e-N cusp is an exact coefficient-space constraint.  Its independent
 # NumPy finite-difference oracle reconstructs the fp64 storage coefficients, so
@@ -1488,8 +1383,6 @@ RCOND_DTN_CONSTRAINT_REFERENCE = 1.0e-10
 # Decimal thresholds of the TurboRVB regression tests: regression limits, not
 # a physical-accuracy claim. The TurboRVB commit and recipe of the reference
 # values are not recorded, so these limits must not be retuned.
-DECIMAL_TURBORVB_AE_JASTROW_POTENTIAL = 2
-DECIMAL_TURBORVB_AE_POTENTIAL = 3
 DECIMAL_TURBORVB_ECP_POTENTIAL = 5
 DECIMAL_TURBORVB_VALUES = 6
 DECIMAL_COULOMB_ROUTE_PARITY = 10
@@ -1528,7 +1421,6 @@ RTOL_PW_PROJECTION_SPLINE_RESIDUAL_PARITY_FACTOR = 100.0
 RTOL_COMPLEX_PGTO_TRANSLATION_ENVELOPE = 1.0e-8
 RTOL_LRDMC_STREAMING_MESH_CHAIN = 1.0e-6
 RTOL_RS_ECP_PARAMETER_SM_REBUILD = 1.0e-9
-RTOL_RS_ECP_PARAMETER_SM_REBUILD_ILL_CONDITIONED = 1.0e-6
 ATOL_GAUGE_REFERENCE_SCALE_FLOOR = 1.0e-30
 ATOL_RELATIVE_COMPARISON_SCALE_FLOOR = 1.0e-300
 ATOL_PERIODIC_EL_KINETIC_FLOOR = 3.0e-7
@@ -1609,16 +1501,6 @@ RTOL_QE_PW_RECONSTRUCTION_LOOSE = 1.0e-5
 # composite-orbital-vs-PW divergence).
 RTOL_QE_COMPOSITE_PER_BAND_REGRESSION_GATE = 1.0e-3
 
-# --- QE Gamma-point pGTO projection realness gate (jqmc/qe_to_jqmc.py) ---
-# At Gamma the projected pGTO MO coefficients should be real up to global
-# phase; ``max|Im(mo_coeffs)|`` above this is logged as a WARNING (signal
-# that the upstream projection went wrong, or the caller forgot to set
-# ``k_point`` in structure_data) before the real part is taken. Same
-# magnitude as the general UPF/text-format parse floor
-# (``ATOL_TEXT_FORMAT_PARSE``) but kept as its own named constant since this
-# one gates PRODUCTION control flow (a warning path), not a test assertion.
-ATOL_QE_GAMMA_REALNESS_GATE = 1.0e-6
-
 # --- External-reference Ewald / Madelung comparisons ---
 # Use when comparing an internal Ewald (ion-ion or Madelung) result against
 # an external independent implementation (pymatgen ``EwaldSummation``, the
@@ -1645,25 +1527,25 @@ RTOL_EWALD_VS_PYMATGEN_CHARGED_SLAB = 5.0e-9
 
 # --- Test tolerance for HDF5 save/load round-trip equality (zone-aware) ---
 #
-# ``Hamiltonian_data.save_to_hdf5`` / ``load_from_hdf5`` does NOT guarantee
-# bit-exact dtype preservation: the post-load
-# ``_apply_{ao_basis,geminal,dtn}_dtype_alignment_post_load`` hooks cast the
-# loaded values to the active precision zone (e.g. ``ao_eval`` is float32
-# under ``--precision-mode=mixed``). HDF5 round-trip tests therefore cannot
-# use bit-exact ``pytest.approx(abs=1e-14)`` / ``np.testing.assert_array_equal``;
-# they must compare with the LOOSEST zone tolerance among the zones a
-# Hamiltonian_data dataclass touches.
+# This family supplies tolerances for numerical comparisons involving a
+# reloaded Hamiltonian. It does not define the stored-field dtype contract:
+# Gaussian radial arrays and DTN independent coefficients keep fp64 model
+# storage in both modes, and legacy fp32 fields are widened without losing
+# their stored values. Those exact storage comparisons do not require a
+# zone tolerance. Evaluated wavefunctions and observables can involve the
+# lower-precision arithmetic zones even when their model storage is fp64.
 #
-# Use ``get_tol_hdf5_roundtrip(kind)`` from this module everywhere.
+# Use ``get_tol_hdf5_roundtrip(kind)`` for the numerical round-trip family.
 _HDF5_ROUNDTRIP_ZONES: tuple[str, ...] = ("ao_eval", "jastrow_eval", "det_eval")
 
 
 def get_tol_hdf5_roundtrip(kind: str = "strict") -> tuple[float, float]:
-    """Return ``(atol, rtol)`` for HDF5 save/load round-trip equality.
+    """Return ``(atol, rtol)`` for numerical comparisons after a Hamiltonian reload.
 
-    Resolves to ``get_tolerance_min`` over the ``_HDF5_ROUNDTRIP_ZONES`` set
-    so the test passes in both ``--precision-mode=full`` (all zones fp64;
-    atol ~ 1e-8) and ``--precision-mode=mixed`` (any zone fp32; atol ~ 1e-5).
+    Resolves to ``get_tolerance_min`` over ``_HDF5_ROUNDTRIP_ZONES`` in the
+    active precision mode. This numerical comparison budget does not imply
+    that mixed-mode loading rounds model parameters or replace exact
+    comparisons of stored field values and dtypes.
 
     Args:
         kind: Tolerance level, one of ``"strict"`` or ``"medium"``. See the
@@ -1931,24 +1813,24 @@ OPTIMIZER_DIAGNOSTICS_TOP_COORDINATES = 50
 # physical overlap on a rank-deficient basis.
 AO_OVERLAP_EIGENVALUE_FLOOR = 1.0e-10
 
-# Warning threshold of the MO orthonormality diagnostic run by
-# ``Hamiltonian_data.sanity_check`` (``jqmc.hamiltonians._warn_mo_orthonormality``).
-# It bounds both ``max_i |M_ii - 1|`` and ``max_{i!=j} |M_ij| / sqrt(M_ii M_jj)``
-# of the MO Gram matrix ``M = conj(C) S C^T`` (fp64/complex128). It only selects
-# a logger.warning; nothing is rejected. Chosen from measurements, identical in
-# full and mixed precision:
-#   * numerical floors: committed PySCF TREXIO fixtures (molecular, periodic
-#     Gamma and twists) <= 3.8e-15 / 2.0e-13; QE B-spline and pGTO+B-spline
-#     quadrature overlaps up to 7.9e-7 (mixed, fp32 samples);
-#   * real defects in the committed QE fixtures: projected / truncated MOs are
-#     non-orthogonal by 9.0e-4 (pGTO+B-spline twist) to 1.4e-2 (48-PW cap), and
-#     every QE-derived set written before the unit-cell normalization convention
-#     carries the common sqrt(Omega) scale (|M_ii - 1| ~ Omega = 2.9e2 to 8.6e2
-#     bohr^3). QE conversions are unit-cell normalized and pure pGTO MOs are
-#     orthonormalized; the threshold value does not depend on that.
-# 1e-4 keeps two decades above the largest numerical floor and a factor ~9
-# below the smallest measured real non-orthogonality.
-MO_ORTHONORMALITY_WARNING_THRESHOLD = 1.0e-4
+# A stored Gaussian contraction with |c^T S_l c - 1| at or below this value is
+# already of unit norm to fp64 round-off; canonicalization keeps its bits, so
+# canonicalizing a canonical wave function is bitwise idempotent (an SR step
+# moves the norm by far more, second order in the step).
+GTO_CONTRACTION_UNIT_NORM_ROUNDOFF = 1.0e-14
+
+# Occupied MO rows with max |conj(C) S C^T - 1| at or below this value are
+# orthonormal to fp64 round-off; orthonormalization keeps their bits, so it is
+# bitwise idempotent and leaves a spin channel an optimizer step did not move
+# unchanged.
+MO_ROWS_ORTHONORMAL_ROUNDOFF = 1.0e-14
+
+# Production refusal bound of the MO-orthonormality check (every entry of
+# max |conj(C) S C^T - I|) and of the lambda-normalization check
+# (|<G|G> / N_pairs - 1|). Both checks are computed in fp64 in every precision
+# mode. This is the production's own constant: it is not a comparison
+# tolerance and reads no test tolerance table.
+PRODUCTION_ORTHONORMALITY_ATOL = 1.0e-8
 
 # Largest relative S-norm ``||r||_S / ||c||_S`` of the part of a Cartesian MO
 # that ``MOs_data.to_spherical`` discards (``r = c - c R T``, the component
@@ -1971,8 +1853,7 @@ AO_SPHERICAL_PROJECTION_RESIDUAL_THRESHOLD = 1.0e-8
 # accepts before averaging determinant MO coefficients (issue #749). A sign or
 # phase (gauge) jump of an MO row between the averaged steps shrinks rho_k; an
 # arithmetic mean over such a jump is not a mean of one continuous trajectory.
-# The optimizer itself has no jump: an S-Stiefel tangent step followed by the
-# polar retraction is continuous. Measured on real optimizer outputs
+# The optimizer itself has no jump: its MO update is continuous. Measured on real optimizer outputs
 # (6 noisy early SR steps of H2 J1J2J3+MO; 8 steps of a 2-twist Li complex SD):
 # rho >= 0.9985 (per-step row phase changes <= 1e-2 rad). One sign flip among N
 # files gives rho = 1 - 2/N (0.9 for N = 20); a pi/4 phase jump in 1 of 20 gives
@@ -2004,6 +1885,11 @@ S_STIEFEL_METRIC_MIN_EIGENVALUE_RCOND = 1.0e-14
 # either AO envelope.  It therefore owns a cutoff separate from
 # AO_IMAGE_TRUNCATION_ATOL. The key is the overlap's det-evaluation real
 # precision, not the real/complex storage width of the resulting overlap.
+# Purpose: the stopping rule of that lattice sum (a set-up quantity, so its
+# cost is paid once per overlap build). Evidence (fp64 entry, committed TREXIO
+# cells): the overlap at 1e-12 differs from the one at 1e-16 by at most
+# 2.4e-15 relative to max|S| (lithium.h5, Li_pbc_ae_ccpvdz_sphe.h5,
+# silicon.h5). Removal consequence: the sum has no other stopping rule.
 _PGTO_LATTICE_OVERLAP_TERM_TOLERANCE_BY_REAL_DTYPE: dict[str, float] = {
     "float32": 1.0e-8,
     "float64": 1.0e-12,
@@ -2114,8 +2000,7 @@ def get_optimizer_breakdown_threshold(dtype: npt.DTypeLike) -> float:
 
 
 # Default truncation tolerance for the periodic AO image-list construction.
-# Used by ``Structure_data.primitive_image_list``,
-# ``_primitive_image_list*`` helpers (jqmc.structure), and
+# Used by the ``_primitive_image_list*`` helpers (jqmc.structure) and
 # ``_apply_image_expansion`` (jqmc.atomic_orbital)
 # as the default ``tol`` for the per-primitive envelope cutoff
 #     r_cut(alpha, L, tol)
@@ -2129,6 +2014,18 @@ def get_optimizer_breakdown_threshold(dtype: npt.DTypeLike) -> float:
 # periodic AO ``chi_tilde_mu = sum_n chi_mu(r - R_mu - T_n)`` at the
 # corresponding floor. ``1e-7`` is the current default: it keeps ``n_image``
 # (and the reverse-mode force-gradient memory footprint) tractable.
+#
+# Purpose: a finite image sum (accuracy floor) at an AO kernel rank that the
+# value, derivative and force kernels can afford (speed and memory; every AO
+# kernel is linear in the kernel rank). Evidence, measured on the committed
+# TREXIO cells with the production image builder (tol -> kernel rank; largest
+# change of an AO value against tol = 1e-12): lithium.h5 (26 AOs)
+# 1e-5 -> 1533 (1.6e-6), 1e-7 -> 2207 (8.4e-9), 1e-9 -> 2801 (2.1e-10),
+# 1e-12 -> 3793; Li_pbc_ae_ccpvdz_sphe.h5 (28 AOs) 1e-5 -> 4324 (1.6e-6),
+# 1e-7 -> 5898 (7.5e-9), 1e-9 -> 7830 (3.9e-10), 1e-12 -> 10944.
+# Removal consequence: the lattice sum has no other stopping rule (it cannot
+# be removed); tightening it to 1e-12 multiplies the kernel rank, and so the
+# AO evaluation cost, by 1.7-1.9 on these cells.
 #
 # Persisted per-instance as ``_image_truncation_tol`` (and the
 # ``image_truncation_tol`` HDF5 group attr); the default below is what the
@@ -2501,6 +2398,29 @@ RTOL_PW_TAPER_VACUUM_KINETIC = 0.1
 # explicitly rather than trusting the default.
 MPC_CUTOFF_HA = 30.0
 
+# Relative round-off margin of the MPC cutoff-sphere test ``|G|^2 / 2 <= Ecut``
+# (issue #1062). The retained set is defined in exact arithmetic, but
+# ``|G|^2`` on the FFT grid is an fp64 evaluation (``2 pi`` times the
+# adjugate inverse of the cell, a 3-term dot product per component, a sum
+# of squares), and a user's ``0.5 * G_min^2`` -- a closed form, a lattice
+# search, or the value the first-shell error states -- is another fp64
+# evaluation of the same number. The two differ by a few ulps times the
+# conditioning of the cell, so an equality cutoff was decided by the last
+# bit: on 66 of 400 random non-round orthorhombic cells a cutoff equal to
+# the first shell kept only G = 0. A vector is therefore retained when
+# ``|G|^2 / 2 <= Ecut * (1 + MPC_CUTOFF_SHELL_REL_MARGIN)``. Measured
+# relative discrepancy between the grid's smallest ``|G|^2 / 2`` and the
+# lattice-search / closed-form first shell over 824 cubic, orthorhombic,
+# skewed, sheared and non-reduced cells: 0 (cubic), <= 7.8e-16
+# (orthorhombic), <= 2.1e-15 (non-reduced bases), and never above
+# 6.8e-16 * cond(cell), i.e. about 3 eps per unit of condition number.
+# 1e-12 (about 4500 eps) is ~500x the worst measured case and covers cells
+# with cond(cell) up to ~1e3 at that rate. A relative change of Ecut by
+# 1e-12 is immaterial to the MPC correction, which moves by mHa per
+# doubling of Ecut. The first-shell check uses the same threshold, so a
+# cutoff is accepted exactly when the mask keeps a G != 0.
+MPC_CUTOFF_SHELL_REL_MARGIN = 1.0e-12
+
 # Real-space tabulation grid for V_LR, in units of the highest retained
 # integer frequency m_d = ceil(sqrt(2 Ecut) / |b_d|) along each reciprocal
 # axis. 2 m_d + 1 points would already REPRESENT the band-limited field;
@@ -2575,10 +2495,31 @@ ATOL_MPC_OFFGRID_FIXTURE_REGRESSION = 2.0e-6
 # >= 8.8e-3 in both modes, i.e. >= 1700x the bound (issue #803).
 ATOL_MPC_OPEN_SHELL_FIXTURE_REGRESSION = 5.0e-6
 
+# FIXTURE REGRESSION BOUNDS, NOT FIRST-PRINCIPLES ACCURACY BOUNDS. Maximum
+# absolute error (Ha; paired with RTOL_PYTHON_FP64_ZERO) of the production MPC
+# V_LR table nodes and of the canonical MPC e-e energy of two electrons on table
+# nodes, against the independent reference of the ANISOTROPIC-GRID fixture of
+# tests/test_jqmc_kernel/test_mpc_independent_reference.py only: the
+# diag(5, 6, 7) Bohr box, one doubly occupied MO over the 125 plane waves with
+# integer components in [-2, 2], cutoff 12 Ha, and the explicit grids
+# (12, 16, 24), (24, 16, 12) and (16, 24, 12). The reference sums over every G
+# of the cutoff sphere with a box-face kernel and the exact Fourier
+# coefficients of the density, so it holds no grid at all. Measured maxima
+# over the three grids, identical in both precision modes: table 6.45e-5,
+# energy 1.94e-5; the bounds are the next 1-2-5 values above 2x those.
+# Swapping one axis's grid size for another's in the density sample
+# positions or in the reciprocal-vector grid (four single-site faults, each
+# invisible on an (N, N, N) grid) moves the table by >= 4.3e-2 (210x the
+# table bound) and the energy by >= 9.4e-4 (19x the energy bound).
+ATOL_MPC_ANISOTROPIC_GRID_TABLE_FIXTURE_REGRESSION = 2.0e-4
+ATOL_MPC_ANISOTROPIC_GRID_ENERGY_FIXTURE_REGRESSION = 5.0e-5
+
 # Relative agreement required between canonical-MPC corrections built on nearby
 # FFT grid sizes.  This deliberately loose bound is a discretisation-stability
 # guard: the grids are not expected to agree at fp round-off, but no individual
-# even/odd grid may produce a discontinuously different finite-size correction.
+# grid may produce a discontinuously different finite-size correction. Explicit
+# grids are even and hold the whole cutoff sphere (``build_mpc_data`` refuses
+# any other).
 RTOL_MPC_GRID_DISCRETIZATION_STABILITY = 2.5e-1
 
 
@@ -2770,8 +2711,8 @@ RTOL_CPLX_DET_BASE_CARRY = 1.0e-12
 
 # --- Mixed-precision AO value range precondition (issue #111) ---
 #
-# In mixed precision the standalone AO value kernels (XLA ``_compute_AOs`` and
-# the Rust f32 value kernel) evaluate every primitive as the product of
+# In mixed precision the standalone XLA AO value kernel ``_compute_AOs``
+# evaluates every primitive as the product of
 # electron-independent and coordinate factors in the ``ao_eval`` dtype:
 # the normalization N (formed at storage precision and rounded once), the
 # radial factor N c exp(-a r^2) and the angular polynomial (x^nx y^ny z^nz or

@@ -1,12 +1,15 @@
-"""Unit-cell MO normalization and pGTO band-order orthonormalization.
+"""Unit-cell MO normalization and the orthonormalization of converted QE MOs.
 
 Every QE conversion kind emits MOs normalized over the unit cell (the
 ``Omega^{-1/2}`` of ``psi_n = Omega^{-1/2} sum_G c_{n,G} e^{i(G+k).r}`` is carried
-by the coefficients). The pure ``pgto`` kind additionally orthonormalizes each
-``(k, sigma)`` block in the periodic AO metric ``S = compute_overlap_matrix``
-of the built leaf by band-order Cholesky, ``C' = conj(L)^{-1} C`` with
-``conj(C) S C^T = L L^H``. The conversion is an fp64 preprocessing step in both
-precision modes; each mode is judged on its own (no mixed-vs-full verdict).
+by the coefficients). After the occupation selection, the occupied rows of every
+kind are Loewdin-orthonormalized in the full AO metric of their leaf
+(:meth:`jqmc.determinant.SD_data.orthonormalized`; the composite metric includes
+the plane-wave / spline blocks and the cross blocks), which keeps the occupied
+span and changes each determinant by a constant factor only. For ``bspline`` the
+transform is folded into the per-band spline tables. The conversion is an fp64
+preprocessing step in both precision modes; each mode is judged on its own (no
+mixed-vs-full verdict).
 """
 
 # Copyright (C) 2024- Kosuke Nakano
@@ -41,6 +44,8 @@ precision modes; each mode is judged on its own (no mixed-vs-full verdict).
 # ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
+import dataclasses
+import logging
 from contextlib import contextmanager
 from functools import lru_cache
 from itertools import product
@@ -48,18 +53,15 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-import scipy.linalg
 from scipy.special import gamma
 
 from jqmc import qe_to_jqmc
 from jqmc._precision import get_dtype_np, get_tolerance_min, is_mixed_precision_enabled
-from jqmc._setting import (
-    ATOL_PW_PROJECTION_FP64,
-    MO_ORTHONORMALITY_WARNING_THRESHOLD,
-    RTOL_PW_PROJECTION_FP64,
-)
+from jqmc._setting import ATOL_PW_PROJECTION_FP64, RTOL_PW_PROJECTION_FP64
 from jqmc.atomic_orbital import AOs_composite_data, AOs_plane_wave_data, compute_overlap_matrix
-from jqmc.determinant import compute_det_geminal_all_elements
+from jqmc.determinant import compute_det_geminal_all_elements, mo_orthonormality_atol
+from jqmc.hamiltonians import _require_mo_orthonormality
+from jqmc.jastrow_factor import Jastrow_data
 from jqmc.pw_pgto_projection import (
     CartPrimitive,
     ProjectionResult,
@@ -72,6 +74,7 @@ from jqmc.pw_pgto_projection import (
 )
 from jqmc.qe_wrapper import QEBands, QECell, QEReference, QEWavefunction, load_qe_reference
 from jqmc.upf_wrapper import UPFExponentInit
+from jqmc.wavefunction import Wavefunction_data
 from tests._test_data_cache import qe_example_files_root
 
 pytestmark = [pytest.mark.without_chdir]
@@ -121,43 +124,59 @@ def _projection(fixture, kind, spin=None, occ_only=False):
     raise ValueError(kind)
 
 
+@lru_cache(maxsize=None)
+def _projection_for(fixture, kind, spin=None, occ_only=False):
+    """Projection for a converter case; ``pw-gcut`` is the plane-wave kind truncated at half the cutoff."""
+    if kind != "pw-gcut":
+        return _projection(fixture, kind, spin, occ_only)
+    ref = _reference(fixture, spin)
+    return project_pw_to_pw(ref, g_cut=0.5 * float(np.sqrt(2.0 * ref.ecutwfc)), occ_only=occ_only)
+
+
 @contextmanager
 def _captured_mo_blocks():
-    """Spy on the converter's geminal packaging to capture the FULL MO blocks.
+    """Spy on the converter to capture the full MO blocks and the occupied SD before orthonormalization.
 
     ``build_wavefunction_from_projection`` hands the complete band-ordered MO
     block (before the occupied rows are selected for the determinant) to
-    ``_make_geminal_from_mos``; the spy records that ``MOs_data`` (and the
-    LSDA dn block) and then calls the production function unchanged.
+    ``_make_geminal_from_mos`` and the selected occupied SD to
+    ``_orthonormal_occupied_geminal``; the spies record them and call the
+    production functions unchanged.
     """
     captured = {}
-    original = qe_to_jqmc._make_geminal_from_mos
+    make_geminal = qe_to_jqmc._make_geminal_from_mos
+    orthonormalize = qe_to_jqmc._orthonormal_occupied_geminal
 
     def spy(mos_data, occupations, n_electrons_total, **kwargs):
         captured["up"] = mos_data
         captured["dn"] = kwargs.get("mos_data_dn")
-        return original(mos_data, occupations, n_electrons_total, **kwargs)
+        return make_geminal(mos_data, occupations, n_electrons_total, **kwargs)
+
+    def spy_orthonormal(geminal_data, *, kind):
+        captured["pre"] = geminal_data
+        return orthonormalize(geminal_data, kind=kind)
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(qe_to_jqmc, "_make_geminal_from_mos", spy)
+        patch.setattr(qe_to_jqmc, "_orthonormal_occupied_geminal", spy_orthonormal)
         yield captured
 
 
-def _convert(fixture, kind, *, orthonormalize=True, occ_only=False):
-    """``(geminal, full up MOs_data, full dn MOs_data | None)`` from the public builder."""
+def _convert(fixture, kind, *, occ_only=False, projection=None, reference=None):
+    """``(geminal, full up MOs_data, full dn MOs_data | None, occupied SD before orthonormalization)``."""
     lsda = _SAVES[fixture][2]
-    ref = _reference(fixture, "up" if lsda else None)
-    proj = _projection(fixture, kind, "up" if lsda else None, occ_only)
+    ref = _reference(fixture, "up" if lsda else None) if reference is None else reference
+    proj = _projection_for(fixture, kind, "up" if lsda else None, occ_only) if projection is None else projection
     kwargs = {}
     if lsda:
         kwargs = dict(
-            qe_reference_dn=_reference(fixture, "dw"), projection_result_dn=_projection(fixture, kind, "dw", occ_only)
+            qe_reference_dn=_reference(fixture, "dw"), projection_result_dn=_projection_for(fixture, kind, "dw", occ_only)
         )
     with _captured_mo_blocks() as captured:
         _, _, geminal = qe_to_jqmc.build_wavefunction_from_projection(
-            ref, proj, kind=kind, orthonormalize=orthonormalize, **kwargs
+            ref, proj, kind="pw" if kind == "pw-gcut" else kind, **kwargs
         )
-    return geminal, captured["up"], captured["dn"]
+    return geminal, captured["up"], captured["dn"], captured["pre"]
 
 
 def _gram(mos, overlap=None):
@@ -166,18 +185,53 @@ def _gram(mos, overlap=None):
     return c.conj() @ s @ c.T
 
 
-def _assert_orthonormal(mos, overlap=None):
-    gram = _gram(mos, overlap)
-    np.testing.assert_allclose(
-        gram, np.eye(gram.shape[0]), atol=ATOL_PW_PROJECTION_FP64, rtol=RTOL_PW_PROJECTION_FP64, equal_nan=False
+def _fp64_gram(mos):
+    """``conj(C) S C^T`` in fp64 in both modes.
+
+    The leaf's structured Gram (closed form for plane waves, exact cross
+    blocks for composites, the dense overlap otherwise) equals the Gram of the
+    dense production overlap (MATH-HAM-MO-GRAM-STRUCTURED-OVERLAP-001) and is
+    the metric the producers and the refusal check use.
+    """
+    c = np.asarray(mos.mo_coefficients)
+    return np.asarray(mos.aos_data._overlap_gram(c, c, lambda leaf: np.asarray(compute_overlap_matrix(leaf))))
+
+
+def _residual(mos):
+    """``max|conj(C) S C^T - I|`` of the MOs in the overlap of their own leaf (fp64)."""
+    gram = _fp64_gram(mos)
+    return float(np.max(np.abs(gram - np.eye(gram.shape[0]))))
+
+
+def _loewdin_from_gram(gram):
+    """Independent ``conj(M^{-1/2})`` of a Hermitian row Gram ``M`` (NumPy only)."""
+    w, u = np.linalg.eigh(0.5 * (gram + gram.conj().T))
+    return (u @ np.diag(w**-0.5) @ u.conj().T).conj()
+
+
+def _loewdin_transform(old_coefficients, overlap):
+    """Independent ``conj(M^{-1/2})`` of a row block with Gram ``M = conj(C) S C^T`` (NumPy only)."""
+    return _loewdin_from_gram(old_coefficients.conj() @ overlap @ old_coefficients.T)
+
+
+def _configurations(geminal, positions, seed, count):
+    """Deterministic ion-centred electron configurations (PCG64 ``seed``)."""
+    rng = np.random.default_rng(seed)
+    nu, nd = int(geminal.num_electron_up), int(geminal.num_electron_dn)
+    for _ in range(count):
+        r_up = positions[np.arange(nu) % len(positions)] + rng.normal(scale=1.0, size=(nu, 3))
+        r_dn = positions[np.arange(nd) % len(positions)] + rng.normal(scale=1.0, size=(nd, 3))
+        yield r_up, r_dn
+
+
+def _det_ratios(new, old, positions, seed, count=8):
+    return np.array(
+        [
+            complex(compute_det_geminal_all_elements(new, r_up, r_dn))
+            / complex(compute_det_geminal_all_elements(old, r_up, r_dn))
+            for r_up, r_dn in _configurations(new, positions, seed, count)
+        ]
     )
-
-
-def _cholesky_transform(old_coefficients, overlap):
-    """Independent ``conj(L)^{-1}`` for the band-ordered block (NumPy only)."""
-    gram = old_coefficients.conj() @ overlap @ old_coefficients.T
-    lower = np.linalg.cholesky(0.5 * (gram + gram.conj().T))
-    return np.linalg.inv(lower.conj())
 
 
 # ---------------------------------------------------------------------------
@@ -259,174 +313,235 @@ def test_periodic_pgto_overlap_equals_converged_fourier_gram(twist):
 
 
 # ---------------------------------------------------------------------------
-# 2. / 5. / 7. Orthonormality, Gamma realness, and the L^{-1} negative control
+# 2. Every kind: orthonormal occupied rows, the Loewdin transform of the
+#    selected rows, and the state up to a constant
 # ---------------------------------------------------------------------------
-@pytest.mark.light
-@pytest.mark.parametrize("fixture", ["li-gamma", "li-k025", "o-lsda-gamma", "o-lsda-k025"])
-def test_converted_pgto_mos_are_orthonormal_in_the_periodic_ao_metric(fixture):
-    """The pure-pGTO converter output satisfies ``conj(C) S C^T = I`` per (k, sigma) block.
+_KIND_CASES = [
+    ("li-gamma", "pw"),
+    ("li-gamma", "pw-gcut"),
+    ("li-gamma", "bspline"),
+    ("li-gamma", "pgto"),
+    ("li-gamma", "pgto+pw"),
+    ("li-gamma", "pgto+bspline"),
+    ("li-k025", "pw"),
+    ("li-k025", "pw-gcut"),
+    ("li-k025", "bspline"),
+    ("li-k025", "pgto"),
+    ("li-k025", "pgto+pw"),
+    ("li-k025", "pgto+bspline"),
+    ("o-lsda-gamma", "pw-gcut"),
+    ("o-lsda-k025", "bspline"),
+    ("o-lsda-k025", "pgto"),
+    ("o-lsda-k025", "pgto+pw"),
+    ("o-lsda-k025", "pgto+bspline"),
+]
 
-    All bands of the committed QE fixtures (Li 8 bands at Gamma and k = 1/4;
-    O LSDA 6 + 6 bands) are projected (``occ_only=False``) and converted by
-    ``build_wavefunction_from_projection(kind="pgto")``; the complete
-    band-ordered blocks are captured just before the determinant rows are
-    selected. With ``S = compute_overlap_matrix`` of each block's own leaf,
-    the Gram matrix is the identity within the fp64 projection pair tolerance,
-    and so are the occupied SD rows of both spin channels (including the
-    time-reversed dn channel on the -k leaf). At Gamma the MOs stay real
-    (float64). Before orthonormalization the same blocks are measurably
-    non-orthonormal (the check is not vacuous).
+
+def _effective_table(leaf):
+    """Per-band control points of a B-spline leaf as its AOs use them (conjugated when the leaf says so)."""
+    return np.asarray(leaf._spline_coefficients_np if hasattr(leaf, "_spline_coefficients_np") else leaf.spline_coefficients)
+
+
+@pytest.mark.light
+@pytest.mark.parametrize("fixture,kind", _KIND_CASES, ids=[f"{f}-{k}" for f, k in _KIND_CASES])
+@pytest.mark.gdd_electron_configuration(mode="required", position_source="seeded-random")
+def test_every_kind_stores_orthonormal_occupied_rows_and_keeps_the_state(caplog, fixture, kind):
+    """Every conversion kind stores orthonormal occupied rows that are the Loewdin transform of the selected rows.
+
+    All bands of the committed QE saves (Li Gamma and k = 1/4, O LSDA Gamma and
+    k = 1/4) are projected and converted by ``build_wavefunction_from_projection``.
+    For both spin channels of the stored SD, with ``S = compute_overlap_matrix``
+    of the channel's own leaf (the composite overlap includes the plane-wave /
+    spline blocks and the cross blocks), ``max|conj(C) S C^T - I|`` is within
+    ``mo_orthonormality_atol()``. The stored rows equal the independent NumPy
+    Loewdin transform ``conj(M^{-1/2}) C`` of the occupied rows the converter
+    selected (captured before orthonormalization), within the fp64 projection
+    pair tolerance; for ``bspline`` the MO matrix is the identity and the
+    transform is in the per-band spline tables. At 8 PCG64(20261127) ion-centred
+    configurations the determinant ratio between the stored and the selected SD
+    is one constant (modulus and phase) within the active-mode strict
+    ao/mo/det tolerance. Gamma MOs stay real. The production refusal check
+    evaluates both channels (one ``MO orthonormality`` record each, no skip).
     """
-    geminal, up, dn = _convert(fixture, "pgto")
-    _assert_orthonormal(up)
-    if dn is not None:
-        _assert_orthonormal(dn)
-    for channel in (geminal.orb_data_up_spin, geminal.orb_data_dn_spin):
-        _assert_orthonormal(channel)
-    if fixture.endswith("gamma"):
-        for mos in (up, dn, geminal.orb_data_up_spin, geminal.orb_data_dn_spin):
-            if mos is not None:
-                assert np.asarray(mos.mo_coefficients).dtype == np.float64
-    _, up_raw, _ = _convert(fixture, "pgto", orthonormalize=False)
-    gram_raw = _gram(up_raw)
-    assert np.max(np.abs(gram_raw - np.eye(gram_raw.shape[0]))) > MO_ORTHONORMALITY_WARNING_THRESHOLD
+    geminal, _, _, pre = _convert(fixture, kind)
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger="jqmc"):
+        _require_mo_orthonormality(Wavefunction_data(geminal_data=geminal, jastrow_data=Jastrow_data()))
+    assert len([r for r in caplog.records if r.getMessage().startswith("MO orthonormality (")]) == 2
+    for new, old in ((geminal.orb_data_up_spin, pre.orb_data_up_spin), (geminal.orb_data_dn_spin, pre.orb_data_dn_spin)):
+        assert _residual(new) <= mo_orthonormality_atol()
+        c_old = np.asarray(old.mo_coefficients)
+        transform = _loewdin_from_gram(_fp64_gram(old))
+        if kind == "bspline":
+            np.testing.assert_array_equal(np.asarray(new.mo_coefficients), np.eye(new.num_mo))
+            actual, expected = _effective_table(new.aos_data), transform @ c_old @ _effective_table(old.aos_data)
+        else:
+            actual, expected = np.asarray(new.mo_coefficients), transform @ c_old
+        np.testing.assert_allclose(actual, expected, atol=ATOL_PW_PROJECTION_FP64, rtol=RTOL_PW_PROJECTION_FP64)
+        if fixture.endswith("gamma"):
+            assert not np.iscomplexobj(np.asarray(new.mo_coefficients))
+    ratios = _det_ratios(
+        geminal, pre, np.asarray(_reference(fixture, "up" if _SAVES[fixture][2] else None).atom_positions), 20261127
+    )
+    atol, rtol = get_tolerance_min(("ao_eval", "mo_eval", "det_eval"), "strict")
+    np.testing.assert_allclose(ratios / ratios[0], np.ones(ratios.size), atol=atol, rtol=rtol)
+
+
+def _packaged_rows(proj, kind):
+    """The plain packaging of a projection: pGTO coefficients over an independent normalization, then PW coefficients."""
+    blocks = []
+    if kind.startswith("pgto"):
+        normalization = np.array([_independent_normalization(p) for p in proj.primitives])
+        blocks.append(np.asarray(proj.coefficients) / normalization[None, :])
+    if kind.endswith("pw"):
+        blocks.append(np.asarray(proj.pw_coefficients))
+    if kind.endswith("bspline"):
+        blocks.append(np.eye(proj.band_indices.size))
+    return np.concatenate(blocks, axis=1)
+
+
+def _mixed_band_rows(proj):
+    """Projection arrays with band 0 += 0.5 band 1 and then band 2 += 0.4 band 0 (every coefficient block alike)."""
+    out = {}
+    for name in ("coefficients", "pw_coefficients", "spline_coefficients"):
+        values = np.array(getattr(proj, name), dtype=np.complex128)
+        if values.size:
+            values[0] = values[0] + 0.5 * values[1]
+            values[2] = values[2] + 0.4 * values[0]
+        out[name] = values
+    return out
+
+
+@pytest.mark.light
+@pytest.mark.parametrize("kind", ["pw", "bspline", "pgto", "pgto+pw"])
+@pytest.mark.gdd_electron_configuration(mode="required", position_source="seeded-random")
+def test_occupied_rows_that_are_not_the_lowest_bands_keep_their_span(kind):
+    """A source whose occupied bands are not the lowest ones keeps its occupied span.
+
+    The Li k = 1/4 all-band projection is given the occupations of an
+    excited configuration: bands 1 and 2 occupied, band 0 empty, with four
+    valence electrons (two rows per spin); its rows are mixed (band 0 gains
+    0.5 band 1, band 2 gains 0.4 band 0) so that the empty band overlaps the
+    occupied ones. The stored rows are orthonormal, the projector onto the
+    stored rows equals the projector onto source bands 1 and 2 (relative to
+    its largest entry, fp64 projection pair tolerance), and the determinant
+    ratio against the SD of the selected source rows is one constant at 8
+    PCG64(20261128) configurations. Orthonormalizing all projected bands in
+    band order before the selection would mix band 0 into the occupied span.
+    """
+    proj = _projection_for("li-k025", kind)
+    occupations = np.zeros_like(np.asarray(proj.occupations, dtype=np.float64))
+    occupations[[1, 2]] = 1.0
+    excited = dataclasses.replace(proj, occupations=occupations, **_mixed_band_rows(proj))
+    ref = _reference("li-k025")
+    four_electrons = dataclasses.replace(ref, bands=dataclasses.replace(ref.bands, n_electrons=4.0))
+    geminal, up_full, _, pre = _convert("li-k025", kind, projection=excited, reference=four_electrons)
+    assert int(geminal.orb_data_up_spin.num_mo) == 2
+    new = geminal.orb_data_up_spin
+    assert _residual(new) <= mo_orthonormality_atol()
+    s = np.asarray(compute_overlap_matrix(up_full.aos_data))
+
+    def projector(x, overlap):
+        return x.T @ np.linalg.solve(x.conj() @ overlap @ x.T, x.conj())
+
+    # The source rows come from the projection itself (plain packaging, an
+    # independent pGTO normalization), not from the converter's band block.
+    if kind == "bspline":
+        source = np.eye(np.asarray(proj.band_indices).size)[[1, 2]]
+        # The stored leaf holds the combined bands; express them in the source bands.
+        source_table = _effective_table(up_full.aos_data)
+        actual = projector(_effective_table(new.aos_data) @ np.linalg.pinv(source_table), s)
+    else:
+        source = _packaged_rows(excited, kind)[[1, 2]]
+        actual = projector(np.asarray(new.mo_coefficients), s)
+    expected = projector(source, s)
+    scale = float(np.max(np.abs(expected)))
+    np.testing.assert_allclose(actual, expected, atol=ATOL_PW_PROJECTION_FP64 * scale, rtol=RTOL_PW_PROJECTION_FP64)
+    ratios = _det_ratios(geminal, pre, np.asarray(_reference("li-k025").atom_positions), 20261128)
+    atol, rtol = get_tolerance_min(("ao_eval", "mo_eval", "det_eval"), "strict")
+    np.testing.assert_allclose(ratios / ratios[0], np.ones(ratios.size), atol=atol, rtol=rtol)
 
 
 @pytest.mark.light
 @pytest.mark.parametrize("fixture", ["li-gamma", "li-k025"])
-def test_inverse_cholesky_without_conjugate_breaks_orthonormality_only_at_general_k(fixture):
-    """Negative control: ``L^{-1} C`` instead of ``conj(L)^{-1} C`` fails at a general k.
+def test_loewdin_without_conjugate_breaks_orthonormality_only_at_general_k(fixture):
+    """Negative control: ``M^{-1/2} C`` instead of ``conj(M^{-1/2}) C`` fails at a general k.
 
-    With the production Cholesky solve replaced by the unconjugated factor
-    (the documented trap), the converted Li block at k = 1/4 is no longer
-    orthonormal and the identity comparison of the orthonormality test fails;
-    at Gamma (real ``L``) the two are identical and the comparison still passes,
-    which is why a Gamma-only test cannot detect this mistake.
+    With the production Loewdin factor replaced by the unconjugated one, the
+    converted Li pGTO SD at k = 1/4 fails the orthonormalization postcondition;
+    at Gamma (real ``M``) the two are identical and the conversion still
+    passes, which is why a Gamma-only test cannot detect this mistake. The
+    Li block has two occupied rows per spin here (all bands projected, two
+    lowest bands occupied, four valence electrons), and the first projected band
+    is mixed with the second (weight 0.5 at Gamma, 0.5i at the twist) so that
+    the row Gram matrix is far from the identity.
     """
-    original = scipy.linalg.solve_triangular
+    from jqmc import determinant
 
-    def unconjugated(a, b, **kwargs):
-        return original(np.conj(a), b, **kwargs)
+    original = determinant._positive_definite_powers
 
+    def unconjugated(gram, *, context):
+        sqrt, inv_sqrt = original(gram, context=context)
+        return sqrt, inv_sqrt.conj()
+
+    proj = _projection_for(fixture, "pgto")
+    occupations = np.zeros_like(np.asarray(proj.occupations, dtype=np.float64))
+    occupations[[0, 1]] = 1.0
+    weight = 0.5 if fixture == "li-gamma" else 0.5j
+    coefficients = np.array(proj.coefficients, dtype=np.complex128)
+    coefficients[0] = coefficients[0] + weight * coefficients[1]
+    two_rows = dataclasses.replace(proj, occupations=occupations, coefficients=coefficients)
+    ref = _reference(fixture)
+    two_electron_ref = dataclasses.replace(ref, bands=dataclasses.replace(ref.bands, n_electrons=4.0))
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(qe_to_jqmc.scipy.linalg, "solve_triangular", unconjugated)
-        _, up, _ = _convert(fixture, "pgto")
-    if fixture == "li-gamma":
-        _assert_orthonormal(up)
-    else:
-        with pytest.raises(AssertionError):
-            _assert_orthonormal(up)
-
-
-# ---------------------------------------------------------------------------
-# 3. Lower-N subspace invariance for every N
-# ---------------------------------------------------------------------------
-@pytest.mark.light
-@pytest.mark.parametrize("fixture", ["li-k025", "o-lsda-gamma", "o-lsda-k025"])
-def test_orthonormalization_preserves_every_lowest_band_subspace(fixture):
-    """For every N the projector onto the lowest N MOs is unchanged.
-
-    ``P_N = X^T (conj(X) S X^T)^{-1} conj(X)`` with ``X = C[:N]`` is compared
-    between ``orthonormalize=False`` and the default for all N of the
-    converted blocks (each spin channel), relative to ``max|P_N|``, within the
-    fp64 projection pair tolerance. A Loewdin (``M^{-1/2}``) transform of the
-    same block, which mixes all bands, changes ``P_N`` for some N < n_band
-    (negative control).
-    """
-    _, up_new, dn_new = _convert(fixture, "pgto")
-    _, up_old, dn_old = _convert(fixture, "pgto", orthonormalize=False)
-    for new, old in ((up_new, up_old), (dn_new, dn_old)):
-        if new is None:
-            continue
-        s = np.asarray(compute_overlap_matrix(old.aos_data))
-        c_old = np.asarray(old.mo_coefficients)
-        c_new = np.asarray(new.mo_coefficients)
-        gram = c_old.conj() @ s @ c_old.T
-        w, u = np.linalg.eigh(0.5 * (gram + gram.conj().T))
-        c_loewdin = (u @ np.diag(w**-0.5) @ u.conj().T).conj() @ c_old
-        loewdin_changed = False
-        for n in range(1, c_old.shape[0] + 1):
-
-            def projector(x):
-                return x.T @ np.linalg.solve(x.conj() @ s @ x.T, x.conj())
-
-            p_old = projector(c_old[:n])
-            scale = float(np.max(np.abs(p_old)))
-            np.testing.assert_allclose(
-                projector(c_new[:n]),
-                p_old,
-                atol=ATOL_PW_PROJECTION_FP64 * scale,
-                rtol=RTOL_PW_PROJECTION_FP64,
-                equal_nan=False,
-                err_msg=f"N={n}",
-            )
-            loewdin_changed |= not np.allclose(
-                projector(c_loewdin[:n]), p_old, atol=ATOL_PW_PROJECTION_FP64 * scale, rtol=RTOL_PW_PROJECTION_FP64
-            )
-        assert loewdin_changed
-
-
-# ---------------------------------------------------------------------------
-# 4. / 6. Constant log|Psi| and phase shift; LSDA shares S per k
-# ---------------------------------------------------------------------------
-def _configurations(geminal, positions, seed, count):
-    """Deterministic ion-centred electron configurations (PCG64 ``seed``)."""
-    rng = np.random.default_rng(seed)
-    nu, nd = int(geminal.num_electron_up), int(geminal.num_electron_dn)
-    for _ in range(count):
-        r_up = positions[np.arange(nu) % len(positions)] + rng.normal(scale=1.0, size=(nu, 3))
-        r_dn = positions[np.arange(nd) % len(positions)] + rng.normal(scale=1.0, size=(nd, 3))
-        yield r_up, r_dn
+        patch.setattr(determinant, "_positive_definite_powers", unconjugated)
+        if fixture == "li-gamma":
+            qe_to_jqmc.build_wavefunction_from_projection(two_electron_ref, two_rows, kind="pgto")
+        else:
+            with pytest.raises(FloatingPointError, match="not orthonormal"):
+                qe_to_jqmc.build_wavefunction_from_projection(two_electron_ref, two_rows, kind="pgto")
 
 
 @pytest.mark.light
 @pytest.mark.parametrize("fixture", ["o-lsda-gamma", "o-lsda-k025"])
 @pytest.mark.gdd_electron_configuration(mode="required", position_source="seeded-random")
 def test_orthonormalization_changes_the_determinant_by_a_constant(fixture):
-    """``Psi_orth / Psi_raw`` has the same modulus and phase at every configuration.
+    """``Psi_orth / Psi_selected`` equals ``det(conj(M_up^{-1/2})) det(conj(M_dn^{-1/2}))`` at every configuration.
 
-    The O LSDA triplet (4 up + 2 dn) is converted with and without
-    orthonormalization from the occupied-band projections (the single-k CLI
-    policy). At 24 PCG64(20261002) ion-centred configurations the determinant
-    ratio is compared with ``det(conj(L_up)^{-1}) det(conj(L_dn)^{-1})``, where
-    ``L`` is an independent NumPy Cholesky factor of each raw block's Gram
-    matrix: ``log|ratio|`` equals ``log|prediction|`` and the complex
-    ``ratio / prediction`` equals one (modulus and phase) within the
-    active-mode strict ao/mo/det tolerance. The prediction is not 1 (the check is not vacuous).
+    The O LSDA triplet (4 up + 2 dn) is converted from the occupied-band
+    projections (the single-k CLI policy) and compared with the SD of the
+    selected rows captured before orthonormalization. At 24 PCG64(20261002)
+    ion-centred configurations ``log|ratio|`` equals ``log|prediction|`` and
+    the complex ``ratio / prediction`` equals one (modulus and phase) within
+    the active-mode strict ao/mo/det tolerance, with the prediction from an
+    independent NumPy Loewdin factor of each selected block's Gram matrix. The
+    prediction is not 1 (the check is not vacuous).
     """
-    geminal_new, up_new, dn_new = _convert(fixture, "pgto", occ_only=True)
-    geminal_old, up_old, dn_old = _convert(fixture, "pgto", orthonormalize=False, occ_only=True)
+    geminal_new, _, _, geminal_old = _convert(fixture, "pgto", occ_only=True)
     predicted = 1.0 + 0.0j
-    for old in (up_old, dn_old):
+    for old in (geminal_old.orb_data_up_spin, geminal_old.orb_data_dn_spin):
         s = np.asarray(compute_overlap_matrix(old.aos_data))
-        predicted *= np.linalg.det(_cholesky_transform(np.asarray(old.mo_coefficients), s))
-    assert abs(np.log(abs(predicted))) > MO_ORTHONORMALITY_WARNING_THRESHOLD
+        predicted *= np.linalg.det(_loewdin_transform(np.asarray(old.mo_coefficients), s))
+    assert abs(np.log(abs(predicted))) > mo_orthonormality_atol()
     atol, rtol = get_tolerance_min(("ao_eval", "mo_eval", "det_eval"), "strict")
     positions = np.asarray(_reference(fixture, "up").atom_positions)
-    log_ratios, relative_ratios = [], []
-    for r_up, r_dn in _configurations(geminal_new, positions, 20261002, 24):
-        ratio = complex(compute_det_geminal_all_elements(geminal_new, r_up, r_dn)) / complex(
-            compute_det_geminal_all_elements(geminal_old, r_up, r_dn)
-        )
-        log_ratios.append(np.log(abs(ratio)))
-        relative_ratios.append(ratio / predicted)
-    np.testing.assert_allclose(log_ratios, np.log(abs(predicted)), atol=atol, rtol=rtol, equal_nan=False)
+    ratios = _det_ratios(geminal_new, geminal_old, positions, 20261002, 24)
+    np.testing.assert_allclose(np.log(np.abs(ratios)), np.log(abs(predicted)), atol=atol, rtol=rtol, equal_nan=False)
     # Modulus and phase together: the complex ratio over the prediction is one.
-    np.testing.assert_allclose(
-        relative_ratios, np.ones(len(relative_ratios), dtype=complex), atol=atol, rtol=rtol, equal_nan=False
-    )
+    np.testing.assert_allclose(ratios / predicted, np.ones(ratios.size, dtype=complex), atol=atol, rtol=rtol, equal_nan=False)
 
 
 @pytest.mark.light
 @pytest.mark.parametrize("fixture", ["o-lsda-gamma", "o-lsda-k025"])
 def test_lsda_spins_share_one_overlap_and_are_orthonormalized_independently(fixture):
-    """LSDA: one ``S_AO(k)`` per k for both spins; each spin block is its own Cholesky transform.
+    """LSDA: one ``S_AO(k)`` per k for both spins in the converter; each spin block is its own Loewdin transform.
 
     During the conversion the converter evaluates ``compute_overlap_matrix``
-    exactly once (shared by the up and dn blocks at the same k); that shared
-    overlap equals the overlap of the separately built dn leaf, and each
-    converted block equals the independent NumPy ``conj(L)^{-1} C`` of its own
-    raw block (so the dn block is not the up transform applied to dn).
+    exactly once (the singular-block check, shared by the up and dn blocks at
+    the same k); that shared overlap equals the overlap of the separately built
+    dn leaf, and each stored block equals the independent NumPy
+    ``conj(M^{-1/2}) C`` of its own selected block (so the dn block is not the
+    up transform applied to dn).
     """
     calls = []
     original = qe_to_jqmc.compute_overlap_matrix
@@ -437,61 +552,40 @@ def test_lsda_spins_share_one_overlap_and_are_orthonormalized_independently(fixt
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(qe_to_jqmc, "compute_overlap_matrix", counting)
-        _, up_new, dn_new = _convert(fixture, "pgto")
+        geminal, up_full, dn_full, pre = _convert(fixture, "pgto")
     assert len(calls) == 1
-    _, up_old, dn_old = _convert(fixture, "pgto", orthonormalize=False)
-    s_up = np.asarray(compute_overlap_matrix(up_old.aos_data))
-    s_dn = np.asarray(compute_overlap_matrix(dn_old.aos_data))
+    s_up = np.asarray(compute_overlap_matrix(up_full.aos_data))
+    s_dn = np.asarray(compute_overlap_matrix(dn_full.aos_data))
     np.testing.assert_array_equal(s_dn, s_up)
-    for new, old in ((up_new, up_old), (dn_new, dn_old)):
-        c_old = np.asarray(old.mo_coefficients)
-        expected = _cholesky_transform(c_old, s_up) @ c_old
+    # The stored dn channel lives on the -k leaf as conj(C); compare in the +k representation.
+    pairs = (
+        (np.asarray(geminal.orb_data_up_spin.mo_coefficients), np.asarray(pre.orb_data_up_spin.mo_coefficients)),
+        (np.conj(geminal.orb_data_dn_spin.mo_coefficients), np.conj(pre.orb_data_dn_spin.mo_coefficients)),
+    )
+    for c_new, c_old in pairs:
         np.testing.assert_allclose(
-            np.asarray(new.mo_coefficients),
-            expected,
-            atol=ATOL_PW_PROJECTION_FP64,
-            rtol=RTOL_PW_PROJECTION_FP64,
-            equal_nan=False,
+            c_new, _loewdin_transform(c_old, s_up) @ c_old, atol=ATOL_PW_PROJECTION_FP64, rtol=RTOL_PW_PROJECTION_FP64
         )
-    # The up transform applied to the dn block is not the dn result (each spin has its own L).
-    cross = _cholesky_transform(np.asarray(up_old.mo_coefficients), s_up)
-    assert cross.shape[0] == np.asarray(dn_old.mo_coefficients).shape[0]
-    with pytest.raises(AssertionError):
-        np.testing.assert_allclose(
-            cross @ np.asarray(dn_old.mo_coefficients),
-            np.asarray(dn_new.mo_coefficients),
-            atol=ATOL_PW_PROJECTION_FP64,
-            rtol=RTOL_PW_PROJECTION_FP64,
-            equal_nan=False,
-        )
+    # The up transform applied to the dn block is not the dn result (each spin has its own transform).
+    (c_new_dn, c_old_dn), (_, c_old_up) = pairs[1], pairs[0]
+    cross = _loewdin_transform(c_old_up, s_up)[: c_old_dn.shape[0], : c_old_dn.shape[0]]
+    assert not np.allclose(cross @ c_old_dn, c_new_dn, atol=ATOL_PW_PROJECTION_FP64, rtol=RTOL_PW_PROJECTION_FP64)
 
 
-# ---------------------------------------------------------------------------
-# 8. Mixed and unprojected kinds are never orthonormalized
-# ---------------------------------------------------------------------------
 @pytest.mark.light
 @pytest.mark.parametrize("kind", ["pw", "bspline", "pgto+pw", "pgto+bspline"])
-def test_orthonormalize_flag_does_not_touch_other_kinds(kind):
-    """``orthonormalize`` is a no-op for pw, bspline, pgto+pw and pgto+bspline.
+def test_selected_rows_are_the_plain_projection_packaging(kind):
+    """Before orthonormalization the converter packages the projection without rescaling any part of a mixed basis.
 
-    The Li k = 1/4 all-band projections converted with the flag on (default)
-    and off give bit-identical MO coefficient blocks in both spin channels,
-    and the full block equals the plain packaging of the projection (no
-    Gamma phase step at this twist): the PW block is the projection's
-    ``pw_coefficients``, the spline block the identity, and the pGTO block the
-    projection coefficients divided by an independent Gamma-function
-    normalization, within the fp64 projection pair tolerance. In particular
-    no part of a mixed basis is orthonormalized or rescaled apart from its PW /
-    spline partner.
+    The Li k = 1/4 all-band projections are converted and the full band block
+    handed to the occupation selection equals the plain packaging of the
+    projection (no Gamma phase step at this twist): the PW block is the
+    projection's ``pw_coefficients``, the spline block the identity, and the
+    pGTO block the projection coefficients divided by an independent
+    Gamma-function normalization, within the fp64 projection pair tolerance.
+    The selected occupied rows are those rows of the block.
     """
-    geminal_on, up_on, _ = _convert("li-k025", kind)
-    geminal_off, up_off, _ = _convert("li-k025", kind, orthonormalize=False)
-    np.testing.assert_array_equal(np.asarray(up_on.mo_coefficients), np.asarray(up_off.mo_coefficients))
-    for a, b in (
-        (geminal_on.orb_data_up_spin, geminal_off.orb_data_up_spin),
-        (geminal_on.orb_data_dn_spin, geminal_off.orb_data_dn_spin),
-    ):
-        np.testing.assert_array_equal(np.asarray(a.mo_coefficients), np.asarray(b.mo_coefficients))
+    _, up_full, _, pre = _convert("li-k025", kind)
     proj = _projection("li-k025", kind)
     blocks = []
     if kind.startswith("pgto"):
@@ -501,70 +595,56 @@ def test_orthonormalize_flag_does_not_touch_other_kinds(kind):
         blocks.append(np.asarray(proj.pw_coefficients))
     if kind.endswith("bspline"):
         blocks.append(np.eye(proj.band_indices.size))
+    packaged = np.concatenate(blocks, axis=1)
     np.testing.assert_allclose(
-        np.asarray(up_on.mo_coefficients),
-        np.concatenate(blocks, axis=1),
-        atol=ATOL_PW_PROJECTION_FP64,
-        rtol=RTOL_PW_PROJECTION_FP64,
-        equal_nan=False,
+        np.asarray(up_full.mo_coefficients), packaged, atol=ATOL_PW_PROJECTION_FP64, rtol=RTOL_PW_PROJECTION_FP64
+    )
+    occupied = np.flatnonzero(qe_to_jqmc.occupied_band_mask(proj.occupations))[: pre.num_electron_up]
+    np.testing.assert_array_equal(
+        np.asarray(pre.orb_data_up_spin.mo_coefficients), np.asarray(up_full.mo_coefficients)[occupied]
     )
 
 
 @pytest.mark.light
-def test_twist_average_writer_orthonormalizes_each_pgto_twist(tmp_path):
-    """The combined twist writer threads ``orthonormalize`` to every per-twist pGTO block.
+@pytest.mark.parametrize("kind", ["pgto", "pw", "pgto+pw", "bspline"])
+def test_twist_average_writer_orthonormalizes_each_twist(tmp_path, kind):
+    """The combined twist writer stores orthonormal occupied rows for every twist, also after ``load_twist``.
 
     The committed O LSDA k = 1/4 save is written by
-    ``convert_qe_to_twist_average_input(kind="pgto")`` with the default and
-    with ``orthonormalize=False`` and reloaded with ``load_twist``. With the
-    default, both stored spin channels (4 up and 2 dn occupied MOs) are
-    orthonormal in the overlap of their own loaded leaf; with the flag off the
-    same comparison fails. Full precision uses the fp64 projection pair
-    tolerance. In mixed precision the HDF5 round trip stores the pGTO
-    exponents at ao_eval width (relative change 3e-8, overlap change 2.5e-8),
-    so the comparison uses the strict ao_eval tolerance of that mode.
+    ``convert_qe_to_twist_average_input`` and twist 0 is reloaded with
+    ``load_twist`` (the HDF5 round trip of the per-twist MO blocks): both
+    stored spin channels (4 up and 2 dn occupied MOs) are orthonormal in the
+    overlap of their own loaded leaf within ``mo_orthonormality_atol()``.
     """
     from jqmc._twist_average import load_twist
 
-    if is_mixed_precision_enabled():
-        atol, rtol = get_tolerance_min(("ao_eval",), "strict")
-    else:
-        atol, rtol = ATOL_PW_PROJECTION_FP64, RTOL_PW_PROJECTION_FP64
-
     save, upf, _ = _SAVES["o-lsda-k025"]
-    for orthonormalize in (True, False):
-        path = tmp_path / f"twists_{orthonormalize}.h5"
-        qe_to_jqmc.convert_qe_to_twist_average_input(
-            str(save), str(path), upf_paths={"O": str(save / upf)}, kind="pgto", orthonormalize=orthonormalize
-        )
-        geminal = load_twist(str(path), 0).wavefunction_data.geminal_data
-        for channel in (geminal.orb_data_up_spin, geminal.orb_data_dn_spin):
-            gram = _gram(channel)
-            if orthonormalize:
-                np.testing.assert_allclose(gram, np.eye(gram.shape[0]), atol=atol, rtol=rtol, equal_nan=False)
-            else:
-                with pytest.raises(AssertionError):
-                    np.testing.assert_allclose(gram, np.eye(gram.shape[0]), atol=atol, rtol=rtol, equal_nan=False)
+    path = tmp_path / "twists.h5"
+    qe_to_jqmc.convert_qe_to_twist_average_input(str(save), str(path), upf_paths={"O": str(save / upf)}, kind=kind)
+    geminal = load_twist(str(path), 0).wavefunction_data.geminal_data
+    for channel in (geminal.orb_data_up_spin, geminal.orb_data_dn_spin):
+        assert _residual(channel) <= mo_orthonormality_atol()
 
 
 @pytest.mark.light
-@pytest.mark.parametrize("flag", ["default", "--orthonormalize", "--no-orthonormalize"])
-def test_cli_orthonormalize_option_reaches_converter(monkeypatch, flag):
-    """``jqmc-tool qe`` exposes ``--orthonormalize/--no-orthonormalize`` (default on) to run_qe2jqmc."""
+def test_orthonormalize_option_and_key_are_refused(monkeypatch, tmp_path):
+    """The removed ``--no-orthonormalize`` option and ``orthonormalize`` key are refused, not ignored."""
     from click.testing import CliRunner
 
+    from jqmc.jqmc_qe import run_qe2jqmc
     from jqmc.jqmc_tool import typer_click_qe
 
-    captured = {}
-
-    def fake_run_qe2jqmc(*, qe_params, jastrow_params, hamiltonian_h5):
-        captured["qe_params"] = qe_params
-
-    monkeypatch.setattr("jqmc.jqmc_qe.run_qe2jqmc", fake_run_qe2jqmc)
-    args = [str(_SAVES["li-gamma"][0]), "-k", "pgto", "-o", "unused.h5"] + ([] if flag == "default" else [flag])
-    result = CliRunner().invoke(typer_click_qe, args)
-    assert result.exit_code == 0, result.output
-    assert captured["qe_params"]["orthonormalize"] is (flag != "--no-orthonormalize")
+    called = []
+    monkeypatch.setattr("jqmc.jqmc_qe.run_qe2jqmc", lambda **kwargs: called.append(kwargs))
+    for flag in ("--orthonormalize", "--no-orthonormalize"):
+        result = CliRunner().invoke(typer_click_qe, [str(_SAVES["li-gamma"][0]), "-k", "pgto", "-o", "unused.h5", flag])
+        assert result.exit_code != 0
+        assert "No such option" in result.output
+    assert called == []
+    with pytest.raises(ValueError, match=r"unknown qe_params keys \['orthonormalize'\]"):
+        run_qe2jqmc(
+            {"qe_save_dir": str(_SAVES["li-gamma"][0]), "kind": "pgto", "orthonormalize": False}, {}, str(tmp_path / "x.h5")
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -577,19 +657,18 @@ def _expected_cell_norm(fixture, proj, mos):
     band's plane-wave block contributes ``V sum_G |d_{n,G}|^2`` of it
     (``d = pw_coefficients``); its cell metric is the analytic plane-wave
     overlap ``V delta`` (``V/2`` for the cos/sin pairs), which production
-    stores in the ``ao_eval`` dtype for the real Gamma plane-wave leaf
-    (the complex leaf's analytic overlap is complex128 in both modes). The
-    reference evaluates that metric in the same dtype: the plane-wave block
-    norm is scaled by ``fl(V) / V`` with ``fl`` the cast to the ``ao_eval``
-    dtype. In full precision the factor is exactly one and the reference is
-    exactly ``1 - r_n``.
+    stores in the ``det_eval`` dtype (fp64 in both modes, real and complex
+    leaf alike). The reference evaluates that metric in the same dtype: the
+    plane-wave block norm is scaled by ``fl(V) / V`` with ``fl`` the cast to
+    the ``det_eval`` dtype, which is exactly one, so the reference is exactly
+    ``1 - r_n``.
     """
     leaves = mos.aos_data.children if isinstance(mos.aos_data, AOs_composite_data) else (mos.aos_data,)
     expected = 1.0 - np.asarray(proj.residuals)
     if not any(isinstance(leaf, AOs_plane_wave_data) for leaf in leaves):
         return expected
     volume = float(_reference(fixture, "up" if _SAVES[fixture][2] else None).cell.volume)
-    metric_ratio = float(np.asarray(volume, dtype=get_dtype_np("ao_eval"))) / volume
+    metric_ratio = float(np.asarray(volume, dtype=get_dtype_np("det_eval"))) / volume
     pw = np.asarray(proj.pw_coefficients)
     pw_block_norm = volume * np.real(np.einsum("ng,ng->n", pw.conj(), pw))
     return expected + (metric_ratio - 1.0) * pw_block_norm
@@ -608,24 +687,24 @@ def _expected_cell_norm(fixture, proj, mos):
     ],
 )
 def test_converted_mos_are_unit_cell_normalized(fixture, kind):
-    """``integral_Omega |psi_n|^2 = 1 - r_n`` for the PW, B-spline and mixed conversions.
+    """Before orthonormalization, ``integral_Omega |psi_n|^2 = 1 - r_n`` for the PW, B-spline and mixed conversions.
 
-    The diagonal of ``conj(C) S C^T`` (``S = compute_overlap_matrix`` of the
+    The rows are the converted band block and the selected SD rows, captured
+    before the orthonormalization step. The diagonal of ``conj(C) S C^T`` (``S = compute_overlap_matrix`` of the
     converted leaf: analytic for plane waves, the cell quadrature for B-spline
     and composite leaves) is compared with ``1 - r_n`` (``r_n`` the
     projection's own residual) for every converted band of both spin channels
     of the occupied-band conversion. Without unit-cell normalization the same
     diagonal would be ``Omega (1 - r_n)`` (Omega = 292 bohr^3 here). The plane-wave overlap is
     analytic: full precision uses the fp64 projection pair tolerance, mixed the
-    strict ao_eval tolerance (the real Gamma PW overlap is stored in the
-    ao_eval dtype). The reference evaluates the plane-wave block's cell
-    metric in that same dtype (``_expected_cell_norm``), so mixed is judged
-    within its own precision. The quadrature-based leaves use the active-mode
+    strict ao_eval tolerance. The reference evaluates the plane-wave block's
+    cell metric in the production overlap dtype (``_expected_cell_norm``), so
+    mixed is judged within its own precision. The quadrature-based leaves use the active-mode
     medium ao/mo zone tolerance.
     """
     lsda = _SAVES[fixture][2]
     proj = _projection(fixture, kind, "up" if lsda else None, True)
-    geminal, up, _ = _convert(fixture, kind, occ_only=True)
+    _, up, _, geminal = _convert(fixture, kind, occ_only=True)
     if kind == "pw" and not is_mixed_precision_enabled():
         atol, rtol = ATOL_PW_PROJECTION_FP64, RTOL_PW_PROJECTION_FP64
     elif kind == "pw":
@@ -642,7 +721,7 @@ def test_converted_mos_are_unit_cell_normalized(fixture, kind):
 @pytest.mark.light
 @pytest.mark.parametrize("fixture", ["li-gamma", "li-k025"])
 def test_unorthonormalized_pgto_projection_has_cell_normalized_scale(fixture):
-    """With ``orthonormalize=False`` the pGTO MOs keep the projection norm, not ``Omega`` times it.
+    """The projected pGTO MOs, before orthonormalization, keep the projection norm, not ``Omega`` times it.
 
     The diagonal of ``conj(C) S_E C^T`` -- ``S_E = G^H G`` on the QE wavefunction
     G-set, the metric of the least-squares projection -- equals ``1 - r_n`` for

@@ -18,7 +18,7 @@ required_evidence:
 - verdict_method: VM-IMPL-BACKEND-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_gfmc_unrestricted_ecp_dn_refresh.py::test_gfmc_unrestricted_ecp_down_spin_refresh_matches_xla
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases: [{driver: n}, {driver: t}]
     executable_checks:
       unrestricted-gfmc-per-step-values:
@@ -28,7 +28,6 @@ required_evidence:
         reference: {role: xla-same-precision, expression: xla_values}
         precision:
           full: {policy: CMP-XLA-RUST-STRICT-001, zones: [ao_eval, jastrow_eval, det_eval, coulomb, wf_kinetic, swct]}
-          mixed: {policy: CMP-XLA-RUST-STRICT-001, zones: [ao_eval, jastrow_eval, det_eval, coulomb, wf_kinetic, swct]}
       unrestricted-gfmc-public-energy:
         site: tests/test_rs_kernel/test_gfmc_unrestricted_ecp_dn_refresh.py::_assert_strict_driver_parity#comparison-2
         comparator: numpy.testing.assert_allclose
@@ -36,4 +35,3 @@ required_evidence:
         reference: {role: xla-same-precision, expression: xla_energy}
         precision:
           full: {policy: CMP-XLA-RUST-STRICT-001, zones: [ao_eval, jastrow_eval, det_eval, coulomb, wf_kinetic, swct]}
-          mixed: {policy: CMP-XLA-RUST-STRICT-001, zones: [ao_eval, jastrow_eval, det_eval, coulomb, wf_kinetic, swct]}

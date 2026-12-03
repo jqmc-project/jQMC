@@ -1,0 +1,57 @@
+id: IMPL-MCMC-BLOCK-HISTORY-EQUIVALENCE-001
+kind: implementation
+name: A blocked MCMC history is the contraction of the per-step history
+plain_language: >-
+  The same seeded MCMC calculation, sampled once with one row per step and once under a limit that needs block length
+  2, gives bit-identical final walker positions and random-number keys; every stored row of the blocked run (weights,
+  energies, MPC, force and stress arrays, parameter-derivative rows, kept derivative sources and the stored
+  e_L conj(O) rows, the tie projection included) equals the contraction of the per-step arrays formed in the test, at
+  the reduction-order tolerance and with unchanged dtypes; and with a warmup on a block boundary and bins of whole
+  blocks, energy and variance, MPC energy, atomic force, stress and pressure, and the generalized force agree in mean
+  and jackknife error at the same-mode strict policy. Every canonical wavefunction pattern is covered on at least one
+  backend, with the native chunk route, the native and XLA per-step routes, a molecule, Gamma and general twists, the
+  tied real and tied complex lambda blocks and a tiled cell; two cases repeat on two MPI ranks of one sampling
+  communicator, where the limit is met only by the sum over ranks.
+verdict_methods: [VM-IMPL-ROUTE-PARITY-001]
+required_evidence:
+- verdict_method: VM-IMPL-ROUTE-PARITY-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_mcmc_block_history.py::test_blocked_history_equals_contracted_per_step_history
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {case: p01-xla-all}
+    - {case: p03-xla-all}
+    - {case: p05-xla-all}
+    - {case: p09-xla-all}
+    - {case: p11-xla-all}
+    - {case: p15-xla-energy}
+    - {case: p16-xla-all}
+    - {case: p17-xla-all}
+  - pytest_node: tests/test_jqmc_kernel/test_mcmc_block_history.py::test_blocked_history_equals_contracted_per_step_history_rust
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {case: p01-native-energy}
+    - {case: p02-native-all-el}
+    - {case: p04-native-all}
+    - {case: p05-native-obs}
+    - {case: p06-native-all}
+    - {case: p07-native-obs}
+    - {case: p08-native-all}
+    - {case: p10-native-all}
+    - {case: p10-native-energy}
+    - {case: p12-native-all}
+    - {case: p13-native-obs}
+    - {case: p14-native-all}
+    - {case: p15-native-obs}
+    - {case: p16-native-all-el}
+    - {case: p17-native-obs}
+  - pytest_node: tests/test_jqmc_kernel/test_mcmc_block_history_mpi.py::test_two_rank_blocked_history_equals_contracted_per_step_history
+    required_execution_profiles: [{name: mpi, world_size: 2}]
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {case: p16-xla-all}
+  - pytest_node: tests/test_jqmc_kernel/test_mcmc_block_history_mpi.py::test_two_rank_blocked_history_equals_contracted_per_step_history_rust
+    required_execution_profiles: [{name: mpi, world_size: 2}]
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {case: p04-native-all}

@@ -15,8 +15,8 @@ statement: Derivative completion holds only when the reviewed requirements and a
   registered case, at teardown, must have emitted exactly its registered receipts, once each, each passing record, FD and
   route validation, or the case fails. Which CI job runs a case is CI configuration, not part of this guarantee.
 scope:
-  analytical_obligations: 979
-  rust_required_obligations: 979
+  analytical_obligations: 941
+  rust_required_obligations: 941
   rust_explicit_na_obligations: 0
   required_guarantees:
   - NUM-DERIV-FD-AUTODIFF-001
@@ -99,11 +99,9 @@ required_evidence:
     derivative_registry: gdd/engine/derivative_registry.py
     registry_checker: scripts/check_gdd_derivative_registry.py
     require_exact_receipt_universes:
-      xla-full: 979
-      xla-mixed: 979
+      xla-full: 941
+      xla-mixed: 941
       fd: 52
       mixed: 10
-      rust-full-required: 979
-      rust-mixed-required: 979
-      rust-full-fragments: 1489
-      rust-mixed-fragments: 1489
+      rust-full-required: 941
+      rust-full-fragments: 1427

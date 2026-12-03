@@ -69,14 +69,18 @@ from jqmc._setting import (
     rtol_consistency,
 )
 from jqmc.hamiltonians import Hamiltonian_data, compute_local_energy
-from jqmc.jastrow_factor import Jastrow_data, Jastrow_one_body_data, Jastrow_three_body_data, Jastrow_two_body_data
-from jqmc.molecular_orbital import MOs_data
+from jqmc.jastrow_factor import Jastrow_data, Jastrow_one_body_data, Jastrow_two_body_data
 from jqmc.jqmc_mcmc import MCMC
 from jqmc.jqmc_mcmc import _draw_injected_normals_with_key, _generate_rotation_matrix
-from jqmc._precision import get_tolerance_xla_rust_consistency
+from jqmc._precision import get_tolerance_min, get_tolerance_xla_rust_consistency
+from jqmc.coulomb_potential import (
+    _compute_ecp_non_local_parts_nearest_neighbors_debug,
+    compute_bare_coulomb_potential,
+    compute_ecp_local_parts_all_pairs,
+)
 from jqmc.trexio_wrapper import read_trexio_file
-from jqmc.wavefunction import Wavefunction_data
-from tests.test_rs_kernel._rs_fixtures import _build_ham_for_cell, rs_ham
+from jqmc.wavefunction import Wavefunction_data, compute_kinetic_energy
+from tests.test_rs_kernel._rs_fixtures import _build_ham_for_cell, build_own_ao_basis_j3_ham, rs_ham
 from tests.test_rs_kernel.conftest import assert_native_ran, assert_no_native_ran, native_ctx_spy
 from tests._ecp_core_electrons import core_electrons_of
 from tests._native_gaussian_reference import gaussian_inputs, gaussian_inverse_reference, gaussian_xla_values
@@ -182,34 +186,6 @@ def _build_ham(stem):
     wf = Wavefunction_data(jastrow_data=jastrow_data, geminal_data=geminal_mo_data)
     ham = Hamiltonian_data(structure_data=structure_data, coulomb_potential_data=coulomb_potential_data, wavefunction_data=wf)
     ham.sanity_check()
-    return ham
-
-
-def _build_molecular_mo_j3_ham(name):
-    """A non-identity rectangular MO J3 over the committed molecular GTO leaf.
-
-    Keep this energy-only fixture local: adding it must not implicitly expand
-    the shared force/parameter matrices. Water has a live non-local ECP, while
-    the non-square six-MO wrapper takes the native real chunk's MO fast-cut
-    gradient/Laplacian projection instead of the raw-AO or periodic routes.
-    """
-    ham = rs_ham(name)
-    wf = ham.wavefunction_data
-    aos = wf.geminal_data.orb_data_up_spin.aos_data
-    n_mo = 6
-    assert not ham.structure_data.pbc_flag
-    assert ham.coulomb_potential_data.ecp_flag
-    assert n_mo < aos.num_ao
-    rng = np.random.default_rng(20261104)
-    coefficients = rng.normal(size=(n_mo, aos.num_ao)) / np.sqrt(aos.num_ao)
-    orb = MOs_data(num_mo=n_mo, aos_data=aos, mo_coefficients=coefficients)
-    j_matrix = 0.3 * rng.normal(size=(n_mo, n_mo + 1))
-    j_matrix[:, :n_mo] = (j_matrix[:, :n_mo] + j_matrix[:, :n_mo].T) / 2
-    j3 = Jastrow_three_body_data(orb_data=orb, j_matrix=j_matrix)
-    ham = ham.replace(wavefunction_data=wf.replace(jastrow_data=wf.jastrow_data.replace(jastrow_three_body_data=j3)))
-    ham.sanity_check()
-    assert np.any(np.asarray(j3.j_matrix) != 0)
-    assert np.count_nonzero(coefficients) > n_mo, "the MO projection must not be an identity wrapper"
     return ham
 
 
@@ -478,31 +454,14 @@ def test_real_mcmc_chunk_as_guide_tracks_accepted_state():
 
 
 @pytest.mark.heavy
-def test_molecular_mo_j3_chunk_energy_matches_xla_at_returned_walkers(monkeypatch):
-    """The real native fast-cut MO-J3 energy equals an independent endpoint recomputation.
-
-    Fixed ECP quadrature isolates the J3 gradient/Laplacian projection from the
-    native random-mesh generator. Full precision reaches the f64 MO fast-cut
-    branch; mixed independently checks its supported f32 path. No equality of
-    independently propagated trajectories or statistical error bars is assumed.
-    """
-    _assert_chunk_endpoint_energy_matches_xla(
-        _build_molecular_mo_j3_ham("mol_ecp_sphe_j12"),
-        monkeypatch,
-        "molecular rectangular MO-J3 native chunk endpoint energy",
-    )
-
-
-@pytest.mark.heavy
 @pytest.mark.parametrize("pattern", ["mol_ecp_cart_j123", "mol_cart_sd_j123"])
 def test_molecular_raw_ao_j3_chunk_energy_matches_xla_at_returned_walkers(pattern, monkeypatch):
     """The native FAST raw-AO-J3 energy equals an independent endpoint recomputation.
 
-    A raw-AO molecular J3 takes the chunk-carried J3 derivative table in both
-    precision modes (in mixed it is contracted in fp64 and the summed Jastrow
-    gradient / Laplacian is rounded to the fp32 jastrow_grad_lap zone). The XLA
-    reference evaluates the fresh local energy at the walkers the native chunk
-    returns, so the carried table is checked against an independent rebuild.
+    A raw-AO molecular J3 takes the chunk-carried J3 derivative table (the Rust route
+    computes in fp64 only). The XLA reference evaluates the fresh local energy at the
+    walkers the native chunk returns, so the carried table is checked against an
+    independent rebuild.
     """
     _assert_chunk_endpoint_energy_matches_xla(
         rs_ham(pattern), monkeypatch, f"{pattern}: raw-AO J3 native chunk endpoint energy"
@@ -514,11 +473,10 @@ def test_molecular_raw_ao_j3_chunk_energy_matches_xla_at_returned_walkers(patter
 def test_periodic_pgto_chunk_energy_matches_xla_at_returned_walkers(cell, monkeypatch):
     """The native FAST periodic MO-pGTO ECP energy equals an independent endpoint recomputation.
 
-    A real-Gamma periodic MO-pGTO geminal takes the FAST route of the native chunk in both
-    precision modes: the sweep's determinant state is carried across the chunk's steps and
+    A real-Gamma periodic MO-pGTO geminal takes the FAST route of the native chunk: the
+    sweep's determinant state is carried across the chunk's steps and
     handed to the e_L, whose kinetic contracts the chunk-carried fp64 derivative tables
-    against the carried orbital values and whose ECP non-local reuses that state. Under an
-    fp32 ao_eval zone the carried values are the zone-local fp32 sweep values. The XLA
+    against the carried orbital values and whose ECP non-local reuses that state. The XLA
     reference rebuilds the local energy from scratch at the walkers the native chunk
     returns, so the carried state is checked against an independent evaluation.
     """
@@ -528,7 +486,10 @@ def test_periodic_pgto_chunk_energy_matches_xla_at_returned_walkers(cell, monkey
 
 
 def _assert_chunk_endpoint_energy_matches_xla(ham, monkeypatch, label):
-    """Run the production native chunk twice; compare its last e_L with XLA at the returned walkers."""
+    """Run the production native chunk twice; compare its last e_L with XLA at the returned walkers.
+
+    Returns the final ``(r_up, r_dn, e_L)`` of the native run for further checks.
+    """
     monkeypatch.delenv("JQMC_FLAG_RUST_ON_CPU", raising=False)
     driver = MCMC(
         hamiltonian_data=ham,
@@ -563,6 +524,47 @@ def _assert_chunk_endpoint_energy_matches_xla(ham, monkeypatch, label):
                 # A complex-twist driver may store Re(e_L) only; compare the stored part.
                 actual, reference = np.real(actual), np.real(reference)
             _assert_value_parity(actual, reference, label)
+    return r_up, r_dn, actual
+
+
+@pytest.mark.heavy
+@pytest.mark.parametrize("stem", ["water_ccecp_ccpvqz.h5", "Cl2_ecp_ccpvtz_cart.h5"], ids=["sphe-water", "cart-Cl2"])
+def test_molecular_own_ao_basis_j3_chunk_energy_matches_xla_at_returned_walkers(stem, monkeypatch):
+    """The native FAST ECP energy with a J3 on its own AO basis equals XLA and a brute-force quadrature.
+
+    The ``ao-small`` J3 has fewer AOs than the determinant, so the native ECP
+    J3 w-dot (spherical and Cartesian arms, both spins) and the J3 derivative
+    tables must read the J3 orbital, not the determinant's AO leaf. Both
+    molecules carry a live non-local ECP channel. The XLA reference is the
+    fresh local energy at the returned walkers; the non-local part is also
+    anchored to the debug quadrature that re-evaluates the full wavefunction
+    at every mesh point.
+    """
+    import jqmc_rs
+
+    ham = build_own_ao_basis_j3_ham(stem)
+    jqmc_rs.gfmc_route_counters_reset()
+    r_up, r_dn, actual = _assert_chunk_endpoint_energy_matches_xla(
+        ham, monkeypatch, f"{stem}: own-AO-basis J3 native chunk endpoint energy"
+    )
+    j3_engaged, j3_declined = list(jqmc_rs.route_predicate_counters())[2:4]
+    assert j3_engaged > 0 and j3_declined == 0, f"the native J3 w-dot fold did not run: {(j3_engaged, j3_declined)}"
+
+    monkeypatch.setenv("JQMC_FLAG_RUST_ON_CPU", "0")
+    cp, wf = ham.coulomb_potential_data, ham.wavefunction_data
+    up, dn = r_up[0], r_dn[0]
+    v_brute = _compute_ecp_non_local_parts_nearest_neighbors_debug(cp, wf, up, dn, np.eye(3))[3]
+    e_brute = sum(
+        float(np.real(np.asarray(term)))
+        for term in (
+            compute_kinetic_energy(wf, jnp.asarray(up), jnp.asarray(dn)),
+            compute_bare_coulomb_potential(cp, jnp.asarray(up), jnp.asarray(dn)),
+            compute_ecp_local_parts_all_pairs(cp, jnp.asarray(up), jnp.asarray(dn)),
+        )
+    ) + float(np.real(v_brute))
+    atol, rtol = get_tolerance_min(["coulomb", "jastrow_eval", "jastrow_ratio", "det_eval", "det_ratio"], "strict")
+    assert np.isfinite(v_brute) and abs(v_brute) > atol, "the non-local ECP reference must be live"
+    np.testing.assert_allclose(actual[0], e_brute, atol=atol, rtol=rtol, err_msg=f"{stem}: native e_L vs brute force")
 
 
 @pytest.mark.heavy
@@ -572,10 +574,8 @@ def test_complex_twist_chunk_energy_matches_xla_at_returned_walkers(pattern, mon
 
     QE Li k=(1/4,1/4,1/4) ccECP pGTO (J1+J2), pGTO+PW and pure B-spline determinant leaves.
     The complex FAST chunk contracts the ECP non-local mesh determinant ratio in AO space
-    (``ComplexOrb::mesh_wdot_into``) in both precision modes: the Bloch pGTO block in its
-    fp64 ``ao_bloch_eval`` zone and, under an fp32 ``ao_eval`` zone, the plane-wave /
-    B-spline child from its zone-local fp32 values. The XLA reference rebuilds the local
-    energy from scratch at the walkers the native chunk returns.
+    (``ComplexOrb::mesh_wdot_into``); the Rust route computes in fp64 only. The XLA
+    reference rebuilds the local energy from scratch at the walkers the native chunk returns.
     """
     _assert_chunk_endpoint_energy_matches_xla(
         rs_ham(pattern), monkeypatch, f"{pattern}: complex-twist native chunk endpoint energy"
