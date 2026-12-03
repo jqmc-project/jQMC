@@ -17,7 +17,7 @@ required_evidence:
 - verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_optimizer_host_linalg_parity.py::test_sr_cg_rust_operator_reads_its_matrix_once_per_application
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {regime: wide}
     - {regime: tall}

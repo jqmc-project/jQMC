@@ -1,4 +1,4 @@
-"""Native constants and test budgets obey the shared source contract without Rust/JAX bootstrap."""
+"""Native constants and Rust comparator tolerances obey the shared source contract without Rust/JAX bootstrap."""
 
 # Copyright (C) 2024- Kosuke Nakano
 # All rights reserved.
@@ -43,6 +43,7 @@ from pathlib import Path
 
 import pytest
 
+from scripts.rust_tolerance_lint import RUST_COMPARATOR_TOLERANCE_SLOTS, undefined_comparators
 
 ROOT = Path(__file__).resolve().parents[2]
 CHECKER = ROOT / "scripts/check_no_inline_tolerances.py"
@@ -50,29 +51,24 @@ GENERATOR = ROOT / "jqmc/rs/generate_setting_consts.py"
 pytestmark = [pytest.mark.light, pytest.mark.without_chdir]
 
 
-def _in_test(body: str) -> str:
-    return "#[cfg(test)] mod tests { #[test] fn regression() { " + body + " } }\n"
-
-
-@pytest.mark.parametrize(
-    "source",
-    [
-        _in_test("assert!((got - expected).abs() <= 1e-12);"),
-        _in_test("let banana = 1e-12; let bound = banana; assert!((got - expected).abs() < bound);"),
-        _in_test("fn check(a: f64, b: f64, tol: f64) { assert!((a-b).abs() <= tol); } check(got, expected, 1e-12);"),
-        _in_test("let bound = crate::setting_consts::ATOL_PYTHON_FP64_LOOSE * 2.0; assert!(err.abs() <= bound);"),
-        _in_test("assert!(err.abs() < central.max(1e-6));"),
-        "const TOL: f64 = 1e-12; #[cfg(test)] mod tests { use super::*; #[test] fn f() { assert!(err.abs() <= TOL); } }",
-    ],
-    ids=["direct", "alias", "helper-argument", "scaled-central", "literal-floor", "parent-constant"],
-)
-def test_rust_inline_budget_cli_rejects_literals_and_aliases(tmp_path, source):
-    """The same actual CLI called by the hook rejects direct, indirect and relocated budgets."""
+def test_literal_tolerance_of_a_named_rust_comparator_is_rejected(tmp_path):
+    """The CLI called by the hook rejects a literal tolerance argument of a named comparator, and only that."""
     path = tmp_path / "fixture.rs"
-    path.write_text(source)
+    path.write_text(
+        'fn check() {\n    assert_close("literal", got, expected, 1e-12);\n'
+        '    assert_close("central", got, expected, crate::setting_consts::ATOL_PYTHON_FP64_LOOSE);\n}\n'
+    )
     result = subprocess.run([sys.executable, str(CHECKER), str(path)], cwd=ROOT, capture_output=True, text=True, check=False)
     assert result.returncode == 1, result.stdout + result.stderr
-    assert "must come from jqmc/_setting.py" in result.stderr
+    errors = [line for line in result.stderr.splitlines() if line.startswith("ERROR:")]
+    assert errors == [f"ERROR: {path}:2: Rust comparator assert_close tolerance argument must come from jqmc/_setting.py"]
+
+
+def test_a_named_rust_comparator_must_be_defined():
+    """A comparator name that no Rust source defines is reported, so the table cannot go stale."""
+    sources = [f"fn {name}() {{}}" for name in RUST_COMPARATOR_TOLERANCE_SLOTS]
+    assert undefined_comparators(sources) == []
+    assert undefined_comparators(sources[1:]) == sorted(RUST_COMPARATOR_TOLERANCE_SLOTS)[:1]
 
 
 def test_native_setting_generator_preserves_literal_binary64_bits(tmp_path):

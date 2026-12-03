@@ -11,3 +11,4 @@ required_evidence:
 - verdict_method: VM-MATH-REFERENCE-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_ecp_local.py::test_ecp_nonlocal_nearest_nucleus_pbc_brute_force_images
+  - pytest_node: tests/test_jqmc_kernel/test_ecp_local_xla.py::test_ecp_nonlocal_nearest_nucleus_pbc_brute_force_images

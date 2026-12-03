@@ -95,10 +95,17 @@ from jqmc.jqmc_mcmc import MCMC
 from jqmc.molecular_orbital import MOs_data
 from jqmc.structure import Structure_data
 from jqmc.wavefunction import Wavefunction_data
+from tests._orthonormal_fixture_mos import loewdin_rows
+from tests._pairing_matrix_norm import orbital_gram
 from tests.test_rs_kernel.conftest import assert_native_ran, assert_no_native_ran, native_ctx_spy
 from tests.test_rs_kernel.test_gfmc_projection import _backend_env
 
 jax.config.update("jax_enable_x64", True)
+
+_RUST_FP64_ONLY = pytest.mark.skip_mixed_precision(
+    reason="the Rust route computes in fp64 only; mixed precision on it is refused",
+    alternative_guarantee_ref="IMPL-DRVH-RUST-ROUTE-MIXED-REFUSAL-001",
+)
 
 pytestmark = [pytest.mark.heavy, pytest.mark.without_chdir]
 
@@ -137,8 +144,8 @@ _EWALD_ETA = 0.75
 _CHARGES = np.array([1.0, 1.0, -1.0, -1.0])
 
 
-def build_hamiltonian():
-    """Production Hamiltonian of the fixture, from raw inputs through the public builders."""
+def _structure_and_aos():
+    """Unstrained structure and periodic AO leaf of the fixture."""
     positions = _NUCLEI_FRAC @ _CELL
     structure = Structure_data.build(
         positions=positions,
@@ -165,11 +172,29 @@ def build_hamiltonian():
         polynominal_order_z=[shell[2][2] for shell in _SHELLS],
         tol=_AO_IMAGE_TOL,
     )
+    return structure, aos
+
+
+@lru_cache(maxsize=1)
+def _mo_coefficients():
+    """``(C_up, C_dn)``: the fixture rows constructed orthonormal (NumPy Loewdin) in the unstrained AO overlap.
+
+    The strain derivative holds these coefficients fixed, in production and in
+    the independent reference alike.
+    """
+    overlap = orbital_gram(_structure_and_aos()[1])
+    return loewdin_rows(_C_UP, overlap), loewdin_rows(_C_DN, overlap)
+
+
+def build_hamiltonian():
+    """Production Hamiltonian of the fixture, from raw inputs through the public builders."""
+    structure, aos = _structure_and_aos()
+    c_up, c_dn = _mo_coefficients()
     determinant = SD_data.build(
         num_electron_up=1,
         num_electron_dn=1,
-        mos_up=MOs_data.build(aos_data=aos, mo_coefficients=_C_UP),
-        mos_dn=MOs_data.build(aos_data=aos, mo_coefficients=_C_DN),
+        mos_up=MOs_data.build(aos_data=aos, mo_coefficients=c_up),
+        mos_dn=MOs_data.build(aos_data=aos, mo_coefficients=c_dn),
         time_reversal=False,
     )
     jastrow = Jastrow_data(
@@ -267,8 +292,9 @@ _J2 = {law: _j2_program(law) for law in (_full_gram_distance, _superseded_diagon
 def _ln_psi(cell, nuclei, r_up, r_dn, law=_full_gram_distance):
     """``ln|Psi|``: the zone-evaluated J2 plus the log of each one-electron determinant (fp64 zones)."""
     j2 = _J2[law](cell, r_up[0] - r_dn[0])
-    up = _orbital(_C_UP[0], cell, nuclei, r_up[0])
-    dn = _orbital(_C_DN[0], cell, nuclei, r_dn[0])
+    c_up, c_dn = _mo_coefficients()
+    up = _orbital(c_up[0], cell, nuclei, r_up[0])
+    dn = _orbital(c_dn[0], cell, nuclei, r_dn[0])
     return jnp.log(jnp.abs(up)) + jnp.log(jnp.abs(dn)) + j2
 
 
@@ -361,8 +387,7 @@ def _jackknife_stress_reference(weights, energy, hf, pp, volume):
     return mean, std
 
 
-@pytest.mark.parametrize("backend", ["xla", "rust"])
-def test_mcmc_stress_buffers_match_independent_strain_ad(backend):
+def _mcmc_stress_buffers_match_independent_strain_ad(backend):
     """Every stored per-walker stress tensor equals AD of the independent strained program.
 
     Fixture (module constants): triclinic cell, two all-electron H nuclei, one
@@ -474,3 +499,14 @@ def test_mcmc_stress_buffers_match_independent_strain_ad(backend):
     for label, actual, expected in (("get_aT/mean", actual_mean, expected_mean), ("get_aT/std", actual_std, expected_std)):
         assert np.all(np.isfinite(actual)) and np.all(np.isfinite(expected)), label
         np.testing.assert_allclose(actual, expected, atol=tensor_atol, rtol=tensor_rtol, equal_nan=False, err_msg=label)
+
+
+def test_mcmc_stress_buffers_match_independent_strain_ad():
+    """XLA route of ``_mcmc_stress_buffers_match_independent_strain_ad``."""
+    _mcmc_stress_buffers_match_independent_strain_ad(backend="xla")
+
+
+@_RUST_FP64_ONLY
+def test_mcmc_stress_buffers_match_independent_strain_ad_rust():
+    """Rust route of ``_mcmc_stress_buffers_match_independent_strain_ad``; the Rust route computes in fp64 only."""
+    _mcmc_stress_buffers_match_independent_strain_ad(backend="rust")

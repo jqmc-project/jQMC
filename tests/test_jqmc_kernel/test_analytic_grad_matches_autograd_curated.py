@@ -80,13 +80,11 @@ three ``test_*`` functions.
 from __future__ import annotations
 
 import jax.numpy as jnp
-import numpy as np
 import pytest
 
 pytestmark = [pytest.mark.with_chdir]
 
 from jqmc import derivatives
-from jqmc._setting import ATOL_AUTO_VS_ANALYTIC_DERIV, RTOL_AUTO_VS_ANALYTIC_DERIV
 from jqmc.derivatives import bridge
 from tests.test_jqmc_kernel._grad_fidelity_harness import (
     _NW,
@@ -109,10 +107,9 @@ from tests.test_jqmc_kernel._grad_fidelity_harness import (
 # wavefunction so the c-axis exercises the two known remaining analytic gaps that the
 # base matrix (J1+J2, MO/SD geminal, no MPC) does NOT hit:
 #   * ``"j3"``: attach an ACTIVE three-body Jastrow whose orbital leaf is of the given
-#     type -- ``"pgto"`` / ``"complex"`` (reuse the fixture's own AO leaf) or ``"mo"``
-#     (that AO leaf wrapped in an ``MOs_data``). The c-axis mask turns on
+#     type -- ``"pgto"`` / ``"complex"`` (reuse the fixture's own GTO/pGTO AO leaf). The c-axis mask turns on
 #     ``opt_J3_basis_exp/coeff``; that block is analytic ONLY for a single-leaf REAL
-#     cart/sphe GTO J3 orbital (assemble/_capability), so a pgto / complex-twist / MO
+#     cart/sphe GTO J3 orbital (assemble/_capability), so a pgto / complex-twist
 #     J3 orbital surfaces gap #33 (J3-basis on a non-cart/sphe-GTO leaf).
 #   * ``"dense_agp"``: force the MO/SD geminal into a dense-lambda AO-AGP
 #     (``convert_from_MOs_to_AOs``) -- the #35 AO-AGP shape.
@@ -143,31 +140,17 @@ _FIXTURES = [
     # opt_J3_basis + all physical axes analytic (filled #33 subcases).
     ("Li_pbc_gamma_J3pgto", "lithium.h5", True, {"j3": "pgto"}),
     ("Li_pbc_twist_J3cplx", "lithium_k025.h5", True, {"j3": "complex"}),
-    # --- MO-backed J3 on a PLAIN (non dense-AO-AGP) molecular geminal ------------------
-    # The default molecular geminal is a plain SD (MO leaves); an MO-backed J3 (cart-GTO leaf
-    # wrapped in an identity MOs_data) exercises the MO->bare-AO J3 fold (_j3_mo_to_bare_ao)
-    # on the R / eps (force / stress) axes for a geminal that is NOT the dense-AO-AGP pairing.
-    # The fold is geminal-independent, so all 8 sets
-    # (ln_Psi/e_L x c/r/R/eps) must match _auto -- guards against re-refusing MO-J3 Pulay.
-    ("H2_SD_J3MO", "H2_ae_ccpvdz_cart.h5", True, {"j3": "mo"}),
-    # --- dense AO-AGP on the QE pgto+pw COMPOSITE (well-conditioned; see the note at
-    # _qe_composite_pieces). MO-backed J3 whose underlying AO leaf is the COMPOSITE itself:
-    # covers the #33 subcase (composite J3-basis: value O_k + kinetic dT/dc contract
-    # per child; PW children carry no radial params) AND the composite J3 physical axes
-    # (drift / force / stress descend to the children, PW rows R-independent /
-    # affine-value-invariant). Paired with the dense AO-AGP geminal (the MO-J3 R/eps fold
-    # ``_j3_mo_to_bare_ao`` is verified for the dense-AGP pairing only). NOTE: the flat
-    # block dict does NOT publish j3_basis_* for a composite (GTO-only accessor), so the
-    # c-axis compare covers the other 6 blocks; the composite J3-basis grads are verified
-    # at the raw grad-pytree leaf level in test_composite_j3_basis_grads_vs_auto below.
-    pytest.param("Li_AGP_J3MO", _QE_STEM, True, {"dense_agp": True, "j3": "mo"}, marks=requires_qe),
     # --- #35: dense AO-AGP + run-time MPC on the composite --------------------------
     # The e_L/c axis runs the analytic dT/dc + mpc.grad_Vmpc_ee_wrt_c_AGP (explicit
     # singular-vector VJP) against the MPC-aware _auto twin (hoisted frozen overlap):
     # on this well-conditioned composite the natural-orbital SVs are all distinct, so the
     # SVD derivative is well-defined and a==b holds -- the combination that was xfailed
-    # ("no valid a==b reference") on the bare-pgto basis. Same MO-backed composite J3.
-    pytest.param("Li_AGP_MPC_J3MO", _QE_STEM, True, {"dense_agp": True, "mpc": True, "j3": "mo"}, marks=requires_qe),
+    # ("no valid a==b reference") on the bare-pgto basis. The active J3 is a pGTO J3 on the
+    # composite's pGTO child. Its coupling scale 0.5 keeps the J3 basis blocks live beside
+    # the normalized pairing's large lambda block (relative non-vacuity screen).
+    pytest.param(
+        "Li_AGP_MPC_J3pgto", _QE_STEM, True, {"dense_agp": True, "mpc": True, "j3": "pgto", "j3_scale": 0.5}, marks=requires_qe
+    ),
 ]
 _FIXTURE_IDS = [(f.values[0] if hasattr(f, "values") else f[0]) for f in _FIXTURES]
 
@@ -225,51 +208,6 @@ def test_8set_analytic_vs_auto(fixture_id, stem, with_jastrow, spec, quantity, a
 @pytest.mark.skip_mixed_precision(
     reason="analytical-vs-autograd is an fp64 correctness oracle; mixed precision uses production analytical smoke tests"
 )
-@requires_qe
-@pytest.mark.parametrize("quantity", ["ln_Psi", "e_L"])
-def test_composite_j3_basis_grads_vs_auto(quantity):
-    """Composite J3 basis: the analytic per-child radial exp/coeff grads (value O_k via
-    basis.grad_J3_wrt_basis + kinetic dT/dc via basis.grad_T_wrt_J3_basis, both contracting
-    per composite child through basis._basis_contract_*_general / ao_deriv.j3_basis_derivs)
-    equal the ``_auto`` autograd grads. The flat block dict does NOT publish ``j3_basis_*``
-    for a composite J3 orbital (``Jastrow_data.collect_param_grads`` is GTO-only), so the
-    8-set c-axis compare above never sees these grads -- compare the RAW grad-pytree radial
-    leaves of every GTO/pGTO child directly (PW children carry no radial params)."""
-    ham = _build_ham(_QE_STEM, True, {"dense_agp": True, "j3": "mo"})
-    r_up, r_dn = _draw(ham)
-    flags = _flags_for_axis("c")
-    if quantity == "ln_Psi":
-        a = derivatives.compute_grad_ln_Psi(ham, r_up, r_dn, flags, analytic=True)["c"]
-        b = derivatives.compute_grad_ln_Psi(ham, r_up, r_dn, flags, analytic=False)["c"]
-    else:
-        a = derivatives.compute_grad_e_L(ham, r_up, r_dn, jnp.eye(3), flags, analytic=True)["c"]
-        b = derivatives.compute_grad_e_L(ham, r_up, r_dn, jnp.eye(3), flags, analytic=False)["c"]
-    ga = a.jastrow_data.jastrow_three_body_data.orb_data.aos_data  # grad pytree: MO wrapper -> composite
-    gb = b.jastrow_data.jastrow_three_body_data.orb_data.aos_data
-    # Full-precision only (skipped in mixed above): tight fp64 route floor, same as the 8-set axes.
-    atol, rtol = ATOL_AUTO_VS_ANALYTIC_DERIV, RTOL_AUTO_VS_ANALYTIC_DERIV
-    compared = 0
-    for i, (ca, cb) in enumerate(zip(ga.children, gb.children)):
-        if "gto" not in type(ca).__name__:
-            continue
-        np.testing.assert_allclose(
-            np.asarray(ca.radial.exponents),
-            np.asarray(cb.radial.exponents),
-            atol=atol,
-            rtol=rtol,
-            err_msg=f"{quantity} composite J3-basis child{i} d/d exponents",
-        )
-        np.testing.assert_allclose(
-            np.asarray(ca.radial.coefficients),
-            np.asarray(cb.radial.coefficients),
-            atol=atol,
-            rtol=rtol,
-            err_msg=f"{quantity} composite J3-basis child{i} d/d coefficients",
-        )
-        compared += 1
-    assert compared > 0, "no GTO child compared -- the composite J3-basis check would be vacuous"
-
-
 @pytest.mark.light
 @pytest.mark.parametrize("axis", ["c", "r", "R", "eps"])
 def test_flag_split_selects_requested_axis(axis):

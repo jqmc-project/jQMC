@@ -13,11 +13,12 @@ The factories keep the single-axis ``wrt=``/``mask=`` factory signature
 (the driver adapters and tests build one closure per axis), plus a FUSED
 ``wrt=("r", "R")`` entry that emits the position (drift + Pulay/HF force) tuple in
 one trace because the production driver builds r and R together. The underlying
-call uses the whitelist ``flags`` interface. ``analytic`` defaults to
-``jqmc._setting.ANALYTIC_GRAD_ENABLED`` (read at build time), matching the driver's
-module-level flag: ``True`` == STRICT analytic (an unsupported wavefunction raises
-``NotImplementedError`` at trace time with no silent ``_auto`` fallback);
-``False`` routes every axis through the ``_auto`` autograd twin.
+call uses the whitelist ``flags`` interface. ``analytic`` defaults to ``True``,
+the production route: STRICT analytic (an unsupported wavefunction raises
+``NotImplementedError`` at trace time with no silent ``_auto`` fallback).
+``analytic=False`` builds the ``_auto`` automatic-differentiation reference
+(debug) for every axis; production drivers never pass it, only tests and
+debug comparisons call it explicitly.
 
 ``mask`` follows the ``with_param_grad_mask`` convention it always had: ``None`` =
 no mask (every parameter block active, basis included); a partial dict is expanded
@@ -75,7 +76,6 @@ import numpy as np
 from jax import numpy as jnp
 from jax import typing as jnpt
 
-from .. import _setting
 from .._setting import walker_map
 from ..atomic_orbital import AOs_base_data
 from ..hamiltonians import Hamiltonian_data
@@ -107,10 +107,6 @@ def _mask_key(
     flags = dict(_MASK_DEFAULTS)
     flags.update({k: bool(v) for k, v in dict(mask).items()})
     return frozenset(k for k, v in flags.items() if v)
-
-
-def _resolve_analytic(analytic: bool | None) -> bool:
-    return _setting.ANALYTIC_GRAD_ENABLED if analytic is None else bool(analytic)
 
 
 def _num_ao_static(orb_data: AOs_base_data | MOs_data) -> int:
@@ -288,19 +284,19 @@ def batched_grad_ln_Psi(
     mask: Mapping[str, bool] | None = None,
     fast: bool = False,
     with_geminal_inv: bool = False,
-    analytic: bool | None = None,
+    analytic: bool = True,
 ) -> BatchedGradient:
     """Return a batched ``compute_grad_ln_Psi``; call as ``f(ham, r_up_batch, r_dn_batch)``.
 
     With ``with_geminal_inv=True``, the closure takes an extra per-walker
     ``geminal_inv`` batch -- ``f(ham, r_up, r_dn, geminal_inv)`` -- reusing the running SM
     inverse so NO fresh SVD-pinv lowers. ``wrt=("r","R")`` fuses drift + Pulay force into
-    one trace. ``analytic=None`` reads the configured default at build time;
-    ``True`` is strict analytic and ``False`` uses the autograd twin. ``mask``
+    one trace. ``analytic=True`` (the default) is the strict analytic production
+    route; ``analytic=False`` is the ``_auto`` automatic-differentiation reference
+    (debug), called explicitly by tests only. ``mask``
     applies only to the parameter axis. The closure evaluates the original
     orbital basis without Cartesian conversion.
     """
-    analytic = _resolve_analytic(analytic)
     jitted = _build("ln_Psi", wrt, fast, analytic, _mask_key(wrt, mask), with_geminal_inv)
     if with_geminal_inv:
 
@@ -330,19 +326,19 @@ def batched_grad_e_L(
     mask: Mapping[str, bool] | None = None,
     fast: bool = False,
     with_geminal_inv: bool = False,
-    analytic: bool | None = None,
+    analytic: bool = True,
 ) -> BatchedGradient:
     """Return a batched ``compute_grad_e_L``; call as ``f(ham, r_up_batch, r_dn_batch, RT_batch)``.
 
     With ``with_geminal_inv=True``, the closure takes an extra per-walker
     ``geminal_inv`` batch -- ``f(ham, r_up, r_dn, RT, geminal_inv)`` -- reusing the running SM
     inverse so NO fresh SVD-pinv lowers. ``wrt=("r","R")`` fuses drift + HF force into one
-    trace. ``analytic=None`` reads the configured default at build time;
-    ``True`` is strict analytic and ``False`` uses the autograd twin. ``mask``
+    trace. ``analytic=True`` (the default) is the strict analytic production
+    route; ``analytic=False`` is the ``_auto`` automatic-differentiation reference
+    (debug), called explicitly by tests only. ``mask``
     applies only to the parameter axis. The closure evaluates the original
     orbital basis without Cartesian conversion.
     """
-    analytic = _resolve_analytic(analytic)
     jitted = _build("e_L", wrt, fast, analytic, _mask_key(wrt, mask), with_geminal_inv)
     if with_geminal_inv:
 
@@ -373,10 +369,9 @@ def _batched_c_source(
     *,
     mask: Mapping[str, bool] | None = None,
     with_geminal_inv: bool = False,
-    analytic: bool | None = None,
+    analytic: bool = True,
 ) -> BatchedGradient:
     """Return a provider closure that retains exact complex c-axis sources."""
-    analytic = _resolve_analytic(analytic)
     jitted = _build(quantity, "c", False, analytic, _mask_key("c", mask), with_geminal_inv, True)
     if quantity == "ln_Psi":
         if with_geminal_inv:

@@ -8,9 +8,8 @@ gradient and ``s * Laplacian`` are compared with the closed forms of
 exact fp64 separation ``s = fl(fl(5.1 + h) - 5.1)``, at the existing jastrow
 strict zone tolerances in each precision mode. The closed forms are
 evaluated in the active zone dtypes (``jastrow_eval`` value,
-``jastrow_grad_lap`` gradient / Laplacian) from ``s`` cast to that dtype. This is the XLA reference
-behaviour the native f32 J1 kernels must match
-(``tests/test_rs_kernel/test_jastrow_offgrid_anchor.py``).
+``jastrow_grad_lap`` gradient / Laplacian) from ``s`` cast to that dtype. This is the XLA side of the
+native J1 check (``tests/test_rs_kernel/test_jastrow_offgrid_anchor.py``).
 """
 # Copyright (C) 2024- Kosuke Nakano
 # All rights reserved.
@@ -84,7 +83,7 @@ def test_jastrow_one_body_offgrid_nucleus_matches_closed_form(geometry, form):
     ``r - R`` must be formed from the fp64 coordinates before the downcast to
     the jastrow zones: rounding ``R = (5.1, 5.2, 5.3)`` to fp32 first moves the
     separation by up to 2.4e-7 Bohr (1.6% of ``h = 2**-16``). This is the XLA
-    side of the native J1 f32 contract pinned in
+    side of the native J1 check in
     ``tests/test_rs_kernel/test_jastrow_offgrid_anchor.py``.
     """
     atol_v, rtol_v = get_tolerance("jastrow_eval", "strict")

@@ -22,7 +22,7 @@ required_evidence:
 - verdict_method: VM-MATH-REFERENCE-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_kato_pbc_proposals.py::test_native_sweep_kato_width_matches_independent_periodic_replay
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {pattern: WF-PATTERN-003, lattice_shift: 0}
     - {pattern: WF-PATTERN-003, lattice_shift: 30}
@@ -31,7 +31,7 @@ required_evidence:
     - {pattern: WF-PATTERN-016, lattice_shift: 0}
     - {pattern: WF-PATTERN-016, lattice_shift: 30}
   - pytest_node: tests/test_rs_kernel/test_kato_pbc_proposals.py::test_complex_as_acceptance_oracle_uses_periodic_kato_distance
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases: [{seed: 0}, {seed: 2}]
   - pytest_node: tests/test_jqmc_kernel/test_kato_pbc_proposals.py::test_xla_sweep_kato_width_matches_independent_periodic_replay
     required_precision_modes: [full, mixed]

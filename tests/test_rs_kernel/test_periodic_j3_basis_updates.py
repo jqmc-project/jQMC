@@ -44,11 +44,10 @@ pytestmark = [pytest.mark.heavy, pytest.mark.with_chdir]
 
 
 @pytest.mark.parametrize("angular", ["cart", "sphe"])
-@pytest.mark.parametrize("wrapper", ["ao", "mo"])
 @pytest.mark.gdd_electron_configuration(
     mode="required", position_source="explicit", reason="Unscreened fixed audit off-nucleus electron positions."
 )
-def test_native_periodic_j3_physical_radial_derivatives(angular, wrapper):
+def test_native_periodic_j3_physical_radial_derivatives(angular):
     """Accepted combined updates use one alpha/c DOF per physical shell in native code.
 
     The independent Gaussian lattice oracle and explicit J3 pair contraction
@@ -56,7 +55,7 @@ def test_native_periodic_j3_physical_radial_derivatives(angular, wrapper):
     actual native radial scatter reductions, not only parity between two
     copies of an expanded-image parameter layout.
     """
-    _, ham, _ = update_case(angular, wrapper, "combined")
+    _, ham, _ = update_case(angular, "combined")
     jd = ham.wavefunction_data.jastrow_data
     j3 = jd.jastrow_three_body_data
     leaf = j3_leaf(ham)
@@ -64,9 +63,6 @@ def test_native_periodic_j3_physical_radial_derivatives(angular, wrapper):
     reference, gradients = gaussian_lattice_reference(j3, angular)
     native_ao_up = np.asarray(jqmc_rs.compute_AOs_exact(leaf, R_UP))
     native_ao_dn = np.asarray(jqmc_rs.compute_AOs_exact(leaf, R_DN))
-    if wrapper == "mo":
-        native_ao_up = np.asarray(j3.orb_data.mo_coefficients) @ native_ao_up
-        native_ao_dn = np.asarray(j3.orb_data.mo_coefficients) @ native_ao_dn
     actual = jqmc_rs.compute_Jastrow_three_body_value(
         np.asarray(j3.j_matrix, dtype=np.float64),
         np.asarray(native_ao_up, dtype=np.float64),

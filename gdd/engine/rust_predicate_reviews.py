@@ -1,9 +1,10 @@
 """Exact reviewed classifications of Rust boolean route predicates.
 
-The source detector deliberately treats every ``*_ok`` boolean function as a
-potential route gate.  Capability/performance routes therefore need a witness
-for the slower-route behavior, while numerical-safety predicates are recorded
-separately so their names cannot silently exempt them from review.
+Each key is ``(file, owner, name)``: owner ``"fn"`` for a function item, or
+the enclosing function of a ``let`` binding. Capability/performance routes
+carry a witness for the slower-route behavior, while numerical-safety
+predicates are recorded separately. A new predicate is added here by its
+author and judged by review.
 """
 
 # Copyright (C) 2024- Kosuke Nakano
@@ -88,61 +89,52 @@ RUST_ROUTE_PREDICATES: dict[PredicateKey, RouteReview] = {
     ),
     (_GFMC, "fn", "candidate_basis_class"): (11, "Unsupported class is the counted candidate slow route"),
     (_GFMC, "fn", "det_candidate_class"): (11, "Unsupported class is the counted candidate slow route"),
-    (_GFMC, "fn", "j3_candidate_class"): (12, "Unsupported J3 class is the counted J3 slow fallback"),
-    (_GFMC, "fn", "fast_generic_det_gradlap_cell"): (13, "basis-generic det grad/lap cache build counter"),
-    (_GFMC, "fn", "fast_det_gradlap_ok_cell"): (41, "decline is the counted real det grad/lap slow route"),
-    (_GFMC, "fn", "fast_det_gradlap_ok"): (41, "wrapper of fast_det_gradlap_ok_cell"),
-    (_GFMC, "fn", "complex_candidate_class"): (21, "Unsupported class is the counted complex candidate slow route"),
-    (_GFMC, "fn", "complex_det_gradlap_ok"): (30, "decline is the counted complex det derivative slow route"),
+    (_GFMC, "fn", "fast_generic_det_gradlap_cell"): (12, "basis-generic det grad/lap cache build counter"),
+    (_GFMC, "fn", "fast_det_gradlap_ok_cell"): (38, "decline is the counted real det grad/lap slow route"),
+    (_GFMC, "fn", "fast_det_gradlap_ok"): (38, "wrapper of fast_det_gradlap_ok_cell"),
+    (_GFMC, "fn", "complex_candidate_class"): (20, "Unsupported class is the counted complex candidate slow route"),
+    (_GFMC, "fn", "complex_det_gradlap_ok"): (27, "decline is the counted complex det derivative slow route"),
     (_GFMC, "fn", "complex_jaspart_gradlap_ok"): (
-        37,
-        "decline is the counted complex J1/J2 (33 for DTN) slow route",
+        34,
+        "decline is the counted complex J1/J2 (30 for DTN) slow route",
     ),
     (_GFMC, "jas_ratios", "j3_fast"): (
-        12,
-        "only on the uncached per-group Jastrow-ratio route (random mesh, or after a counted [12] decline)",
-    ),
-    (_GFMC, "mesh_fast_state", "j3_state_ok"): (
-        12,
-        "no J3 streaming state is counted at the consumer (J3 slow); the MO-wrapped J3 decline is the "
-        "declared slow route of test_gfmc_projection.py::test_declared_slow_route_is_taken_and_matches_xla",
+        None,
+        "performance: candidate-batch J3 AO rows on the uncached per-group Jastrow-ratio route (random mesh); "
+        "decline keeps the per-point compute_single row of the same streamed J3 ratio",
     ),
     (_GFMC, "compute_discretized_kinetic_elements_fast", "det_up_fast"): (11, "counted candidate slow route"),
     (_GFMC, "compute_discretized_kinetic_elements_fast", "det_dn_fast"): (11, "counted candidate slow route"),
-    (_GFMC, "compute_discretized_kinetic_elements_fast", "j3_fast"): (12, "counted J3 slow fallback"),
     (_GFMC, "compute_discretized_kinetic_elements_fast", "cache_ok"): (
         11,
-        "conjunction of det/J3 above + fixed mesh",
+        "conjunction of det above + fixed mesh",
     ),
     (_GFMC, "compute_ecp_nonlocal_mesh_fast", "det_up_fast"): (11, "counted candidate slow route"),
     (_GFMC, "compute_ecp_nonlocal_mesh_fast", "det_dn_fast"): (11, "counted candidate slow route"),
-    (_GFMC, "compute_ecp_nonlocal_mesh_fast", "j3_fast"): (12, "counted J3 slow fallback"),
-    (_GFMC, "compute_ecp_nonlocal_mesh_fast", "cache_ok"): (11, "conjunction of det/J3 above + fixed mesh"),
+    (_GFMC, "compute_ecp_nonlocal_mesh_fast", "cache_ok"): (11, "conjunction of det above + fixed mesh"),
     (_GFMC, "discretized_kinetic_elements_complex_fast", "det_up_fast"): (
-        21,
+        20,
         "counted complex candidate slow route",
     ),
     (_GFMC, "discretized_kinetic_elements_complex_fast", "det_dn_fast"): (
-        21,
+        20,
         "counted complex candidate slow route",
     ),
-    (_GFMC, "discretized_kinetic_elements_complex_fast", "j3_fast"): (22, "counted complex J3 slow fallback"),
     (_GFMC, "discretized_kinetic_elements_complex_fast", "cache_ok"): (
-        21,
-        "conjunction of det/J3 above + fixed mesh",
+        20,
+        "conjunction of det above + fixed mesh",
     ),
     (_GFMC, "compute_ecp_nonlocal_mesh_complex_fast", "det_up_fast"): (
-        21,
+        20,
         "counted complex candidate slow route",
     ),
     (_GFMC, "compute_ecp_nonlocal_mesh_complex_fast", "det_dn_fast"): (
-        21,
+        20,
         "counted complex candidate slow route",
     ),
-    (_GFMC, "compute_ecp_nonlocal_mesh_complex_fast", "j3_fast"): (22, "counted complex J3 slow fallback"),
     (_GFMC, "compute_ecp_nonlocal_mesh_complex_fast", "cache_ok"): (
-        21,
-        "conjunction of det/J3 above + fixed mesh",
+        20,
+        "conjunction of det above + fixed mesh",
     ),
     (_GFMC, "compute_ecp_nonlocal_mesh_complex_fast", "det_up_wdot_ok"): (
         ("predicate", 17),
@@ -165,11 +157,11 @@ RUST_ROUTE_PREDICATES: dict[PredicateKey, RouteReview] = {
         "(route-predicate counter 17; 16 counts engaged spins)",
     ),
     ("jqmc/rs/src/jastrow_factor.rs", "fn", "j12_candidate_cache_ok"): (
-        51,
+        48,
         "J1/J2 kinetic table fallback counter",
     ),
     ("jqmc/rs/src/jastrow_factor.rs", "fn", "j12_generic_cache_ok"): (
-        42,
+        39,
         "decline is the counted J1/J2 grad/lap slow route",
     ),
     ("jqmc/rs/src/lib.rs", "run_energy_chunk_real_body", "j3_carry_ok"): (

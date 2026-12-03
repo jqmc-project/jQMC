@@ -46,7 +46,7 @@ import pytest
 pytestmark = pytest.mark.with_chdir
 
 from jax import random  # noqa: E402
-from jqmc._precision import get_tolerance_xla_rust_consistency, precision_policy_snapshot  # noqa: E402
+from jqmc._precision import get_tolerance_xla_rust_consistency  # noqa: E402
 from jqmc.coulomb_potential import icosahedron_sym_mesh_Nv12  # noqa: E402
 from jqmc.determinant import compute_geminal_all_elements  # noqa: E402
 
@@ -191,7 +191,6 @@ def test_native_vmc_molecular(monkeypatch, name, seed, dt, eps, warmup, measurem
     coordinates separately. Use existing backend-medium pairs within each
     precision. Neither a sigma band nor ground-state convergence is a verdict.
     """
-    assert jqmc_rs.native_precision_support() == precision_policy_snapshot(), "native and XLA precision policies differ"
     ham = rs_ham(SYSTEMS[name])
     assert ham.coulomb_potential_data.ecp_flag and not ham.structure_data.pbc_flag
     sweeps, evaluations = [], []

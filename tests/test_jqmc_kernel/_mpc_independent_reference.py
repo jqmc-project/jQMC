@@ -217,3 +217,116 @@ def plane_wave_mpc_energy_reference(transform, ao_real_dtype, ao_complex_dtype, 
     rho_modes = np.exp(2j * np.pi * (nodes @ basis_modes.T)).conj().T @ rho / len(rho)
     v_const = -0.5 * volume**2 * float(np.sum(kernel * np.abs(rho_modes) ** 2))
     return float(pair + np.sum(v_lr) + v_const)
+
+
+def _radial_cos_moment(alpha):
+    """``int_0^1 t cos(alpha t) dt``: power series for ``|alpha| < 0.5``, closed form otherwise."""
+    alpha = np.asarray(alpha, dtype=np.float64)
+    out = np.empty_like(alpha)
+    small = np.abs(alpha) < 0.5
+    a = alpha[small]
+    term = np.ones_like(a)
+    acc = term / 2.0
+    for n in range(1, 16):
+        term = term * (-(a * a)) / ((2 * n - 1) * (2 * n))
+        acc = acc + term / (2 * n + 2)
+    out[small] = acc
+    b = alpha[~small]
+    out[~small] = np.sin(b) / b + (np.cos(b) - 1.0) / b**2
+    return out
+
+
+def box_kernel_coefficients_any_frequency(lengths, cartesian_vectors, order):
+    """:func:`box_kernel_coefficients` for any ``|G.r|``: the radial integral in closed form away from zero.
+
+    The power series of :func:`box_kernel_coefficients` is accurate only for the
+    ``|G.r| <= 2 pi`` of its fixture; this version switches to
+    ``sin(a)/a + (cos(a) - 1)/a**2`` for ``|a| >= 0.5``, where that form has no
+    cancellation, so the kernel of a cutoff sphere reaching far beyond the
+    first shells is exact up to the face quadrature.
+    """
+    lengths = np.asarray(lengths, dtype=np.float64)
+    vectors = np.asarray(cartesian_vectors, dtype=np.float64)
+    x, w = np.polynomial.legendre.leggauss(order)
+    coefficients = np.zeros(len(vectors))
+    for axis in range(3):
+        other = [i for i in range(3) if i != axis]
+        points = np.zeros((order, order, 3))
+        points[..., axis] = lengths[axis] / 2.0
+        points[..., other[0]] = lengths[other[0]] * x[:, None] / 2.0
+        points[..., other[1]] = lengths[other[1]] * x[None, :] / 2.0
+        weights = np.outer(w, w) * lengths[other[0]] * lengths[other[1]] / 4.0
+        radial = _radial_cos_moment(points @ vectors.T)
+        coefficients += np.einsum("ij,ijk->k", weights * lengths[axis] / np.linalg.norm(points, axis=-1), radial)
+    return coefficients / np.prod(lengths)
+
+
+#: Band-limited density fixture for grid-shape checks: the physical box, one MO
+#: over every plane wave with integer components in [-2, 2] (so the density has
+#: Fourier content up to 4 per axis, i.e. up to about the cutoff), and a cutoff
+#: whose sphere reaches beyond the second shell on every axis.
+WIDE_FIXTURE_LENGTHS = np.array([5.0, 6.0, 7.0])
+WIDE_FIXTURE_CUTOFF_HA = 12.0
+WIDE_FIXTURE_PW_MODES = np.array(np.meshgrid(*[np.arange(-2, 3)] * 3, indexing="ij")).reshape(3, -1).T
+
+
+def wide_fixture_mo_coefficients():
+    """Fixed complex MO coefficients: Gaussian damping in ``|m|^2`` and a phase linear-plus-quadratic in ``m``."""
+    m = WIDE_FIXTURE_PW_MODES.astype(np.float64)
+    phase = m @ np.array([0.7, -1.3, 0.4]) + 0.35 * m[:, 0] * m[:, 2] - 0.2 * m[:, 1] ** 2
+    return np.exp(-np.sum(m * m, axis=1) / 6.0) * np.exp(1j * phase)
+
+
+def wide_fixture_mpc_reference(points, order=48):
+    """Independent ``V_LR`` at Cartesian ``points`` and ``V_const`` of the wide fixture (one MO doubly occupied), in Ha.
+
+    ``V_LR(r) = volume sum_G K_G rho_G e^{iGr}`` and
+    ``V_const = -(volume^2 / 2) sum_G K_G |rho_G|^2`` over every ``G`` of the
+    cutoff sphere, ``K_G = 4 pi / (volume G^2) - f_G`` (``K_0 = -f_0``) with ``f_G``
+    from :func:`box_kernel_coefficients_any_frequency`, and ``rho_G`` the exact
+    Fourier coefficients of ``2 |psi|^2`` (autocorrelation of the MO
+    coefficients), normalised to two electrons. No grid enters, so the
+    reference is the same for every tabulation grid. Returns
+    ``(v_lr_values, v_const)``.
+    """
+    lengths = WIDE_FIXTURE_LENGTHS
+    volume = float(np.prod(lengths))
+    coefficients = wide_fixture_mo_coefficients()
+    autocorrelation = {}
+    for mi, ci in zip(WIDE_FIXTURE_PW_MODES, coefficients, strict=True):
+        for mj, cj in zip(WIDE_FIXTURE_PW_MODES, coefficients, strict=True):
+            key = tuple(int(v) for v in mi - mj)
+            autocorrelation[key] = autocorrelation.get(key, 0.0) + ci * np.conj(cj)
+    norm = autocorrelation[(0, 0, 0)].real
+    half = [int(np.ceil(np.sqrt(2.0 * WIDE_FIXTURE_CUTOFF_HA) * length / (2.0 * np.pi))) + 1 for length in lengths]
+    modes = np.array(np.meshgrid(*[np.arange(-h, h + 1) for h in half], indexing="ij")).reshape(3, -1).T
+    vectors = 2.0 * np.pi * modes / lengths
+    keep = np.sum(vectors**2, axis=1) / 2.0 <= WIDE_FIXTURE_CUTOFF_HA
+    modes, vectors = modes[keep], vectors[keep]
+    assert np.all(np.max(np.abs(modes), axis=0) < np.asarray(half)), "the mode box does not enclose the sphere"
+    g2 = np.sum(vectors**2, axis=1)
+    kernel = -box_kernel_coefficients_any_frequency(lengths, vectors, order)
+    kernel[g2 > 0] += 4.0 * np.pi / (volume * g2[g2 > 0])
+    rho = np.array([autocorrelation.get(tuple(int(v) for v in m), 0.0) for m in modes]) * (2.0 / (norm * volume))
+    v_lr = volume * (np.exp(1j * (np.asarray(points, dtype=np.float64) @ vectors.T)) @ (kernel * rho)).real
+    v_const = -0.5 * volume**2 * float(np.sum(kernel * np.abs(rho) ** 2))
+    return v_lr, v_const
+
+
+def wide_fixture_mpc_energy_reference(r_up, r_dn, order=48):
+    """Independent canonical-MPC e-e energy of the wide fixture for one configuration, in Ha.
+
+    ``V = sum_{i<j} 1/|r_ij^MI| + sum_i V_LR(r_i) + V_const`` with ``V_LR`` and
+    ``V_const`` from :func:`wide_fixture_mpc_reference` and the exact
+    orthorhombic minimum image of the physical box.
+    """
+    lengths = WIDE_FIXTURE_LENGTHS
+    r_all = np.concatenate([np.asarray(r_up, dtype=np.float64), np.asarray(r_dn, dtype=np.float64)], axis=0)
+    pair = 0.0
+    for i in range(len(r_all)):
+        for j in range(i + 1, len(r_all)):
+            d = r_all[i] - r_all[j]
+            d = d - lengths * np.round(d / lengths)
+            pair += 1.0 / float(np.linalg.norm(d))
+    v_lr, v_const = wide_fixture_mpc_reference(r_all, order=order)
+    return float(pair + np.sum(v_lr) + v_const)

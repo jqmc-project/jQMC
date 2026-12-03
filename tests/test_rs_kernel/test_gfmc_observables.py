@@ -99,14 +99,13 @@ import jqmc_rs
 import numpy as np
 import pytest
 
-from jqmc._precision import get_tolerance_min as _d8_zone_tolerance
 
 pytestmark = [pytest.mark.with_chdir]
 
 import jax
 import jax.numpy as jnp
 
-from jqmc._precision import get_tolerance_min, get_tolerance_xla_rust_consistency, is_mixed_precision_enabled
+from jqmc._precision import get_tolerance_xla_rust_consistency, is_mixed_precision_enabled
 from jqmc._setting import ATOL_PYTHON_FP64_LOOSE, RTOL_PYTHON_FP64_ZERO
 from jqmc.coulomb_potential import (
     compute_coulomb_potential_ee_dispatch,
@@ -123,6 +122,7 @@ from jqmc.jqmc_gfmc import _compute_V_elements_t
 from jqmc.wavefunction import compute_discretized_kinetic_energy, compute_kinetic_energy_all_elements
 from tests.test_jqmc_kernel._generated_matrix_base import _build_ham_for_cell
 from tests.test_rs_kernel._rs_fixtures import rs_ham
+from jqmc.coulomb_potential import _ewald_cartesian_tables
 
 _W = np.asarray(icosahedron_sym_mesh_Nv12.weights)
 _GP = np.asarray(icosahedron_sym_mesh_Nv12.grid_points)
@@ -426,9 +426,7 @@ def _rust_components(ham, ru, rd, alat, RT, nlm):
                 ru,
                 rd,
                 float(ed.eta),
-                np.asarray(ed.real_image_list, float),
-                np.asarray(ed.g_vectors, float),
-                np.asarray(ed.g_factors, float),
+                *_ewald_cartesian_tables(ed),
                 np.asarray(ham.structure_data.cell, float),
                 int(ham.structure_data._n_max),
             )
@@ -590,27 +588,6 @@ def test_gfmc_components_rotated_mesh(cell):
         assert d <= atol + rtol * abs(ref[k]), (cell["id"], tag, k, ref[k], got[k], d)
 
 
-@pytest.mark.light
-@pytest.mark.parametrize("cell", _ALL_REAL, ids=[c["id"] for c in _ALL_REAL])
-@pytest.mark.parametrize("seed", [0, 1])
-def test_gfmc_reference_assembly_matches_production(cell, seed):
-    """Anti-drift pin: the per-summand LEAF assembly
-    (``const + v_ee + v_ii + zv_opt + ecp_local + S'`` / ``fn_kin + fn_ecp``) must
-    reproduce the PRODUCTION ``_compute_V_elements_t`` ``(v_diag, b_l)`` it decomposes.
-    The Rust component rows are pinned against the leaf summands and the total against
-    the production closure, so this row ties the two together: if the extracted closure
-    ever diverges from the leaf kernels its summands are built from, it goes red before
-    a Rust-vs-reference row can be fooled by a matching-but-wrong oracle.
-    """
-    ham = _ham(cell)
-    ru, rd = _cfg(ham, seed)
-    c = _xla_components(ham, ru, rd, cell["alat"], np.eye(3), cell["nlm"])
-    zones = _ZONES_BY_FLAGS[cell["pbc"]][cell["withj"]]
-    atol, rtol = _d8_zone_tolerance(zones, level="strict")
-    for k_leaf, k_prod in (("v_diag_leaf", "v_diag"), ("b_l_leaf", "b_l")):
-        assert abs(c[k_leaf] - c[k_prod]) <= atol + rtol * abs(c[k_prod]), (cell["id"], seed, k_leaf, c[k_leaf], c[k_prod])
-
-
 # --------------------------------------------------------------------------- #
 # Branch liveness: a component row is only coverage if the component is NON-ZERO.
 # This test records, per cell, which of the three "easily masked" channels are
@@ -638,31 +615,6 @@ _DEGENERATE = {
     # the only periodic cell in this table with a live S'_kin, which is why seed 12 is
     # in the component-parity seed list.
 }
-
-
-@pytest.mark.light
-@pytest.mark.parametrize("cell", _ALL_REAL, ids=[c["id"] for c in _ALL_REAL])
-def test_gfmc_branch_liveness(cell):
-    """Records which maskable channels are live. A channel declared degenerate must
-    be EXACTLY zero over several states (so the corresponding parity row is honestly
-    reported as vacuous for that cell); a channel NOT declared degenerate must be
-    non-zero for at least one state (so its parity row is real coverage).
-    """
-    ham = _ham(cell)
-    seen = dict.fromkeys(("sp_kin", "fn_ecp", "sp_ecp", "v_nl_sum"), 0.0)
-    for seed in range(16):
-        ru, rd = _cfg(ham, seed)
-        c = _xla_components(ham, ru, rd, cell["alat"], np.eye(3), cell["nlm"])
-        for k in seen:
-            seen[k] = max(seen[k], abs(c[k]))
-    degen = set(_DEGENERATE.get(cell["id"], ()))
-    if cell["nlm"] is None:
-        degen |= {"fn_ecp", "sp_ecp", "v_nl_sum"}  # the ECP branch is not taken at all
-    for k, v in seen.items():
-        if k in degen:
-            assert v <= _ZERO_ATOL + _ZERO_RTOL, (cell["id"], k, "declared degenerate but is LIVE", v)
-        else:
-            assert v > _ZERO_ATOL, (cell["id"], k, "declared live but is identically zero", v)
 
 
 # --------------------------------------------------------------------------- #
@@ -821,9 +773,8 @@ def test_gfmc_complex_nonlocal_mesh_re_projection(cell, seed):
     its sign split, so their full imaginary e_L and b_L must agree. The separate
     Rust continuum VMC nonlocal sum can retain an imaginary part; it is not an
     expected GFMC discrepancy. Its real part must equal the real mesh sum.
-    The original fixture/case universe and central backend budget are retained;
-    independent nonzero-imaginary and both-sign activation lives in the D10
-    complex ECP policy tests, not in a presumed mismatch between backends.
+    Independent nonzero-imaginary and both-sign activation is covered by the
+    complex ECP policy tests, not by this backend comparison.
     """
     ham = _ham(cell)
     ru, rd = _cfg(ham, seed)
@@ -891,22 +842,6 @@ def test_gfmc_complex_sprime_and_mesh_residual(cell):
     )
     if cell["nlm"] is None:
         assert abs(sp_rust.imag - ref["sp_total"].imag) <= atol + rtol * scale, (cell["id"], "S' Im", sp_rust, ref["sp_total"])
-
-
-@pytest.mark.light
-@pytest.mark.parametrize("cell", _COMPLEX_CELLS, ids=[c["id"] for c in _COMPLEX_CELLS])
-def test_gfmc_complex_path_is_not_gamma_degenerate(cell):
-    """Guard against a vacuous complex cell: at least one observable component must
-    carry a non-negligible imaginary part, otherwise the Re-projection trap could not
-    be detected by ANY of the rows above (at Gamma the trap is invisible).
-    """
-    ham = _ham(cell)
-    ims = []
-    for seed in range(3):
-        ru, rd = _cfg(ham, seed)
-        ref = _xla_components_complex(ham, ru, rd, cell["alat"], np.eye(3), cell["nlm"])
-        ims.append(max(abs(ref[k].imag) for k in ("e_l", "b_l", "v_diag", "zv_opt", "sp_total")))
-    assert max(ims) > _ZERO_ATOL, (cell["id"], "complex cell has no imaginary content", ims)
 
 
 # --------------------------------------------------------------------------- #

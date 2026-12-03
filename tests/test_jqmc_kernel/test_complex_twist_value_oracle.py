@@ -65,7 +65,12 @@ from jqmc.coulomb_potential import compute_coulomb_potential
 from jqmc.determinant import _compute_ratio_determinant_part_rank1_update
 from jqmc.hamiltonians import compute_local_energy
 from jqmc.jqmc_mcmc import MCMC
-from jqmc.wavefunction import compute_discretized_kinetic_energy, evaluate_ln_wavefunction, evaluate_wavefunction
+from jqmc.wavefunction import (
+    _compute_discretized_kinetic_energy_debug,
+    compute_discretized_kinetic_energy,
+    evaluate_ln_wavefunction,
+    evaluate_wavefunction,
+)
 from tests.test_jqmc_kernel._twist_geminal_cases import (
     CASES,
     build_case,
@@ -182,6 +187,29 @@ def test_twist_complex_values_match_independent_reference(case):
     np.testing.assert_allclose(
         det_ratios, det_ratio_refs, atol=atol, rtol=rtol, equal_nan=False, err_msg=f"{case}: rank-1 determinant ratios"
     )
+    jax.clear_caches()
+
+
+@pytest.mark.light
+def test_twist_discretized_kinetic_debug_keeps_complex_ratio():
+    """The debug lattice kinetic elements keep the complex ratio Psi(R')/Psi(R) at k != Gamma.
+
+    Fixture: the four-MO AGPn of H4_pbc_ae_k025_cart.h5 (k_frac=(0.25,0,0)) from
+    ``test_twist_complex_values_match_independent_reference``, its first
+    PCG64(seed=2026) configuration, a = 0.30. Reference: -1/(2 a^2) Psi(R')/Psi(R)
+    from the independent complex Psi on the debug's own mesh. Strict in the
+    selected precision mode, Re and Im together; a real projection must fail.
+    """
+    hamiltonian = build_case("agpn")
+    wavefunction = hamiltonian.wavefunction_data
+    r_up, r_dn = _configurations(hamiltonian)[0]
+    mesh_up, mesh_dn, elements = _compute_discretized_kinetic_energy_debug(_ALAT, wavefunction, r_up, r_dn)
+    psi_ref = complex(psi_reference(wavefunction, jnp.asarray(r_up), jnp.asarray(r_dn)))
+    psi_mesh = jax.vmap(psi_reference, in_axes=(None, 0, 0))(wavefunction, jnp.asarray(mesh_up), jnp.asarray(mesh_dn))
+    reference = -1.0 / (2.0 * _ALAT**2) * np.asarray(psi_mesh) / psi_ref
+    _assert_complex_shape_and_phase(np.asarray(elements), reference, _RATIO_ZONES, "debug lattice kinetic elements")
+    atol, rtol = get_tolerance_min(_RATIO_ZONES, "strict")
+    np.testing.assert_allclose(np.asarray(elements), reference, atol=atol, rtol=rtol, equal_nan=False)
     jax.clear_caches()
 
 

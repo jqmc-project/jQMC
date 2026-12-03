@@ -18,10 +18,10 @@ plain_language: >-
   image-list truncation fault is shared by all three routes and is not detected by this route comparison
   alone; twists are not claimed (the debug ECP twin wraps its quadrature points without the Bloch phase).
   This route guarantee must be read together with the existing blocking guarantees
-  [MATH-AO-NONORTHOGONAL-CELL-BRUTE-FORCE-001](../atomic-orbital/math-ao-nonorthogonal-cell-brute-force-001.md#guarantee-math-ao-nonorthogonal-cell-brute-force-001)
-  and [MATH-AO-OFF-CELL-NUCLEUS-BRUTE-FORCE-001](../atomic-orbital/math-ao-off-cell-nucleus-brute-force-001.md#guarantee-math-ao-off-cell-nucleus-brute-force-001),
+  [MATH-AO-NONORTHOGONAL-CELL-BRUTE-FORCE-001](atomic-orbital/math-ao-nonorthogonal-cell-brute-force-001.md#guarantee-math-ao-nonorthogonal-cell-brute-force-001)
+  and [MATH-AO-OFF-CELL-NUCLEUS-BRUTE-FORCE-001](atomic-orbital/math-ao-off-cell-nucleus-brute-force-001.md#guarantee-math-ao-off-cell-nucleus-brute-force-001),
   which independently check the periodic AO image sums and face crossings, and
-  [PHY-HAM-UNIMODULAR-CELL-BASIS-INVARIANCE-001](phy-ham-unimodular-cell-basis-invariance-001.md#guarantee-phy-ham-unimodular-cell-basis-invariance-001),
+  [PHY-HAM-UNIMODULAR-CELL-BASIS-INVARIANCE-001](#guarantee-phy-ham-unimodular-cell-basis-invariance-001),
   which checks local-energy invariance including
   Li ccECP. These guarantees are jointly required, not alternative evidence: the independent AO checks
   detect shared image-list defects within their declared fixtures, and the energy invariants and this

@@ -21,7 +21,7 @@ required_evidence:
 - verdict_method: VM-IMPL-BACKEND-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_complex_sweep_as_unpaired_columns.py::test_complex_sweep_as_acceptance_threshold_unpaired_columns_matches_dense_reference
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases: [{case: agp_open}, {case: agpn_open}]
     executable_checks:
       dense-acceptance-ratio-at-native-threshold-vs-draw:
@@ -31,4 +31,3 @@ required_evidence:
         reference: {role: native-metropolis-draw-at-that-threshold, expression: np.asarray(draws)}
         precision:
           full: {policy: CMP-XLA-RUST-STRICT-001, zones: [ao_eval, det_eval, det_ratio, jastrow_ratio]}
-          mixed: {policy: CMP-XLA-RUST-STRICT-001, zones: [ao_eval, det_eval, det_ratio, jastrow_ratio]}

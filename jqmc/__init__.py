@@ -3,7 +3,8 @@
 The public API is exactly the names listed in ``__all__`` (and lazily re-exported here):
 the drivers (:class:`MCMC`, :class:`GFMC_t`, :class:`GFMC_n`), the user-assembled data
 containers (structure / Hamiltonian / wavefunction / Jastrow / geminal / one-particle
-bases), the ``read_trexio_file`` loader, the ``cli_parameters`` schema, and the
+bases), the ``read_trexio_file`` loader and the readers of twist-averaged inputs, the
+``cli_parameters`` schema, the readers of ``jqmc_output.jsonl``, and the
 evaluation kernels for atomic and molecular orbitals and for the Hamiltonian terms
 (bare Coulomb channels, ECP local and non-local parts) at a given electron
 configuration. Everything else in the sub-modules is internal machinery (fast-update
@@ -106,6 +107,23 @@ _PUBLIC = {
     "compute_ecp_local_parts_all_pairs": "coulomb_potential",
     "compute_ecp_non_local_parts_all_pairs": "coulomb_potential",
     "compute_ecp_non_local_parts_nearest_neighbors": "coulomb_potential",
+    # twist-averaged (combined) Hamiltonian inputs
+    "TwistInputMeta": "_twist_average",
+    "is_twist_average_input": "_twist_average",
+    "load_twist": "_twist_average",
+    "load_twist_average_input": "_twist_average",
+    "normalize_twist_weights": "_twist_average",
+    # readers of jqmc_output.jsonl and jqmc_tool_output.jsonl
+    "OUTPUT_FILENAME": "output_json",
+    "PER_RANK_LOG_PATTERN": "output_json",
+    "PER_RANK_OUTPUT_PATTERN": "output_json",
+    "PER_RANK_VERBOSITIES": "output_json",
+    "TOOL_OUTPUT_FILENAME": "output_json",
+    "merge_run": "output_json",
+    "output_filename": "output_json",
+    "rank_log_filename": "output_json",
+    "read_runs": "output_json",
+    "read_tool_records": "output_json",
 }
 
 __all__ = list(_PUBLIC)

@@ -14,6 +14,7 @@ required_evidence:
 - verdict_method: VM-IMPL-ROUTE-PARITY-001
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_checkpoint_restart_mpi.py::test_two_rank_restart_preserves_state_and_reduced_energy
+    required_execution_profiles: [{name: mpi, world_size: 2}]
     required_precision_modes: [full, mixed]
     required_parameter_cases: [{driver_name: MCMC}, {driver_name: GFMC_n}, {driver_name: GFMC_t}]
     executable_checks:

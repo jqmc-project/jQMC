@@ -1,0 +1,16 @@
+id: IMPL-AO-RADIAL-DERIVATIVE-NORMALIZATION-001
+kind: implementation
+name: Radial-parameter derivatives of unit-norm contractions match automatic differentiation
+plain_language: >-
+  With every contraction rescaled and tilted away from unit norm, the analytic JAX and the native Rust derivatives of
+  ln|Psi| and of the local energy with respect to the geminal and J3 exponents and contraction coefficients equal
+  automatic differentiation through the AO kernels at fixed configurations.
+verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001]
+required_evidence:
+- verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
+  nodes:
+  - pytest_node: tests/test_rs_kernel/test_normalized_contraction_derivatives.py::test_radial_derivatives_of_unnormalized_contractions_match_autodiff
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {quantity: ln_Psi}
+    - {quantity: e_L}

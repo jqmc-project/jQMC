@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Validate direct fixture bindings derived from current guarantee evidence.
+"""Validate the canonical-fixture consumer map of the current guarantee evidence.
 
-Guarantees name their evidence nodes; the binding materializer derives concrete
-inputs, sources, electron configurations, and wavefunction scope from those
-nodes. This gate therefore validates the direct consumer map instead of a
-second, hand-maintained union of fixture profiles on every guarantee.
+Guarantees name their evidence nodes; the binding materializer records their
+concrete cases, registered sources and declared execution lanes. This gate
+compares each canonical subscription with the manifest: its patterns, its
+precision lanes, its parameter-set input, the exact seeded generator call and
+its executable-check sites.
 """
 
 # Copyright (C) 2024- Kosuke Nakano

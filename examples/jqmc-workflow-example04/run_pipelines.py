@@ -1,8 +1,9 @@
 """Diamond silicon: equation of state E(V) and an LRDMC lattice-spacing extrapolation.
 
-Every step -- the QE SCF runs, the QE -> jQMC conversion, the Jastrow
-optimisation and the QMC sampling -- is a node of a jqmc_workflow DAG, so the
-whole study is restartable with one command.
+The QE SCF runs are made beforehand with pw.x, outside the workflow: the
+script writes their inputs. Every later step -- the QE -> jQMC conversion,
+the Jastrow optimisation and the QMC sampling -- is a node of a jqmc_workflow
+DAG, so the rest of the study is restartable with one command.
 
 System: diamond Si, 2-atom FCC primitive cell, ccECP (4 valence electrons per
 atom), LDA-PZ determinant from QE, B-spline orbitals and the DTN ``u_chi_f``
@@ -11,7 +12,7 @@ Jastrow (the ansatz of ``jqmc-example07``), averaged over the complete shifted
 
 Stage 1 -- volume scan, one independent chain per lattice constant::
 
-    PWscf_Workflow   pw.x SCF through the queue (custom node, defined below)
+    pw.x SCF         run beforehand in a*/01_pw/ (input written by this script)
           |  si.save/
           v
     QE_Workflow      jqmc-tool qe --kind bspline --twist-average --jastrow-dtn u_chi_f
@@ -30,15 +31,17 @@ run they are extrapolated to alat -> 0 by ``jqmc-tool lrdmc extrapolate-energy``
 
 Usage
 -----
+    python run_pipelines.py     # 1st: writes a*/01_pw/pw.in and lists the pw.x runs
+    # run pw.x in every a*/01_pw/ (see README.md), then:
     python run_pipelines.py     # runs both stages; rerun the same command to resume
 
 Machine configuration
 ---------------------
 ``SERVER`` and the queue labels are placeholders: set them to a machine and
 queue labels defined in ``jqmc_setting_local/`` (next to this script) or in
-``~/.jqmc_setting/``. The queue template must put ``pw.x`` (built with HDF5)
-on ``PATH`` and launch a multiple of 8 MPI ranks (one rank group per twist).
-The reference run used one 128-core node per job (128 MPI ranks).
+``~/.jqmc_setting/``. The queue template must launch a multiple of 8 MPI ranks
+(one rank group per twist). The reference run used one 128-core node per job
+(128 MPI ranks).
 """
 
 # Copyright (C) 2024- Kosuke Nakano
@@ -78,6 +81,7 @@ from __future__ import annotations
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
 
@@ -92,8 +96,6 @@ from jqmc_workflow import (
     QE_Workflow,
     ValueFrom,
     VMC_Workflow,
-    Workflow,
-    WorkflowStatus,
 )
 
 # -----------------------------------------------------------------------------
@@ -102,7 +104,6 @@ from jqmc_workflow import (
 # docs: configuration-begin
 SERVER = "cluster"
 QUEUE_LABEL = "cores-128-mpi-128-omp-1-3h"  # VMC / MCMC / LRDMC jobs
-PW_QUEUE_LABEL = "cores-128-mpi-128-omp-1-1h"  # pw.x SCF jobs (seconds each)
 POLL_INTERVAL = 60
 
 # Cubic lattice constants of the scan (Angstrom).
@@ -145,34 +146,13 @@ def tag(a: float) -> str:
 
 
 # -----------------------------------------------------------------------------
-# A custom workflow node: pw.x SCF through the machine's queue template
+# QE SCF (pw.x), run beforehand in a*/01_pw/
 # -----------------------------------------------------------------------------
-class PWscf_Workflow(Workflow):
-    """Write ``pw.in`` for diamond Si at lattice constant ``a`` and run ``pw.x``.
-
-    jqmc_workflow has no pw.x node and no public call that submits an
-    arbitrary command, so this subclass of the public :class:`Workflow` base
-    class reuses the internal job helper of the built-in workflows
-    (``_submit_and_wait``): the queue template's ``_COMMAND_`` is
-    ``pw.x -nk <n_twist> -in pw.in``, launched by the template's ``mpirun``.
-    Downstream nodes receive the ``si.save`` directory through ``FileFrom``.
-    """
-
-    def __init__(self, server_machine_name, queue_label, jobname, lattice_constant, poll_interval=60):
-        super().__init__()
-        self.server_machine_name = server_machine_name
-        self.queue_label = queue_label
-        self.jobname = jobname
-        self.lattice_constant = lattice_constant
-        self.poll_interval = poll_interval
-        # ``_submit_and_wait`` uploads ``hamiltonian_file`` to a remote
-        # machine when it exists; for pw.x that extra input is the UPF.
-        self.hamiltonian_file = os.path.basename(UPF_FILE)
-
-    def _pw_input(self) -> str:
-        h = self.lattice_constant / 2.0
-        n = TWIST_GRID
-        return f"""&CONTROL
+def pw_input(a: float) -> str:
+    """``pw.in`` of diamond Si at lattice constant ``a`` (Angstrom)."""
+    h = a / 2.0
+    n = TWIST_GRID
+    return f"""&CONTROL
     calculation = 'scf'
     prefix      = '{PREFIX}'
     outdir      = './'
@@ -207,41 +187,34 @@ K_POINTS automatic
     {n} {n} {n} 1 1 1
 """
 
-    def _get_command(self, input_file: str) -> str:
-        return f"pw.x -nk {TWIST_GRID**3} -in {input_file}"
 
-    def configure(self) -> dict:
-        return {"lattice_constant": self.lattice_constant, "twist_grid": TWIST_GRID}
+def pw_dir(a: float) -> str:
+    return os.path.join(tag(a), "01_pw")
 
-    async def run(self):
-        self._ensure_project_dir()
-        wd = self.project_dir
-        with open(os.path.join(wd, "pw.in"), "w") as f:
-            f.write(self._pw_input())
-        await self._submit_and_wait(
-            "pw.in",
-            "pw.out",
-            wd,
-            fetch_from_objects=["pw.out", f"{PREFIX}.save"],
-            step=1,
-            run_id="pw",
-        )
-        with open(os.path.join(wd, "pw.out")) as f:
-            text = f.read()
-        energies = re.findall(r"^!\s+total energy\s+=\s+(\S+) Ry", text, re.M)
-        if "JOB DONE" not in text or not energies:
-            self.status = WorkflowStatus.FAILED
-            return self.status, [], {"error": "pw.x did not finish; see pw.out"}
-        # The Container's completion check looks for jQMC's last log line,
-        # "Program ends", in every job output; pw.x ends with "JOB DONE."
-        # instead, so record the verified normal termination in that form.
-        if "Program ends" not in text:
-            with open(os.path.join(wd, "pw.out"), "a") as f:
-                f.write("Program ends (pw.x JOB DONE verified by PWscf_Workflow)\n")
-        self.status = WorkflowStatus.COMPLETED
-        self.output_files = ["pw.out", f"{PREFIX}.save"]
-        self.output_values = {"dft_energy_ry": float(energies[-1])}
-        return self.status, self.output_files, self.output_values
+
+def dft_energy_ry(a: float) -> float | None:
+    """The SCF total energy (Ry) in ``a*/01_pw/pw.out``; None unless pw.x finished and wrote ``si.save/``."""
+    path = os.path.join(pw_dir(a), "pw.out")
+    if not os.path.isfile(path) or not os.path.isdir(os.path.join(pw_dir(a), f"{PREFIX}.save")):
+        return None
+    with open(path) as f:
+        text = f.read()
+    energies = re.findall(r"^!\s+total energy\s+=\s+(\S+) Ry", text, re.M)
+    return float(energies[-1]) if "JOB DONE" in text and energies else None
+
+
+def prepare_pw_runs() -> list[str]:
+    """Write ``pw.in`` (and the UPF) into every ``a*/01_pw/`` whose pw.x run is missing; return those directories."""
+    missing = []
+    for a in LATTICE_CONSTANTS:
+        if dft_energy_ry(a) is not None:
+            continue
+        os.makedirs(pw_dir(a), exist_ok=True)
+        with open(os.path.join(pw_dir(a), "pw.in"), "w") as f:
+            f.write(pw_input(a))
+        shutil.copy(UPF_FILE, pw_dir(a))
+        missing.append(pw_dir(a))
+    return missing
 
 
 # -----------------------------------------------------------------------------
@@ -277,16 +250,10 @@ def build_scan() -> tuple[list[Container], dict]:
     nodes: dict = {}
     for a in LATTICE_CONSTANTS:
         t = tag(a)
-        pw = Container(
-            label=f"pw-{t}",
-            dirname=f"{t}/01_pw",
-            input_files=[UPF_FILE],
-            workflow=PWscf_Workflow(SERVER, PW_QUEUE_LABEL, f"pw-{t}", a, poll_interval=POLL_INTERVAL),
-        )
         conv = Container(
             label=f"conv-{t}",
             dirname=f"{t}/02_conv",
-            input_files=[FileFrom(f"pw-{t}", f"{PREFIX}.save")],
+            input_files=[os.path.join(pw_dir(a), f"{PREFIX}.save")],
             workflow=QE_Workflow(
                 qe_save_dir=f"{PREFIX}.save",
                 kind="bspline",
@@ -347,8 +314,8 @@ def build_scan() -> tuple[list[Container], dict]:
             ),
         )
         lrdmc = lrdmc_container(t, LRDMC_ALAT, f"{t}/05_lrdmc", trial)
-        workflows += [pw, conv, vmc, mcmc, lrdmc]
-        nodes[a] = {"pw": pw, "vmc": vmc, "mcmc": mcmc, "lrdmc": lrdmc}
+        workflows += [conv, vmc, mcmc, lrdmc]
+        nodes[a] = {"vmc": vmc, "mcmc": mcmc, "lrdmc": lrdmc}
     return workflows, nodes
 
 
@@ -402,7 +369,7 @@ def summarize_scan(nodes: dict) -> dict:
     data = {"dft": [], "mcmc": [], "lrdmc": []}
     for a in LATTICE_CONSTANTS:
         v = (a * ANGSTROM_TO_BOHR) ** 3 / 4.0
-        e_ry = nodes[a]["pw"].output_values.get("dft_energy_ry")
+        e_ry = dft_energy_ry(a)
         e_dft = e_ry / 2.0 if e_ry is not None else None
         if e_dft is not None:
             data["dft"].append((v, e_dft, None))
@@ -459,6 +426,13 @@ def run_extrapolation(nodes: dict, a_ref: float) -> None:
 if __name__ == "__main__":
     base_dir = os.path.dirname(os.path.abspath(__file__))
     os.chdir(base_dir)
+
+    missing = prepare_pw_runs()
+    if missing:
+        print("Run pw.x (built with HDF5) in each of these directories, then run this script again:")
+        for d in missing:
+            print(f"  cd {d} && mpirun -np 8 pw.x -nk {TWIST_GRID**3} -in pw.in > pw.out")
+        sys.exit(1)
 
     scan, nodes = build_scan()
     Launcher(workflows=scan, log_name="jqmc_workflow_scan.log").launch()

@@ -378,11 +378,14 @@ pub fn ao_deriv_bundle_fast_cut(aos: &AosGtoData, r: &ArrayView2<f64>) -> AoDeri
 /// a primitive/electron pair past this argument contributes exactly nothing.
 const EXP_UNDERFLOW_ARG: f64 = 746.0;
 
-/// Runtime AO screen of the native FAST e_L, applied to a derivative table so the table
-/// is the exact derivative of the screened AO the energy uses (a screened-out shell image
-/// contributes zero to the value AND to every derivative of it). The criteria are the
-/// e_L's own, keyed by `NATIVE_AO_SCREEN_EXPONENT` (`LEPSBAS`) and the per-shell exponents
-/// built from `FAST_AO_SCREEN_ABS_BOUND`:
+/// Runtime AO screen of the native FAST e_L applied to a table order. One rule: the AO value
+/// takes a value screen, and every derivative order (gradient, Hessian, gradient of the
+/// Laplacian, and the atom / strain derivatives built from them) takes the derivative screen
+/// or none. A value screen bounds only the dropped VALUE by `FAST_AO_SCREEN_ABS_BOUND`; the
+/// derivative screen bounds the dropped gradient components and Laplacian (not the Hessian or
+/// the gradient of the Laplacian, which take its keep set unbounded). The criteria are the e_L's
+/// own, keyed by `NATIVE_AO_SCREEN_EXPONENT` (`LEPSBAS`) and the per-shell exponents built
+/// from `FAST_AO_SCREEN_ABS_BOUND`:
 /// * [`AoScreen::ShellValue`]: `Shell::pz_val * r^2 > LEPSBAS` drops the shell image --
 ///   the periodic FAST orbital value of the sweep (`compute_aos_single_fold_cutoff_into`);
 /// * [`AoScreen::MeshValue`]: the shell screen plus the per-primitive
@@ -508,14 +511,18 @@ pub(crate) fn ao_deriv_kernel_multi_screened(
             mmax <= 3,
             "ao_deriv_kernel_multi_screened: total order {mmax} > 3 unsupported"
         );
-        // The per-primitive mesh screen enters the shared radial moments, so it applies to every
-        // order of a call or to none (callers pass `DerivScreens::MESH` for all orders).
+        // One rule: a value screen gates only the AO value order.
+        for (o, sc) in orders.iter().zip(screens) {
+            assert!(
+                *o == (0, 0, 0) || !matches!(sc, AoScreen::ShellValue | AoScreen::MeshValue),
+                "ao_deriv_kernel_multi_screened: a value screen on derivative order {o:?}"
+            );
+        }
+        // The per-primitive mesh value screen drops primitives from the value's radial sum
+        // only; the derivative orders keep every primitive of a kept shell.
         let any_mesh = screens.contains(&AoScreen::MeshValue);
-        let all_mesh = screens.iter().all(|&sc| sc == AoScreen::MeshValue);
-        assert!(
-            !any_mesh || all_mesh,
-            "AoScreen::MeshValue must cover every order of a call"
-        );
+        let mut prim_dead =
+            vec![false; aos.shells.iter().map(|s| s.prim_z.len()).max().unwrap_or(0)];
         for sh in &aos.shells {
             let [cx, cy, cz] = sh.center;
             let nq = sh.prim_z.len();
@@ -549,14 +556,12 @@ pub(crate) fn ao_deriv_kernel_multi_screened(
                 if !on.iter().any(|&b| b) {
                     continue;
                 }
-                // Every order on the mesh screen: a primitive past its `prim_val` cut adds
-                // nothing to any order, so it is skipped before its exp.
                 let mut alive = false;
                 for (q, ez_q) in ez[..nq].iter_mut().enumerate() {
                     let z = sh.prim_z[q];
-                    let prim_dead =
-                        all_mesh && sh.prim_val.get(q).is_some_and(|&pv| pv * r2 > LEPSBAS);
-                    if prim_dead || z * r2 > EXP_UNDERFLOW_ARG {
+                    prim_dead[q] =
+                        any_mesh && sh.prim_val.get(q).is_some_and(|&pv| pv * r2 > LEPSBAS);
+                    if z * r2 > EXP_UNDERFLOW_ARG {
                         *ez_q = f64::NAN; // marker: exactly-zero pair, skipped below
                     } else {
                         *ez_q = crate::fastmath::exp_neg(-z * r2);
@@ -602,12 +607,18 @@ pub(crate) fn ao_deriv_kernel_multi_screened(
                     // the exponent, so the primitive sum is formed once for all orders.
                     let off = aos.ao_prim_offset[ao];
                     let mut sm = [0.0_f64; 4];
+                    // `S[0]` over the primitives the mesh value screen keeps (the value order
+                    // under `MeshValue`).
+                    let mut sm_mesh0 = 0.0_f64;
                     for (q, ez_q) in ez[..nq].iter().enumerate() {
                         if ez_q.is_nan() {
                             continue;
                         }
                         let z = sh.prim_z[q];
                         let mut t = aos.flat_nc[off + q] * *ez_q;
+                        if any_mesh && !prim_dead[q] {
+                            sm_mesh0 += t;
+                        }
                         for v in sm.iter_mut().take(mmax + 1) {
                             *v += t;
                             t *= z;
@@ -620,6 +631,11 @@ pub(crate) fn ao_deriv_kernel_multi_screened(
                             continue;
                         }
                         let (ox, oy, oz) = (o.0 as usize, o.1 as usize, o.2 as usize);
+                        if screens[oi] == AoScreen::MeshValue {
+                            // the value order (asserted above): `hx[0][0] hy[0][0] hz[0][0] S[0]`
+                            out[row + e] += hx[0][0] * hy[0][0] * hz[0][0] * sm_mesh0;
+                            continue;
+                        }
                         let mut acc = 0.0;
                         for mx in 0..=ox {
                             for my in 0..=oy {
@@ -711,35 +727,35 @@ fn pgto_deriv_multi_screened(
     ao_deriv_kernel_multi_screened(aos, &r_w.view(), orders, screens, true)
 }
 
-/// Which e_L screen a derivative table follows: `value` for the AO value and its first
-/// derivatives (the derivative of the screened value), `high` for the second and third
-/// derivatives (the derivatives of the screened gradient / Laplacian).
+/// Which e_L screen a table follows: `value` for the AO value, `deriv` for every derivative
+/// order (gradient, Hessian, gradient of the Laplacian) and every output built from them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct DerivScreens {
     pub value: AoScreen,
-    pub high: AoScreen,
+    pub deriv: AoScreen,
 }
 
 impl DerivScreens {
     /// Unscreened static full-image tiling (the exact / XLA convention).
     pub(crate) const EXACT: DerivScreens = DerivScreens {
         value: AoScreen::None,
-        high: AoScreen::None,
+        deriv: AoScreen::None,
     };
-    /// The FAST periodic e_L wavefunction: shell-screened orbital value
-    /// (`pz_val`), and kinetic gradient / Laplacian screened with `pz_deriv`.
+    /// The FAST periodic e_L wavefunction: shell-screened orbital value (`pz_val`), and
+    /// every derivative screened with `pz_deriv`, as the FAST kinetic gradient / Laplacian.
     pub(crate) const FAST: DerivScreens = DerivScreens {
         value: AoScreen::ShellValue,
-        high: AoScreen::Deriv,
+        deriv: AoScreen::Deriv,
     };
-    /// The ECP non-local mesh orbital value (shell + per-primitive `pz_val` screens).
+    /// The ECP non-local mesh orbital value (shell + per-primitive `pz_val` screens), and
+    /// every derivative screened with `pz_deriv`, as the FAST base tables.
     pub(crate) const MESH: DerivScreens = DerivScreens {
         value: AoScreen::MeshValue,
-        high: AoScreen::MeshValue,
+        deriv: AoScreen::Deriv,
     };
 }
 
-/// [`pgto_grad`] under one [`AoScreen`].
+/// [`pgto_grad`] under one derivative [`AoScreen`] (`Deriv` or `None`).
 pub(crate) fn pgto_grad_screened(
     aos: &AosGtoData,
     r: &ArrayView2<f64>,
@@ -887,14 +903,14 @@ pub(crate) fn pgto_derivs_screened(
         screens.push(scr.value);
     }
     orders.extend_from_slice(&GRAD_ORDERS);
-    screens.extend([scr.value; 3]);
+    screens.extend([scr.deriv; 3]);
     if second {
         orders.extend_from_slice(&HESS_ORDERS);
-        screens.extend([scr.high; 6]);
+        screens.extend([scr.deriv; 6]);
     }
     if third {
         orders.extend_from_slice(&GRADLAP_ORDERS);
-        screens.extend([scr.high; 9]);
+        screens.extend([scr.deriv; 9]);
     }
     let mut v = pgto_deriv_multi_screened(aos, r, cell, &orders, &screens).into_iter();
     let val = if val { v.next() } else { None };
@@ -977,14 +993,14 @@ fn strain_tables_impl(
         screens.push(scr.value);
     }
     orders.extend_from_slice(&GRAD_ORDERS);
-    screens.extend([scr.value; 3]);
+    screens.extend([scr.deriv; 3]);
     if second {
         orders.extend_from_slice(&HESS_ORDERS);
-        screens.extend([scr.high; 6]);
+        screens.extend([scr.deriv; 6]);
     }
     if third {
         orders.extend_from_slice(&GRADLAP_ORDERS);
-        screens.extend([scr.high; 9]);
+        screens.extend([scr.deriv; 9]);
     }
     let raw = ao_deriv_kernel_multi_screened(aos, r_w, &orders, &screens, false);
     let folded: Vec<Array2<f64>> = raw.iter().map(|k| fold_kernel(aos, k)).collect();
@@ -1068,18 +1084,17 @@ pub fn ao_grad_fused(aos: &AosGtoData, r: &ArrayView2<f64>) -> [Array2<f64>; 3] 
 }
 
 /// AO values and gradients ([`MeshAoTables`]: only the rows of shells kept at some
-/// point are stored) on the FAST ECP-mesh VALUE screen of [`crate::atomic_orbital::dot_aos_multi_cutoff_cart`]:
-/// at point `r_e`, shell `s` contributes only if `pz_val * r^2 <= LEPSBAS`, and
-/// inside a kept shell primitive `q` only if `prim_val[q] * r^2 <= LEPSBAS`
-/// ([`crate::atomic_orbital::Shell::prim_val`]); every other entry is an exact zero.
-/// `prim_cut = false` keeps every primitive of a kept shell: the shell-only
-/// `pz_val` screen of the GFMC molecular candidate batch
-/// (`gfmc::molecular_aos_candidate_batch_t`), whose e_L the GFMC force differentiates.
-/// The values are the screened AO model whose contraction the FAST e_L evaluates
-/// at the ECP mesh points, and the gradients are its exact analytic derivative
-/// wherever the keep set is locally constant. Kept entries equal the
-/// [`ao_grad_fused`] values to fp rounding (power tables instead of `powi`, two
-/// radial sums per AO instead of per-primitive products, and the FAST e_L's
+/// point are stored) of the FAST ECP mesh, one screen per output. The VALUE is the
+/// mesh value screen of [`crate::atomic_orbital::dot_aos_multi_cutoff_cart`]: at point
+/// `r_e`, shell `s` contributes only if `pz_val * r^2 <= LEPSBAS`, and inside a kept shell
+/// primitive `q` only if `prim_val[q] * r^2 <= LEPSBAS`
+/// ([`crate::atomic_orbital::Shell::prim_val`]). `prim_cut = false` keeps every primitive
+/// of a kept shell: the shell-only `pz_val` screen of the GFMC molecular candidate batch
+/// (`gfmc::molecular_aos_candidate_batch_t`). The GRADIENT is the unscreened AO gradient
+/// on the derivative screen (`pz_deriv * r^2 <= LEPSBAS`, every primitive), as the FAST
+/// kinetic gradient and the base derivative tables. Every other entry is an exact zero.
+/// Kept entries equal the [`ao_grad_fused`] values to fp rounding (power tables instead of
+/// `powi`, two radial sums per AO instead of per-primitive products, and the FAST e_L's
 /// `fastmath::exp_neg` instead of libm `exp`). Molecular Cartesian leaves only.
 pub fn ao_val_grad_mesh_screened(
     aos: &AosGtoData,
@@ -1097,11 +1112,12 @@ pub fn ao_val_grad_mesh_screened(
         .max()
         .unwrap_or(0);
     let pmax = aos.shells.iter().map(|s| s.prim_z.len()).max().unwrap_or(0);
+    let kept = |pz: f64, r2: f64| pz * r2 <= lepsbas;
     let alive = |shell: &crate::atomic_orbital::Shell, e: usize| {
         let [cx, cy, cz] = shell.center;
         let t = [r[[e, 0]] - cx, r[[e, 1]] - cy, r[[e, 2]] - cz];
-        (shell.pz_val * (t[0] * t[0] + t[1] * t[1] + t[2] * t[2])).partial_cmp(&lepsbas)
-            != Some(std::cmp::Ordering::Greater)
+        let r2 = t[0] * t[0] + t[1] * t[1] + t[2] * t[2];
+        kept(shell.pz_val, r2) || kept(shell.pz_deriv, r2)
     };
     // Rows: the AOs of the shells kept at some point, ascending; `row_of[ao]`.
     let mut row_of = vec![usize::MAX; num_ao];
@@ -1124,17 +1140,19 @@ pub fn ao_val_grad_mesh_screened(
         vec![0.0_f64; n_rows * n_e],
     );
     // d/dt (t^n e^{-Z r^2}) = (n t^(n-1) - 2 Z t^(n+1)) e^{-Z r^2}, so per AO
-    // the value and gradient need only the two radial sums
-    // R0 = Sum_q nc_q e_q and R1 = Sum_q nc_q Z_q e_q over the kept primitives,
-    // and the monomials pw[a][m] = t_a^m (m <= l+1).
+    // the value needs the radial sum V0 = Sum_q nc_q e_q over the primitives the value
+    // screen keeps, the gradient R0 = Sum_q nc_q e_q and R1 = Sum_q nc_q Z_q e_q over
+    // every primitive, and the monomials pw[a][m] = t_a^m (m <= l+1).
     let mut pw = [
         vec![0.0_f64; lmax + 2],
         vec![0.0_f64; lmax + 2],
         vec![0.0_f64; lmax + 2],
     ];
-    // ex[q] = e_q, zex[q] = Z_q e_q; both 0 for a screened primitive.
+    // ex[q] = e_q, zex[q] = Z_q e_q; vex[q] = e_q, or 0 for a primitive the value screen
+    // drops.
     let mut ex = vec![0.0_f64; pmax];
     let mut zex = vec![0.0_f64; pmax];
+    let mut vex = vec![0.0_f64; pmax];
     for shell in &aos.shells {
         let l = shell.l.max(0) as usize;
         let np = shell.prim_z.len();
@@ -1142,7 +1160,8 @@ pub fn ao_val_grad_mesh_screened(
         for e in 0..n_e {
             let t = [r[[e, 0]] - cx, r[[e, 1]] - cy, r[[e, 2]] - cz];
             let r2 = t[0] * t[0] + t[1] * t[1] + t[2] * t[2];
-            if shell.pz_val * r2 > lepsbas {
+            let (val_on, der_on) = (kept(shell.pz_val, r2), kept(shell.pz_deriv, r2));
+            if !val_on && !der_on {
                 continue;
             }
             for a in 0..3 {
@@ -1152,19 +1171,20 @@ pub fn ao_val_grad_mesh_screened(
                 }
             }
             for (q, &z) in shell.prim_z.iter().enumerate() {
-                if prim_cut && shell.prim_val[q] * r2 > lepsbas {
-                    ex[q] = 0.0;
-                    zex[q] = 0.0;
-                    continue;
-                }
                 // the FAST e_L mesh kernel's exp (`atomic_orbital::exp_pd_into` core)
                 ex[q] = crate::fastmath::exp_neg(-z * r2);
                 zex[q] = z * ex[q];
+                vex[q] = if prim_cut && shell.prim_val[q] * r2 > lepsbas {
+                    0.0
+                } else {
+                    ex[q]
+                };
             }
             for &ao in &shell.aos {
                 let nc = &aos.flat_nc[aos.ao_prim_offset[ao]..aos.ao_prim_offset[ao] + np];
-                let (mut r0, mut r1) = (0.0_f64, 0.0_f64);
+                let (mut v0, mut r0, mut r1) = (0.0_f64, 0.0_f64, 0.0_f64);
                 for q in 0..np {
+                    v0 += nc[q] * vex[q];
                     r0 += nc[q] * ex[q];
                     r1 += nc[q] * zex[q];
                 }
@@ -1184,10 +1204,14 @@ pub fn ao_val_grad_mesh_screened(
                     lower * r0 - 2.0 * pw[a][n[a] + 1] * r1
                 };
                 let i = row_of[ao] * n_e + e;
-                val[i] = r0 * p0[0] * p0[1] * p0[2];
-                dx[i] = d(0) * p0[1] * p0[2];
-                dy[i] = p0[0] * d(1) * p0[2];
-                dz[i] = p0[0] * p0[1] * d(2);
+                if val_on {
+                    val[i] = v0 * p0[0] * p0[1] * p0[2];
+                }
+                if der_on {
+                    dx[i] = d(0) * p0[1] * p0[2];
+                    dy[i] = p0[0] * d(1) * p0[2];
+                    dz[i] = p0[0] * p0[1] * d(2);
+                }
             }
         }
     }
@@ -1276,21 +1300,19 @@ mod mesh_screen_tests {
     use super::*;
     use crate::atomic_orbital::{dot_aos_multi_cutoff_cart, AoKind, LEPSBAS};
 
-    /// The screened mesh AO model is the one the FAST e_L contracts, and its
-    /// gradient is that model's derivative. Independent reference: the FAST e_L
-    /// kernel itself (`dot_aos_multi_cutoff_cart`, a separate shell/SoA
-    /// implementation) -- its `w`-contraction must equal `w . val`, and its
-    /// centred finite difference must equal `w . grad` wherever the keep set is
-    /// the same at both stencil points. Points span radii where tight shells and
-    /// primitives switch off, so both kept and dropped entries are exercised.
+    /// The screened mesh AO value is the one the FAST e_L contracts, and its gradient is
+    /// the unscreened AO gradient on the derivative screen. Independent references: the
+    /// FAST e_L kernel itself (`dot_aos_multi_cutoff_cart`, a separate shell/SoA
+    /// implementation) -- its `w`-contraction must equal `w . val` -- and the exact
+    /// `ao_grad_fused`, which `grad` must equal wherever `pz_deriv r^2 <= LEPSBAS`, with an
+    /// exact zero elsewhere. Points span radii where tight shells and primitives switch off
+    /// and where the value screen drops a shell or primitive whose gradient the derivative
+    /// screen keeps, so both screens and their difference are exercised.
     #[test]
     fn mesh_screened_val_grad_matches_fast_mesh_contraction() {
         let d = crate::atomic_orbital::tests::vgl_test_data_l(AoKind::Cart, 1, 0.0, true);
         let atol = crate::central_setting_f64("ATOL_REDUCTION_ORDER");
         let rtol = crate::central_setting_f64("RTOL_REDUCTION_ORDER");
-        let fd_atol = crate::central_setting_f64("ATOL_FD_VS_ANALYTIC_TIGHT");
-        let fd_rtol = crate::central_setting_f64("RTOL_FD_VS_ANALYTIC_TIGHT");
-        let h = 1.0e-5; // finite-difference input, not a tolerance
         let w: Vec<f64> = (0..d.num_ao)
             .map(|c| ((c * 37 % 11) as f64 - 5.0) / 7.0)
             .collect();
@@ -1310,20 +1332,13 @@ mod mesh_screen_tests {
             [0.48, 0.64, 0.6],
         ];
         let c0 = [0.1, -0.2, 0.3];
-        let keep = |p: [f64; 3]| -> Vec<bool> {
-            let mut k = Vec::new();
-            for sh in &d.shells {
-                let r2 = (p[0] - sh.center[0]).powi(2)
-                    + (p[1] - sh.center[1]).powi(2)
-                    + (p[2] - sh.center[2]).powi(2);
-                let alive = sh.pz_val * r2 <= LEPSBAS;
-                for q in 0..sh.prim_z.len() {
-                    k.push(alive && sh.prim_val[q] * r2 <= LEPSBAS);
-                }
-            }
-            k
+        let r2_of = |sh: &crate::atomic_orbital::Shell, p: [f64; 3]| {
+            (p[0] - sh.center[0]).powi(2)
+                + (p[1] - sh.center[1]).powi(2)
+                + (p[2] - sh.center[2]).powi(2)
         };
-        let (mut n_dropped, mut n_kept, mut n_fd) = (0usize, 0usize, 0usize);
+        let (mut n_dropped, mut n_kept, mut n_deriv_dead, mut n_value_only_dropped) =
+            (0usize, 0usize, 0usize, 0usize);
         for &rad in &[0.15, 0.4, 0.8, 1.2, 1.7, 2.5, 3.5, 5.0, 7.0] {
             let nv = dirs.len();
             let mut pts = Array2::<f64>::zeros((nv, 3));
@@ -1334,51 +1349,189 @@ mod mesh_screen_tests {
                 }
             }
             let (val, grad) = ao_val_grad_mesh_screened(&d, &pts.view(), true).into_dense(d.num_ao);
+            let g_ref = ao_grad_fused(&d, &pts.view());
             let mut fast = vec![0.0_f64; nv];
             dot_aos_multi_cutoff_cart(&d, &pts.view(), &w, &mut fast);
             for v in 0..nv {
                 let p = [pts[[v, 0]], pts[[v, 1]], pts[[v, 2]]];
-                for k in keep(p) {
-                    if k {
-                        n_kept += 1;
-                    } else {
-                        n_dropped += 1;
-                    }
-                }
                 let mine: f64 = (0..d.num_ao).map(|c| w[c] * val[[c, v]]).sum();
                 assert!(
                     (mine - fast[v]).abs() <= atol + rtol * fast[v].abs(),
                     "value r={rad} v={v}: {mine} vs FAST {}",
                     fast[v]
                 );
-                for dd in 0..3 {
-                    let (mut pp, mut pm) = (pts.clone(), pts.clone());
-                    pp[[v, dd]] += h;
-                    pm[[v, dd]] -= h;
-                    let (prow, mrow) = (
-                        [pp[[v, 0]], pp[[v, 1]], pp[[v, 2]]],
-                        [pm[[v, 0]], pm[[v, 1]], pm[[v, 2]]],
-                    );
-                    if keep(prow) != keep(p) || keep(mrow) != keep(p) {
-                        continue; // keep set changes inside the stencil
+                for sh in &d.shells {
+                    let r2 = r2_of(sh, p);
+                    let val_alive = sh.pz_val * r2 <= LEPSBAS;
+                    let der_alive = sh.pz_deriv * r2 <= LEPSBAS;
+                    for q in 0..sh.prim_z.len() {
+                        if val_alive && sh.prim_val[q] * r2 <= LEPSBAS {
+                            n_kept += 1;
+                        } else {
+                            n_dropped += 1;
+                        }
                     }
-                    let (mut fp, mut fm) = (vec![0.0_f64; nv], vec![0.0_f64; nv]);
-                    dot_aos_multi_cutoff_cart(&d, &pp.view(), &w, &mut fp);
-                    dot_aos_multi_cutoff_cart(&d, &pm.view(), &w, &mut fm);
-                    let fd = (fp[v] - fm[v]) / (2.0 * h);
-                    let an: f64 = (0..d.num_ao).map(|c| w[c] * grad[dd][[c, v]]).sum();
-                    assert!(
-                        (fd - an).abs() <= fd_atol + fd_rtol * an.abs(),
-                        "grad r={rad} v={v} d={dd}: FD {fd} vs {an}"
-                    );
-                    n_fd += 1;
+                    let value_drops = !val_alive || sh.prim_val.iter().any(|&z| z * r2 > LEPSBAS);
+                    if der_alive && value_drops {
+                        n_value_only_dropped += 1;
+                    }
+                    for &ao in &sh.aos {
+                        for k in 0..3 {
+                            let (got, want) = (grad[k][[ao, v]], g_ref[k][[ao, v]]);
+                            if der_alive {
+                                assert!(
+                                    (got - want).abs() <= atol + rtol * want.abs(),
+                                    "grad r={rad} v={v} ao={ao} d={k}: {got} vs exact {want}"
+                                );
+                            } else {
+                                assert_eq!(
+                                    got, 0.0,
+                                    "grad off the derivative screen r={rad} ao={ao}"
+                                );
+                            }
+                        }
+                    }
+                    if !der_alive {
+                        n_deriv_dead += 1;
+                    }
                 }
             }
         }
         assert!(
-            n_dropped > 0 && n_kept > 0 && n_fd > 0,
-            "screen not exercised: {n_dropped} {n_kept} {n_fd}"
+            n_dropped > 0 && n_kept > 0 && n_deriv_dead > 0 && n_value_only_dropped > 0,
+            "screen not exercised: {n_dropped} {n_kept} {n_deriv_dead} {n_value_only_dropped}"
         );
+    }
+
+    /// The FAST and mesh e_L screens of the periodic derivative tables: every derivative
+    /// order takes the derivative screen. Independent reference: the unscreened kernel-rank
+    /// gradient (`AoScreen::None`), masked by hand per (shell image, electron) with
+    /// `pz_deriv r^2 <= LEPSBAS` and folded by hand onto the home rank. Points sit just
+    /// beyond the value cut of every shell image, where the value screen drops the shell
+    /// but the derivative screen keeps a resolvable gradient, and at radii where shells
+    /// switch off under both screens.
+    #[test]
+    fn periodic_derivative_tables_take_the_derivative_screen() {
+        let atol = crate::central_setting_f64("ATOL_REDUCTION_ORDER");
+        let rtol = crate::central_setting_f64("RTOL_REDUCTION_ORDER");
+        let mut d = crate::atomic_orbital::tests::vgl_test_data_l(AoKind::Cart, 3, 4.0, false);
+        // A cell large enough, and the leaf moved to its middle, so that the home-cell wrap
+        // leaves every point in place.
+        let cell = Array2::from_shape_fn((3, 3), |(i, j)| if i == j { 1.0e3 } else { 0.0 });
+        let shift = 500.0;
+        d.centers.mapv_inplace(|c| c + shift);
+        for sh in d.shells.iter_mut() {
+            for c in sh.center.iter_mut() {
+                *c += shift;
+            }
+        }
+        let dir = [0.48, 0.6, -0.64];
+        let mut pts_v: Vec<[f64; 3]> = Vec::new();
+        for sh in &d.shells {
+            let rad = (LEPSBAS / sh.pz_val).sqrt() * 1.002; // geometry, not a tolerance
+            pts_v.push([
+                sh.center[0] + rad * dir[0],
+                sh.center[1] + rad * dir[1],
+                sh.center[2] + rad * dir[2],
+            ]);
+        }
+        for &rad in &[0.3, 1.1, 2.4, 4.5, 7.5] {
+            pts_v.push([
+                shift + 0.1 + rad * dir[0],
+                shift - 0.2 + rad * dir[1],
+                shift + 0.3 + rad * dir[2],
+            ]);
+        }
+        let n = pts_v.len();
+        let pts = Array2::from_shape_vec((n, 3), pts_v.concat()).unwrap();
+        let exact = ao_deriv_kernel_multi_screened(
+            &d,
+            &pts.view(),
+            &GRAD_ORDERS,
+            &[AoScreen::None; 3],
+            false,
+        );
+        let mut want = [
+            Array2::<f64>::zeros((d.num_ao, n)),
+            Array2::<f64>::zeros((d.num_ao, n)),
+            Array2::<f64>::zeros((d.num_ao, n)),
+        ];
+        let mut masked = [
+            Array2::<f64>::zeros((d.num_ao_kernel, n)),
+            Array2::<f64>::zeros((d.num_ao_kernel, n)),
+            Array2::<f64>::zeros((d.num_ao_kernel, n)),
+        ];
+        let mut n_resolved = 0usize;
+        for sh in &d.shells {
+            for (e, p) in pts_v.iter().enumerate() {
+                let r2 = (p[0] - sh.center[0]).powi(2)
+                    + (p[1] - sh.center[1]).powi(2)
+                    + (p[2] - sh.center[2]).powi(2);
+                if sh.pz_deriv * r2 > LEPSBAS {
+                    continue;
+                }
+                for &kap in &sh.aos {
+                    for k in 0..3 {
+                        let g = exact[k][[kap, e]];
+                        want[k][[d.kernel_to_home[kap], e]] += g;
+                        masked[k][[kap, e]] = g;
+                        if sh.pz_val * r2 > LEPSBAS && g.abs() > 2.0 * atol {
+                            n_resolved += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            n_resolved > 0,
+            "no gradient the value screen alone would drop"
+        );
+        for scr in [DerivScreens::FAST, DerivScreens::MESH] {
+            let got =
+                pgto_derivs_screened(&d, &pts.view(), &cell.view(), true, false, false, scr).grad;
+            let st = pgto_strain_tables(&d, &pts.view(), false, false, scr).gf;
+            for k in 0..3 {
+                for a in 0..d.num_ao {
+                    for e in 0..n {
+                        let w = want[k][[a, e]];
+                        for (name, g) in [("derivs", got[k][[a, e]]), ("strain", st[k][[a, e]])] {
+                            assert!(
+                                (g - w).abs() <= atol + rtol * w.abs(),
+                                "{scr:?} {name} grad ao={a} e={e} d={k}: {g} vs {w}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // The fused kinetic contraction's gradient (`orb`) term on the derivative screen.
+        let wo: Vec<f64> = (0..d.num_ao * n)
+            .map(|i| (((i * 7) % 23) as f64 - 11.0) / 13.0)
+            .collect();
+        let w = crate::mesh_vgs::KinWeights {
+            orb: &wo,
+            lap: None,
+            gou: None,
+            kscale: None,
+        };
+        let mut out = crate::mesh_vgs::KinOut {
+            elec: vec![[0.0; 3]; n],
+            atom: Vec::new(),
+            strain: None,
+        };
+        crate::mesh_vgs::kin_contract(&d, &pts_v, &w, AoScreen::Deriv, None, &mut out);
+        for e in 0..n {
+            for (k, mk) in masked.iter().enumerate() {
+                let want_e: f64 = (0..d.num_ao_kernel)
+                    .map(|kap| wo[d.kernel_to_home[kap] * n + e] * mk[[kap, e]])
+                    .sum();
+                let got = out.elec[e][k];
+                assert!(
+                    (got - want_e).abs() <= atol + rtol * want_e.abs(),
+                    "kin_contract orb term e={e} d={k}: {got} vs {want_e}"
+                );
+            }
+        }
     }
 
     /// The FAST bundle is the derivative bundle of the FAST kinetic: its `grad`

@@ -174,15 +174,13 @@ def generate_input_toml(
     tmp = filename + ".tmp"
     if with_comments:
         text = _dump_with_comments(params, job_type)
-        with open(tmp, "w") as f:
+    with open(tmp, "w") as f:
+        if with_comments:
             f.write(text)
-            f.flush()
-            os.fsync(f.fileno())
-    else:
-        with open(tmp, "w") as f:
+        else:
             toml.dump(params, f)
-            f.flush()
-            os.fsync(f.fileno())
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, filename)
 
     logger.info(f"Generated {filename} (job_type={job_type})")

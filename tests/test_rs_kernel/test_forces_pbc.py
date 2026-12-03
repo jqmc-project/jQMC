@@ -119,34 +119,6 @@ def test_grad_T_pbc_R(name):
 
 
 @pytest.mark.light
-def test_grad_T_pbc_R_composite_j3():
-    """PBC kinetic NUCLEAR force dT/dR for a J3 orbital that is an MO-wrapped
-    pgto(+)PW COMPOSITE (``_J3_KIND['composite'] == 'mo'`` -> ``MOs_data(AOs_composite_
-    data)``): the J3-force/stress-on-composite case. The pGTO child
-    contributes its atom-centered J3 kinetic force; the plane-wave child (dAO/dR = 0)
-    contributes zero to the force but still enters the pGTO rows' cotangent through the
-    symmetric j_matrix coupling. Oracle: XLA analytical kinetic force."""
-    from tests.test_jqmc_kernel._generated_matrix_base import _J3_KIND, _build_ham_for_cell
-
-    ham = _build_ham_for_cell("QE:Li_gamma_pgto+pw", True, {"j3": _J3_KIND["composite"]}, "SD")
-    wf = ham.wavefunction_data
-    gd = wf.geminal_data
-    jd = wf.jastrow_data
-    R = np.asarray(ham.structure_data.positions, float)
-    nu, nd = gd.num_electron_up, gd.num_electron_dn
-    atol, rtol = _d8_backend_tolerance(_ZONES, level="medium")
-    for seed in range(2):
-        sample_label = str(seed)  # noqa: F841 - captured by the GDD iteration receipt
-        rng = np.random.default_rng(seed)
-        ru = R[np.arange(nu) % len(R)] + rng.normal(scale=0.7, size=(nu, 3))
-        rd = R[np.arange(nd) % len(R)] + rng.normal(scale=0.7, size=(nd, 3))
-        ana = np.asarray(jqmc_rs.grad_T_pbc_wrt_R(gd, jd, ru, rd))
-        ref = np.asarray(grad_T_wrt_R_withJ(gd, jd, ru, rd))
-        d = np.abs(ana - ref).max()
-        assert d <= atol + rtol * max(1.0, np.abs(ref).max()), (seed, d)
-
-
-@pytest.mark.light
 @pytest.mark.parametrize("withj", [False, True])
 def test_grad_T_pbc_R_bspline(withj):
     """PBC kinetic NUCLEAR force dT/dR for a B-spline geminal (QE-projection Li_gamma, ECP),

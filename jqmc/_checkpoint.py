@@ -95,6 +95,34 @@ logger = getLogger("jqmc").getChild(__name__)
 # ---------------------------------------------------------------------------
 
 
+# Scalars written as HDF5 attributes: the same set as the Hamiltonian writer
+# (``hamiltonians._save_item``). NumPy scalars are accepted settings (for
+# example ``num_mcmc_per_measurement`` admits ``np.integer`` and the optimizer
+# hyperparameters admit any ``numbers.Real`` / ``numbers.Integral``); h5py
+# stores each as an attribute and ``_convert_attr`` reads it back.
+_ATTR_SCALAR_TYPES = (int, float, bool, str, np.number, np.bool_)
+
+
+def _raise_unstorable(group: str, key: str, value: Any) -> None:
+    """Refuse a checkpoint value the rank writer has no HDF5 form for.
+
+    driver_config, rng_state and walker_state hold NumPy arrays and the
+    scalars of ``_ATTR_SCALAR_TYPES`` (driver_config also a tuple of integers,
+    the multi-twist sampler seed), and the optimizer hyperparameters hold
+    those scalars. A value of any other type raises instead of being left out
+    of the file, where the restart would read it as missing (issue #1394).
+    """
+    scalars = "int, float, bool, str or a NumPy number or bool scalar"
+    supported = {
+        "optimizer_state.hyperparameters": scalars,
+        "driver_config": f"a NumPy array, {scalars}, or a tuple of integers",
+    }.get(group, f"a NumPy array or {scalars}")
+    raise TypeError(
+        f"cannot save checkpoint {group}[{key!r}]: a {type(value).__module__}.{type(value).__qualname__} value "
+        f"has no HDF5 form in the checkpoint writer (supported: {supported})."
+    )
+
+
 def save_rank_checkpoint(
     filepath: str,
     *,
@@ -104,6 +132,7 @@ def save_rank_checkpoint(
     walker_state: dict[str, Any],
     observables: dict[str, Any],
     optimizer_state: dict[str, Any] | None = None,
+    observable_attrs: Mapping[str, int] | None = None,
 ) -> None:
     """Write one MPI rank's data to a temporary HDF5 file.
 
@@ -117,6 +146,8 @@ def save_rank_checkpoint(
         walker_state: Latest walker positions / weights.
         observables: Accumulated measurements (e_L, w_L, ...).
         optimizer_state: VMCopt optimizer runtime (optional).
+        observable_attrs: Integer attributes of the ``observables`` group that
+            describe its rows (the block length of an MCMC history).
     """
     with h5py.File(filepath, "w") as f:
         # driver_config -- scalars as attrs
@@ -126,21 +157,18 @@ def save_rank_checkpoint(
                 continue
             if isinstance(v, (np.ndarray,)):
                 cfg_grp.create_dataset(k, data=v)
-            elif isinstance(v, (int, float, bool, str)):
+            elif isinstance(v, _ATTR_SCALAR_TYPES):
+                cfg_grp.attrs[k] = v
+            elif (
+                isinstance(v, tuple)
+                and v
+                and all(isinstance(x, (int, np.integer)) and not isinstance(x, (bool, np.bool_)) for x in v)
+            ):
+                # A multi-twist sampler seed ``(mcmc_seed, twist_index)``
+                # (``_twist_sampler_seed``), stored as an integer array attribute.
                 cfg_grp.attrs[k] = v
             else:
-                # fallback: try as attr
-                try:
-                    cfg_grp.attrs[k] = v
-                except Exception:
-                    # An unserializable driver_config attribute would otherwise
-                    # be silently dropped and read back as missing on restart.
-                    # Name the dropped key so this is discoverable in the log.
-                    logger.warning(
-                        f"checkpoint save: could not serialize driver_config[{k!r}] "
-                        f"(type {type(v).__name__}); it will be MISSING on load.",
-                        exc_info=True,
-                    )
+                _raise_unstorable("driver_config", k, v)
 
         # rng_state
         rng_grp = f.create_group("rng_state")
@@ -149,8 +177,10 @@ def save_rank_checkpoint(
                 continue
             if isinstance(v, (np.ndarray,)):
                 rng_grp.create_dataset(k, data=v)
-            elif isinstance(v, (int, float, bool, str)):
+            elif isinstance(v, _ATTR_SCALAR_TYPES):
                 rng_grp.attrs[k] = v
+            else:
+                _raise_unstorable("rng_state", k, v)
 
         # walker_state
         ws_grp = f.create_group("walker_state")
@@ -159,8 +189,10 @@ def save_rank_checkpoint(
                 continue
             if isinstance(v, np.ndarray):
                 ws_grp.create_dataset(k, data=v)
-            elif isinstance(v, (int, float, bool, str)):
+            elif isinstance(v, _ATTR_SCALAR_TYPES):
                 ws_grp.attrs[k] = v
+            else:
+                _raise_unstorable("walker_state", k, v)
 
         # observables
         obs_grp = f.create_group("observables")
@@ -175,6 +207,8 @@ def save_rank_checkpoint(
                         sub.create_dataset(sk, data=sv)
             elif isinstance(v, np.ndarray) and v.size > 0:
                 obs_grp.create_dataset(k, data=v)
+        for k, v in (observable_attrs or {}).items():
+            obs_grp.attrs[k] = int(v)
 
         # optimizer_state (optional, VMCopt only)
         if optimizer_state is not None:
@@ -192,17 +226,12 @@ def save_rank_checkpoint(
             if hyperparams is not None:
                 hp_grp = opt_grp.create_group("hyperparameters")
                 for k, v in hyperparams.items():
-                    if v is not None:
-                        try:
-                            hp_grp.attrs[k] = v
-                        except Exception:
-                            # Name an unserializable hyperparameter instead of
-                            # silently dropping it from the restart state.
-                            logger.warning(
-                                f"checkpoint save: could not serialize optimizer hyperparameter {k!r} "
-                                f"(type {type(v).__name__}); it will be MISSING on load.",
-                                exc_info=True,
-                            )
+                    if v is None:
+                        continue
+                    if isinstance(v, _ATTR_SCALAR_TYPES):
+                        hp_grp.attrs[k] = v
+                    else:
+                        _raise_unstorable("optimizer_state.hyperparameters", k, v)
 
 
 def load_rank_checkpoint(filepath: str, rank: int) -> dict[str, Any]:
@@ -214,7 +243,8 @@ def load_rank_checkpoint(filepath: str, rank: int) -> dict[str, Any]:
 
     Returns:
         A dict with keys: ``driver_config``, ``rng_state``, ``walker_state``,
-        ``observables``, ``optimizer_state`` (may be ``None``).
+        ``observables``, ``observable_attrs`` (attributes of the observables
+        group; empty when none are stored), ``optimizer_state`` (may be ``None``).
     """
     result: dict[str, Any] = {}
     with h5py.File(filepath, "r") as f:
@@ -261,6 +291,7 @@ def load_rank_checkpoint(filepath: str, rank: int) -> dict[str, Any]:
             else:
                 observables[k] = item[()]
         result["observables"] = observables
+        result["observable_attrs"] = {k: _convert_attr(obs_grp.attrs[k]) for k in obs_grp.attrs}
 
         # optimizer_state
         if "optimizer_state" in rank_grp:
@@ -301,6 +332,91 @@ def _convert_attr(val: Any) -> Any:
     if isinstance(val, (np.bool_,)):
         return bool(val)
     return val
+
+
+# ---------------------------------------------------------------------------
+# Array bytes of a checkpoint (the restart-checkpoint size limit)
+# ---------------------------------------------------------------------------
+
+
+def arrays_nbytes(payload: Mapping[str, Any]) -> int:
+    """Bytes of the arrays of one checkpoint group, as :func:`save_rank_checkpoint` writes them."""
+    total = 0
+    for value in payload.values():
+        if isinstance(value, Mapping):
+            total += arrays_nbytes(value)
+        elif isinstance(value, np.ndarray):
+            total += int(value.size) * int(value.dtype.itemsize)
+    return total
+
+
+def _datasets_nbytes(group: h5py.Group) -> int:
+    """Sum of ``size * itemsize`` over the datasets below ``group``."""
+    total = 0
+
+    def _visit(_name: str, item: h5py.Group | h5py.Dataset) -> None:
+        nonlocal total
+        if isinstance(item, h5py.Dataset):
+            total += int(item.size) * int(item.dtype.itemsize)
+
+    group.visititems(_visit)
+    return total
+
+
+def checkpoint_array_nbytes(filepath: str) -> int:
+    """Array bytes of a written checkpoint file: the sum of ``size * itemsize`` over its datasets."""
+    with h5py.File(filepath, "r") as f:
+        return _datasets_nbytes(f)
+
+
+class _ShapeOnlyGroup:
+    """An HDF5 group that records what a writer stores without keeping numeric payloads.
+
+    Groups, attributes and links go to the wrapped in-memory group. A numeric
+    dataset is created with its shape and dtype only, so HDF5 allocates no
+    storage for it; any other dataset (strings) is written as given. The
+    production writer runs against this object unchanged, so the recorded
+    datasets are exactly those of a real save.
+    """
+
+    def __init__(self, group: h5py.Group) -> None:
+        self._group = group
+
+    @property
+    def attrs(self) -> h5py.AttributeManager:
+        return self._group.attrs
+
+    def create_group(self, name: str) -> "_ShapeOnlyGroup":
+        return _ShapeOnlyGroup(self._group.create_group(name))
+
+    def create_dataset(self, name: str, data: Any) -> h5py.Dataset:
+        array = np.asarray(data)
+        if array.dtype.kind in "biufc":
+            return self._group.create_dataset(name, shape=array.shape, dtype=array.dtype)
+        return self._group.create_dataset(name, data=data)
+
+    def __getitem__(self, name: str) -> "_ShapeOnlyGroup | h5py.Dataset":
+        item = self._group[name]
+        return _ShapeOnlyGroup(item) if isinstance(item, h5py.Group) else item
+
+    def __setitem__(self, name: str, value: "_ShapeOnlyGroup | h5py.Dataset") -> None:
+        self._group[name] = value._group if isinstance(value, _ShapeOnlyGroup) else value
+
+    def __contains__(self, name: str) -> bool:
+        return name in self._group
+
+
+def dataclass_array_nbytes(obj: Any) -> int:
+    """Array bytes that :func:`_save_dataclass_to_hdf5` writes for ``obj``.
+
+    The writer itself is run, against an in-memory file that stores no numeric
+    payload, so the count follows every rule of the saved form (de-tiled
+    orbitals, stripped Ewald tables, shared tiled payloads) and equals
+    :func:`checkpoint_array_nbytes` of the group a real save produces.
+    """
+    with h5py.File(f"jqmc-array-nbytes-{id(obj)}", "w", driver="core", backing_store=False) as f:
+        _save_dataclass_to_hdf5(_ShapeOnlyGroup(f.create_group("data")), obj)
+        return _datasets_nbytes(f)
 
 
 # ---------------------------------------------------------------------------
@@ -416,7 +532,7 @@ def load_hamiltonian_from_checkpoint(filepath: str) -> Hamiltonian_data:
     with h5py.File(filepath, "r") as f:
         obj = _load_dataclass_from_hdf5(Hamiltonian_data, f["hamiltonian_data"])
     obj = _apply_image_expansion_post_load(obj)
-    obj = _apply_ewald_rebuild_post_load(obj)
+    obj = _apply_ewald_rebuild_post_load(obj, from_hdf5=True)
     obj = _apply_jastrow_structure_backfill_post_load(obj)
     # AO basis exponents/coefficients are fp64 model storage in both precision
     # modes, as in Hamiltonian_data.load_from_hdf5 (issue #124): a checkpoint
@@ -439,6 +555,14 @@ def load_hamiltonian_from_checkpoint(filepath: str) -> Hamiltonian_data:
         if loaded_geminal.is_tiled_representation:
             obj.sanity_check()
     require_opposite_spin_twists(loaded_geminal)
+    # Every HDF5 load route refuses geminal MO sets that are not orthonormal
+    # open-shell geminals that are not in the open-shell canonical form, and
+    # pairing matrices that are not normalized.
+    from .hamiltonians import _require_lambda_normalization, _require_mo_orthonormality, _require_open_shell_canonical_form
+
+    _require_mo_orthonormality(obj.wavefunction_data)
+    _require_open_shell_canonical_form(obj.wavefunction_data)
+    _require_lambda_normalization(obj.wavefunction_data)
     return obj
 
 
@@ -834,6 +958,44 @@ def load_observables_from_checkpoint(
                         rank_obs[k] = item[()]
             result.append(rank_obs)
     return result
+
+
+def read_mcmc_history_layout(filepath: str) -> list[tuple[int, int]]:
+    """Read the history block length and the partial-block steps of every rank of an MCMC checkpoint.
+
+    Args:
+        filepath: Path to the merged MCMC checkpoint HDF5.
+
+    Returns:
+        One ``(block_length, partial_block_steps)`` per rank.
+
+    Raises:
+        ValueError: If a rank lacks the block attributes (a checkpoint with one
+            history row per step, which is not read) or stores inconsistent ones.
+    """
+    from ._block_history import (
+        HISTORY_BLOCK_LENGTH_ATTR,
+        HISTORY_PARTIAL_BLOCK_STEPS_ATTR,
+        is_ladder_value,
+        missing_history_layout_message,
+    )
+
+    layouts = []
+    with h5py.File(filepath, "r") as f:
+        num_ranks = sum(1 for k in f.keys() if k.startswith("rank_"))
+        for rank in range(num_ranks):
+            attrs = f[f"rank_{rank}/observables"].attrs
+            if HISTORY_BLOCK_LENGTH_ATTR not in attrs or HISTORY_PARTIAL_BLOCK_STEPS_ATTR not in attrs:
+                raise ValueError(missing_history_layout_message(filepath))
+            block_length = _convert_attr(attrs[HISTORY_BLOCK_LENGTH_ATTR])
+            partial_steps = _convert_attr(attrs[HISTORY_PARTIAL_BLOCK_STEPS_ATTR])
+            if not is_ladder_value(block_length) or not 0 <= int(partial_steps) < int(block_length):
+                raise ValueError(
+                    f"{filepath}: rank {rank} stores inconsistent history block attributes "
+                    f"({HISTORY_BLOCK_LENGTH_ATTR} = {block_length!r}, {HISTORY_PARTIAL_BLOCK_STEPS_ATTR} = {partial_steps!r})."
+                )
+            layouts.append((int(block_length), int(partial_steps)))
+    return layouts
 
 
 @contextmanager

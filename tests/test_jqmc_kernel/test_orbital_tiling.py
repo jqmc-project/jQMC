@@ -227,6 +227,11 @@ def test_ragged_pw_matches_explicit_supercell_vgl_determinant_and_kinetic():
 
 
 def _backend_set(backend):
+    if backend == "composite_bspline":
+        from tests.test_jqmc_kernel._orbital_tiling_reference import add_bspline_component, complete_pgto_source
+
+        # Spline-first, so the synthetic route covers the child order QE conversion does not produce.
+        return add_bspline_component(complete_pgto_source("pgto_sphe", diagonal=True), reverse=True)
     if backend.startswith("composite"):
         from tests.test_jqmc_kernel._orbital_tiling_reference import add_pw_component, complete_pgto_source
 
@@ -265,7 +270,9 @@ def _backend_set(backend):
     return TiledOrbitalSet_data.build(blocks=blocks, tiling_matrix=matrix, supertwist=twist)
 
 
-@pytest.mark.parametrize("backend", ["bspline", "pgto_cart", "pgto_sphe", "composite_cart", "composite_sphe"])
+@pytest.mark.parametrize(
+    "backend", ["bspline", "pgto_cart", "pgto_sphe", "composite_cart", "composite_sphe", "composite_bspline"]
+)
 @pytest.mark.heavy
 def test_backends_share_block_vgl_translation_and_conjugation_contract(backend):
     """Identity spline and nonidentity pGTO operators obey the same final-orbital API."""
@@ -312,7 +319,9 @@ def test_empty_occupied_k_block_keeps_complete_sector():
     assert orbitals.orbital_offsets == (0, 0, 2)
 
 
-@pytest.mark.parametrize("backend", ["pw", "bspline", "pgto_cart", "pgto_sphe", "composite_cart", "composite_sphe"])
+@pytest.mark.parametrize(
+    "backend", ["pw", "bspline", "pgto_cart", "pgto_sphe", "composite_cart", "composite_sphe", "composite_bspline"]
+)
 @pytest.mark.parametrize("restricted", [True, False])
 @pytest.mark.heavy
 def test_tiled_sd_preserves_bcs_spin_sectors_and_kinetic(backend, restricted):

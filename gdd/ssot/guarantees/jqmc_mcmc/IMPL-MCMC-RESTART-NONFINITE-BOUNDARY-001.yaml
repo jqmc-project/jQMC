@@ -15,15 +15,24 @@ required_evidence:
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_integration_checkpoint_mcmc.py::test_restart_rejects_far_walker_when_fresh_determinant_underflows
     required_precision_modes: [full, mixed]
-    required_parameter_cases: [{rust_enabled: false}, {rust_enabled: true}]
+    required_parameter_cases: [{}]
+  - pytest_node: tests/test_jqmc_kernel/test_integration_checkpoint_mcmc.py::test_restart_rejects_far_walker_when_fresh_determinant_underflows_rust
+    required_precision_modes: [full]
+    required_parameter_cases: [{}]
   - pytest_node: tests/test_jqmc_kernel/test_integration_checkpoint_mcmc.py::test_restart_rejects_nonfinite_fresh_local_energy
     required_precision_modes: [full, mixed]
-    required_parameter_cases: [{rust_enabled: false}, {rust_enabled: true}]
+    required_parameter_cases: [{}]
+  - pytest_node: tests/test_jqmc_kernel/test_integration_checkpoint_mcmc.py::test_restart_rejects_nonfinite_fresh_local_energy_rust
+    required_precision_modes: [full]
+    required_parameter_cases: [{}]
   - pytest_node: tests/test_jqmc_kernel/test_integration_checkpoint_mcmc.py::test_production_step_rejects_nonfinite_energy_before_publication
     required_precision_modes: [full, mixed]
-    required_parameter_cases: [{rust_enabled: false}, {rust_enabled: true}]
+    required_parameter_cases: [{}]
+  - pytest_node: tests/test_jqmc_kernel/test_integration_checkpoint_mcmc.py::test_production_step_rejects_nonfinite_energy_before_publication_rust
+    required_precision_modes: [full]
+    required_parameter_cases: [{}]
 - verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_integration_checkpoint_mcmc.py::test_complex_rust_restart_rebuild_uses_batched_native_seed
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases: [{}]

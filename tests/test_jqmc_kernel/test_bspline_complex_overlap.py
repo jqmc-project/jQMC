@@ -50,22 +50,20 @@ policy's fp32 ``ao_eval`` values never enter the reference.
 # POSSIBILITY OF SUCH DAMAGE.
 
 import contextlib
-import logging
 
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
 from jqmc._precision import configure, get_tolerance_min, is_mixed_precision_enabled
-from jqmc._setting import MO_ORTHONORMALITY_WARNING_THRESHOLD
 from jqmc.atomic_orbital import (
     AOs_bspline_complex_data,
     AOs_bspline_data,
     compute_AOs,
     compute_overlap_matrix,
 )
-from jqmc.determinant import SD_data
-from jqmc.hamiltonians import _compute_mo_orthonormality_metrics, _warn_mo_orthonormality
+from jqmc.determinant import SD_data, mo_orthonormality_atol
+from jqmc.hamiltonians import _compute_mo_gram_matrix, _compute_mo_orthonormality_metrics, _require_mo_orthonormality
 from jqmc.jastrow_factor import Jastrow_data
 from jqmc.molecular_orbital import MOs_data
 from jqmc.wavefunction import Wavefunction_data
@@ -79,7 +77,6 @@ _SPLINE_SHAPE = (6, 7, 8)
 # Integer lattice translation of the integration cell (fractional units).
 _CELL_SHIFT = np.array([1.0, -2.0, 1.0])
 _FAULTS = ["ket-conjugated", "no-conjugate", "dropped-bloch-phase-on-bra", "identity-placeholder"]
-_WARNING_PREFIX = "MOs are not orthonormal"
 
 
 def _structure():
@@ -279,18 +276,13 @@ def test_real_bspline_overlap_matches_exact_cell_quadrature(order):
     assert not np.allclose(old_midpoint, reference, atol=atol, rtol=rtol)
 
 
-def _orthonormality_warnings(caplog):
-    return [rec for rec in caplog.records if rec.levelno == logging.WARNING and rec.getMessage().startswith(_WARNING_PREFIX)]
-
-
-def test_mo_check_measures_complex_bspline_mos_with_the_cell_overlap(caplog):
+def test_mo_check_measures_complex_bspline_mos_with_the_cell_overlap():
     """The MO orthonormality check measures standalone complex B-spline MOs.
 
     Three MOs made orthonormal with the inverse square root of the independent
-    cell-quadrature Gram matrix (not the production overlap) build without a
-    warning and with both metrics within the threshold in each spin channel.
-    Scaling them by 5 gives one warning per channel with the normalization
-    deviation 5^2 - 1, and the check never reports the leaf as skipped.
+    cell-quadrature Gram matrix (not the production overlap) are accepted, with
+    ``max|M - I|`` within the bound in each spin channel. Scaling them by 5 is
+    refused, with the normalization deviation 5^2 - 1.
     """
     leaf = _complex_leaf(3, "general-k")
     r_carts, weights = _knot_gauss_legendre_cell(leaf.structure_data, 3)
@@ -302,21 +294,23 @@ def test_mo_check_measures_complex_bspline_mos_with_the_cell_overlap(caplog):
     # Rows of C are MOs: conj(C) S C^T = X S X = I for C = X^T, X = S^{-1/2}.
     coefficients = inverse_sqrt.T
     atol, rtol = _tolerance()
-    for scale, expected_warnings in ((1.0, 0), (5.0, 2)):
+    for scale in (1.0, 5.0):
         mos = MOs_data(num_mo=leaf.num_ao, aos_data=leaf, mo_coefficients=scale * coefficients)
         geminal = SD_data.build(num_electron_up=leaf.num_ao, num_electron_dn=leaf.num_ao, mos_up=mos)
-        caplog.clear()
-        with caplog.at_level(logging.DEBUG, logger="jqmc"):
-            _warn_mo_orthonormality(Wavefunction_data(geminal_data=geminal, jastrow_data=Jastrow_data()))
-        assert len(_orthonormality_warnings(caplog)) == expected_warnings
-        assert not any("skipped" in rec.getMessage() for rec in caplog.records)
+        wavefunction = Wavefunction_data(geminal_data=geminal, jastrow_data=Jastrow_data())
+        if scale == 1.0:
+            _require_mo_orthonormality(wavefunction)
+        else:
+            with pytest.raises(ValueError, match="MOs are not orthonormal in the AO overlap"):
+                _require_mo_orthonormality(wavefunction)
         for orb_data in (geminal.orb_data_up_spin, geminal.orb_data_dn_spin):
+            gram = _compute_mo_gram_matrix(orb_data, np.asarray(compute_overlap_matrix(orb_data.aos_data)))
             normalization, non_orthogonality = _compute_mo_orthonormality_metrics(
                 orb_data, np.asarray(compute_overlap_matrix(orb_data.aos_data))
             )
-            assert np.isfinite(normalization) and np.isfinite(non_orthogonality)
-            assert non_orthogonality <= MO_ORTHONORMALITY_WARNING_THRESHOLD
+            assert np.all(np.isfinite(gram))
+            assert non_orthogonality <= mo_orthonormality_atol()
             if scale == 1.0:
-                assert normalization <= MO_ORTHONORMALITY_WARNING_THRESHOLD
+                assert float(np.max(np.abs(gram - np.eye(gram.shape[0])))) <= mo_orthonormality_atol()
             else:
                 np.testing.assert_allclose(normalization, scale**2 - 1.0, atol=atol, rtol=rtol)

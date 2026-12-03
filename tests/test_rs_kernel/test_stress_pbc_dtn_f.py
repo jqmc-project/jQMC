@@ -38,6 +38,7 @@ import numpy as np
 import pytest
 
 from tests.test_rs_kernel import test_stress_pbc as original
+from jqmc.coulomb_potential import _ewald_cartesian_tables
 
 pytestmark = [pytest.mark.with_chdir, pytest.mark.heavy]
 
@@ -63,9 +64,7 @@ def test_grad_eL_pbc_dtn_strain_uchif():
     weights = np.asarray(original.icosahedron_sym_mesh_Nv12.weights, float)
     points = np.asarray(original.icosahedron_sym_mesh_Nv12.grid_points, float)
     eta = float(ed.eta)
-    images = np.asarray(ed.real_image_list, float)
-    gv = np.asarray(ed.g_vectors, float)
-    gf = np.asarray(ed.g_factors, float)
+    images, gv, gf = _ewald_cartesian_tables(ed)
     cell = np.asarray(sd.cell, float)
     nmax = int(sd._n_max)
     charges = np.asarray(cd._effective_charges, float)

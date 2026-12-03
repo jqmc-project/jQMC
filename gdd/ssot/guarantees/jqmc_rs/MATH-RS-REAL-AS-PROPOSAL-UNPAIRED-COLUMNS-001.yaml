@@ -1,0 +1,35 @@
+id: MATH-RS-REAL-AS-PROPOSAL-UNPAIRED-COLUMNS-001
+kind: mathematical
+name: Rust real MCMC single move with the AS guide on uses every unpaired column of the proposed geminal row
+plain_language: >-
+  For a real open-shell geminal with two or more unpaired up-spin columns, the native real single move
+  (jqmc_rs._single_move, mcmc::single_move) with the Attaccalite-Sorella guide on (epsilon_AS > 0) rebuilds the moved
+  row of the proposed geminal with determinant::compute_up_row_from_orb_into, the row builder the native sweep's
+  as_proposed also calls when the incremental moved row or a cross column norm cancels. Each unpaired entry j of that
+  row is sum_a ao_new[a] * lambda[a, orb_num_dn + j], and the AS-guided Metropolis ratio
+  r_ratio = (g * J_ratio * det_ratio)^2 with g = (max(R_AS_p, eps) / R_AS_p) / (max(R_AS_o, eps) / R_AS_o) uses R_AS of
+  that proposed geminal. On the committed water ccECP cc-pVQZ basis without Jastrow, with a real SD of 6 up / 4 down
+  and of 5 up / 2 down electrons (independent down orbitals) and a real AGP of 6 up / 3 down electrons (dense paired
+  block, random unpaired columns), from three seeded start configurations, up electron 0 moved by +-1 to +-4 bohr along
+  x and epsilon_AS = 1e30 (guide fully active, g = R_AS_o / R_AS_p), the native sqrt(r_ratio) equals
+  |det G_p / det G_o| * R_AS_o / R_AS_p from an independent reference: both geminals from their defining formula,
+  numpy slogdet, and R_AS from a row-rescaled log-domain evaluation with numpy's inverse. Per geminal at least three
+  proposals have the smallest row / column norm of the proposed geminal at the moved row or an unpaired column, and at
+  least one guide factor lies beyond 1.5 (or below 1 / 1.5). Full and mixed are judged separately. Fixed-input
+  single-move accuracy, not a statistical test; the production sweep reaches this row builder only on the cancellation
+  branch of as_proposed.
+verdict_methods: [VM-MATH-REFERENCE-001]
+required_evidence:
+- verdict_method: VM-MATH-REFERENCE-001
+  nodes:
+  - pytest_node: tests/test_rs_kernel/test_real_single_move_as_unpaired_columns.py::test_real_single_move_as_ratio_with_unpaired_columns_matches_rebuilt_geminal
+    required_precision_modes: [full]
+    required_parameter_cases: [{case: sd_6_4}, {case: sd_5_2}, {case: agp_6_3}]
+    executable_checks:
+      native-as-guided-ratio-vs-rebuilt-geminal:
+        site: tests/test_rs_kernel/test_real_single_move_as_unpaired_columns.py::test_real_single_move_as_ratio_with_unpaired_columns_matches_rebuilt_geminal#comparison-1
+        comparator: numpy.testing.assert_allclose
+        actual: {role: native-single-move-as-guided-ratio-magnitude, expression: np.asarray(native)}
+        reference: {role: rebuilt-geminal-slogdet-and-log-domain-as-factor-reference, expression: np.asarray(reference)}
+        precision:
+          full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, det_eval, det_ratio]}

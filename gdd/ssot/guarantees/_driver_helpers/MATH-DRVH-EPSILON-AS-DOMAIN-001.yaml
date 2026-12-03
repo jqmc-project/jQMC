@@ -1,0 +1,64 @@
+id: MATH-DRVH-EPSILON-AS-DOMAIN-001
+kind: mathematical
+name: epsilon_AS outside its defined domain is refused and valid values give the AS reference walker weight
+plain_language: >-
+  epsilon_AS is the Attaccalite-Sorella regularization parameter: 0 samples |Psi|^2 directly and a positive finite value
+  samples the regularized guiding distribution with the walker weight (R_AS / max(R_AS, epsilon_AS))^2. A negative,
+  NaN, +inf or -inf value raises a ValueError naming epsilon_AS and the allowed domain (a finite number >= 0) from the
+  MCMC constructor, from the debug MCMC constructor and from the MCMC checkpoint load, before any sampling, instead of
+  running silently as epsilon_AS = 0 (negative, NaN) or with every walker weight zero (inf). The mcmc and vmc console
+  entries therefore exit non-zero with that message on both the native Rust and the XLA route and write neither a
+  restart checkpoint nor an optimized Hamiltonian. Zero and positive values still run with the reference weights: on
+  H2 the geminal is 1x1, so R_AS = 1 and every stored w_L equals (1 / max(1, epsilon_AS))^2, exactly 1 for
+  epsilon_AS = 0, on the XLA and the native driver.
+verdict_methods: [VM-ERROR-DISPOSITION-001, VM-MATH-REFERENCE-001]
+required_evidence:
+- verdict_method: VM-ERROR-DISPOSITION-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_epsilon_as_domain.py::test_mcmc_drivers_reject_epsilon_as_outside_its_domain
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {boundary: constructor, value: -3.0}
+    - {boundary: constructor, value: {source_expression: numpy.nan}}
+    - {boundary: constructor, value: {source_expression: numpy.inf}}
+    - {boundary: constructor, value: {source_expression: -numpy.inf}}
+    - {boundary: debug_constructor, value: -3.0}
+    - {boundary: debug_constructor, value: {source_expression: numpy.nan}}
+    - {boundary: debug_constructor, value: {source_expression: numpy.inf}}
+    - {boundary: debug_constructor, value: {source_expression: -numpy.inf}}
+    - {boundary: checkpoint, value: -3.0}
+    - {boundary: checkpoint, value: {source_expression: numpy.nan}}
+    - {boundary: checkpoint, value: {source_expression: numpy.inf}}
+    - {boundary: checkpoint, value: {source_expression: -numpy.inf}}
+  - pytest_node: tests/test_jqmc_kernel/test_epsilon_as_domain.py::test_cli_rejects_epsilon_as_outside_its_domain
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {job_type: mcmc, value: '-3.0'}
+    - {job_type: mcmc, value: nan}
+    - {job_type: mcmc, value: inf}
+    - {job_type: vmc, value: '-3.0'}
+    - {job_type: vmc, value: nan}
+    - {job_type: vmc, value: inf}
+  - pytest_node: tests/test_jqmc_kernel/test_epsilon_as_domain.py::test_cli_rejects_epsilon_as_outside_its_domain_rust
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {job_type: mcmc, value: '-3.0'}
+    - {job_type: mcmc, value: nan}
+    - {job_type: mcmc, value: inf}
+    - {job_type: vmc, value: '-3.0'}
+    - {job_type: vmc, value: nan}
+    - {job_type: vmc, value: inf}
+- verdict_method: VM-MATH-REFERENCE-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_epsilon_as_domain.py::test_mcmc_valid_epsilon_as_gives_the_reference_walker_weight
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {epsilon_AS: 0.0}
+    - {epsilon_AS: 0.5}
+    - {epsilon_AS: 3.0}
+  - pytest_node: tests/test_rs_kernel/test_epsilon_as_domain_native.py::test_native_mcmc_valid_epsilon_as_gives_the_reference_walker_weight
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {epsilon_AS: 0.0}
+    - {epsilon_AS: 0.5}
+    - {epsilon_AS: 3.0}

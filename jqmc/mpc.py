@@ -41,6 +41,7 @@ Detailed derivations of the reciprocal-space construction, density approximation
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 import time
 from logging import getLogger
@@ -52,8 +53,9 @@ import numpy as np
 import numpy.typing as npt
 from flax import struct
 
+from . import _output_json as jsonl
 from ._precision import cast_to_zone
-from ._setting import MPC_GRID_MIN_POINTS, MPC_GRID_POINTS_PER_MAX_FREQUENCY
+from ._setting import MPC_CUTOFF_SHELL_REL_MARGIN, MPC_GRID_MIN_POINTS, MPC_GRID_POINTS_PER_MAX_FREQUENCY
 from .atomic_orbital import compute_AOs
 from .coulomb_potential import Ewald_data, compute_ewald_potential_ee
 from .molecular_orbital import MOs_data
@@ -116,6 +118,152 @@ def _validate_mpc_cutoff(cutoff_ha: object) -> float:
     ):
         raise ValueError(f"mpc_cutoff must be a positive finite real scalar (Ha); got {cutoff_ha!r}.")
     return float(value)
+
+
+def _cutoff_sphere_threshold_ha(cutoff_ha: float) -> float:
+    """Bound on ``0.5 * g2`` of the retained ``G``: ``cutoff_ha`` widened by ``MPC_CUTOFF_SHELL_REL_MARGIN``.
+
+    The cutoff sphere ``|G|^2 / 2 <= cutoff_ha`` is defined in exact
+    arithmetic; ``g2`` and a user's first-shell value are fp64 evaluations of
+    it that differ by round-off, so the comparison carries the relative
+    margin documented in :py:mod:`jqmc._setting` (issue #1062). Both the
+    cutoff mask and :py:func:`_validate_mpc_cutoff_retains_first_shell` use
+    this one threshold.
+    """
+    return float(cutoff_ha) * (1.0 + MPC_CUTOFF_SHELL_REL_MARGIN)
+
+
+def _validate_mpc_cutoff_retains_first_shell(g2: jax.Array, grid_shape: tuple[int, int, int], cutoff_ha: float) -> None:
+    """Raise if ``cutoff_ha`` keeps no ``G != 0`` vector of the tabulation grid.
+
+    The smallest cutoff that keeps any ``G != 0`` is the first non-zero
+    reciprocal shell, ``0.5 * |G_min|^2``. A positive cutoff below it keeps
+    only ``G = 0``, exactly as a zero cutoff does (see
+    :py:func:`_validate_mpc_cutoff`), so it is rejected for the same reason
+    (issue #1044).
+
+    The decision is made on ``g2``, the very ``|G|^2`` array of
+    :py:func:`_reciprocal_vectors` that the cutoff mask of
+    :py:func:`_build_mpc_data_local` is applied to, with the same
+    :py:func:`_cutoff_sphere_threshold_ha`, so a cutoff is accepted exactly
+    when that mask keeps at least one ``G != 0``. The stated minimum is the
+    smallest non-zero ``0.5 * g2`` of that array; it, and any other fp64
+    evaluation of the first shell within the round-off margin, is accepted
+    and keeps the first shell. Before issue #1062 the minimum came from a
+    lattice search over ``np.linalg.inv`` and the mask compared without a
+    margin, so on non-cubic cells a cutoff equal to the stated minimum, one
+    ulp below the grid's ``0.5 * g2``, was accepted while the mask kept only
+    ``G = 0``.
+
+    Args:
+        g2: ``|G|^2`` on the FFT frequency grid, from :py:func:`_reciprocal_vectors`.
+        grid_shape: Shape of that grid, named in the error.
+        cutoff_ha: Cutoff already accepted by :py:func:`_validate_mpc_cutoff`.
+    """
+    g2 = np.asarray(g2, dtype=np.float64)
+    half_g2_nonzero = 0.5 * g2[g2 > 0.0]
+    if half_g2_nonzero.size == 0:
+        raise ValueError(
+            f"the MPC tabulation grid {tuple(grid_shape)} holds no G != 0 reciprocal vector, so any mpc_cutoff "
+            f"(here {cutoff_ha!r} Ha) keeps only G = 0 and the result is not an MPC number. Use a larger grid."
+        )
+    first_shell_ha = float(np.min(half_g2_nonzero))
+    if first_shell_ha > _cutoff_sphere_threshold_ha(cutoff_ha):
+        raise ValueError(
+            f"mpc_cutoff = {cutoff_ha!r} Ha is below the first non-zero reciprocal shell of this cell, "
+            f"0.5 * |G_min|^2 = {first_shell_ha!r} Ha (on the {tuple(grid_shape)} tabulation grid the cutoff mask "
+            f"uses): it keeps only G = 0, so none of the G != 0 long-range model correction enters and the result "
+            f"is not an MPC number. Use mpc_cutoff >= {first_shell_ha!r} Ha."
+        )
+
+
+def _validate_explicit_grid(grid: object) -> tuple[int, int, int]:
+    """Return an explicit tabulation ``grid`` as a tuple, or raise if it is not three positive even integers.
+
+    ``g_G`` is Richardson-extrapolated in ``1/N`` from the ``N``, ``2N`` and
+    ``4N`` grids (:py:func:`_extrapolate_g_G`), which assumes one smooth
+    error series over the three levels. ``g`` has a derivative kink on the
+    Wigner-Seitz cell faces, and the grid-mean error carries a different
+    ``1/N^2`` coefficient (of the other sign) when the nodes sit half a step
+    off the face, i.e. for odd ``N``. An odd coarse level next to the even
+    ``2N`` and ``4N`` levels therefore leaves a ``1/N^2`` offset in ``f_G``
+    about 10^3 times the even-grid error (issue #1118), so odd entries are
+    rejected; :py:func:`resolve_grid_shape` returns even entries only.
+    Booleans and non-integral values (``12.9`` is not read as 12) are
+    rejected as well.
+    """
+    entries = grid if isinstance(grid, (tuple, list)) else None
+    if entries is None or len(entries) != 3:
+        raise ValueError(f"grid must be 'auto' or a (N1, N2, N3) tuple of positive even integers, got {grid!r}.")
+    shape = []
+    for axis, entry in enumerate(entries):
+        if isinstance(entry, (bool, np.bool_)) or not isinstance(entry, (int, np.integer)) or entry <= 0 or entry % 2:
+            raise ValueError(
+                f"grid entry N{axis + 1} = {entry!r} of grid {grid!r} is not a positive even integer. The g_G "
+                "extrapolation from the N, 2N and 4N grids is only consistent for even N; use an even grid or "
+                "grid='auto'."
+            )
+        shape.append(int(entry))
+    return (shape[0], shape[1], shape[2])
+
+
+def _cutoff_sphere_reach(cell: npt.NDArray[np.float64], cutoff_ha: float) -> tuple[int, int, int]:
+    """Largest ``|m_d|`` per basis axis over the integer vectors ``m`` of the ``mpc_cutoff`` sphere.
+
+    ``G = 2 pi m B`` (``B = inv(cell).T``) is retained when ``|G|^2 / 2`` does not
+    exceed :py:func:`_cutoff_sphere_threshold_ha`. From ``G . a_d = 2 pi m_d``
+    every retained ``m`` has ``|m_d| <= |G|_max |a_d| / (2 pi)``, so that box is
+    enumerated, one ``m_1`` slab at a time, and the largest attained ``|m_d|``
+    is returned; on a skewed cell it can be smaller than the box.
+    """
+    cell = np.asarray(cell, dtype=np.float64)
+    reciprocal = 2.0 * np.pi * np.linalg.inv(cell).T
+    threshold = _cutoff_sphere_threshold_ha(cutoff_ha)
+    g_max = np.sqrt(2.0 * threshold)
+    box = [int(np.floor(g_max * float(np.linalg.norm(cell[d])) / (2.0 * np.pi))) for d in range(3)]
+    m2, m3 = np.meshgrid(np.arange(-box[1], box[1] + 1), np.arange(-box[2], box[2] + 1), indexing="ij")
+    m2, m3 = m2.ravel(), m3.ravel()
+    g23 = np.outer(m2, reciprocal[1]) + np.outer(m3, reciprocal[2])
+    reach = [0, 0, 0]
+    for m1 in range(-box[0], box[0] + 1):
+        g = m1 * reciprocal[0] + g23
+        inside = 0.5 * np.sum(g * g, axis=1) <= threshold
+        if np.any(inside):
+            reach[0] = max(reach[0], abs(m1))
+            reach[1] = max(reach[1], int(np.max(np.abs(m2[inside]))))
+            reach[2] = max(reach[2], int(np.max(np.abs(m3[inside]))))
+    return (reach[0], reach[1], reach[2])
+
+
+def _validate_grid_covers_cutoff_sphere(
+    cell: npt.NDArray[np.float64], grid_shape: tuple[int, int, int], cutoff_ha: float
+) -> None:
+    """Raise if an explicit tabulation grid does not hold every integer vector of the ``mpc_cutoff`` sphere.
+
+    The cutoff mask of :py:func:`_build_mpc_data_local` is applied to the
+    grid's own frequencies, so a ``G`` of the sphere that the grid does not
+    hold would be dropped silently while ``MPC_data.cutoff_ha`` still states
+    the requested cutoff (issue #1119). An even grid holds the integer
+    frequencies ``-N_d / 2 ... N_d / 2 - 1``, and the sphere is symmetric, so
+    ``N_d >= 2 r_d + 2`` is required, with ``r_d`` the reach of
+    :py:func:`_cutoff_sphere_reach`.
+
+    Args:
+        cell: Lattice vectors as rows, ``(3, 3)`` Bohr.
+        grid_shape: Explicit grid already accepted by :py:func:`_validate_explicit_grid`.
+        cutoff_ha: Cutoff already accepted by :py:func:`_validate_mpc_cutoff`.
+    """
+    reach = _cutoff_sphere_reach(cell, cutoff_ha)
+    for axis in range(3):
+        needed = 2 * reach[axis] + 2
+        if grid_shape[axis] < needed:
+            raise ValueError(
+                f"the explicit MPC grid {tuple(grid_shape)} cannot hold the mpc_cutoff = {cutoff_ha!r} Ha sphere: "
+                f"along axis {axis + 1} the sphere holds reciprocal vectors with integer frequency {reach[axis]}, "
+                f"which needs at least {needed} points, but the grid has {grid_shape[axis]}. Those G vectors would "
+                f"be dropped silently. Use grid='auto' ({resolve_grid_shape(cell, cutoff_ha)} here) or an even grid "
+                f"with N{axis + 1} >= {needed}."
+            )
 
 
 def resolve_grid_shape(cell: npt.NDArray[np.float64], cutoff_ha: float) -> tuple[int, int, int]:
@@ -249,6 +397,13 @@ def _reciprocal_vectors(cell: jax.Array, grid_shape: tuple[int, int, int]) -> tu
 #: (~440 MB here). Without chunking the 4N extrapolation grid at
 #: ``cutoff = 120`` reaches 312^3 = 30M nodes and the candidate tensor
 #: alone is ~19 GB, which OOMs a 15 GB box.
+#:
+#: The same budget sizes the x-slabs of :py:func:`_g_G_on_grid`: a slab
+#: holds ``max(1, _MIN_IMAGE_CHUNK // (n2 n3))`` whole x-rows, i.e. at most
+#: ``max(_MIN_IMAGE_CHUNK, n2 n3)`` nodes, and its working set (``|r|``, the
+#: ``_hood_g_real`` temporaries and the complex ``fft2``) is a few tens of
+#: bytes per node -- tens of MB at this budget, small next to the
+#: ``(4 N1) N2 N3`` complex buffer of the target frequencies (issue #1073).
 _MIN_IMAGE_CHUNK = 250_000
 
 #: Relative safety margin on the ``|T| <= 2 R`` image-pruning bound of
@@ -295,11 +450,16 @@ def _min_image_r_sweep(disp: jax.Array, T_images: jax.Array) -> jax.Array:
     return jnp.sqrt(best)
 
 
-def _cell_grid_min_image_r(cell: jax.Array, n_fft: tuple[int, int, int], n_max: int) -> jax.Array:
-    """Minimum-image ``|r|`` at every node of an ``n_fft`` grid over the cell.
+def _min_image_r_chunks(cell: jax.Array, n_fft: tuple[int, int, int], n_max: int) -> Iterator[jax.Array]:
+    """Minimum-image ``|r|`` of the ``n_fft`` grid nodes, one flat-index chunk at a time.
 
-    Chunked over the flattened node list -- see ``_MIN_IMAGE_CHUNK``; the
-    image sweep of each chunk is one call of the compiled
+    Yields the 1-D ``|r|`` of the C-order flat node ranges
+    ``[0, C), [C, 2C), ...`` with ``C = _MIN_IMAGE_CHUNK`` (the last one
+    shorter). The chunk partition is fixed by the flat index alone, so
+    every consumer -- :py:func:`_cell_grid_min_image_r` and the x-slabs of
+    :py:func:`_g_G_on_grid` -- sees the same bits of ``|r|`` (the
+    ``(chunk, 3) @ (3, 3)`` products may round differently for different
+    row counts). The image sweep of each chunk is one call of the compiled
     :py:func:`_min_image_r_sweep`.
     Coordinates are generated *inside* each chunk from flat indices rather
     than built once for the whole grid: at the 4N extrapolation size
@@ -332,7 +492,6 @@ def _cell_grid_min_image_r(cell: jax.Array, n_fft: tuple[int, int, int], n_max: 
     keep = np.linalg.norm(n_grid_int @ cell_np, axis=1) <= 2.0 * r_wrapped_max * (1.0 + _MIN_IMAGE_PRUNE_MARGIN)
     T_images = jnp.asarray(n_grid_int[keep], dtype=jnp.float64) @ cell  # (N_img, 3)
 
-    pieces = []
     for start in range(0, n_nodes, _MIN_IMAGE_CHUNK):
         stop = min(start + _MIN_IMAGE_CHUNK, n_nodes)
         flat = jnp.arange(start, stop, dtype=jnp.int64)
@@ -349,25 +508,99 @@ def _cell_grid_min_image_r(cell: jax.Array, n_fft: tuple[int, int, int], n_max: 
         # nearest copy (same pre-step as _minimum_image_displacement).
         disp_frac = disp @ inv_cell
         disp = (disp_frac - jnp.round(disp_frac)) @ cell
-        pieces.append(_min_image_r_sweep(disp, T_images))
+        yield _min_image_r_sweep(disp, T_images)
 
+
+def _cell_grid_min_image_r(cell: jax.Array, n_fft: tuple[int, int, int], n_max: int) -> jax.Array:
+    """Minimum-image ``|r|`` at every node of an ``n_fft`` grid over the cell.
+
+    The chunks of :py:func:`_min_image_r_chunks`, concatenated and reshaped
+    to ``n_fft``. The MPC build itself does not hold this whole-grid array;
+    :py:func:`_g_G_on_grid` consumes the chunks slab by slab.
+    """
+    n1, n2, n3 = (int(x) for x in n_fft)
+    pieces = list(_min_image_r_chunks(cell, n_fft, n_max))
     r = pieces[0] if len(pieces) == 1 else jnp.concatenate(pieces, axis=0)
     return r.reshape(n1, n2, n3)
 
 
-def _g_G_on_grid(cell: jax.Array, n_fft: tuple[int, int, int], L: float, n_max: int) -> jax.Array:
-    r"""``g_G`` by FFT on an ``n_fft`` grid, returned on that grid's frequencies.
+def _g_G_on_grid(
+    cell: jax.Array,
+    n_fft: tuple[int, int, int],
+    target_shape: tuple[int, int, int],
+    L: float,
+    n_max: int,
+) -> jax.Array:
+    r"""``g_G`` by FFT on an ``n_fft`` grid, returned on the frequencies of a ``target_shape`` grid.
 
     ``f_G = Omega^{-1} \int_WS f(r) e^{iGr} dr`` discretises to
     ``(1/N_grid) sum_nodes g(r) e^{iGr}``. ``g`` is real and even under
     minimum image, so ``g_G`` is real and the sign of the exponent is
-    immaterial -- ``jnp.fft.fftn`` (which carries ``e^{-iGr}``) is used
+    immaterial -- ``jnp.fft`` (which carries ``e^{-iGr}``) is used
     directly and the real part taken.
+
+    Only the ``target_shape`` frequencies are kept (``n_fft`` is an integer
+    multiple of ``target_shape`` per axis, so every target frequency is a
+    frequency of ``n_fft``; the index map is ``_fft_int_freqs(t) % n``,
+    which is exact). The 3-D DFT is separable, so it is taken in two
+    stages without ever holding a whole-grid array (issue #1073): for each
+    x-slab of whole x-rows, ``|r|``, ``g`` and the 2-D FFT over the two
+    inner axes are formed and only the target ``(k2, k3)`` columns are kept;
+    the ``(n1, t2, t3)`` complex result is then transformed along axis 0
+    and the target ``k1`` rows kept. The slab holds
+    ``max(1, _MIN_IMAGE_CHUNK // (n2 n3))`` x-rows; ``|r|`` comes from
+    :py:func:`_min_image_r_chunks` with its fixed flat-index chunking, so
+    its bits do not depend on the slab size. Against a whole-grid ``fftn``
+    and sub-sampling, only the summation order of the transform differs
+    (fp64 round-off level).
     """
-    r_grid = _cell_grid_min_image_r(cell, n_fft, n_max)
-    g_real = _hood_g_real(r_grid, L)
-    n_grid = int(n_fft[0]) * int(n_fft[1]) * int(n_fft[2])
-    return jnp.real(jnp.fft.fftn(g_real)) / n_grid
+    n1, n2, n3 = (int(x) for x in n_fft)
+    t1, t2, t3 = (int(x) for x in target_shape)
+    # Signed target frequencies as indices of the n_fft transform (identity when n == t).
+    i1 = _fft_int_freqs(t1) % n1
+    i2 = _fft_int_freqs(t2) % n2
+    i3 = _fft_int_freqs(t3) % n3
+    plane = n2 * n3
+    slab_rows = max(1, _MIN_IMAGE_CHUNK // plane)
+    slab_nodes = slab_rows * plane
+
+    # Host-side staging keeps every jnp operand at one of two shapes (full
+    # and last slab), so the eager ops compile once instead of once per
+    # chunk/slab overlap. The (n1, t2, t3) target columns are written into
+    # one preallocated buffer; no whole-grid array exists at any point.
+    g_x_kk = np.empty((n1, t2, t3), dtype=np.complex128)
+    x_done = 0
+
+    def _keep_slab(r_slab: npt.NDArray[np.float64]) -> None:
+        nonlocal x_done
+        rows = r_slab.shape[0] // plane
+        g_slab = _hood_g_real(jnp.asarray(r_slab), L).reshape(rows, n2, n3)
+        g_slab_G = jnp.fft.fft2(g_slab, axes=(1, 2))
+        g_x_kk[x_done : x_done + rows] = np.asarray(g_slab_G[:, i2[:, None], i3[None, :]])
+        x_done += rows
+
+    # A fresh staging array per slab: it is handed to jnp and never written again.
+    r_slab = np.empty(slab_nodes, dtype=np.float64)
+    filled = 0
+    for r_chunk in _min_image_r_chunks(cell, n_fft, n_max):
+        r_host = np.asarray(r_chunk)
+        pos = 0
+        while pos < r_host.shape[0]:
+            take = min(slab_nodes - filled, r_host.shape[0] - pos)
+            r_slab[filled : filled + take] = r_host[pos : pos + take]
+            filled += take
+            pos += take
+            if filled == slab_nodes:
+                _keep_slab(r_slab)
+                r_slab = np.empty(slab_nodes, dtype=np.float64)
+                filled = 0
+    if filled:
+        # The last slab holds the remaining whole x-rows (n1 n2 n3 is a multiple of n2 n3).
+        _keep_slab(r_slab[:filled])
+
+    g_kkk = jnp.fft.fft(jnp.asarray(g_x_kk), axis=0)[i1]
+    n_grid = n1 * n2 * n3
+    return jnp.real(g_kkk) / n_grid
 
 
 def _extrapolate_g_G(
@@ -391,27 +624,20 @@ def _extrapolate_g_G(
     order for the ``C^1`` function ``g`` is not obvious a priori, so the
     discrepancy is reported rather than a rate being presumed.
 
-    The coarser grids' coefficients are sub-sampled onto the target
-    frequency set by index, which is exact: the ``2N`` grid contains
-    every frequency of the ``N`` grid.
+    The finer grids' coefficients are taken on the target frequency set
+    by index, which is exact: the ``2N`` and ``4N`` grids contain every
+    frequency of the ``N`` grid. :py:func:`_g_G_on_grid` forms only those
+    ``N1 N2 N3`` frequencies, so no whole ``4N`` grid is held (issue #1073).
     """
     n1, n2, n3 = (int(x) for x in grid_shape)
 
-    def sub_sample(arr: jax.Array, factor: int) -> jax.Array:
-        """Pick the frequencies of the target grid out of a ``factor * N`` grid."""
-        i1 = _fft_int_freqs(n1) % (factor * n1)
-        i2 = _fft_int_freqs(n2) % (factor * n2)
-        i3 = _fft_int_freqs(n3) % (factor * n3)
-        return arr[jnp.ix_(i1, i2, i3)]
-
     def timed_level(factor: int) -> jax.Array:
-        """``g_G`` on the ``factor * N`` grid, with one progress line per level."""
+        """``g_G`` of the ``factor * N`` grid on the target frequencies, with one progress line per level."""
         shape = (factor * n1, factor * n2, factor * n3)
         t0 = time.perf_counter()
-        g = _g_G_on_grid(cell, shape, L, n_max)
-        g = g if factor == 1 else sub_sample(g, factor)
+        g = _g_G_on_grid(cell, shape, (n1, n2, n3), L, n_max)
         g.block_until_ready()
-        logger.info(f"  MPC setup: g_G on the {factor}N grid {shape} done in {time.perf_counter() - t0:.1f} sec.")
+        logger.info(jsonl.MPC_SETUP_STEP(step=f"g_G on the {factor}N grid {shape}", time_sec=time.perf_counter() - t0))
         return g
 
     g1 = timed_level(1)
@@ -501,8 +727,9 @@ def build_mpc_data(
         cutoff_ha: Reciprocal kinetic-energy cutoff, Hartree. CASINO
             ``mpc_cutoff`` / QMCPACK ``cutoff``; both default to 30.
         grid: ``"auto"`` resolves from ``cutoff_ha``, or an explicit
-            ``(N1, N2, N3)``. An explicit grid only sets the tabulation and
-            must still be fine enough for the retained ``G`` set.
+            ``(N1, N2, N3)`` of positive even integers. An explicit grid only
+            sets the tabulation and must hold every vector of the retained
+            ``G`` set (see :py:func:`_validate_grid_covers_cutoff_sphere`).
         frozen_overlap: Forwarded to the natural-orbital density.
         comm: Optional MPI communicator whose ranks all hold the same
             ``hamiltonian_data`` (a sampler's per-twist sampling comm). With
@@ -518,14 +745,25 @@ def build_mpc_data(
     Raises:
         ValueError: If ``cutoff_ha`` is not a positive finite real scalar.
             Every rank of ``comm`` checks its own argument before the build.
+            Also if ``cutoff_ha`` is below ``0.5 * |G_min|^2`` of the cell
+            (``G_min`` the shortest non-zero reciprocal lattice vector), so
+            that no ``G != 0`` vector is kept; ``|G_min|^2`` is taken from the
+            tabulation grid's own ``|G|^2``, the array the cutoff mask uses, so
+            a cutoff equal to the stated minimum keeps the first shell. With a
+            multi-rank ``comm`` this is raised on rank 0 and reported on the
+            other ranks. Also if an explicit ``grid`` has an entry that is not
+            a positive even integer (checked on every rank), or does not hold
+            every vector of the cutoff sphere (checked with the cell, on rank 0).
     """
     _validate_mpc_cutoff(cutoff_ha)
+    if not isinstance(grid, str):
+        _validate_explicit_grid(grid)
     if comm is None or comm.Get_size() == 1:
         return _build_mpc_data_local(hamiltonian_data, cutoff_ha, grid, frozen_overlap)
 
     t0 = time.perf_counter()
     rank = comm.Get_rank()
-    logger.info(f"MPC setup: building the tables on rank 0 and broadcasting them to {comm.Get_size()} ranks.")
+    logger.info(jsonl.MPC_SETUP_BROADCAST(broadcast_ranks=comm.Get_size()))
     built: MPC_data | None = None
     header = None
     failure: Exception | None = None
@@ -584,7 +822,7 @@ def build_mpc_data(
             cutoff_ha=float(header["cutoff_ha"]),
             f_G_discrepancy=float(header["f_G_discrepancy"]),
         )
-    logger.info(f"MPC setup: done in {time.perf_counter() - t0:.1f} sec.")
+    logger.info(jsonl.MPC_SETUP_DONE(total_time_sec=time.perf_counter() - t0))
     return result
 
 
@@ -611,22 +849,22 @@ def _build_mpc_data_local(
             raise ValueError(f"grid must be 'auto' or a (N1, N2, N3) tuple, got {grid!r}.")
         grid_shape = resolve_grid_shape(cell_np, cutoff_ha)
     else:
-        grid_shape = (int(grid[0]), int(grid[1]), int(grid[2]))
+        grid_shape = _validate_explicit_grid(grid)
+        _validate_grid_covers_cutoff_sphere(cell_np, grid_shape, cutoff_ha)
     n1, n2, n3 = grid_shape
     n_grid = n1 * n2 * n3
 
     cell = structure_data._cell_jnp.astype(jnp.float64)
+    # The first-shell check runs on the same |G|^2 array the cutoff mask below uses (issue #1062).
+    g_norm, g2 = _reciprocal_vectors(cell, grid_shape)
+    _validate_mpc_cutoff_retains_first_shell(g2, grid_shape, cutoff_ha)
     volume = jnp.abs(_det_3x3(cell))
     n_max = structure_data._n_max
 
-    logger.info(
-        f"MPC setup: cutoff = {float(cutoff_ha)} Ha, grid = {grid_shape}, n_max = {int(n_max)}; "
-        "g_G is extrapolated from the N, 2N and 4N grids."
-    )
+    logger.info(jsonl.MPC_SETUP_GRID(cutoff=float(cutoff_ha), grid=grid_shape, n_max=int(n_max)))
 
     # -- f_G = g_G + h_G ------------------------------------------------
     g_G, discrepancy = _extrapolate_g_G(cell, grid_shape, L, n_max)
-    g_norm, g2 = _reciprocal_vectors(cell, grid_shape)
     h_G = _hood_h_G(g_norm, L, volume)
     f_G = g_G + h_G
     f_0 = f_G[0, 0, 0]
@@ -695,7 +933,7 @@ def _build_mpc_data_local(
     rho_flat = rho_flat * (jnp.asarray(n_electron, dtype=jnp.float64) / (jnp.sum(rho_flat) * dV))
     rho_grid = rho_flat.reshape(n1, n2, n3)
     rho_grid.block_until_ready()
-    logger.info(f"  MPC setup: trial density on the {grid_shape} grid done in {time.perf_counter() - t_density:.1f} sec.")
+    logger.info(jsonl.MPC_SETUP_STEP(step=f"trial density on the {grid_shape} grid", time_sec=time.perf_counter() - t_density))
 
     # rho_{A,G} in the same convention as f_G: (1/N_grid) sum_nodes rho e^{iGr}.
     # This makes rho_{A,0} = <rho> = N_e / Omega exactly.
@@ -713,7 +951,9 @@ def _build_mpc_data_local(
     # finer than the sphere needs, so without this mask the corners of the
     # reciprocal box would enter the sum and the answer would depend on the
     # tabulation grid rather than on ``cutoff_ha`` alone.
-    K_G = jnp.where(0.5 * g2 <= float(cutoff_ha), K_G, 0.0)
+    # The bound carries the round-off margin of ``_cutoff_sphere_threshold_ha``,
+    # the same one the first-shell check above used (issue #1062).
+    K_G = jnp.where(0.5 * g2 <= _cutoff_sphere_threshold_ha(cutoff_ha), K_G, 0.0)
 
     # V_LR(r) = Omega sum_G K_G rho_G e^{-iGr}. ``ifftn`` carries
     # e^{+iGr} and a 1/N_grid factor; both rho and V_LR are real and the

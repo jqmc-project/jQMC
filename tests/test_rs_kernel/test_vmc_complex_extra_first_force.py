@@ -27,14 +27,7 @@ displaces every ``Structure_data.positions`` leaf of the Hamiltonian pytree toge
 reference differentiates the quantities themselves and uses no Rust code and no analytic
 force formula. In full precision the same reference agrees with a fourth-order central
 finite difference of the same quantities to 1.2e-10 (recorded in issue #75); it is not
-repeated here because mixed precision has no finite-difference verdict.
-
-Precision scope (#163): the independent AD statements below apply in full at the strict budget.
-Mixed evaluates only the native analytical quantities against the identical native route rebuilt
-in full. Both policies load fresh Hamiltonians from the same full-precision serialized physical
-input and use identical deterministic coordinates. Each homogeneous parameter block meets the
-central fidelity budget and rejects an out-of-budget mixed perturbation. No native precision
-zone is promoted and no mixed case is skipped.
+repeated here. The independent AD statements below apply at the strict budget.
 """
 
 # Copyright (C) 2024- Kosuke Nakano
@@ -77,12 +70,7 @@ import numpy as np
 import pytest
 
 import jqmc_rs
-from jqmc._setting import get_tolerance_mixed_fidelity
-from tests._precision_fidelity import mixed_fidelity_blocks, mixed_vs_full, out_of_budget_mixed_block
-from tests.test_rs_kernel._native_precision_fidelity import (
-    full_source_hamiltonian_factory,
-)
-from jqmc._precision import get_tolerance_min, precision_policy_snapshot, is_mixed_precision_enabled
+from jqmc._precision import get_tolerance_min
 from jqmc.atomic_orbital import (
     AOs_bspline_complex_data,
     AOs_composite_data,
@@ -93,11 +81,6 @@ from jqmc.jqmc_mcmc import _NV_BASE_MESH, Nv_default, _geminal_inv_batched
 from jqmc.structure import Structure_data
 from jqmc.wavefunction import evaluate_ln_wavefunction
 from tests.test_rs_kernel._rs_fixtures import rs_ham
-
-
-def assert_parameter_derivative_mixed_fidelity(mixed, full, atol, rtol):
-    """Bind the central block norm directly to this module source."""
-    assert np.abs(mixed - full).max() <= atol + rtol * np.abs(full).max()
 
 
 jax.config.update("jax_enable_x64", True)
@@ -208,7 +191,7 @@ def _native_derivative_outputs(ham, r_up, r_dn):
     geminal_inv = np.asarray(
         _geminal_inv_batched(geminal, jnp.asarray(r_up)[None], jnp.asarray(r_dn)[None])[1], dtype=np.complex128
     )
-    ctx = jqmc_rs.build_obs_ctx(geminal, jastrow, coulomb, True, True, True, precision_policy=precision_policy_snapshot())
+    ctx = jqmc_rs.build_obs_ctx(geminal, jastrow, coulomb, True, True, True)
     ctx_pulay = ctx.grad_ln_psi_pbc_complex_batch(r_up[None], r_dn[None], geminal_inv)
     ctx_hf = ctx.grad_e_L_pbc_complex_batch(r_up[None], r_dn[None], _WEIGHTS, _GRID[None], geminal_inv)
 
@@ -236,47 +219,6 @@ def _native_derivative_outputs(ham, r_up, r_dn):
 @pytest.mark.gdd_electron_configuration(mode="required", position_source="seeded-random")
 def test_vmc_complex_composite_forces_match_ad_in_both_child_orders(pattern, order):
     """Native complex VMC Pulay / HF forces equal AD of Re ln Psi / Re e_L for (pGTO, extra) and (extra, pGTO)."""
-    if is_mixed_precision_enabled():
-        entry_liveness = get_tolerance_min(_ZONES, "medium")
-
-        def analytical(fresh):
-            r_up, r_dn = _configuration(fresh)
-            values = _native_derivative_outputs(fresh, r_up, r_dn)
-            nuclear_shape = np.asarray(fresh.structure_data.positions).shape
-            expected_shapes = {
-                "Pulay dR (free kernel)": nuclear_shape,
-                "Pulay dR (driver ctx)": nuclear_shape,
-                "HF dR (free kernel)": nuclear_shape,
-                "HF dR (driver ctx)": nuclear_shape,
-                "HF dr_up (free kernel)": r_up.shape,
-                "HF dr_up (driver ctx)": r_up.shape,
-                "HF dr_dn (free kernel)": r_dn.shape,
-                "HF dr_dn (driver ctx)": r_dn.shape,
-            }
-            assert set(values) == set(expected_shapes), values.keys()
-            live_atol, live_rtol = entry_liveness
-            for name, value in values.items():
-                assert value.shape == expected_shapes[name], (name, value.shape, expected_shapes[name])
-                assert np.all(np.isfinite(value)), (name, value)
-                assert np.max(np.abs(value)) > live_atol + live_rtol * np.max(np.abs(value)), (name, value)
-            return values
-
-        factory = full_source_hamiltonian_factory(lambda: _hamiltonian(pattern, order))
-        mixed, full = mixed_vs_full(
-            factory,
-            analytical,
-            configure_native=jqmc_rs.configure_native_precision,
-            native_policy_snapshot=jqmc_rs.native_precision_support,
-        )
-        blocks = mixed_fidelity_blocks(mixed, full)
-        atol, rtol = get_tolerance_mixed_fidelity("parameter_derivative")
-        for mixed_block, full_block in blocks:
-            assert_parameter_derivative_mixed_fidelity(mixed_block, full_block, atol, rtol)
-        mutated = out_of_budget_mixed_block(*blocks[0], atol=atol, rtol=rtol)
-        with pytest.raises(AssertionError):
-            assert_parameter_derivative_mixed_fidelity(mutated, blocks[0][1], atol, rtol)
-        return
-
     ham = _hamiltonian(pattern, order)
     r_up, r_dn = _configuration(ham)
     wf = ham.wavefunction_data

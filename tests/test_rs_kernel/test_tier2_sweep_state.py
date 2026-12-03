@@ -232,24 +232,20 @@ def test_driver_seed_keeps_far_electron_ratios_exact(monkeypatch, seed):
     near enough that the fp64 rank-1 arithmetic itself stays exact to strict). The
     second determinant ratio must equal the exact ratio of two fresh native
     geminals. The rank-1 update keeps any seed-vs-cache difference as an absolute
-    row offset; a JAX-built seed (~3e-7 of max|G| apart under the mixed fp32
-    ``ao_eval`` zone) then dominates the decayed far row, the walker stops
-    following ``|Psi|^2``, runs away, and its fp32 AO row finally underflows to an
-    exactly singular geminal: non-finite ``mo_coefficients`` derivatives and the
-    "SR global centering statistics" failure.
+    row offset; a seed from a different AO evaluation then dominates the decayed far row,
+    the walker stops following ``|Psi|^2``, runs away, and its AO row finally underflows
+    to an exactly singular geminal. The Rust route computes in fp64 only, so this runs
+    in full precision.
     """
-    from jqmc._precision import get_tolerance_min, precision_policy_snapshot
+    from jqmc._precision import get_tolerance_min
     from jqmc.jqmc_mcmc import MCMC, _refresh_running_geminal_inv
 
     monkeypatch.setenv("JQMC_FLAG_RUST_ON_CPU", "1")
     sink = {}
     real_build = jqmc_rs.build_obs_ctx
 
-    def _build(*args, precision_policy, **kwargs):
-        # The native context is built with the explicit policy of
-        # the active precision mode; the spy forwards it explicitly.
-        assert precision_policy == precision_policy_snapshot(), precision_policy
-        return _SweepSeedSpy(real_build(*args, precision_policy=precision_policy, **kwargs), sink)
+    def _build(*args, **kwargs):
+        return _SweepSeedSpy(real_build(*args, **kwargs), sink)
 
     monkeypatch.setattr(jqmc_rs, "build_obs_ctx", _build)
     ham = rs_ham("mol_cart_sd_j12")
@@ -322,7 +318,7 @@ def test_driver_far_seed_keeps_far_electron_ratios_exact(monkeypatch):
     plain thresholded SVD seed drops the far direction (ratio 1.0 against 3.6),
     and such a walker can never move back.
     """
-    from jqmc._precision import get_tolerance_min, precision_policy_snapshot
+    from jqmc._precision import get_tolerance_min
     from jqmc._setting import get_eps
     from jqmc.jqmc_mcmc import MCMC
 
@@ -330,9 +326,8 @@ def test_driver_far_seed_keeps_far_electron_ratios_exact(monkeypatch):
     sink = {}
     real_build = jqmc_rs.build_obs_ctx
 
-    def _build(*args, precision_policy, **kwargs):
-        assert precision_policy == precision_policy_snapshot(), precision_policy
-        return _SweepSeedSpy(real_build(*args, precision_policy=precision_policy, **kwargs), sink)
+    def _build(*args, **kwargs):
+        return _SweepSeedSpy(real_build(*args, **kwargs), sink)
 
     monkeypatch.setattr(jqmc_rs, "build_obs_ctx", _build)
     ham = rs_ham("mol_cart_sd_j12")

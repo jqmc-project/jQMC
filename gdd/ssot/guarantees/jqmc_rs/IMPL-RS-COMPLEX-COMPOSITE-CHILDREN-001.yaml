@@ -1,0 +1,47 @@
+id: IMPL-RS-COMPLEX-COMPOSITE-CHILDREN-001
+kind: implementation
+name: Native complex orbitals preserve every child of an AO composite
+plain_language: >-
+  Twist-periodic orbitals whose AO basis contains any ordered combination of
+  pGTO, plane-wave and B-spline children are parsed as an ordered child list by
+  the native backend. Native complex observables, GFMC measurements, and the
+  production MCMC, GFMC_n and GFMC_t drivers use the complete composite and
+  agree with their XLA references in full precision.
+verdict_methods: [VM-IMPL-BACKEND-PARITY-001]
+required_evidence:
+- verdict_method: VM-IMPL-BACKEND-PARITY-001
+  nodes:
+  - pytest_node: tests/test_rs_kernel/test_composite_children_complex.py::test_composite_complex_observables_match_xla
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {shape: twist_pgto_pgto}
+    - {shape: twist_pgto_x3}
+    - {shape: twist_pw_bspline}
+    - {shape: twist_pw_pgto_bspline}
+    - {shape: twist_bspline_bspline}
+  - pytest_node: tests/test_rs_kernel/test_composite_children_complex.py::test_composite_complex_gfmc_measurement_matches_xla
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {shape: twist_pgto_pgto}
+    - {shape: twist_pgto_x3}
+    - {shape: twist_pw_bspline}
+    - {shape: twist_pw_pgto_bspline}
+    - {shape: twist_bspline_bspline}
+  - pytest_node: tests/test_rs_kernel/test_composite_children_complex.py::test_composite_complex_driver_runs
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {shape: twist_pgto_pgto, driver: MCMC}
+    - {shape: twist_pgto_pgto, driver: GFMC_n}
+    - {shape: twist_pgto_pgto, driver: GFMC_t}
+    - {shape: twist_pgto_x3, driver: MCMC}
+    - {shape: twist_pgto_x3, driver: GFMC_n}
+    - {shape: twist_pgto_x3, driver: GFMC_t}
+    - {shape: twist_pw_bspline, driver: MCMC}
+    - {shape: twist_pw_bspline, driver: GFMC_n}
+    - {shape: twist_pw_bspline, driver: GFMC_t}
+    - {shape: twist_pw_pgto_bspline, driver: MCMC}
+    - {shape: twist_pw_pgto_bspline, driver: GFMC_n}
+    - {shape: twist_pw_pgto_bspline, driver: GFMC_t}
+    - {shape: twist_bspline_bspline, driver: MCMC}
+    - {shape: twist_bspline_bspline, driver: GFMC_n}
+    - {shape: twist_bspline_bspline, driver: GFMC_t}

@@ -53,6 +53,7 @@ import pytest
 from jqmc_workflow.mcmc_workflow import MCMC_Workflow
 from jqmc_workflow.state import WorkflowStatus, add_job
 from jqmc_workflow.workflow import Container, FileFrom, ValueFrom
+from tests.test_jqmc_workflow._jqmc_output_records import write_jqmc_run, write_tool_record
 
 pytestmark = [pytest.mark.with_chdir]
 
@@ -137,7 +138,8 @@ class TestMCMCPostprocessCommand:
         def fake_run(cmd, **kwargs):
             captured["cmd"] = cmd
             captured["kwargs"] = kwargs
-            return SimpleNamespace(stdout="E = -5.0 +- 0.001 Ha.\n")
+            write_tool_record(kwargs["cwd"], "mcmc compute-energy", energy=-5.0, energy_error=0.001)
+            return SimpleNamespace(stdout="")
 
         monkeypatch.setattr("jqmc_workflow.mcmc_workflow.subprocess.run", fake_run)
         workflow = MCMC_Workflow(hamiltonian_file="hamiltonian_data.h5")
@@ -155,6 +157,21 @@ class TestMCMCPostprocessCommand:
         ]
         assert captured["kwargs"]["cwd"] == str(tmp_path)
 
+    @pytest.mark.light
+    @pytest.mark.parametrize("appended", [[], ["mcmc compute-energy"] * 2, ["lrdmc compute-energy"]])
+    def test_compute_energy_requires_exactly_its_own_new_record(self, tmp_path, monkeypatch, appended):
+        """The result is the one record this invocation appended; anything else fails red."""
+        write_tool_record(tmp_path, "mcmc compute-energy", energy=-1.0, energy_error=0.1)
+
+        def fake_run(cmd, **kwargs):
+            for command in appended:
+                write_tool_record(kwargs["cwd"], command, energy=-5.0, energy_error=0.001)
+            return SimpleNamespace(stdout="E = -5.0 +- 0.001 Ha.\n")
+
+        monkeypatch.setattr("jqmc_workflow.mcmc_workflow.subprocess.run", fake_run)
+        with pytest.raises(RuntimeError, match="jqmc-tool mcmc compute-energy"):
+            MCMC_Workflow()._compute_energy("restart.h5", str(tmp_path))
+
 
 class TestMCMCResumeBehaviour:
     """can_resume_after_completed allows continuation when target_error not met."""
@@ -171,7 +188,7 @@ class TestMCMCResumeBehaviour:
     def test_fixed_step_relaunch_rejects_poisoned_fetched_step_before_submission(self, tmp_path):
         """A fetched NaN result must fail before the next continuation is submitted."""
         (tmp_path / "restart.h5").touch()
-        (tmp_path / "mcmc_1.out").write_text("Program ends\n", encoding="utf-8")
+        write_jqmc_run(tmp_path, "mcmc_1.toml")
         add_job(
             str(tmp_path),
             "mcmc_1.toml",
@@ -201,7 +218,7 @@ class TestMCMCResumeBehaviour:
         """A fetched step without an estimate must not reuse the preceding step's energy."""
         (tmp_path / "restart.h5").touch()
         for step in (1, 2):
-            (tmp_path / f"mcmc_{step}.out").write_text("Program ends\n", encoding="utf-8")
+            write_jqmc_run(tmp_path, f"mcmc_{step}.toml")
             add_job(
                 str(tmp_path),
                 f"mcmc_{step}.toml",
@@ -242,7 +259,7 @@ class TestMCMCResumeBehaviour:
     def test_fixed_step_relaunch_validates_finite_fetched_step_then_continues(self, tmp_path):
         """A finite fetched result is validated before the next fixed-step run."""
         (tmp_path / "restart.h5").touch()
-        (tmp_path / "mcmc_1.out").write_text("Program ends\n", encoding="utf-8")
+        write_jqmc_run(tmp_path, "mcmc_1.toml")
         add_job(
             str(tmp_path),
             "mcmc_1.toml",

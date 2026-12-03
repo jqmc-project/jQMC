@@ -1,13 +1,13 @@
-"""Cost-bounded MO orthonormality diagnostic of ``Hamiltonian_data.sanity_check`` (issue #247).
+"""Cost-bounded MO orthonormality check of ``Hamiltonian_data.sanity_check`` (issue #247).
 
-The diagnostic forms ``M = conj(C) S C^T``. A plane-wave leaf has the closed-form
+The check forms ``M = conj(C) S C^T``. A plane-wave leaf has the closed-form
 overlap ``S = V I`` (complex) or a diagonal half-space overlap (real), and a
 periodic composite is the sum of its child blocks, so ``M`` must be formed
 without the ``num_ao x num_ao`` matrix, which would need 1.34 TiB for
 303,144 plane waves. The structured Gram matrix is checked against the
 production dense overlap on small leaves, its allocation is measured with
-``tracemalloc``, a second check of the same orbitals reuses the metrics while
-and still warning.
+``tracemalloc``, and a second check of the same orbitals recomputes the metrics
+and still refuses.
 
 Memory safety of this module: every case that a dense-overlap implementation would
 form as a dense plane-wave overlap is kept below 4,000 functions (a few hundred MB). The
@@ -47,7 +47,6 @@ callback that raises, so a dense implementation fails before allocating anything
 # ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
-import logging
 import tracemalloc
 from pathlib import Path
 
@@ -63,7 +62,7 @@ from jqmc.atomic_orbital import (
     compute_overlap_matrix,
 )
 from jqmc.determinant import SD_data
-from jqmc.hamiltonians import Hamiltonian_data, _warn_mo_orthonormality
+from jqmc.hamiltonians import Hamiltonian_data, _require_mo_orthonormality
 from jqmc.jastrow_factor import Jastrow_data
 from jqmc.molecular_orbital import MOs_data
 from jqmc.trexio_wrapper import read_trexio_file
@@ -74,7 +73,7 @@ from tests.test_jqmc_kernel.test_composite_overlap_blocks import _composite, _pg
 pytestmark = [pytest.mark.light, pytest.mark.without_chdir]
 
 _TREXIO_DIR = Path(__file__).resolve().parents[1] / "trexio_example_files"
-_WARNING_PREFIX = "MOs are not orthonormal"
+_REFUSAL = "MOs are not orthonormal in the AO overlap"
 
 #: case -> (twist fixture, leaf kind)
 _LEAVES = {
@@ -176,7 +175,7 @@ def test_plane_wave_mo_gram_allocates_no_dense_overlap(leaf):
     assert peak < dense_bytes // 16
 
 
-def test_large_plane_wave_hamiltonian_check_is_memory_bounded(caplog):
+def test_large_plane_wave_hamiltonian_check_is_memory_bounded():
     """The MO check of 97,336 plane waves (151 GB as a dense overlap) stays within a few C-sized arrays."""
     aos_data = _plane_wave_leaf(46, complex_valued=True)
     coefficients = _coefficients(4, int(aos_data.num_ao), True)
@@ -189,43 +188,56 @@ def test_large_plane_wave_hamiltonian_check_is_memory_bounded(caplog):
     wavefunction = Wavefunction_data(geminal_data=geminal, jastrow_data=Jastrow_data())
     tracemalloc.start()
     try:
-        with caplog.at_level(logging.WARNING, logger="jqmc"):
-            _warn_mo_orthonormality(wavefunction)
+        # Random coefficients are not orthonormal: the check ran and refused them.
+        with pytest.raises(ValueError, match=_REFUSAL):
+            _require_mo_orthonormality(wavefunction)
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
     assert peak < 8 * coefficients.nbytes
-    # Random coefficients are not orthonormal: the diagnostic ran and warned.
-    messages = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
-    assert any(message.startswith(_WARNING_PREFIX) for message in messages)
 
 
-def _scaled_periodic_hamiltonian():
+def _periodic_hamiltonian(scale):
     structure, _aos, _mos_up, _mos_dn, geminal, coulomb = read_trexio_file(
         str(_TREXIO_DIR / "H4_pbc_ae_cart.h5"), store_tuple=True
     )
-    scale = np.sqrt(abs(np.linalg.det(np.asarray(structure.cell))))
+    if scale == "sqrt-volume":
+        scale = np.sqrt(abs(np.linalg.det(np.asarray(structure.cell))))
     mos_up = geminal.orb_data_up_spin.replace(mo_coefficients=scale * np.asarray(geminal.orb_data_up_spin.mo_coefficients))
     scaled = SD_data.build(num_electron_up=geminal.num_electron_up, num_electron_dn=geminal.num_electron_dn, mos_up=mos_up)
     wavefunction = Wavefunction_data(geminal_data=scaled, jastrow_data=Jastrow_data())
     return Hamiltonian_data(structure_data=structure, coulomb_potential_data=coulomb, wavefunction_data=wavefunction)
 
 
-def test_second_check_of_the_same_orbitals_reuses_the_metrics_and_still_warns(monkeypatch, tmp_path, caplog):
-    """HDF5 load and the later driver check share the overlap work; each check still warns per spin channel."""
+def test_second_check_of_the_same_orbitals_recomputes_the_metrics_and_still_refuses(monkeypatch, tmp_path):
+    """HDF5 load and the later driver check each compute the overlap; a refused set is refused again by each check.
+
+    An orthonormal H4 Gamma Hamiltonian is loaded from HDF5 and checked again
+    on the same object (as MCMC / GFMC initialization does): the second check
+    calls ``compute_overlap_matrix`` as often as the load. A sqrt(Omega)-scaled
+    copy is refused by two checks of the same object with identical messages,
+    each check computing the overlap as often as the other.
+    """
     path = tmp_path / "hamiltonian_data.h5"
-    _scaled_periodic_hamiltonian().save_to_hdf5(str(path))
+    _periodic_hamiltonian(1.0).save_to_hdf5(str(path))
     calls = []
     production_overlap = hamiltonians.compute_overlap_matrix
     monkeypatch.setattr(hamiltonians, "compute_overlap_matrix", lambda aos: calls.append(id(aos)) or production_overlap(aos))
-    with caplog.at_level(logging.WARNING, logger="jqmc"):
-        loaded = Hamiltonian_data.load_from_hdf5(str(path))
-        first_warnings = [r for r in caplog.records if r.getMessage().startswith(_WARNING_PREFIX)]
-        first_calls = len(calls)
-        caplog.clear()
-        loaded.sanity_check()  # the check MCMC / GFMC run on the loaded object
-        second_warnings = [r for r in caplog.records if r.getMessage().startswith(_WARNING_PREFIX)]
+    loaded = Hamiltonian_data.load_from_hdf5(str(path))
+    first_calls = len(calls)
+    loaded.sanity_check()  # the check MCMC / GFMC run on the loaded object
     assert first_calls >= 1
-    assert len(calls) == first_calls
-    assert len(first_warnings) == 2
-    assert [r.getMessage() for r in second_warnings] == [r.getMessage() for r in first_warnings]
+    assert len(calls) == 2 * first_calls
+
+    scaled = _periodic_hamiltonian("sqrt-volume")
+    calls.clear()
+    messages = []
+    for _ in range(2):
+        with pytest.raises(ValueError, match=_REFUSAL) as raised:
+            scaled.sanity_check()
+        messages.append(str(raised.value))
+        if len(messages) == 1:
+            first_calls = len(calls)
+    assert first_calls >= 1
+    assert len(calls) == 2 * first_calls
+    assert messages[0] == messages[1]

@@ -224,6 +224,35 @@ def _mos(orbital, seed: int):
     return MOs_data.build(aos_data=orbital, mo_coefficients=coefficients)
 
 
+def _orthonormal_mos(orbital, seed: int):
+    """Geminal MOs: the rows of :func:`_mos`, made orthonormal in the AO overlap of ``orbital``.
+
+    Every MO set used by a geminal is stored orthonormal in its AO overlap. The
+    fixture constructs them so itself (a NumPy Loewdin step of the rows' own
+    Gram matrix, ``tests/_orthonormal_fixture_mos.py``); the row span is kept.
+    """
+    from tests._orthonormal_fixture_mos import ao_overlap, loewdin_rows
+
+    mos = _mos(orbital, seed)
+    return mos.replace(mo_coefficients=loewdin_rows(mos.mo_coefficients, ao_overlap(orbital)))
+
+
+def _canonical_open_shell_lambda(paired, unpaired, overlap, time_reversal: bool):
+    """NumPy construction of the open-shell canonical form of a pairing matrix.
+
+    In the orbitals with overlap ``S``: the unpaired columns ``U`` are made
+    S-orthonormal by a Loewdin step, ``U <- U (U^H S U)^{-1/2}``, and the paired
+    block ``L`` is projected off them, ``L <- L - P L Q^H`` with
+    ``P = U U^H S`` and ``Q = P`` with time reversal, ``Q = 1`` without.
+    """
+    overlap = 0.5 * (overlap + overlap.conj().T)
+    w, v = np.linalg.eigh(unpaired.conj().T @ overlap @ unpaired)
+    unpaired = unpaired @ (v / np.sqrt(w)) @ v.conj().T
+    projector = unpaired @ unpaired.conj().T @ overlap
+    right = projector if time_reversal else np.eye(paired.shape[1])
+    return paired - projector @ paired @ right.conj().T, unpaired
+
+
 def build_canonical_hamiltonian(pattern_id: str):
     """Construct one requested pattern; positions and certification belong to callers."""
     from jqmc.coulomb_potential import Coulomb_potential_data, build_ewald_data
@@ -238,6 +267,8 @@ def build_canonical_hamiltonian(pattern_id: str):
     )
     from jqmc.structure import Structure_data
     from jqmc.wavefunction import Wavefunction_data
+
+    from tests._pairing_matrix_norm import normalized_pairing, orbital_gram
 
     signature = canonical_signature(pattern_id)
     det, jas, electrons = (signature[key] for key in ("determinant", "jastrow", "electrons"))
@@ -293,17 +324,34 @@ def build_canonical_hamiltonian(pattern_id: str):
         down = _orbital(down_signature, structure, variant=1)
         down = down.with_negated_k() if hasattr(down, "with_negated_k") else down
     if det["representation"] == "MO":
-        up = _mos(up, 321)
-        down = up.replace(aos_data=down, mo_coefficients=np.conj(up.mo_coefficients)) if restricted else _mos(down, 654)
+        up = _orthonormal_mos(up, 321)
+        down = (
+            up.replace(aos_data=down, mo_coefficients=np.conj(up.mo_coefficients))
+            if restricted
+            else _orthonormal_mos(down, 654)
+        )
     if det["kind"] == "SD":
         geminal = SD_data.build(num_electron_up=n_up, num_electron_dn=n_dn, mos_up=up, mos_dn=down, time_reversal=restricted)
     elif det["kind"] == "AGPn":
+        # An open shell is constructed in the open-shell canonical form: the
+        # unpaired columns select the last n_up - n_dn natural orbitals, whose
+        # occupation is zero.
+        n_unpaired = n_up - n_dn
+        occupations = np.asarray([1.0, 0.8, 0.3, 0.15])
+        unpaired = None
+        if n_unpaired:
+            occupations[occupations.size - n_unpaired :] = 0.0
+            unpaired = np.zeros((occupations.size, n_unpaired), dtype=np.asarray(up.mo_coefficients).dtype)
+            unpaired[occupations.size - n_unpaired + np.arange(n_unpaired), np.arange(n_unpaired)] = 1.0
         geminal = AGPn_data.build(
             num_electron_up=n_up,
             num_electron_dn=n_dn,
             mos_up=up,
             mos_dn=down,
-            lambda_diag=np.asarray([1.0, 0.8, 0.3, 0.15]),
+            # Occupations constructed normalized: <G|G> = N_dn in the fixture's own MO Gram
+            # (the zero occupations of the unpaired natural orbitals stay zero).
+            lambda_diag=np.diag(normalized_pairing(np.diag(occupations), 4, n_dn, orbital_gram(up), orbital_gram(down))),
+            lambda_unpaired=unpaired,
             time_reversal=restricted,
         )
     elif det["kind"] == "AGP":
@@ -315,12 +363,26 @@ def build_canonical_hamiltonian(pattern_id: str):
             skew = rng.normal(size=(rank, rank))
             matrix = matrix + 0.02j * (skew - skew.T)
         unpaired = 0.3 * rng.normal(size=(rank, n_up - n_dn))
+        if n_up != n_dn:
+            # Constructed in the open-shell canonical form, in the overlap of the
+            # orbitals the pairing matrix is written in.
+            from jqmc.atomic_orbital import compute_overlap_matrix
+
+            if det["representation"] == "MO":
+                c_up = np.asarray(up.mo_coefficients)
+                overlap = c_up.conj() @ np.asarray(compute_overlap_matrix(up.aos_data)) @ c_up.T
+            else:
+                overlap = np.asarray(compute_overlap_matrix(up))
+            matrix, unpaired = _canonical_open_shell_lambda(matrix, unpaired, overlap, restricted)
         geminal = AGP_data.build(
             num_electron_up=n_up,
             num_electron_dn=n_dn,
             orb_data_up_spin=up,
             orb_data_dn_spin=down,
-            lambda_matrix=np.column_stack((matrix, unpaired)),
+            # Constructed normalized: <G|G> = N_dn in the fixture's own orbital Gram.
+            lambda_matrix=normalized_pairing(
+                np.column_stack((matrix, unpaired)), rank, n_dn, orbital_gram(up), orbital_gram(down)
+            ),
             time_reversal=restricted,
         )
     else:
@@ -350,8 +412,6 @@ def build_canonical_hamiltonian(pattern_id: str):
         from jqmc.jastrow_factor import _phase_free_j3_orbitals
 
         j3_orbital = _orbital(jas["j3_orbital_signature"], structure)
-        if jas["j3_representation"] == "MO":
-            j3_orbital = _mos(j3_orbital, 963)
         # Complex storage is a kernel-coverage axis, not permission to
         # attach the determinant's Bloch twist to the common Jastrow basis.
         j3_orbital = _phase_free_j3_orbitals(j3_orbital)

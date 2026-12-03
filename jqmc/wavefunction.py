@@ -43,7 +43,6 @@ See :mod:`jqmc._precision` for details.
 # POSSIBILITY OF SUCH DAMAGE.
 
 # python modules
-import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass
 from logging import getLogger
@@ -78,15 +77,19 @@ from .determinant import (
     Geminal_data,
     _advance_det_candidate_mesh_state,
     _advance_grads_laplacian_ln_Det_streaming_state,
+    _compute_det_ratio_from_slogdet_debug,
+    _compute_grads_and_laplacian_ratio_Det,
+    _compute_grads_and_laplacian_ratio_Det_fast,
     _compute_ratio_determinant_from_winv_state,
     _compute_ratio_determinant_part_split_spin,
+    _compute_slogdet_geminal_all_elements_debug,
     _init_det_candidate_mesh_state,
     _init_det_winv_state,
     _init_grads_laplacian_ln_Det_streaming_state,
     compute_det_geminal_all_elements,
+    compute_det_ratio_geminal_all_elements,
     compute_geminal_all_elements,
     compute_grads_and_laplacian_ln_Det,
-    compute_grads_and_laplacian_ln_Det_fast,
     compute_ln_det_geminal_all_elements,
     compute_ln_det_geminal_all_elements_fast,
 )
@@ -141,7 +144,7 @@ jax.config.update("jax_enable_x64", True)
 
 def _get_aos_data(orb_data: AOs_base_data | MOs_data) -> AOs_base_data:
     """Extract the underlying AOs_*_data from orb_data (AO or MO)."""
-    if isinstance(orb_data, (AOs_sphe_gto_data, AOs_cart_gto_data)):
+    if isinstance(orb_data, AOs_base_data):
         return orb_data
     if isinstance(orb_data, MOs_data):
         return orb_data.aos_data
@@ -255,7 +258,7 @@ StateToken: TypeAlias = tuple[str, int]
 ParameterField: TypeAlias = Literal["real", "complex"]
 DerivativePolicy: TypeAlias = Literal["direct_real", "holomorphic", "wirtinger_pair"]
 SynchronizationScope: TypeAlias = Literal["sampler", "world"]
-TangentKind: TypeAlias = Literal["euclidean", "linear_tie", "s_stiefel_rows"]
+TangentKind: TypeAlias = Literal["euclidean", "linear_tie", "s_stiefel_rows", "s_horizontal_rows"]
 _KineticElements: TypeAlias = tuple[jax.Array, jax.Array]
 
 
@@ -300,9 +303,30 @@ def _normalized_hermitian_backward_error(matrix: np.ndarray) -> float:
 
 
 def _normalized_inverse_backward_error(sqrt: np.ndarray, inv_sqrt: np.ndarray) -> float:
+    r"""Return ``||A B - I|| / (||A|| ||B||)`` for ``A = S^{1/2}``, ``B = S^{-1/2}``.
+
+    The normalization is normwise because the error of an eigh-built pair is
+    normwise (issue #1283).  With ``V`` the computed eigenvectors
+    (``||V^H V - I|| = O(u)``) and ``L`` the floored spectrum,
+    ``A = fl(V L^{1/2} V^H)`` and ``B = fl(V L^{-1/2} V^H)`` carry errors
+    ``E_A, E_B`` with ``||E_A|| = O(u) ||L^{1/2}||`` and
+    ``||E_B|| = O(u) ||L^{-1/2}||``: an O(u) rotation of the eigenbasis spreads
+    the largest eigenvalue over every entry.  To first order
+    ``fl(A B) - I = E_A B + A E_B + E_mult``, so
+    ``||fl(A B) - I|| <= c(n) u ||A|| ||B||`` with
+    ``||A|| ||B|| = sqrt(cond(L))``.  Divided by ``||A|| ||B||`` the residual
+    is independent of the conditioning and is compared with the gamma_k
+    limit.  The componentwise scale ``|| |A| |B| ||`` only bounds the rounding
+    of the final product; it can be smaller than ``||A|| ||B||`` by up to
+    ``sqrt(cond(L))``, so for a near-singular overlap round-off alone would
+    decide the check.  The inf-norm used here differs from the 2-norm of the
+    derivation by norm-equivalence factors of the dimension, which ``c(n)``
+    absorbs.  A pair that is not mutually inverse beyond round-off is still
+    refused.
+    """
     identity = np.eye(sqrt.shape[0], dtype=np.result_type(sqrt.dtype, inv_sqrt.dtype))
     residual = sqrt @ inv_sqrt - identity
-    scale = max(1.0, float(np.linalg.norm(np.abs(sqrt) @ np.abs(inv_sqrt), ord=np.inf)))
+    scale = max(1.0, float(np.linalg.norm(sqrt, ord=np.inf)) * float(np.linalg.norm(inv_sqrt, ord=np.inf)))
     return float(np.linalg.norm(residual, ord=np.inf)) / scale
 
 
@@ -352,25 +376,73 @@ def _build_s_stiefel_metric_factors(overlap: npt.ArrayLike) -> tuple[np.ndarray,
     return sqrt, inv_sqrt
 
 
-_S_STIEFEL_METRIC_CACHE: dict[int, tuple[weakref.ReferenceType, tuple[np.ndarray, np.ndarray]]] = {}
+#: MO-coefficient blocks and the geminal attribute holding their orbitals.
+_ORBITAL_TANGENT_MO_BLOCKS = {"mo_coefficients_up": "orb_data_up_spin", "mo_coefficients_dn": "orb_data_dn_spin"}
 
 
-def _s_stiefel_metric_factors_for_aos(aos_data: AOs_base_data) -> tuple[np.ndarray, np.ndarray]:
-    key = id(aos_data)
-    cached = _S_STIEFEL_METRIC_CACHE.get(key)
-    if cached is not None and cached[0]() is aos_data:
-        return cached[1]
-    factors = _build_s_stiefel_metric_factors(np.asarray(compute_overlap_matrix(aos_data)))
+def with_orbital_tangent_metrics(
+    wavefunction_data: "Wavefunction_data",
+    blocks: Sequence["VariationalParameterBlock"],
+) -> list["VariationalParameterBlock"]:
+    r"""Return ``blocks`` with the row tangent of their MO-coefficient blocks.
 
-    def _drop(
-        _reference: weakref.ReferenceType[object],
-        *,
-        cache_key: int = key,
-    ) -> None:
-        _S_STIEFEL_METRIC_CACHE.pop(cache_key, None)
+    For each ``mo_coefficients_up`` / ``mo_coefficients_dn`` block the metric
+    factors ``S^{1/2}`` and ``S^{-1/2}`` are built from
+    :py:func:`compute_overlap_matrix` of the current AO leaf of that spin
+    channel of ``wavefunction_data``; the dn block uses the up factors when
+    both channels share the same AO leaf object. The tangent kind follows the
+    geminal type:
 
-    _S_STIEFEL_METRIC_CACHE[key] = (weakref.ref(aos_data, _drop), factors)
-    return factors
+    * :class:`~jqmc.determinant.SD_data`: ``s_horizontal_rows``. A change
+      ``A C`` of the occupied rows that keeps the occupied span multiplies each
+      determinant by a constant only; it has no gradient, and noise would
+      otherwise move the rows along it (a random walk of rotations inside
+      the occupied span, issue #1426), so it is removed from the step. The row stages are ``(N_dn, N_up)`` for the up block of a time-reversal open
+      shell (the paired rows span the dn determinant, so a paired row may not
+      take unpaired rows) and the row count otherwise.
+    * :class:`~jqmc.determinant.AGPn_data`: ``s_stiefel_rows``. A rotation
+      between rows of different occupations changes the geminal.
+
+    Other blocks are returned unchanged. The optimizer calls this once per
+    accepted state, on the blocks of
+    :py:meth:`Wavefunction_data.get_variational_blocks`.
+    """
+    from .determinant import SD_data
+
+    geminal = wavefunction_data.geminal_data
+    factors_by_name: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    published = []
+    for block in blocks:
+        attribute = _ORBITAL_TANGENT_MO_BLOCKS.get(block.name)
+        if attribute is None:
+            published.append(block)
+            continue
+        aos_data = getattr(geminal, attribute).aos_data
+        if (
+            attribute == "orb_data_dn_spin"
+            and "mo_coefficients_up" in factors_by_name
+            and aos_data is geminal.orb_data_up_spin.aos_data
+        ):
+            factors = factors_by_name["mo_coefficients_up"]
+        else:
+            factors = _build_s_stiefel_metric_factors(np.asarray(compute_overlap_matrix(aos_data)))
+        factors_by_name[block.name] = factors
+        if isinstance(geminal, SD_data):
+            rows = int(block.shape[0])
+            paired = int(geminal.num_electron_dn)
+            tied_open_shell = block.name == "mo_coefficients_up" and bool(geminal.time_reversal) and 0 < paired < rows
+            spec = ParameterTangentSpec.s_horizontal_rows(
+                metric_sqrt=factors[0],
+                metric_inv_sqrt=factors[1],
+                row_stages=(paired, rows) if tied_open_shell else (rows,),
+                state_token=block.state_token,
+            )
+        else:
+            spec = ParameterTangentSpec.s_stiefel_rows(
+                metric_sqrt=factors[0], metric_inv_sqrt=factors[1], state_token=block.state_token
+            )
+        published.append(block.replace(tangent_spec=spec))
+    return published
 
 
 @dataclass(frozen=True, eq=False)
@@ -443,6 +515,10 @@ class ParameterTangentSpec:
     metric_inv_sqrt: np.ndarray | None
     linear_tie: LinearTieSpec | None
     state_token: StateToken
+    #: ``s_horizontal_rows`` only: strictly increasing cumulative row ends of
+    #: the row stages; the rows of a stage are kept orthogonal to the rows up
+    #: to its end. ``None`` for every other kind.
+    row_stages: tuple[int, ...] | None = None
 
     @classmethod
     def build(
@@ -453,10 +529,20 @@ class ParameterTangentSpec:
         metric_inv_sqrt: npt.ArrayLike | None,
         linear_tie: LinearTieSpec | None,
         state_token: StateToken,
+        row_stages: Sequence[int] | None = None,
     ) -> "ParameterTangentSpec":
         token = _validate_state_token(state_token)
-        if kind not in ("euclidean", "linear_tie", "s_stiefel_rows"):
+        if kind not in ("euclidean", "linear_tie", "s_stiefel_rows", "s_horizontal_rows"):
             raise ValueError(f"Unknown tangent kind: {kind!r}.")
+        stages: tuple[int, ...] | None = None
+        if kind == "s_horizontal_rows":
+            if row_stages is None:
+                raise ValueError("s_horizontal_rows tangent requires row_stages.")
+            stages = tuple(int(stop) for stop in row_stages)
+            if not stages or stages[0] < 1 or any(b <= a for a, b in zip(stages, stages[1:], strict=False)):
+                raise ValueError(f"row_stages must be positive and strictly increasing; got {tuple(row_stages)!r}.")
+        elif row_stages is not None:
+            raise ValueError(f"row_stages belong to the s_horizontal_rows tangent only, not to {kind!r}.")
         if kind == "euclidean":
             if metric_sqrt is not None or metric_inv_sqrt is not None or linear_tie is not None:
                 raise ValueError("euclidean tangent must not carry metric or linear-tie data.")
@@ -466,13 +552,13 @@ class ParameterTangentSpec:
                 raise ValueError("linear_tie tangent requires exactly one LinearTieSpec.")
             return cls(kind=kind, metric_sqrt=None, metric_inv_sqrt=None, linear_tie=linear_tie, state_token=token)
         if linear_tie is not None or metric_sqrt is None or metric_inv_sqrt is None:
-            raise ValueError("s_stiefel_rows tangent requires both metric square roots and no linear tie.")
+            raise ValueError(f"{kind} tangent requires both metric square roots and no linear tie.")
         sqrt = np.asarray(metric_sqrt)
         inv_sqrt = np.asarray(metric_inv_sqrt)
         if sqrt.ndim != 2 or sqrt.shape[0] != sqrt.shape[1] or inv_sqrt.shape != sqrt.shape:
-            raise ValueError("s_stiefel_rows metric square roots must be same-shape square matrices.")
+            raise ValueError(f"{kind} metric square roots must be same-shape square matrices.")
         if not np.all(np.isfinite(sqrt)) or not np.all(np.isfinite(inv_sqrt)):
-            raise ValueError("s_stiefel_rows metric square roots must be finite.")
+            raise ValueError(f"{kind} metric square roots must be finite.")
         _validate_s_stiefel_metric_factors(sqrt, inv_sqrt)
         return cls(
             kind=kind,
@@ -480,6 +566,7 @@ class ParameterTangentSpec:
             metric_inv_sqrt=_readonly_array(inv_sqrt),
             linear_tie=None,
             state_token=token,
+            row_stages=stages,
         )
 
     @classmethod
@@ -518,6 +605,25 @@ class ParameterTangentSpec:
             state_token=state_token,
         )
 
+    @classmethod
+    def s_horizontal_rows(
+        cls,
+        *,
+        metric_sqrt: npt.ArrayLike,
+        metric_inv_sqrt: npt.ArrayLike,
+        row_stages: Sequence[int],
+        state_token: StateToken,
+    ) -> "ParameterTangentSpec":
+        """Row tangent without the changes of the rows that keep each stage's span (see ``with_orbital_tangent_metrics``)."""
+        return cls.build(
+            kind="s_horizontal_rows",
+            metric_sqrt=metric_sqrt,
+            metric_inv_sqrt=metric_inv_sqrt,
+            linear_tie=None,
+            state_token=state_token,
+            row_stages=row_stages,
+        )
+
 
 def _symmetric_paired_linear_tie(shape: tuple[int, ...], *, n_paired: int) -> LinearTieSpec:
     """Return a real-linear tie for a symmetric paired block plus free columns."""
@@ -553,6 +659,27 @@ def _symmetric_paired_linear_tie(shape: tuple[int, ...], *, n_paired: int) -> Li
         coefficients=np.asarray(coefficients),
         output_size=int(np.prod(shape)),
         coordinate_size=q,
+    )
+
+
+def _spin_shared_linear_tie(n_per_spin: int) -> LinearTieSpec:
+    """Return the real-linear tie of an ``[up, dn]`` block whose two halves are one parameter set.
+
+    Coordinate ``k`` drives storage entries ``k`` (up) and ``n_per_spin + k``
+    (dn) with the same isometric weight as the symmetric off-diagonal pairs of
+    :func:`_symmetric_paired_linear_tie`, so the two halves stay equal after
+    every additive update.
+    """
+    n = int(n_per_spin)
+    if n < 1:
+        raise ValueError(f"spin-shared storage needs at least one value per spin; got {n}.")
+    scale = 1.0 / np.sqrt(2.0)
+    return LinearTieSpec.build(
+        output_indices=np.concatenate([np.arange(n), n + np.arange(n)]),
+        coordinate_indices=np.concatenate([np.arange(n), np.arange(n)]),
+        coefficients=np.full(2 * n, scale),
+        output_size=2 * n,
+        coordinate_size=n,
     )
 
 
@@ -731,13 +858,16 @@ class VariationalParameterBlock:
                 raise ValueError("a real-field linear tie must not introduce imaginary storage directions.")
             if self.field == "complex" and self.derivative_policy != "wirtinger_pair":
                 raise ValueError("a complex linear-tie block requires two-component Wirtinger derivatives.")
-        if self.tangent_spec.kind == "s_stiefel_rows":
+        if self.tangent_spec.kind in ("s_stiefel_rows", "s_horizontal_rows"):
             assert self.tangent_spec.metric_sqrt is not None
             if arr.ndim != 2 or self.tangent_spec.metric_sqrt.shape != (arr.shape[1], arr.shape[1]):
                 raise ValueError(
-                    "s_stiefel_rows requires a two-dimensional row-coefficient block "
+                    f"{self.tangent_spec.kind} requires a two-dimensional row-coefficient block "
                     "whose column count matches the overlap metric."
                 )
+            stages = self.tangent_spec.row_stages
+            if stages is not None and stages[-1] != arr.shape[0]:
+                raise ValueError(f"s_horizontal_rows row_stages {stages} must end at the row count {arr.shape[0]}.")
         if isinstance(self.values, np.ndarray):
             object.__setattr__(self, "values", _readonly_array(self.values))
 
@@ -800,6 +930,24 @@ class VariationalParameterBlock:
             tangent_spec=tangent_spec,
             state_token=state_token,
         )
+
+
+def _implicit_orbitals(orb: object) -> bool:
+    """Whether ``orb`` has no coefficient matrix to re-express: implicit identity MOs or a tiled orbital set."""
+    return isinstance(orb, TiledOrbitalSet_data) or (isinstance(orb, MOs_data) and orb.identity)
+
+
+def _leaves_canonical_form(block: VariationalParameterBlock) -> bool:
+    """Whether an additive step of ``block`` can leave the canonical form of :meth:`Wavefunction_data.canonicalized`."""
+    # MO rows (s_stiefel_rows, s_horizontal_rows), the Gaussian contractions (their norm), the
+    # Gaussian exponents (the AO overlap and the contraction norm), and the
+    # pairing coefficients (the open-shell canonical form of the unpaired
+    # orbitals, and the <G|G> a step changes).
+    return (
+        block.tangent_spec.kind in ("s_stiefel_rows", "s_horizontal_rows")
+        or block.name.endswith(("basis_exp", "basis_coeff"))
+        or block.name in ("lambda_matrix", "lambda_diag", "lambda_unpaired")
+    )
 
 
 @struct.dataclass
@@ -894,6 +1042,7 @@ class Wavefunction_data:
         """
         jastrow_data = self.jastrow_data
         geminal_data = self.geminal_data
+        canonicalize = False
 
         pos = 0
         for block in blocks:
@@ -905,6 +1054,7 @@ class Wavefunction_data:
                 continue
 
             updated_block = block.apply_update(delta_flat, learning_rate=learning_rate)
+            canonicalize = canonicalize or _leaves_canonical_form(block)
 
             # Delegate the mapping from block to internal parameters to
             # Jastrow_data and Geminal_data.
@@ -913,7 +1063,8 @@ class Wavefunction_data:
             if geminal_data is not None:
                 geminal_data = geminal_data.apply_block_update(updated_block)
 
-        return Wavefunction_data(jastrow_data=jastrow_data, geminal_data=geminal_data)
+        updated = Wavefunction_data(jastrow_data=jastrow_data, geminal_data=geminal_data)
+        return updated.canonicalized() if canonicalize else updated
 
     def apply_optimization_updates(
         self,
@@ -926,7 +1077,7 @@ class Wavefunction_data:
 
         ``updates`` must be the complete ordered publication produced from the
         same immutable block snapshot.  All structural checks run before any
-        component update is evaluated; ansatz owners then retract a temporary
+        component update is evaluated; ansatz owners then apply it to a temporary
         candidate, whose invariants are checked before it is returned.
         """
         token = _validate_state_token(expected_state_token)
@@ -962,18 +1113,61 @@ class Wavefunction_data:
 
         jastrow_data = self.jastrow_data
         geminal_data = self.geminal_data
+        canonicalize = False
         for block, delta in zip(published, typed_deltas, strict=True):
             if np.all(delta == 0):
                 continue
             updated_block = block.apply_update(delta.reshape(-1), learning_rate=1.0)
+            canonicalize = canonicalize or _leaves_canonical_form(block)
             if jastrow_data is not None:
                 jastrow_data = jastrow_data.apply_block_update(updated_block)
             if geminal_data is not None:
                 geminal_data = geminal_data.apply_block_update(updated_block)
 
         candidate = Wavefunction_data(jastrow_data=jastrow_data, geminal_data=geminal_data)
+        if canonicalize:
+            candidate = candidate.canonicalized()
         candidate.sanity_check()
         return candidate
+
+    def canonicalized(self) -> "Wavefunction_data":
+        """Return the same wave function in its canonical parametrization.
+
+        * Every stored Gaussian contraction is scaled to ``c^T S_l c = 1``
+          (geminal and J3 leaves, composite children included). Every AO is
+          evaluated with unit norm for any stored contraction, so nothing
+          else changes.
+        * The geminal is re-expressed with
+          :meth:`~jqmc.determinant._GeminalBase.orthonormalized`: the MO rows
+          of an :class:`~jqmc.determinant.SD_data` or
+          :class:`~jqmc.determinant.AGPn_data` geminal become orthonormal in
+          the AO overlap, and the unpaired orbitals of an open shell (SD,
+          AGP or AGPn) are brought to the open-shell canonical form:
+          orthonormal, with the paired block projected off them
+          (``U^H S L Q^H = 0``; ``Q = 1`` without time reversal, the
+          projector onto the unpaired orbitals with it). The wave function
+          changes by a constant factor only. A closed-shell AGP is left as
+          it is.
+        * The paired block of an AGP / AGPn pairing matrix is then scaled to
+          ``<G|G> = N_pairs`` with
+          :meth:`~jqmc.determinant.AGP_data.normalized` (the wave function
+          changes by a constant factor only). It is normalized after the
+          open-shell projection, which can change it.
+
+        Implicit identity MOs and tiled orbitals are kept as they are.
+        """
+        geminal = self.geminal_data
+        if geminal is not None:
+            geminal = geminal.with_canonical_contractions()
+            if not any(_implicit_orbitals(orb) for orb in (geminal.orb_data_up_spin, geminal.orb_data_dn_spin)):
+                geminal = geminal.orthonormalized()
+            geminal = geminal.normalized()
+        jastrow = self.jastrow_data
+        if jastrow is not None and jastrow.jastrow_three_body_data is not None:
+            j3 = jastrow.jastrow_three_body_data.with_canonical_contractions()
+            if j3 is not jastrow.jastrow_three_body_data:
+                jastrow = jastrow.replace(jastrow_three_body_data=j3)
+        return Wavefunction_data(jastrow_data=jastrow, geminal_data=geminal)
 
     # NOTE: this signature is the canonical LITERAL declaration
     # of the param-block default convention (parameter blocks True, "basis" blocks
@@ -1100,33 +1294,25 @@ class Wavefunction_data:
                 if dtn_updates:
                     jastrow_data = jastrow_data.replace(jastrow_dtn_data=dtn.replace(**dtn_updates))
 
-            # AO basis masking for J3: stop gradient on the orbital basis when
+            # AO basis masking for J3: stop gradient on the GTO/pGTO basis when
             # it is not being optimized. Same two-case structure as the geminal
-            # basis above: fully frozen -> freeze the whole orbital basis
-            # (GTO / PW / spline / composite / MO) so de_L/dc does not waste
-            # compute on it; partial opt -> selective GTO exp/coeff masking.
-            # Independent of the J3 j_matrix masking above.
+            # basis above: fully frozen -> freeze the whole orbital basis so
+            # de_L/dc does not waste compute on it; partial opt -> selective
+            # GTO exp/coeff masking. Independent of the J3 j_matrix masking above.
             j3d = jastrow_data.jastrow_three_body_data
             if j3d is not None:
                 j3_basis_frozen = (not opt_J3_basis_exp) and (not opt_J3_basis_coeff)
                 if j3_basis_frozen:
                     new_orb = _freeze_orbital_basis(j3d.orb_data)
                     jastrow_data = jastrow_data.replace(jastrow_three_body_data=j3d.replace(orb_data=new_orb))
-                elif _is_gto_leaf(j3d.orb_data):
+                else:
                     # Selectively freeze the per-shell radial leaf's exponents
                     # and/or coefficients channel.
-                    orb = j3d.orb_data
-                    aos = orb.aos_data if isinstance(orb, MOs_data) else orb
+                    aos = j3d.orb_data
                     new_exp = aos.radial.exponents if opt_J3_basis_exp else jax.lax.stop_gradient(aos.radial.exponents)
                     new_coef = aos.radial.coefficients if opt_J3_basis_coeff else jax.lax.stop_gradient(aos.radial.coefficients)
                     new_aos = aos.replace(radial=aos.radial.replace(exponents=new_exp, coefficients=new_coef))
-                    if isinstance(orb, MOs_data):
-                        # mo_coefficients are never a variational block, so freeze
-                        # them even while the GTO exp/coeff are being optimized.
-                        new_orb = orb.replace(aos_data=new_aos, mo_coefficients=jax.lax.stop_gradient(orb.mo_coefficients))
-                    else:
-                        new_orb = new_aos
-                    jastrow_data = jastrow_data.replace(jastrow_three_body_data=j3d.replace(orb_data=new_orb))
+                    jastrow_data = jastrow_data.replace(jastrow_three_body_data=j3d.replace(orb_data=new_aos))
 
         geminal_data = self.geminal_data
         geminal_updates = {}
@@ -1278,6 +1464,10 @@ class Wavefunction_data:
         Each block corresponds to a contiguous group of variational parameters
         (e.g., J1, J2, J3 matrix, NN Jastrow, lambda matrix). This method only exposes the
         parameter arrays; the corresponding gradients are handled on the MCMC side.
+
+        No AO overlap is built here: the MO-coefficient blocks are published
+        with the Euclidean tangent. The optimizer gives them their row
+        tangent with :py:func:`with_orbital_tangent_metrics`.
         """
         if self.geminal_data is not None and isinstance(self.geminal_data.orb_data_up_spin, TiledOrbitalSet_data):
             if opt_geminal or opt_lambda_basis_exp or opt_lambda_basis_coeff:
@@ -1314,14 +1504,6 @@ class Wavefunction_data:
                 )
             )
 
-        def _s_stiefel_spec(orb_data: MOs_data) -> ParameterTangentSpec:
-            metric_sqrt, metric_inv_sqrt = _s_stiefel_metric_factors_for_aos(orb_data.aos_data)
-            return ParameterTangentSpec.s_stiefel_rows(
-                metric_sqrt=metric_sqrt,
-                metric_inv_sqrt=metric_inv_sqrt,
-                state_token=token,
-            )
-
         # Jastrow part
         if self.jastrow_data is not None:
             if opt_J1_param and self.jastrow_data.jastrow_one_body_data is not None:
@@ -1351,12 +1533,10 @@ class Wavefunction_data:
             # The leaf returns blocks named ``j3_basis_exp``
             # / ``j3_basis_coeff`` directly (because we pass
             # ``block_name_prefix="j3_"``) with one degree of freedom per
-            # shell primitive. PW / Spline leaves inherit the
-            # no-op default and return an empty list, so this block
-            # construction trivially skips them.
+            # shell primitive.
             if (opt_J3_basis_exp or opt_J3_basis_coeff) and self.jastrow_data.jastrow_three_body_data is not None:
                 j3_data = self.jastrow_data.jastrow_three_body_data
-                j3_aos = _get_aos_data(j3_data.orb_data)
+                j3_aos = j3_data.orb_data
                 blocks.extend(
                     j3_aos.get_basis_variational_blocks(
                         state_token=token,
@@ -1413,7 +1593,6 @@ class Wavefunction_data:
                         values=mo_up,
                         sync_scope="sampler",
                         tied=bool(self.geminal_data.time_reversal),
-                        tangent_spec=_s_stiefel_spec(self.geminal_data.orb_data_up_spin),
                     )
                 # Open-shell / UHF (``time_reversal=False``): the dn
                 # channel is a variationally-independent set of MOs
@@ -1427,7 +1606,6 @@ class Wavefunction_data:
                             name="mo_coefficients_dn",
                             values=mo_dn,
                             sync_scope="sampler",
-                            tangent_spec=_s_stiefel_spec(self.geminal_data.orb_data_dn_spin),
                         )
                 if isinstance(self.geminal_data, AGPn_data):
                     diag_arr = np.asarray(self.geminal_data.lambda_diag, dtype=np.float64)
@@ -1514,19 +1692,47 @@ class Wavefunction_data:
                 return np.concatenate(parts) if parts else np.empty(0, dtype=np.float64)
 
             # No symmetrise callback: each leaf's per-shell radial block is
-            # already one DOF per shell-primitive, so the concatenated up + dn
-            # block is unique by construction.
+            # already one DOF per shell-primitive, so each half of the
+            # concatenated up + dn block is unique by construction.
+            #
+            # Time reversal: the dn orbitals are the conjugates of the up
+            # orbitals in the same AO basis, so an up AO parameter and its dn
+            # counterpart are ONE coordinate (linear tie, issue #1204). A
+            # payload whose two halves already differ is rejected, not repaired.
+            time_reversal = bool(getattr(self.geminal_data, "time_reversal", False))
+
+            def _append_basis_block(name: str, suffix: Literal["basis_exp", "basis_coeff"]) -> None:
+                up_payload = _collect_payload(up_aos, suffix)
+                dn_payload = _collect_payload(dn_aos, suffix)
+                values = np.concatenate([up_payload, dn_payload])
+                if values.size == 0:
+                    return
+                tangent_spec = None
+                if time_reversal:
+                    tangent_spec = ParameterTangentSpec.with_linear_tie(
+                        _spin_shared_linear_tie(up_payload.size),
+                        state_token=token,
+                    )
+                _append_block(name=name, values=values, sync_scope="sampler", tangent_spec=tangent_spec)
+
+            if time_reversal and (opt_lambda_basis_exp or opt_lambda_basis_coeff):
+                # Both Gaussian parameter families must already be shared, whichever is optimized:
+                # tying the optimized family cannot correct the other one.
+                for family, label in (("basis_exp", "exponents"), ("basis_coeff", "contraction coefficients")):
+                    up_payload = _collect_payload(up_aos, family)
+                    dn_payload = _collect_payload(dn_aos, family)
+                    if up_payload.shape != dn_payload.shape or not np.array_equal(up_payload, dn_payload):
+                        raise ValueError(
+                            "lambda_basis: the geminal has time_reversal=True, so its up- and dn-spin AO bases must "
+                            f"be one basis, but their Gaussian {label} differ; the time-reversal pairing of this "
+                            "wavefunction does not hold."
+                        )
+
             if opt_lambda_basis_exp:
-                lam_exp_arr = np.concatenate([_collect_payload(up_aos, "basis_exp"), _collect_payload(dn_aos, "basis_exp")])
-                if lam_exp_arr.size > 0:
-                    _append_block(name="lambda_basis_exp", values=lam_exp_arr, sync_scope="sampler")
+                _append_basis_block("lambda_basis_exp", "basis_exp")
 
             if opt_lambda_basis_coeff:
-                lam_coeff_arr = np.concatenate(
-                    [_collect_payload(up_aos, "basis_coeff"), _collect_payload(dn_aos, "basis_coeff")]
-                )
-                if lam_coeff_arr.size > 0:
-                    _append_block(name="lambda_basis_coeff", values=lam_coeff_arr, sync_scope="sampler")
+                _append_basis_block("lambda_basis_coeff", "basis_coeff")
 
         return blocks
 
@@ -1730,7 +1936,7 @@ def compute_kinetic_energy(
     ``(r_up_carts, r_dn_carts)`` and fully exploits the JAX library for the
     kinetic energy calculation. The Jastrow and determinant gradients and
     Laplacians are cast to the ``wf_kinetic`` zone dtype before the kinetic
-    energy is assembled.
+    energy is assembled directly (see :func:`_kinetic_energy_direct`).
 
     Args:
         wavefunction_data: Wavefunction parameters (Jastrow + Geminal).
@@ -1746,7 +1952,7 @@ def compute_kinetic_energy(
         r_dn_carts=r_dn_carts,
     )
 
-    grad_ln_D_up, grad_ln_D_dn, lap_ln_D_up, lap_ln_D_dn = compute_grads_and_laplacian_ln_Det(
+    grad_ln_D_up, grad_ln_D_dn, lap_ratio_D_up, lap_ratio_D_dn = _compute_grads_and_laplacian_ratio_Det(
         geminal_data=wavefunction_data.geminal_data,
         r_up_carts=r_up_carts,
         r_dn_carts=r_dn_carts,
@@ -1757,7 +1963,7 @@ def compute_kinetic_energy(
     # complex Bloch. At twist k != 0 the MO coefficients can be complex
     # while lambda remains real (RHF singlet / closed shell); ``cast_to_zone``
     # always folds x.dtype into the promotion so complex grad_ln_D survives.
-    # The algebraic ``v dot v`` form below is correct for complex too (NOT
+    # The algebraic dot products below are correct for complex too (NOT
     # |v|^2 -- the local-energy formula is the algebraic ratio T psi / psi).
     # Bit-identical at Gamma where everything is real.
     lambda_dtype = wavefunction_data.geminal_data._determinant_dtype_jnp
@@ -1770,23 +1976,40 @@ def compute_kinetic_energy(
     lap_J_dn = cast_to_zone(lap_J_dn, "wf_kinetic", lambda_dtype)
     grad_ln_D_up = cast_to_zone(grad_ln_D_up, "wf_kinetic", lambda_dtype)
     grad_ln_D_dn = cast_to_zone(grad_ln_D_dn, "wf_kinetic", lambda_dtype)
-    lap_ln_D_up = cast_to_zone(lap_ln_D_up, "wf_kinetic", lambda_dtype)
-    lap_ln_D_dn = cast_to_zone(lap_ln_D_dn, "wf_kinetic", lambda_dtype)
+    lap_ratio_D_up = cast_to_zone(lap_ratio_D_up, "wf_kinetic", lambda_dtype)
+    lap_ratio_D_dn = cast_to_zone(lap_ratio_D_dn, "wf_kinetic", lambda_dtype)
 
-    # compute kinetic energy
-    L = (
-        1.0
-        / 2.0
-        * (
-            -(jnp.sum(lap_J_up) + jnp.sum(lap_J_dn) + jnp.sum(lap_ln_D_up) + jnp.sum(lap_ln_D_dn))
-            - (
-                jnp.sum((grad_J_up + grad_ln_D_up) * (grad_J_up + grad_ln_D_up))
-                + jnp.sum((grad_J_dn + grad_ln_D_dn) * (grad_J_dn + grad_ln_D_dn))
-            )
-        )
-    )
+    kinetic_up = _kinetic_energy_direct(grad_J_up, lap_J_up, grad_ln_D_up, lap_ratio_D_up)
+    kinetic_dn = _kinetic_energy_direct(grad_J_dn, lap_J_dn, grad_ln_D_dn, lap_ratio_D_dn)
+    return jnp.sum(kinetic_up) + jnp.sum(kinetic_dn)
 
-    return L
+
+def _kinetic_energy_direct(
+    grad_J: jax.Array,
+    lap_J: jax.Array,
+    grad_ln_D: jax.Array,
+    lap_ratio_D: jax.Array,
+) -> jax.Array:
+    r"""Per-electron kinetic energy assembled directly from the Laplacian ratio of the determinant.
+
+    .. math::
+
+        T_i = -\tfrac12 \left[\nabla_i^2 D / D + \nabla_i^2 J
+              + \nabla_i J \cdot (\nabla_i J + 2 \nabla_i \ln D)\right]
+
+    which equals :math:`-\tfrac12(\nabla_i^2 \ln\Psi + |\nabla_i \ln\Psi|^2)`
+    with :math:`\nabla_i^2 \ln D = \nabla_i^2 D / D - |\nabla_i \ln D|^2`.
+    Near a node :math:`|\nabla_i \ln D|^2 \sim 1/\sigma^2` while
+    :math:`T_i \sim 1/\sigma`; the form via :math:`\nabla^2 \ln D`
+    subtracts that term and adds it back, leaving an ``eps * cond(G)``
+    relative rounding error. This form never forms it (issue #1384).
+    Products are algebraic (no conjugate) for complex orbitals.
+
+    The Laplacians are summed first, as the former assembly did: with the
+    other association XLA:CPU (Intel Xeon, AVX-512) fused this tail into a kernel measured 10%
+    slower for a small all-electron system (vmap over 256 walkers).
+    """
+    return -0.5 * ((lap_J + lap_ratio_D) + jnp.sum(grad_J * (grad_J + 2.0 * grad_ln_D), axis=1))
 
 
 @jit
@@ -1931,8 +2154,8 @@ def compute_kinetic_energy_all_elements(
         r_dn_carts=r_dn_carts,
     )
 
-    # --- Determinant contributions (per-electron Laplacians) ---
-    grad_ln_D_up, grad_ln_D_dn, lap_ln_D_up, lap_ln_D_dn = compute_grads_and_laplacian_ln_Det(
+    # --- Determinant contributions (per-electron Laplacian ratios) ---
+    grad_ln_D_up, grad_ln_D_dn, lap_ratio_D_up, lap_ratio_D_dn = _compute_grads_and_laplacian_ratio_Det(
         geminal_data=wavefunction_data.geminal_data,
         r_up_carts=r_up_carts,
         r_dn_carts=r_dn_carts,
@@ -1952,18 +2175,12 @@ def compute_kinetic_energy_all_elements(
     lap_J_dn = cast_to_zone(lap_J_dn, "wf_kinetic", lambda_dtype)
     grad_ln_D_up = cast_to_zone(grad_ln_D_up, "wf_kinetic", lambda_dtype)
     grad_ln_D_dn = cast_to_zone(grad_ln_D_dn, "wf_kinetic", lambda_dtype)
-    lap_ln_D_up = cast_to_zone(lap_ln_D_up, "wf_kinetic", lambda_dtype)
-    lap_ln_D_dn = cast_to_zone(lap_ln_D_dn, "wf_kinetic", lambda_dtype)
+    lap_ratio_D_up = cast_to_zone(lap_ratio_D_up, "wf_kinetic", lambda_dtype)
+    lap_ratio_D_dn = cast_to_zone(lap_ratio_D_dn, "wf_kinetic", lambda_dtype)
 
-    # --- Assemble kinetic energy per electron ---
-    grad_ln_Psi_up = grad_J_up + grad_ln_D_up
-    grad_ln_Psi_dn = grad_J_dn + grad_ln_D_dn
-
-    lap_ln_Psi_up = lap_J_up + lap_ln_D_up
-    lap_ln_Psi_dn = lap_J_dn + lap_ln_D_dn
-
-    kinetic_energy_all_elements_up = -0.5 * (lap_ln_Psi_up + jnp.sum(grad_ln_Psi_up**2, axis=1))
-    kinetic_energy_all_elements_dn = -0.5 * (lap_ln_Psi_dn + jnp.sum(grad_ln_Psi_dn**2, axis=1))
+    # --- Assemble kinetic energy per electron (direct form) ---
+    kinetic_energy_all_elements_up = _kinetic_energy_direct(grad_J_up, lap_J_up, grad_ln_D_up, lap_ratio_D_up)
+    kinetic_energy_all_elements_dn = _kinetic_energy_direct(grad_J_dn, lap_J_dn, grad_ln_D_dn, lap_ratio_D_dn)
 
     return (kinetic_energy_all_elements_up, kinetic_energy_all_elements_dn)
 
@@ -2005,7 +2222,7 @@ def compute_kinetic_energy_all_elements_fast_update(
         r_dn_carts=r_dn_carts,
     )
 
-    grad_ln_D_up, grad_ln_D_dn, lap_ln_D_up, lap_ln_D_dn = compute_grads_and_laplacian_ln_Det_fast(
+    grad_ln_D_up, grad_ln_D_dn, lap_ratio_D_up, lap_ratio_D_dn = _compute_grads_and_laplacian_ratio_Det_fast(
         geminal_data=wavefunction_data.geminal_data,
         r_up_carts=r_up_carts,
         r_dn_carts=r_dn_carts,
@@ -2026,17 +2243,11 @@ def compute_kinetic_energy_all_elements_fast_update(
     lap_J_dn = cast_to_zone(lap_J_dn, "wf_kinetic", lambda_dtype)
     grad_ln_D_up = cast_to_zone(grad_ln_D_up, "wf_kinetic", lambda_dtype)
     grad_ln_D_dn = cast_to_zone(grad_ln_D_dn, "wf_kinetic", lambda_dtype)
-    lap_ln_D_up = cast_to_zone(lap_ln_D_up, "wf_kinetic", lambda_dtype)
-    lap_ln_D_dn = cast_to_zone(lap_ln_D_dn, "wf_kinetic", lambda_dtype)
+    lap_ratio_D_up = cast_to_zone(lap_ratio_D_up, "wf_kinetic", lambda_dtype)
+    lap_ratio_D_dn = cast_to_zone(lap_ratio_D_dn, "wf_kinetic", lambda_dtype)
 
-    grad_ln_Psi_up = grad_J_up + grad_ln_D_up
-    grad_ln_Psi_dn = grad_J_dn + grad_ln_D_dn
-
-    lap_ln_Psi_up = lap_J_up + lap_ln_D_up
-    lap_ln_Psi_dn = lap_J_dn + lap_ln_D_dn
-
-    kinetic_energy_all_elements_up = -0.5 * (lap_ln_Psi_up + jnp.sum(grad_ln_Psi_up**2, axis=1))
-    kinetic_energy_all_elements_dn = -0.5 * (lap_ln_Psi_dn + jnp.sum(grad_ln_Psi_dn**2, axis=1))
+    kinetic_energy_all_elements_up = _kinetic_energy_direct(grad_J_up, lap_J_up, grad_ln_D_up, lap_ratio_D_up)
+    kinetic_energy_all_elements_dn = _kinetic_energy_direct(grad_J_dn, lap_J_dn, grad_ln_D_dn, lap_ratio_D_dn)
 
     return (kinetic_energy_all_elements_up, kinetic_energy_all_elements_dn)
 
@@ -2124,10 +2335,10 @@ def _kinetic_energy_from_grads_laps(
     lap_J_dn: jax.Array,
     grad_ln_D_up: jax.Array,
     grad_ln_D_dn: jax.Array,
-    lap_ln_D_up: jax.Array,
-    lap_ln_D_dn: jax.Array,
+    lap_ratio_D_up: jax.Array,
+    lap_ratio_D_dn: jax.Array,
 ) -> _KineticElements:
-    """Common assembly: ``-(1/2) * (nabla^2ln Psi + ||nablaln Psi||^2)`` per electron."""
+    """Common assembly of the per-electron kinetic energy from the Laplacian ratios (:func:`_kinetic_energy_direct`)."""
     # ``cast_to_zone`` folds each input's dtype into the promotion so the
     # casts below preserve Im on complex Bloch, exactly as in
     # compute_kinetic_energy_all_elements.
@@ -2137,15 +2348,11 @@ def _kinetic_energy_from_grads_laps(
     lap_J_dn = cast_to_zone(lap_J_dn, "wf_kinetic")
     grad_ln_D_up = cast_to_zone(grad_ln_D_up, "wf_kinetic")
     grad_ln_D_dn = cast_to_zone(grad_ln_D_dn, "wf_kinetic")
-    lap_ln_D_up = cast_to_zone(lap_ln_D_up, "wf_kinetic")
-    lap_ln_D_dn = cast_to_zone(lap_ln_D_dn, "wf_kinetic")
+    lap_ratio_D_up = cast_to_zone(lap_ratio_D_up, "wf_kinetic")
+    lap_ratio_D_dn = cast_to_zone(lap_ratio_D_dn, "wf_kinetic")
 
-    grad_ln_Psi_up = grad_J_up + grad_ln_D_up
-    grad_ln_Psi_dn = grad_J_dn + grad_ln_D_dn
-    lap_ln_Psi_up = lap_J_up + lap_ln_D_up
-    lap_ln_Psi_dn = lap_J_dn + lap_ln_D_dn
-    ke_up = -0.5 * (lap_ln_Psi_up + jnp.sum(grad_ln_Psi_up**2, axis=1))
-    ke_dn = -0.5 * (lap_ln_Psi_dn + jnp.sum(grad_ln_Psi_dn**2, axis=1))
+    ke_up = _kinetic_energy_direct(grad_J_up, lap_J_up, grad_ln_D_up, lap_ratio_D_up)
+    ke_dn = _kinetic_energy_direct(grad_J_dn, lap_J_dn, grad_ln_D_dn, lap_ratio_D_dn)
     return ke_up, ke_dn
 
 
@@ -2196,7 +2403,7 @@ def _init_kinetic_energy_all_elements_streaming_state(
             grad_J_up, grad_J_dn, lap_J_up, lap_J_dn, dtn_grad_lap_state
         )
 
-    # Determinant streaming state -- drives grad_ln_D_*/lap_ln_D_* fields.
+    # Determinant streaming state -- drives grad_ln_D_*/lap_ratio_D_* fields.
     det_state = _init_grads_laplacian_ln_Det_streaming_state(
         geminal_data=wavefunction_data.geminal_data,
         r_up_carts=r_up_carts,
@@ -2229,8 +2436,8 @@ def _init_kinetic_energy_all_elements_streaming_state(
         lap_J_dn,
         det_state.grad_ln_D_up,
         det_state.grad_ln_D_dn,
-        det_state.lap_ln_D_up,
-        det_state.lap_ln_D_dn,
+        det_state.lap_ratio_D_up,
+        det_state.lap_ratio_D_dn,
     )
 
     return Kinetic_streaming_state(
@@ -2296,8 +2503,8 @@ def _advance_kinetic_energy_all_elements_streaming_state(
         new_j1_state = None
         grad_J1_up = jnp.zeros_like(state.det_state.grad_ln_D_up)
         grad_J1_dn = jnp.zeros_like(state.det_state.grad_ln_D_dn)
-        lap_J1_up = jnp.zeros_like(state.det_state.lap_ln_D_up)
-        lap_J1_dn = jnp.zeros_like(state.det_state.lap_ln_D_dn)
+        lap_J1_up = jnp.zeros_like(state.det_state.lap_ratio_D_up)
+        lap_J1_dn = jnp.zeros_like(state.det_state.lap_ratio_D_dn)
 
     # --- J2: incremental advance via streaming state ---------------------
     j2_data = jastrow_data.jastrow_two_body_data
@@ -2318,8 +2525,8 @@ def _advance_kinetic_energy_all_elements_streaming_state(
         new_j2_state = None
         grad_J2_up = jnp.zeros_like(state.det_state.grad_ln_D_up)
         grad_J2_dn = jnp.zeros_like(state.det_state.grad_ln_D_dn)
-        lap_J2_up = jnp.zeros_like(state.det_state.lap_ln_D_up)
-        lap_J2_dn = jnp.zeros_like(state.det_state.lap_ln_D_dn)
+        lap_J2_up = jnp.zeros_like(state.det_state.lap_ratio_D_up)
+        lap_J2_dn = jnp.zeros_like(state.det_state.lap_ratio_D_dn)
 
     # --- J3: incremental advance via streaming state ---------------------
     j3_data = jastrow_data.jastrow_three_body_data
@@ -2340,8 +2547,8 @@ def _advance_kinetic_energy_all_elements_streaming_state(
         new_j3_state = None
         grad_J3_up = jnp.zeros_like(state.det_state.grad_ln_D_up)
         grad_J3_dn = jnp.zeros_like(state.det_state.grad_ln_D_dn)
-        lap_J3_up = jnp.zeros_like(state.det_state.lap_ln_D_up)
-        lap_J3_dn = jnp.zeros_like(state.det_state.lap_ln_D_dn)
+        lap_J3_up = jnp.zeros_like(state.det_state.lap_ratio_D_up)
+        lap_J3_dn = jnp.zeros_like(state.det_state.lap_ratio_D_dn)
 
     # Reassemble Jastrow totals from the streamed sub-state contributions, in
     # the jastrow_grad_lap zone (init's storage zone of the J1/J2/J3 legs).
@@ -2408,8 +2615,8 @@ def _advance_kinetic_energy_all_elements_streaming_state(
         lap_J_dn,
         new_det_state.grad_ln_D_up,
         new_det_state.grad_ln_D_dn,
-        new_det_state.lap_ln_D_up,
-        new_det_state.lap_ln_D_dn,
+        new_det_state.lap_ratio_D_up,
+        new_det_state.lap_ratio_D_dn,
     )
 
     return state.replace(
@@ -2495,14 +2702,19 @@ def _compute_discretized_kinetic_energy_debug(
     jastrow_data = wavefunction_data.jastrow_data
     geminal_data = wavefunction_data.geminal_data
     J_ref = compute_Jastrow_part_ratio_zone(jastrow_data, r_up_carts, r_dn_carts)
-    det_ref = compute_det_geminal_all_elements(geminal_data=geminal_data, r_up_carts=r_up_carts, r_dn_carts=r_dn_carts)
+    slogdet_ref = _compute_slogdet_geminal_all_elements_debug(
+        geminal_data=geminal_data, r_up_carts=r_up_carts, r_dn_carts=r_dn_carts
+    )
+    # The ratio keeps its complex phase at a twist (issue #1393): no float() cast.
     elements_kinetic_part = [
-        float(
-            -1.0
-            / (2.0 * alat**2)
-            * np.exp(np.float64(compute_Jastrow_part_ratio_zone(jastrow_data, r_up_carts_, r_dn_carts_)) - np.float64(J_ref))
-            * compute_det_geminal_all_elements(geminal_data=geminal_data, r_up_carts=r_up_carts_, r_dn_carts=r_dn_carts_)
-            / det_ref
+        -1.0
+        / (2.0 * alat**2)
+        * np.exp(np.float64(compute_Jastrow_part_ratio_zone(jastrow_data, r_up_carts_, r_dn_carts_)) - np.float64(J_ref))
+        * _compute_det_ratio_from_slogdet_debug(
+            _compute_slogdet_geminal_all_elements_debug(
+                geminal_data=geminal_data, r_up_carts=r_up_carts_, r_dn_carts=r_dn_carts_
+            ),
+            slogdet_ref,
         )
         for r_up_carts_, r_dn_carts_ in mesh_kinetic_part
     ]
@@ -2625,29 +2837,26 @@ def compute_discretized_kinetic_energy(
     jastrow_xp = vmap(compute_Jastrow_part_ratio_zone, in_axes=(None, 0, 0))(
         wavefunction_data.jastrow_data, r_up_carts_combined, r_dn_carts_combined
     )
-    # Evaluate the wavefunction at the original positions
-    det_x = compute_det_geminal_all_elements(wavefunction_data.geminal_data, r_up, r_dn)
-    # Evaluate the wavefunction at the shifted positions using vectorization
-    det_xp = vmap(compute_det_geminal_all_elements, in_axes=(None, 0, 0))(
-        wavefunction_data.geminal_data, r_up_carts_combined, r_dn_carts_combined
+    # Determinant ratio through the shared scale-free, node-safe helper (issue #1253).
+    det_ratio = vmap(compute_det_ratio_geminal_all_elements, in_axes=(None, None, None, 0, 0))(
+        wavefunction_data.geminal_data, r_up, r_dn, r_up_carts_combined, r_dn_carts_combined
     )
-    # Explicitly cast both jastrow (jastrow_eval zone, possibly fp32) and det
-    # values to the wf_ratio zone dtype so that exp() and the wf_ratio arithmetic
-    # do not rely on JAX implicit fp32 x fp64 -> fp64 promotion.
+    # Explicitly cast both jastrow (jastrow_eval zone, possibly fp32) and the
+    # determinant ratio to the wf_ratio zone dtype so that exp() and the wf_ratio
+    # arithmetic do not rely on JAX implicit fp32 x fp64 -> fp64 promotion.
     # Promote dtype against the geminal lambda dtype so
-    # the complex Bloch ``det_*`` preserve Im through the cast (the discretized
-    # kinetic ratio ``det_xp / det_x`` is complex at twist k != 0; the projector
+    # the complex Bloch ``det_ratio`` preserves Im through the cast (the discretized
+    # kinetic ratio is complex at twist k != 0; the projector
     # / LRDMC e_L take the real part downstream). Bit-identical at Gamma where
     # lambda is real.
     # ``cast_to_zone`` folds each input's dtype into the promotion so the
     # cast preserves Im when lambda is real but AOs are complex (RHF singlet
     # at non-Gamma twist).
     lambda_dtype = wavefunction_data.geminal_data._determinant_dtype_jnp
-    jastrow_x = cast_to_zone(jastrow_x, "wf_ratio", lambda_dtype, det_x.dtype, det_xp.dtype)
-    jastrow_xp = cast_to_zone(jastrow_xp, "wf_ratio", lambda_dtype, det_x.dtype, det_xp.dtype)
-    det_x = cast_to_zone(det_x, "wf_ratio", lambda_dtype, det_xp.dtype)
-    det_xp = cast_to_zone(det_xp, "wf_ratio", lambda_dtype, det_x.dtype)
-    wf_ratio = jnp.exp(jastrow_xp - jastrow_x) * det_xp / det_x
+    jastrow_x = cast_to_zone(jastrow_x, "wf_ratio", lambda_dtype, det_ratio.dtype)
+    jastrow_xp = cast_to_zone(jastrow_xp, "wf_ratio", lambda_dtype, det_ratio.dtype)
+    det_ratio = cast_to_zone(det_ratio, "wf_ratio", lambda_dtype)
+    wf_ratio = jnp.exp(jastrow_xp - jastrow_x) * det_ratio
 
     # Compute the kinetic part elements
     elements_kinetic_part = -1.0 / (2.0 * alat**2) * wf_ratio
@@ -3099,7 +3308,9 @@ def compute_nodal_distance(
         |x| = \frac{1}{|\nabla \ln |\Psi||},
 
     where :math:`\nabla` is the many-body gradient over all electron coordinates,
-    computed analytically from the Jastrow and determinant parts.
+    computed analytically from the Jastrow and determinant parts as
+    :math:`\nabla \ln |\Psi| = \mathrm{Re}\,\nabla \ln \Psi`, so the result is
+    real also for a complex (twisted) wavefunction.
 
     Args:
         wavefunction_data: Wavefunction parameters (Jastrow + Geminal).
@@ -3107,7 +3318,7 @@ def compute_nodal_distance(
         r_dn_carts: Cartesian coordinates of down-spin electrons with shape ``(n_dn, 3)``.
 
     Returns:
-        Scalar nodal distance value.
+        Real, positive scalar nodal distance.
     """
     # r_*_carts forwarded unchanged (see ``evaluate_ln_wavefunction`` for rationale).
     grad_J_up, grad_J_dn, _, _ = compute_grads_and_laplacian_Jastrow_part(
@@ -3128,10 +3339,12 @@ def compute_nodal_distance(
     grad_ln_D_up = cast_to_zone(grad_ln_D_up, "wf_eval")
     grad_ln_D_dn = cast_to_zone(grad_ln_D_dn, "wf_eval")
 
-    grad_ln_Psi_up = grad_J_up + grad_ln_D_up  # (n_up, 3)
-    grad_ln_Psi_dn = grad_J_dn + grad_ln_D_dn  # (n_dn, 3)
+    # grad ln|Psi| = Re(grad ln Psi): J is real, and at a complex twist the
+    # imaginary part of grad ln Det is the phase gradient (issue #1194).
+    grad_ln_abs_Psi_up = jnp.real(grad_J_up + grad_ln_D_up)  # (n_up, 3)
+    grad_ln_abs_Psi_dn = jnp.real(grad_J_dn + grad_ln_D_dn)  # (n_dn, 3)
 
-    grad_norm_sq = jnp.sum(grad_ln_Psi_up**2) + jnp.sum(grad_ln_Psi_dn**2)
+    grad_norm_sq = jnp.sum(grad_ln_abs_Psi_up**2) + jnp.sum(grad_ln_abs_Psi_dn**2)
     return 1.0 / jnp.sqrt(grad_norm_sq)
 
 

@@ -1,0 +1,27 @@
+id: IMPL-OUTPUT-JSON-003
+kind: implementation
+name: With a per-rank verbosity each MPI rank writes the records of its own log to its own file
+plain_language: >-
+  With control.verbosity = "mpi-low", "mpi-high" or "mpi-devel", a run of the jqmc CLI that would write
+  jqmc_output.jsonl at the other verbosities writes per rank instead: each MPI rank N is the writer of
+  jqmc_output_mpirank_N.jsonl, recorded from the handler of its own log log_jqmc_mpirank_N.log, and no rank writes
+  jqmc_output.jsonl; for these verbosities this takes the place of the rank-0 writer of IMPL-OUTPUT-JSON-001 and
+  IMPL-OUTPUT-JSON-002. The records follow the rules of jqmc_output.jsonl for the same job type: restart = false
+  truncates the rank's file, restart = true appends a run to it, an exception raised after the run is identified (for
+  example in the restart validation) leaves a run and an error record in the rank's file, and the merged records of
+  the last run hold the fields of that rank's log: every line the rank prints through a recorded line, formatted by
+  its template from the values the rank's file stores for it, gives exactly the printed text, so a rank that prints
+  fewer lines records only those (the MPC table setup of a rank that does not build the tables follows
+  IMPL-OUTPUT-JSON-004). With the other verbosities only rank 0 writes jqmc_output.jsonl, and no per-rank file is
+  written. jqmc._output_json.output_filename gives the file from the verbosity and the rank.
+verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001, VM-ERROR-DISPOSITION-001]
+required_evidence:
+- verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_output_json_mpi.py::test_each_rank_writes_the_records_of_its_own_log_to_its_own_file
+    required_execution_profiles: [{name: mpi, world_size: 2}]
+  - pytest_node: tests/test_jqmc_kernel/test_output_json_mpi.py::test_a_plain_verbosity_run_on_two_ranks_writes_only_jqmc_output_jsonl
+    required_execution_profiles: [{name: mpi, world_size: 2}]
+- verdict_method: VM-ERROR-DISPOSITION-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_output_json.py::test_with_a_per_rank_verbosity_a_rejected_restart_appends_run_and_error_to_the_rank_file

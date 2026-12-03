@@ -1,0 +1,24 @@
+id: IMPL-MCMC-BLOCK-HISTORY-LADDER-001
+kind: implementation
+name: A restart chain through block lengths 1, 2 and 10 holds the contraction of the per-step run
+plain_language: >-
+  A restart chain whose block length goes 1 -> 2 -> 10 under one limit built from the driver's own size terms (301,
+  300 and 439 steps through save, merge and load) holds the contraction of the uninterrupted per-step run of the same
+  seed. The second segment merges the per-step rows by two and forms the e_L conj(O) rows from the steps; the third
+  merges the already blocked history, a partial block of two steps included, by five, so the stored e_L conj(O) rows
+  are merged by weight and not formed again from block means. Walker positions and random-number keys are
+  bit-identical; every stored row (weights, energies, forces, parameter-derivative rows and e_L conj(O)) is the
+  weighted mean of ten per-step values formed in the test with NumPy, at the same-mode strict local-energy policy (the
+  rows went through two merges); and with a warmup of forty steps and ten bins of a hundred steps (whole blocks) the
+  energy and variance, atomic force and generalized force agree in mean and jackknife error at the same policy. One
+  real fixture with e_L derivatives and one complex fixture with the tied complex lambda block, native backend, both
+  precision modes.
+verdict_methods: [VM-IMPL-ROUTE-PARITY-001]
+required_evidence:
+- verdict_method: VM-IMPL-ROUTE-PARITY-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_mcmc_block_history.py::test_restart_chain_one_two_ten_equals_contracted_per_step_run
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {case: p02-native-all-el}
+    - {case: p16-native-all-el}

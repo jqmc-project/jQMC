@@ -1,0 +1,30 @@
+id: IMPL-WF-CANONICAL-FORM-001
+kind: implementation
+name: Wave functions are stored in one canonical form
+plain_language: >-
+  Wavefunction_data.canonicalized() gives every stored Gaussian contraction unit norm and the SD / AGPn MO rows
+  orthonormality in the AO overlap, is bitwise idempotent (a canonical wave function is returned unchanged, so leaves an
+  optimizer step did not move never drift), and keeps ln|Psi| up to a constant and the local energy, for an SD,
+  an AGPn, an AO-basis AGP and a J3 term built with rescaled contractions and non-orthonormal MO rows; every step a
+  jqmc run dumps while optimizing the basis of an AGP, or the basis and the MO rows of an SD, is in that form while the
+  parameters move. An AO leaf whose contractions are already canonical is kept as the same object (an MO step keeps it, a
+  contraction step builds a new, canonical one), and the canonical form is host-side: it is refused inside a JAX trace.
+verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001]
+required_evidence:
+- verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_ao_unit_norm.py::test_canonicalized_is_idempotent_and_keeps_the_state
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {ansatz: SD}
+    - {ansatz: AGPn}
+    - {ansatz: AO-AGP}
+    - {ansatz: J3}
+  - pytest_node: tests/test_jqmc_kernel/test_ao_unit_norm.py::test_cli_optimization_output_is_canonical
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {ansatz: AGP}
+    - {ansatz: SD}
+  - pytest_node: tests/test_jqmc_kernel/test_ao_unit_norm.py::test_canonical_form_keeps_the_ao_leaf_unless_a_contraction_changes
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]

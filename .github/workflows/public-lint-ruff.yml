@@ -69,8 +69,9 @@ jobs:
       # Pinned so that a new Rust release cannot turn this check red on its own;
       # raise it together with any lint fixes the new clippy asks for.
       RUST_TOOLCHAIN: 1.97.1
-      # Lint does not depend on codegen: override .cargo/config.toml target-cpu=native.
-      RUSTFLAGS: ''
+      # The code generation of the published Linux x86_64 wheel, not
+      # .cargo/config.toml's target-cpu=native.
+      RUSTFLAGS: '-C target-cpu=x86-64-v3'
       CARGO_BUILD_JOBS: '2'
     steps:
     - uses: actions/checkout@v7
@@ -82,6 +83,20 @@ jobs:
       uses: actions/setup-python@v6
       with:
         python-version: "3.12"
+
+    # Build scripts are compiled with RUSTFLAGS too and run here.
+    - name: Require an x86-64-v3 CPU (the level jqmc_rs is built for)
+      run: |
+        set -euo pipefail
+        flags=" $(grep -m1 '^flags' /proc/cpuinfo | cut -d: -f2) "
+        missing=""
+        for f in avx avx2 bmi1 bmi2 f16c fma abm movbe xsave; do
+          [[ "$flags" == *" $f "* ]] || missing="$missing $f"
+        done
+        if [ -n "$missing" ]; then
+          echo "::error::This runner's CPU lacks x86-64-v3 features:$missing; jqmc_rs is built with -C target-cpu=x86-64-v3."
+          exit 1
+        fi
 
     - name: Install the pinned Rust toolchain
       run: |

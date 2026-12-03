@@ -73,7 +73,6 @@ from jqmc.jastrow_factor import (
     Jastrow_two_body_data,
     _phase_free_j3_orbitals,
 )
-from jqmc.molecular_orbital import MOs_data
 from jqmc.structure import Structure_data
 from jqmc.trexio_wrapper import read_trexio_file
 from jqmc.wavefunction import Wavefunction_data
@@ -85,7 +84,9 @@ from tests._mixed_ecp_ae_reference import (
     mixed_ecp_ae_potential_jnp,
     mixed_ecp_ae_system,
 )
+from tests._contracted_gto import with_contracted_geminal_basis
 from tests._precision_fidelity import mixed_fidelity_blocks, mixed_vs_full, out_of_budget_mixed_block
+from tests.test_jqmc_kernel._orbital_mixed_fidelity import assert_mixed_parameter_derivative_fidelity
 
 _TREXIO = os.path.join(os.path.dirname(os.path.dirname(__file__)), "trexio_example_files")
 
@@ -205,8 +206,8 @@ def _twist_ae_pieces(kind: str):
 
 
 def _make_twist_j3(orb_data) -> Jastrow_three_body_data:
-    """An ACTIVE three-body Jastrow on ``orb_data`` (a complex-twist AO leaf or an MOs_data wrapping
-    one). Random symmetric coupling block + a linear final column (mirrors the 8-set _make_j3).
+    """An ACTIVE three-body Jastrow on the GTO/pGTO AO leaf ``orb_data`` (e.g. a complex-twist pGTO
+    leaf). Random symmetric coupling block + a linear final column (mirrors the 8-set _make_j3).
     The J3 basis is the phase-free copy shared by all twists (no J3 at the twist); the determinant keeps its twist."""
     rng = np.random.default_rng(5)
     n = int(orb_data._num_orb)
@@ -219,9 +220,9 @@ def _make_twist_j3(orb_data) -> Jastrow_three_body_data:
 def _build_twist_ae_ham_cached(kind: str, j3: str | None, fixture_source: str) -> Hamiltonian_data:
     """(J1+J2[, J3], MO-geminal) complex-twist ALL-ELECTRON Hamiltonian from the committed QE
     H-ae_k025 output. ``kind`` selects the geminal AO leaf (single-leaf ``"pgto"`` cart-complex, or
-    the ``"pgto+pw"`` twist composite). ``j3`` optionally attaches an active three-body Jastrow whose
-    orbital leaf is the AO leaf itself (``"ao"``) or that leaf wrapped in an identity ``MOs_data``
-    (``"mo"``). All-electron: bare 1/r electron-ion + Ewald, no ECP local/non-local branch."""
+    the ``"pgto+pw"`` twist composite). ``j3="ao"`` optionally attaches an active three-body Jastrow
+    on the GTO/pGTO AO leaf (the composite's pGTO child for ``"pgto+pw"``). All-electron: bare 1/r
+    electron-ion + Ewald, no ECP local/non-local branch."""
     if fixture_source != _H_AE_SAVE:
         raise ValueError(f"unexpected twist-AE fixture source: {fixture_source}")
     structure_data, aos_data, geminal_mo_data, coulomb_potential_data = _twist_ae_pieces(kind)
@@ -235,10 +236,10 @@ def _build_twist_ae_ham_cached(kind: str, j3: str | None, fixture_source: str) -
         core_electrons=core_electrons_of(coulomb_potential_data, n_atom),
         jastrow_1b_type="exp",
     )
-    if j3 == "mo":
-        j3_orb = MOs_data(num_mo=aos_data.num_ao, aos_data=aos_data, mo_coefficients=np.eye(aos_data.num_ao))
-    elif j3 == "ao":
+    if j3 == "ao":
         j3_orb = aos_data
+        if type(aos_data).__name__ == "AOs_composite_data":
+            (j3_orb,) = [child for child in aos_data.children if "pgto" in type(child).__name__]
     else:
         j3_orb = None
     j3_data = _make_twist_j3(j3_orb) if j3_orb is not None else None
@@ -1241,13 +1242,51 @@ def test_pbc_real_pgto_basis_grads_with_jastrow_vs_auto(jastrow, quantity):
     jd = ham.wavefunction_data.jastrow_data
     assert jd.jastrow_one_body_data is not None and jd.jastrow_two_body_data is not None
     assert (jd.jastrow_three_body_data is not None) == (jastrow == "J1J2J3")
-    for name in _PBC_BASIS_BLOCKS:
+    # lithium.h5 has one-primitive shells only: every AO has unit norm, so the
+    # contraction coefficients carry no derivative and the exponents are the live block.
+    assert np.max(np.abs(analytic["lambda_basis_coeff"])) <= atol, "nonzero periodic pGTO block lambda_basis_coeff"
+    live_blocks = [name for name in _PBC_BASIS_BLOCKS if name != "lambda_basis_coeff"]
+    for name in live_blocks:
         assert np.max(np.abs(analytic[name])) > atol, f"inactive periodic pGTO block {name}"
     if quantity == "e_L":
         bare = _pbc_basis_blocks(_without_jastrow(ham), r_up, r_dn, quantity, analytic=False)
-        for name in _PBC_BASIS_BLOCKS:
+        for name in live_blocks:
             coupling = np.max(np.abs(reference[name] - bare[name]))
             assert coupling > atol, f"Jastrow-coupled kinetic term of {name} is not live ({coupling:.3e})"
+
+
+@pytest.mark.light
+@pytest.mark.parametrize("quantity", ["ln_Psi", "e_L"])
+def test_pbc_real_pgto_contracted_basis_grads_vs_auto(quantity):
+    """With contracted shells both periodic real sphe-pGTO radial blocks are live and match ``_auto``.
+
+    The geminal basis of lithium.h5 (one primitive per shell) is contracted over
+    three primitives per shell (``tests._contracted_gto``), with the J1+J2
+    Jastrow, so the contraction-coefficient block is live. Same comparison as
+    :func:`test_pbc_real_pgto_basis_grads_with_jastrow_vs_auto`.
+    """
+
+    def case_factory() -> tuple[Hamiltonian_data, jax.Array, jax.Array]:
+        current_ham = with_contracted_geminal_basis(_pbc_basis_ham("J1J2"))
+        return current_ham, *_draw(current_ham)
+
+    if is_mixed_precision_enabled():
+        analytic, reference = mixed_vs_full(
+            case_factory, lambda case: _pbc_basis_blocks(case[0], case[1], case[2], quantity, analytic=True)
+        )
+        atol, rtol = get_tolerance_mixed_fidelity("parameter_derivative")
+        for name in _PBC_BASIS_BLOCKS:
+            if not np.all(np.isfinite(analytic[name])) or not np.all(np.isfinite(reference[name])):
+                raise AssertionError("mixed-fidelity parameter blocks must be finite")
+            _assert_parameter_derivative_mixed_fidelity(analytic[name], reference[name], atol, rtol)
+    else:
+        ham, r_up, r_dn = case_factory()
+        atol, rtol = get_tolerance_min(("ao_eval", "jastrow_eval", "det_eval", "local_energy"), "strict")
+        analytic = _pbc_basis_blocks(ham, r_up, r_dn, quantity, analytic=True)
+        reference = _pbc_basis_blocks(ham, r_up, r_dn, quantity, analytic=False)
+        _assert_pbc_basis_blocks_match(analytic, reference, atol, rtol)
+    for name in _PBC_BASIS_BLOCKS:
+        assert np.max(np.abs(analytic[name])) > atol, f"inactive periodic pGTO block {name}"
 
 
 def _assert_pbc_mutated_parameter_blocks(mutated, reference):
@@ -1325,6 +1364,7 @@ def test_pbc_pgto_ao_derivs_vs_production(stem):
     reference would otherwise be the fp32 ``ao_eval`` output."""
     from jqmc.atomic_orbital import compute_AOs, compute_AOs_grad, compute_AOs_laplacian
     from jqmc.derivatives import pgto_deriv as P
+    from jqmc.derivatives.ao_deriv import ao_deriv, ao_grad, ao_gradlap, ao_hessian, ao_laplacian
 
     (_sd, _aos, _mu, _md, gem, _cpd) = read_trexio_file(os.path.join(_TREXIO, stem), store_tuple=True)
     a = gem.orb_data_up_spin.aos_data
@@ -1352,15 +1392,15 @@ def test_pbc_pgto_ao_derivs_vs_production(stem):
             Jh = np.asarray(jax.vmap(jax.jacrev(g1))(r))  # (N,3,nao,3)
     assert np.dtype(value_ref.dtype).itemsize == (16 if is_complex else 8)
 
-    np.testing.assert_allclose(np.asarray(T @ P.pgto_value(cart, r)), value_ref, atol=atol, rtol=rtol)
-    np.testing.assert_allclose(np.einsum("sc,dcn->dsn", T, P.pgto_grad(cart, r)), grad_ref, atol=atol, rtol=rtol)
-    np.testing.assert_allclose(np.asarray(T @ P.pgto_laplacian(cart, r)), lap_ref, atol=atol, rtol=rtol)
+    np.testing.assert_allclose(np.asarray(T @ ao_deriv(cart, r, (0, 0, 0))), value_ref, atol=atol, rtol=rtol)
+    np.testing.assert_allclose(np.einsum("sc,dcn->dsn", T, ao_grad(cart, r)), grad_ref, atol=atol, rtol=rtol)
+    np.testing.assert_allclose(np.asarray(T @ ao_laplacian(cart, r)), lap_ref, atol=atol, rtol=rtol)
     if not is_complex:  # the gradlap / Hessian autodiff cross-check is defined on the real leaf only (above)
         np.testing.assert_allclose(
-            np.einsum("sc,dcn->dsn", T, P.pgto_gradlap(cart, r)), np.transpose(J, (2, 1, 0)), atol=atol, rtol=rtol
+            np.einsum("sc,dcn->dsn", T, ao_gradlap(cart, r)), np.transpose(J, (2, 1, 0)), atol=atol, rtol=rtol
         )
         np.testing.assert_allclose(
-            np.einsum("sc,decn->desn", T, P.pgto_hessian(cart, r)),
+            np.einsum("sc,decn->desn", T, ao_hessian(cart, r)),
             np.transpose(Jh, (3, 1, 2, 0)),
             atol=atol,
             rtol=rtol,
@@ -1573,7 +1613,7 @@ def test_pbc_ewald_force_vs_grad(stem):
 def test_pbc_twist_o_k_vs_auto(stem):
     """Complex-Bloch (twisted, k != 0) periodic analytic grads vs _auto across ALL axes: O_k =
     d ln|Psi|/dc, drift d ln|Psi|/dr, Pulay force d ln|Psi|/dR, and e_L/{c,r,R,eps}. O_k is
-    holomorphic (D17: no conjugation), so the same analytic kernels are exact for the complex
+    holomorphic (no conjugation), so the same analytic kernels are exact for the complex
     orbitals; lnPsi grads are Re(grad). e_L grads keep the ECP wf-ratio / det Pulay stress
     holomorphic and take Re of the assembled PRODUCT at the end (Re(ratio*O) != Re(ratio)*Re(O)).
     sphe-pgto basis frozen (mask _BASIS_OFF)."""
@@ -2360,15 +2400,10 @@ def _native_api_exotic_case(variant, save_dir, upf_path, element, g_cut_fraction
     elif variant == "composite-twist":
         _twist_ae_pieces.cache_clear()
         _build_twist_ae_ham_cached.cache_clear()
-        ham = _build_twist_ae_ham(kind="pgto+pw", j3="mo")
+        ham = _build_twist_ae_ham(kind="pgto+pw", j3="ao")
         _assert_pgtopw_composite(ham.wavefunction_data.geminal_data)
     else:
-        assert variant == "composite-bspline-j3"
-        ham = _build_ham_j3_composite_bspline()
-        aos = ham.wavefunction_data.jastrow_data.jastrow_three_body_data.orb_data.aos_data
-        assert type(aos).__name__ == "AOs_composite_data"
-        child_kinds = [type(child).__name__ for child in aos.children]
-        assert any("pgto" in kind for kind in child_kinds) and any("bspline" in kind for kind in child_kinds)
+        raise AssertionError(variant)
     return ham, *_draw(ham)
 
 
@@ -2413,25 +2448,21 @@ def _native_api_exotic_evaluate(case, variant, quantity):
             assert {"lambda_basis_exp", "lambda_basis_coeff"} <= set(result)
             blocks[selected_quantity] = result
     else:
+        assert variant == "composite-twist"
         if quantity == "ln_Psi":
             result = derivatives.compute_grad_ln_Psi(ham, up, down, _flags("c"), analytic=True)["c"]
         else:
             assert quantity == "e_L"
             result = derivatives.compute_grad_e_L(ham, up, down, jnp.eye(3), _flags("c"), analytic=True)["c"]
-        if variant == "composite-twist":
-            towers = (
-                ("gem_up", result.geminal_data.orb_data_up_spin.aos_data),
-                ("gem_dn", result.geminal_data.orb_data_dn_spin.aos_data),
-                ("j3", result.jastrow_data.jastrow_three_body_data.orb_data.aos_data),
-            )
-        else:
-            towers = (("j3", result.jastrow_data.jastrow_three_body_data.orb_data.aos_data),)
-        for tag, aos in towers:
+        towers = (
+            ("gem_up", result.geminal_data.orb_data_up_spin.aos_data.children),
+            ("gem_dn", result.geminal_data.orb_data_dn_spin.aos_data.children),
+            ("j3", (result.jastrow_data.jastrow_three_body_data.orb_data,)),
+        )
+        for tag, children in towers:
             compared = 0
-            for index, child in enumerate(aos.children):
+            for index, child in enumerate(children):
                 if "gto" not in type(child).__name__:
-                    if variant == "composite-bspline-j3":
-                        assert getattr(child, "radial", None) is None
                     continue
                 for field in ("exponents", "coefficients"):
                     label = f"{tag}/{index}/{field}"
@@ -2439,10 +2470,7 @@ def _native_api_exotic_evaluate(case, variant, quantity):
                     labels.append(label)
                 compared += 1
             assert compared > 0, f"{tag}: no GTO child compared -- vacuous"
-        if variant == "composite-twist":
-            assert labels == [
-                f"{tag}/0/{field}" for tag in ("gem_up", "gem_dn", "j3") for field in ("exponents", "coefficients")
-            ]
+        assert labels == [f"{tag}/0/{field}" for tag in ("gem_up", "gem_dn", "j3") for field in ("exponents", "coefficients")]
     if variant == "pw":
         assert set(blocks) == {
             "eager/ln_Psi/r",
@@ -2593,17 +2621,16 @@ def test_composite_pgtopw_twist_basis_opt_analytic_vs_auto(quantity):
     H-ae_k025 all-electron save (windowed pGTO [1,8] (+) 0.25*g_max PW -- the 8-set composite recipe,
     which keeps the pGTO/PW overlap conditioned), so NO derived bench h5 is needed.
 
-    Both the geminal LAMBDA basis (opt_lambda_basis_*) and an MO-backed J3 orbital's basis
-    (opt_J3_basis_*) are verified: the shared per-child general contraction kernels
-    (basis._basis_contract_*_general iterating pgto_deriv.orbital_leaves) route the complex cart-pGTO
-    child's O_k + kinetic dT/dc through the SAME holomorphic/real-cotangent path as the single-leaf
-    twist, while the complex PW child carries no radial params (zero basis grad). The flat-dict
-    reducer publishes per-child J3 blocks; this test additionally compares the RAW grad-pytree
-    radial leaves of every GTO child (as the 8-set test_composite_j3_basis_grads_vs_auto does)."""
+    Both the geminal LAMBDA basis (opt_lambda_basis_*) and the basis of a pGTO J3 on the
+    composite's complex cart-pGTO child (opt_J3_basis_*) are verified: the shared per-child general
+    contraction kernels (basis._basis_contract_*_general iterating pgto_deriv.orbital_leaves) route
+    the complex cart-pGTO child's O_k + kinetic dT/dc through the SAME holomorphic/real-cotangent
+    path as the single-leaf twist, while the complex PW child carries no radial params (zero basis
+    grad). This test compares the RAW grad-pytree radial leaves of every GTO leaf."""
     if is_mixed_precision_enabled():
         _compare_native_api_exotic("composite-twist", quantity)
         return
-    ham = _build_twist_ae_ham(kind="pgto+pw", j3="mo")
+    ham = _build_twist_ae_ham(kind="pgto+pw", j3="ao")
     _assert_pgtopw_composite(ham.wavefunction_data.geminal_data)
     r_up, r_dn = _draw(ham)
     atol, rtol = get_tolerance_min(("ao_eval", "jastrow_eval", "det_eval", "local_energy"), "strict")
@@ -2616,10 +2643,10 @@ def test_composite_pgtopw_twist_basis_opt_analytic_vs_auto(quantity):
 
     compared_fields = []
 
-    def _cmp_children(ga, gb, tag):
+    def _cmp_children(children_a, children_b, tag):
         atol, rtol = get_tolerance_min(("ao_eval", "jastrow_eval", "det_eval", "local_energy"), "strict")
         compared = 0
-        for i, (ca, cb) in enumerate(zip(ga.children, gb.children)):
+        for i, (ca, cb) in enumerate(zip(children_a, children_b)):
             if "gto" not in type(ca).__name__:  # PW child: no radial params
                 continue
             for fld in ("exponents", "coefficients"):
@@ -2635,12 +2662,16 @@ def test_composite_pgtopw_twist_basis_opt_analytic_vs_auto(quantity):
             compared += 1
         assert compared > 0, f"{tag}: no GTO child compared -- vacuous"
 
-    # LAMBDA basis (geminal AO leaf, up + dn) and J3 basis (MO -> composite).
-    _cmp_children(a.geminal_data.orb_data_up_spin.aos_data, b.geminal_data.orb_data_up_spin.aos_data, "gem_up")
-    _cmp_children(a.geminal_data.orb_data_dn_spin.aos_data, b.geminal_data.orb_data_dn_spin.aos_data, "gem_dn")
+    # LAMBDA basis (geminal composite AO children, up + dn) and J3 basis (the pGTO J3 leaf).
     _cmp_children(
-        a.jastrow_data.jastrow_three_body_data.orb_data.aos_data,
-        b.jastrow_data.jastrow_three_body_data.orb_data.aos_data,
+        a.geminal_data.orb_data_up_spin.aos_data.children, b.geminal_data.orb_data_up_spin.aos_data.children, "gem_up"
+    )
+    _cmp_children(
+        a.geminal_data.orb_data_dn_spin.aos_data.children, b.geminal_data.orb_data_dn_spin.aos_data.children, "gem_dn"
+    )
+    _cmp_children(
+        (a.jastrow_data.jastrow_three_body_data.orb_data,),
+        (b.jastrow_data.jastrow_three_body_data.orb_data,),
         "j3",
     )
     assert compared_fields == [
@@ -3010,116 +3041,6 @@ def test_pbc_j3_force_stress_vs_auto(stem):
         np.testing.assert_allclose(np.asarray(a), np.asarray(b), atol=atol, rtol=rtol)
 
 
-def _build_ham_j3_composite_bspline(stem: str = "lithium.h5", seed: int = 5) -> Hamiltonian_data:
-    """``_build_ham_j3`` twin whose J3 orbital is a COMPOSITE (pGTO (+) B-spline).
-
-    The composite is built at test time from the committed periodic ``lithium.h5`` sphe-pGTO AO leaf
-    plus a synthetic 2-band periodic B-spline leaf on the SAME cell (``AOs_composite_data`` via
-    ``+``), then wrapped in an identity ``MOs_data`` so the forward J3 kinetic path (MO-backed)
-    supports it. The pGTO child carries the radial basis-opt params; the B-spline child carries none
-    (dAO/dc = 0), so it contributes zero J3-basis gradient -- but the composite field concatenation in
-    ``ao_deriv.j3_basis_derivs`` still needs its field tower.
-    """
-    from jqmc.atomic_orbital import AOs_bspline_data
-    from jqmc.pw_pgto_projection import bspline_prefilter_periodic
-
-    (structure_data, aos_data, _mu, _md, geminal_mo_data, coulomb_potential_data) = read_trexio_file(
-        os.path.join(_TREXIO, stem), store_tuple=True
-    )
-    # Synthetic periodic B-spline leaf (2 bands) on the fixture cell -- smooth trig fields, prefiltered.
-    ns, order = (8, 8, 8), 5
-    grids = [np.arange(n) / n for n in ns]
-    fx, fy, fz = np.meshgrid(grids[0], grids[1], grids[2], indexing="ij")
-    x, y, z = fx, fy, fz
-    tp = 2.0 * np.pi
-    b0 = np.sin(tp * x) + 0.5 * np.cos(tp * y) + 0.25 * np.sin(tp * z)
-    b1 = np.cos(tp * (x + y)) + 0.3 * np.sin(tp * z)
-    coeffs = bspline_prefilter_periodic(np.stack([b0, b1], axis=0).astype(np.complex128), order)
-    bspline_leaf = AOs_bspline_data.build(structure_data, coeffs.reshape(coeffs.shape[0], -1), ns, order)
-
-    composite = aos_data + bspline_leaf  # pGTO (+) B-spline composite J3 orbital leaf
-    j3_orb = MOs_data(num_mo=composite.num_ao, aos_data=composite, mo_coefficients=np.eye(composite.num_ao))
-    rng = np.random.default_rng(seed)
-    jm = rng.normal(size=(composite.num_ao, composite.num_ao + 1)) * 0.1
-    jm[:, :-1] = 0.5 * (jm[:, :-1] + jm[:, :-1].T)  # bosonic coupling block must be symmetric
-    j3 = Jastrow_three_body_data(orb_data=j3_orb, j_matrix=jm)
-    j2 = Jastrow_two_body_data.init_jastrow_two_body_data(
-        jastrow_2b_param=1.0, jastrow_2b_type="exp", structure_data=structure_data
-    )
-    n_atom = len(structure_data.positions)
-    j1 = Jastrow_one_body_data.init_jastrow_one_body_data(
-        jastrow_1b_param=1.0,
-        structure_data=structure_data,
-        core_electrons=core_electrons_of(coulomb_potential_data, n_atom),
-        jastrow_1b_type="exp",
-    )
-    jastrow_data = Jastrow_data(
-        jastrow_one_body_data=j1, jastrow_two_body_data=j2, jastrow_three_body_data=j3, jastrow_dtn_data=None
-    )
-    wf = Wavefunction_data(jastrow_data=jastrow_data, geminal_data=geminal_mo_data)
-    return Hamiltonian_data(structure_data=structure_data, coulomb_potential_data=coulomb_potential_data, wavefunction_data=wf)
-
-
-@pytest.mark.light
-@pytest.mark.parametrize("quantity", ["ln_Psi", "e_L"])
-def test_composite_bspline_j3_basis_grads_vs_auto(quantity):
-    """Composite J3 orbital with a B-SPLINE child: analytic J3-basis grad == the autodiff twin.
-
-    Sibling of ``_grad_fidelity_harness.test_composite_j3_basis_grads_vs_auto`` (pGTO (+) PW), but
-    the composite carries a B-spline child instead of a plane-wave one. The c-axis J3 value O_k
-    (basis.grad_J3_wrt_basis) and kinetic dT/dc (basis.grad_T_wrt_J3_basis, which calls
-    ao_deriv.j3_basis_derivs on the composite) route the pGTO child's radial exp/coeff grad through the
-    per-child general contraction; the B-spline child carries NO radial params (zero J3-basis grad) yet
-    its field tower is still needed for the composite field concatenation, so the composite's B-spline
-    child must not raise ``NotImplementedError``. The flat reducer publishes per-child
-    blocks; this test independently compares the RAW grad-pytree radial leaves of every GTO/pGTO child
-    (non-GTO children carry no radial params)."""
-    if is_mixed_precision_enabled():
-        _compare_native_api_exotic("composite-bspline-j3", quantity)
-        return
-    ham = _build_ham_j3_composite_bspline()
-    aos = ham.wavefunction_data.jastrow_data.jastrow_three_body_data.orb_data.aos_data
-    assert type(aos).__name__ == "AOs_composite_data"
-    child_kinds = [type(c).__name__ for c in aos.children]
-    assert any("pgto" in k for k in child_kinds) and any("bspline" in k for k in child_kinds)
-
-    r_up, r_dn = _draw(ham)
-    atol, rtol = get_tolerance_min(
-        ("ao_eval", "jastrow_eval", "jastrow_grad_lap", "det_eval", "coulomb", "wf_kinetic"), "strict"
-    )
-    if quantity == "ln_Psi":
-        a = derivatives.compute_grad_ln_Psi(ham, r_up, r_dn, _flags("c"), analytic=True)["c"]
-        b = derivatives.compute_grad_ln_Psi(ham, r_up, r_dn, _flags("c"), analytic=False)["c"]
-    else:
-        a = derivatives.compute_grad_e_L(ham, r_up, r_dn, jnp.eye(3), _flags("c"), analytic=True)["c"]
-        b = derivatives.compute_grad_e_L(ham, r_up, r_dn, jnp.eye(3), _flags("c"), analytic=False)["c"]
-    ga = a.jastrow_data.jastrow_three_body_data.orb_data.aos_data  # grad pytree: MO wrapper -> composite
-    gb = b.jastrow_data.jastrow_three_body_data.orb_data.aos_data
-
-    compared = 0
-    for i, (ca, cb) in enumerate(zip(ga.children, gb.children)):
-        if "gto" not in type(ca).__name__:  # B-spline child: no radial params -> no basis grad emitted
-            assert getattr(ca, "radial", None) is None and getattr(cb, "radial", None) is None
-            continue
-        np.testing.assert_allclose(
-            np.asarray(ca.radial.exponents),
-            np.asarray(cb.radial.exponents),
-            atol=atol,
-            rtol=rtol,
-            err_msg=f"{quantity} composite-bspline J3-basis child{i} d/d exponents",
-        )
-        np.testing.assert_allclose(
-            np.asarray(ca.radial.coefficients),
-            np.asarray(cb.radial.coefficients),
-            atol=atol,
-            rtol=rtol,
-            err_msg=f"{quantity} composite-bspline J3-basis child{i} d/d coefficients",
-        )
-        compared += 1
-    assert compared > 0, "no GTO child compared -- the composite J3-basis check would be vacuous"
-    jax.clear_caches()
-
-
 @pytest.mark.light
 @pytest.mark.parametrize("stem", ["H2_ae_ccpvdz_cart.h5"])
 def test_dtn_force_vs_auto(stem):
@@ -3259,6 +3180,124 @@ def test_pbc_dtn_ecp_e_L_closed_form_vs_auto(stem, wrt):
             np.testing.assert_allclose(np.asarray(getattr(da, k)), np.asarray(getattr(db, k)), atol=atol, rtol=rtol)
     else:
         np.testing.assert_allclose(np.asarray(a), np.asarray(b), atol=atol, rtol=rtol)
+
+
+def _twist_real_j3_case(twist_stem="lithium_k025.h5", gamma_stem="lithium.h5"):
+    """Twist determinant (``twist_stem``, SD) with the real periodic J3 pGTO leaf of ``gamma_stem``:
+    the phase-free J3 that a twist average shares across its twists. Returns (ham, r_up, r_dn)."""
+    from jqmc.atomic_orbital import is_complex_aos
+    from tests.test_jqmc_kernel._generated_matrix_base import _build_ham_for_cell
+    from tests.test_rs_kernel._rs_fixtures import draw_well_conditioned_cfg
+
+    twist = _build_ham_for_cell(twist_stem, True, {"j3": "pgto"})
+    j3 = _build_ham_for_cell(gamma_stem, True, {"j3": "pgto"}).wavefunction_data.jastrow_data.jastrow_three_body_data
+    assert is_complex_aos(twist.wavefunction_data.geminal_data.orb_data_up_spin.aos_data)
+    assert not is_complex_aos(j3.orb_data)
+    jd = twist.wavefunction_data.jastrow_data.replace(jastrow_three_body_data=j3)
+    ham = twist.replace(wavefunction_data=twist.wavefunction_data.replace(jastrow_data=jd))
+    r_up, r_dn = (jnp.asarray(x) for x in draw_well_conditioned_cfg(ham, seed=5, scale=0.7))
+    return ham, r_up, r_dn
+
+
+def _twist_real_j3_ecp_case():
+    from jqmc.derivatives import ecp_force
+
+    ham, r_up, r_dn = _twist_real_j3_case()
+    return ham, r_up, r_dn, ecp_force._ecp_nl_common(ham, r_up, r_dn, jnp.eye(3), None)
+
+
+def _twist_real_j3_ecp_fast(case):
+    from jqmc.derivatives import one_move_mesh
+
+    ham, r_up, r_dn, common = case
+    return one_move_mesh.dV_ecp_dc_fast(ham, r_up, r_dn, common)
+
+
+@pytest.mark.heavy
+def test_twist_real_j3_ecp_c_source_matches_per_config_recompute():
+    """The rank-one ECP c-source keeps the imaginary part of a real J3 basis leaf at a twist.
+
+    ``one_move_mesh.dV_ecp_dc_fast`` serves a twist determinant with the real (phase-free) J3 leaf.
+    Its per-grid weights W_g are complex, and the J3 basis field is real-linear in its cotangent,
+    so every leaf, the J3 radial exponents and coefficients included, must equal the
+    per-configuration recompute sum_g W_g [O_k(r'_g) - O_k(r)] of the source-form O_k, real and
+    imaginary parts. The J3 exponent block must carry a live imaginary part. Mixed compares the
+    same route against its full result with the central parameter-derivative fidelity budget.
+    """
+    from jqmc.derivatives import assemble, one_move_mesh
+
+    if is_mixed_precision_enabled():
+        mixed, full = mixed_vs_full(_twist_real_j3_ecp_case, _twist_real_j3_ecp_fast)
+        for (path, m), f in zip(jax.tree_util.tree_flatten_with_path(mixed)[0], jax.tree_util.tree_leaves(full), strict=True):
+            if np.size(m):
+                assert_mixed_parameter_derivative_fidelity(m, f, f"twist real-J3 ECP c-source {jax.tree_util.keystr(path)}")
+        return
+    case = _twist_real_j3_ecp_case()
+    ham, r_up, r_dn, common = case
+    assert one_move_mesh.fast_supported_c(ham)
+    weights = jnp.einsum("etg->eg", common["Vgrid"]).reshape(-1)
+    assert jnp.iscomplexobj(weights)
+
+    def o_k(a, b):
+        return assemble._O_k(ham, a, b, holomorphic_basis=True, source_mode=True)
+
+    base = o_k(r_up, r_dn)
+    configs = jax.vmap(o_k)(common["RU"], common["RD"])
+    reference = jax.tree_util.tree_map(lambda b, c: jnp.tensordot(weights, c - b[None], axes=1), base, configs)
+    actual = _twist_real_j3_ecp_fast(case)
+    atol, rtol = get_tolerance_min(("ao_eval", "jastrow_eval", "det_eval", "local_energy"), "strict")
+    for (path, a), b in zip(jax.tree_util.tree_flatten_with_path(actual)[0], jax.tree_util.tree_leaves(reference), strict=True):
+        np.testing.assert_allclose(np.asarray(a), np.asarray(b), atol=atol, rtol=rtol, err_msg=jax.tree_util.keystr(path))
+    j3_exponents = reference.jastrow_data.jastrow_three_body_data.orb_data.radial.exponents
+    assert np.max(np.abs(np.imag(np.asarray(j3_exponents)))) > atol, "inactive imaginary J3 basis block"
+
+
+def _twist_real_j3_e_l_source(case):
+    """The J3 leaves (j_matrix, radial exponents and coefficients) of the analytic e_L c-source."""
+    from jqmc.derivatives import assemble
+
+    ham, r_up, r_dn = case
+    j3 = assemble.compute_grad_e_L(ham, r_up, r_dn, jnp.eye(3), wrt="c", source_mode=True).jastrow_data.jastrow_three_body_data
+    return {"j_matrix": j3.j_matrix, "exponents": j3.orb_data.radial.exponents, "coefficients": j3.orb_data.radial.coefficients}
+
+
+@pytest.mark.heavy
+@pytest.mark.parametrize(
+    "twist_stem, gamma_stem",
+    [
+        pytest.param("lithium_k025.h5", "lithium.h5", id="li-ecp"),
+        pytest.param("H2_pbc_ae_k025_sphe.h5", "H2_pbc_ae_sphe.h5", id="h2-ae"),
+    ],
+)
+def test_twist_real_j3_e_l_c_source_matches_autodiff(twist_stem, gamma_stem):
+    """The e_L c-source of a real J3 leaf at a twist keeps its imaginary part.
+
+    A twist determinant with the real (phase-free) J3 pGTO leaf: the analytic e_L c-source
+    (``assemble.compute_grad_e_L(wrt="c", source_mode=True)``: kinetic, plus the ECP non-local
+    part on Li) of the J3 ``j_matrix``, radial exponents and coefficients equals the autodiff
+    source ``_auto.compute_grad_e_L(source_mode=True)`` (grad Re e_L + i grad Im e_L), real and
+    imaginary parts. The all-electron H2 case isolates the kinetic block. The J3 exponent block
+    must carry a live imaginary part. Mixed compares the same analytic source against its full
+    result with the central parameter-derivative fidelity budget.
+    """
+    case_factory = functools.partial(_twist_real_j3_case, twist_stem, gamma_stem)
+    if is_mixed_precision_enabled():
+        mixed, full = mixed_vs_full(case_factory, _twist_real_j3_e_l_source)
+        for name in mixed:
+            assert_mixed_parameter_derivative_fidelity(mixed[name], full[name], f"twist real-J3 e_L c-source {name}")
+        return
+    ham, r_up, r_dn = case = case_factory()
+    actual = _twist_real_j3_e_l_source(case)
+    j3 = _auto.compute_grad_e_L(ham, r_up, r_dn, jnp.eye(3), wrt="c", source_mode=True).jastrow_data.jastrow_three_body_data
+    reference = {
+        "j_matrix": j3.j_matrix,
+        "exponents": j3.orb_data.radial.exponents,
+        "coefficients": j3.orb_data.radial.coefficients,
+    }
+    atol, rtol = get_tolerance_min(("ao_eval", "jastrow_eval", "det_eval", "local_energy"), "strict")
+    for name in reference:
+        np.testing.assert_allclose(np.asarray(actual[name]), np.asarray(reference[name]), atol=atol, rtol=rtol, err_msg=name)
+    assert np.max(np.abs(np.imag(np.asarray(reference["exponents"])))) > atol, "inactive imaginary J3 basis block"
 
 
 @pytest.mark.light

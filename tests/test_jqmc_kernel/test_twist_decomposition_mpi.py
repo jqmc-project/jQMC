@@ -176,8 +176,9 @@ def _assert_no_twist_reported_stopped(splits):
     stopped = [(sent, got) for sent, got in spy.records if sent.dtype.kind == "i"]
     assert len(stopped) == 1, "exactly one integer Level-2 SUM: per_twist_stopped"
     sent, got = stopped[0]
-    np.testing.assert_array_equal(sent, np.zeros(_N_TWIST, dtype=np.int64))
-    np.testing.assert_array_equal(got, np.zeros(_N_TWIST, dtype=np.int64))
+    # One row per twist: steps done + 1 and the stop reason, zeros for a twist that was not stopped.
+    np.testing.assert_array_equal(sent, np.zeros((_N_TWIST, 2), dtype=np.int64))
+    np.testing.assert_array_equal(got, np.zeros((_N_TWIST, 2), dtype=np.int64))
 
 
 @pytest.mark.light
@@ -205,6 +206,12 @@ def test_mpc_bz_aggregate_uses_real_twist_root_mpi_collectives(monkeypatch):
     class Sampler:
         def __init__(self, hamiltonian_data, **kwargs):
             self.index = int(hamiltonian_data.wavefunction_data.geminal_data.orb_data_up_spin.aos_data.k_point[0] > 0)
+
+        def _restart_size_terms(self):
+            return (0, 0, 0)
+
+        def _set_job_restart_size_terms(self, terms):
+            self.job_restart_size_terms = tuple(terms)
 
         def run(self, num_mcmc_steps, **kwargs):
             # A completed MCMC run: the driver reads ``MCMC.mcmc_counter``.
@@ -711,13 +718,11 @@ class TestTwistDecompositionGFMC:
         # Everything the comparison needs is already NumPy above; from here on
         # the standalone chain is dead. Dropping it matters because this single
         # test is the most expensive one in the repository in XLA address
-        # space, and the reason is structural: every jitted callable inside
-        # ``GFMC_t.run`` / ``GFMC_n.run`` is a ``run()``-LOCAL closure (see the
-        # F3 note at ``jqmc/jqmc_gfmc.py``'s ``_projection_driver_cache``,
-        # which caches them on the *instance*). The driver below builds its own
-        # ``GFMC_*`` instance over the same Hamiltonian, so it recreates and
-        # recompiles the whole set no matter what we do here -- the two phases
-        # share nothing, and their costs simply added up inside one test.
+        # space: the standalone chain and the driver below compile their own
+        # executables (the GFMC force / stress kernels of ``GFMC_t.run`` are
+        # ``run()``-local closures, and a twist-dependent input shape or
+        # static setting is a new compile of the module-level drivers), and
+        # their costs simply added up inside one test.
         #
         # ``tests/conftest.py::_bound_xla_executable_address_space`` cannot help
         # with that: it reclaims at the test BOUNDARY, and this cost is entirely
@@ -805,7 +810,20 @@ def test_twist_result_keeps_all_k_points_on_every_rank(monkeypatch, driver_kind)
             del kwargs
             self.k_point = hamiltonian_data.wavefunction_data.geminal_data.orb_data_up_spin.aos_data.k_point
 
-        def run(self, num_mcmc_steps, max_time=None):
+        def _restart_size_terms(self):
+            return (0, 0, 0)
+
+        def _set_job_restart_size_terms(self, terms):
+            self.job_restart_size_terms = tuple(terms)
+
+        def run(
+            self,
+            num_mcmc_steps,
+            max_time=None,
+            num_mcmc_warmup_steps=None,
+            num_mcmc_bin_blocks=None,
+            _manage_external_control=True,
+        ):
             del max_time
             # A completed MCMC run: the driver reads ``MCMC.mcmc_counter``.
             self.mcmc_counter = num_mcmc_steps
@@ -815,7 +833,7 @@ def test_twist_result_keeps_all_k_points_on_every_rank(monkeypatch, driver_kind)
             return float(self.k_point[0]), 0.01, None, None
 
     class FakeGFMCChain(FakeChain):
-        def run(self, num_mcmc_steps, max_time=None):
+        def run(self, num_mcmc_steps, max_time=None, *, _manage_external_control=True):
             del max_time
             # A completed GFMC run: the driver reads the raw ``GFMC._mcmc_counter``.
             # ``GFMC.mcmc_counter`` leaves out the collect steps, so it is absent here.

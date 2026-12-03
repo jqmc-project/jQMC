@@ -9,8 +9,8 @@ plain_language: 'The native complex-twist GFMC/LRDMC stress (_gfmc_stress_ecp_pb
   the MO coefficient columns permuted to match, at one seeded electron configuration, alat 2.0, tmove and the fixed
   identity twelve-point mesh, all nine stress entries equal reverse-mode strain AD of the XLA measurement energy
   with the cell, nuclei and electrons strained together, in the same precision. Every reference entry must be finite
-  and distinguishable from zero. This mathematical guarantee owns full AD only at strict; paired mixed numerical
-  receipts belong to NUM-RS-COMPLEX-PW-BSPLINE-FIRST-HF-STRESS-MIXED-FIDELITY-001.'
+  and distinguishable from zero. The Rust route computes in fp64 only;
+  this guarantee is judged in full precision at strict.'
 verdict_methods: [VM-MATH-AD-ORACLE-001]
 required_evidence:
 - verdict_method: VM-MATH-AD-ORACLE-001
@@ -22,7 +22,7 @@ required_evidence:
     - {order: pw_first}
     executable_checks:
       stress-vs-strain-ad:
-        site: tests/test_rs_kernel/test_gfmc_complex_pw_first_stress.py::test_gfmc_complex_composite_stress_matches_strain_ad_in_both_child_orders#comparison-2
+        site: tests/test_rs_kernel/test_gfmc_complex_pw_first_stress.py::test_gfmc_complex_composite_stress_matches_strain_ad_in_both_child_orders#comparison-1
         comparator: numpy.testing.assert_allclose
         actual: {role: rust-complex-gfmc-stress, expression: actual}
         reference: {role: same-precision-strain-autodiff-of-measurement-energy, expression: reference}

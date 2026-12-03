@@ -97,6 +97,7 @@ from jqmc.coulomb_potential import (
     _compute_ewald_potential_ei_discretized_debug,
     _compute_ewald_potential_ii_debug,
     _eta_iteration_heuristic,
+    _ewald_ii_energy_np,
     build_ewald_data,
     compute_bare_coulomb_potential,
     compute_bare_coulomb_potential_el_el,
@@ -326,6 +327,9 @@ def _make_silicon_ewald_fixture() -> tuple[Structure_data, Coulomb_potential_dat
     return structure, coulomb, r_carts[:n_pair], r_carts[n_pair:]
 
 
+_J3_COUPLING_SIGMA = 0.02
+
+
 def _build_full_jastrow_data(structure_data, geminal_mo_data, coulomb_potential_data, rng: np.random.Generator) -> Jastrow_data:
     core_electrons = tuple(coulomb_potential_data.z_cores)
 
@@ -338,11 +342,16 @@ def _build_full_jastrow_data(structure_data, geminal_mo_data, coulomb_potential_
 
     jastrow_two_body_data = Jastrow_two_body_data(jastrow_2b_param=1.0, jastrow_2b_type="exp")
 
-    num_orb = geminal_mo_data.orb_data_up_spin._num_orb
-    j_matrix = rng.random((num_orb, num_orb + 1))
+    j3_aos = geminal_mo_data.orb_data_up_spin.aos_data
+    num_orb = j3_aos._num_orb
+    # A physically scaled J3: small entries of mixed sign, so that moving one electron by
+    # an ECP quadrature step changes J3 by O(1) (sigma 0.02 gives max |dJ3| ~ 0.8 on the
+    # water cc-pVQZ basis); a dense all-positive matrix makes J3 tens to hundreds and the
+    # Jastrow ratio up to 1e35, which hides every other element of a compared block.
+    j_matrix = rng.normal(scale=_J3_COUPLING_SIGMA, size=(num_orb, num_orb + 1))
     j_matrix[:, :-1] = 0.5 * (j_matrix[:, :-1] + j_matrix[:, :-1].T)  # symmetric J3 (bosonic)
     jastrow_three_body_data = Jastrow_three_body_data(
-        orb_data=geminal_mo_data.orb_data_up_spin,
+        orb_data=j3_aos,
         j_matrix=j_matrix,
     )
 
@@ -351,6 +360,39 @@ def _build_full_jastrow_data(structure_data, geminal_mo_data, coulomb_potential_
         jastrow_two_body_data=jastrow_two_body_data,
         jastrow_three_body_data=jastrow_three_body_data,
     )
+
+
+def _nn_fast_update_reference_case(trexio_file: str):
+    """Inputs of the nearest-neighbour ECP fast-update comparison (shared J3 fixture, seed 0)."""
+    trexio_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "trexio_example_files", trexio_file)
+    if not os.path.exists(trexio_path):
+        pytest.skip(f"TREXIO fixture {trexio_file} is not present.")
+    structure_data, _aos_data, _mos_data_up, _mos_data_dn, geminal_mo_data, coulomb_potential_data = read_trexio_file(
+        trexio_file=trexio_path,
+        store_tuple=True,
+    )
+
+    rng = np.random.default_rng(0)
+    jastrow_data = _build_full_jastrow_data(structure_data, geminal_mo_data, coulomb_potential_data, rng)
+    wavefunction_data = Wavefunction_data(geminal_data=geminal_mo_data, jastrow_data=jastrow_data)
+
+    n_up = geminal_mo_data.num_electron_up
+    n_dn = geminal_mo_data.num_electron_dn
+    if structure_data.pbc_flag:
+        # Distribute around the nuclei: silicon's 16+16 valence electrons
+        # at arbitrary cell-uniform positions land deep in the periodic
+        # AGP node basin (det ~ 1e-60) and amplify numerical noise.
+        atoms = np.asarray(structure_data.positions, dtype=np.float64)
+        natom = atoms.shape[0]
+        up_per_atom = n_up // natom
+        dn_per_atom = n_dn // natom
+        r_up_carts = np.repeat(atoms, up_per_atom, axis=0) + rng.normal(scale=0.4, size=(n_up, 3))
+        r_dn_carts = np.repeat(atoms, dn_per_atom, axis=0) + rng.normal(scale=0.4, size=(n_dn, 3))
+    else:
+        r_up_carts = rng.uniform(-1.0, 1.0, size=(n_up, 3))
+        r_dn_carts = rng.uniform(-1.0, 1.0, size=(n_dn, 3))
+
+    return structure_data, geminal_mo_data, coulomb_potential_data, wavefunction_data, r_up_carts, r_dn_carts
 
 
 _FAST_VS_REFERENCE_PARAMS = [
@@ -1213,33 +1255,14 @@ class TestEcpNonLocal:
         ``jastrow_eval`` even though the production rank-1 ratio is fp64.
         """
         atol, rtol = get_tolerance_min(["coulomb", "jastrow_eval", "jastrow_ratio"], "strict")
-        trexio_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "trexio_example_files", trexio_file)
-        if not os.path.exists(trexio_path):
-            pytest.skip(f"TREXIO fixture {trexio_file} is not present.")
-        structure_data, _aos_data, _mos_data_up, _mos_data_dn, geminal_mo_data, coulomb_potential_data = read_trexio_file(
-            trexio_file=trexio_path,
-            store_tuple=True,
-        )
-
-        rng = np.random.default_rng(0)
-        jastrow_data = _build_full_jastrow_data(structure_data, geminal_mo_data, coulomb_potential_data, rng)
-        wavefunction_data = Wavefunction_data(geminal_data=geminal_mo_data, jastrow_data=jastrow_data)
-
-        n_up = geminal_mo_data.num_electron_up
-        n_dn = geminal_mo_data.num_electron_dn
-        if structure_data.pbc_flag:
-            # Distribute around the nuclei: silicon's 16+16 valence electrons
-            # at arbitrary cell-uniform positions land deep in the periodic
-            # AGP node basin (det ~ 1e-60) and amplify numerical noise.
-            atoms = np.asarray(structure_data.positions, dtype=np.float64)
-            natom = atoms.shape[0]
-            up_per_atom = n_up // natom
-            dn_per_atom = n_dn // natom
-            r_up_carts = np.repeat(atoms, up_per_atom, axis=0) + rng.normal(scale=0.4, size=(n_up, 3))
-            r_dn_carts = np.repeat(atoms, dn_per_atom, axis=0) + rng.normal(scale=0.4, size=(n_dn, 3))
-        else:
-            r_up_carts = rng.uniform(-1.0, 1.0, size=(n_up, 3))
-            r_dn_carts = rng.uniform(-1.0, 1.0, size=(n_dn, 3))
+        (
+            structure_data,
+            geminal_mo_data,
+            coulomb_potential_data,
+            wavefunction_data,
+            r_up_carts,
+            r_dn_carts,
+        ) = _nn_fast_update_reference_case(trexio_file)
 
         geminal_old = compute_geminal_all_elements(
             geminal_data=geminal_mo_data,
@@ -1298,6 +1321,50 @@ class TestEcpNonLocal:
             assert not np.any(np.isnan(np.asarray(np.asarray(mesh_dn_fast)))), "NaN detected in first argument"
             assert not np.any(np.isnan(np.asarray(np.asarray(mesh_dn_ref)))), "NaN detected in second argument"
             np.testing.assert_allclose(np.asarray(mesh_dn_fast), np.asarray(mesh_dn_ref), atol=atol, rtol=rtol)
+
+    @pytest.mark.light
+    @pytest.mark.parametrize("trexio_file", ["water_ccecp_ccpvqz.h5", "silicon.h5"])
+    def test_nearest_neighbors_fast_update_fixture_is_symmetric_mixed_sign_and_active(self, trexio_file: str):
+        """The fast-update comparison's J3 fixture is symmetric with mixed signs, and its reference V is active.
+
+        Same inputs and the same ``NN`` loop as
+        ``test_compute_ecp_non_local_parts_nearest_neighbors_fast_update_vs_reference``.
+        The square J3 coupling block is symmetric and has both positive and negative
+        entries. A physically scaled J3 has sign cancellation; an all-positive block has
+        none, and an all-zero block makes every J3 ratio exactly one. For every ``NN``
+        the reference non-local ECP ``V`` has a nonzero element, so the elementwise
+        comparison there is not a comparison of zeros.
+        """
+        (
+            structure_data,
+            _geminal_mo_data,
+            coulomb_potential_data,
+            wavefunction_data,
+            r_up_carts,
+            r_dn_carts,
+        ) = _nn_fast_update_reference_case(trexio_file)
+
+        j_block = np.asarray(wavefunction_data.jastrow_data.jastrow_three_body_data.j_matrix)[:, :-1]
+        np.testing.assert_array_equal(j_block, j_block.T)
+        n_pos = int(np.count_nonzero(j_block > 0.0))
+        n_neg = int(np.count_nonzero(j_block < 0.0))
+        assert n_pos > 0 and n_neg > 0, (
+            f"J3 coupling block {j_block.shape} is not mixed-sign: {n_pos} positive, {n_neg} negative entries"
+        )
+
+        nn_max = 2 if structure_data.pbc_flag else structure_data.natom
+        for NN in range(1, nn_max):
+            _mesh_up, _mesh_dn, V_ref, _sum_V = compute_ecp_non_local_parts_nearest_neighbors(
+                coulomb_potential_data=coulomb_potential_data,
+                wavefunction_data=wavefunction_data,
+                r_up_carts=r_up_carts,
+                r_dn_carts=r_dn_carts,
+                NN=NN,
+                Nv=6,
+                RT=np.eye(3),
+            )
+            V_ref = np.asarray(V_ref)
+            assert np.count_nonzero(V_ref) > 0, f"NN={NN}: reference V is all zero ({V_ref.size} entries)"
 
     @pytest.mark.light
     @pytest.mark.parametrize("trexio_file", ["water_ccecp_ccpvqz.h5", "silicon.h5"])
@@ -1561,10 +1628,11 @@ class TestCoulombFast:
 
 
 class TestFastVsFastDebug:
-    """Prod/debug pair guardrails for the three Coulomb ``_fast`` variants.
+    """Prod/debug pair guardrails for the Coulomb ``_fast`` variants.
 
-    Each ``_fast_debug`` discards ``A_old_inv`` and delegates to the non-fast
-    sibling (fresh LU from scratch); the assertion is that the fast
+    Each ``_fast_debug`` discards ``A_old_inv`` and computes the ECP non-local
+    part by the full recompute (every quadrature-point wavefunction evaluated
+    from scratch, no inverse update); the assertion is that the fast
     Sherman-Morrison path reproduces that reference to strict double precision
     when ``A_old_inv`` is the exact LU inverse at the current configuration.
     """
@@ -1676,7 +1744,7 @@ class TestEwaldIon:
     @pytest.mark.parametrize("fixture_name", ["nacl_sc", "silicon"])
     def test_compute_ewald_potential_ii_production_vs_debug(self, fixture_name: str):
         """``_compute_ewald_potential_ii_debug`` agrees bit-identically with
-        ``ewald_data.ii_energy`` on each fixture.
+        the production ion-ion energy on each fixture.
 
         The ``_debug`` re-implements the formula from scratch (no
         helper calls), so this single bit-identical comparison validates the
@@ -2133,12 +2201,12 @@ class TestEwaldExternal:
 
     @pytest.mark.light
     def test_compute_ewald_potential_ii_vs_pymatgen_nacl_sc(self):
-        """``ewald_data.ii_energy`` matches an independent pymatgen Ewald sum.
+        """The numpy ion-ion energy ``_ewald_ii_energy_np`` matches an independent pymatgen Ewald sum.
 
         The 8-atom NaCl-type SC fixture (``a = 2`` Bohr, ``Z = +-1``,
         nearest-neighbor distance ``1`` Bohr) is charge-neutral, so
         pymatgen's ``EwaldSummation.total_energy`` is directly comparable
-        to jqmc's ``ewald_data.ii_energy`` after unit conversion. Unlike
+        to jqmc's ``_ewald_ii_energy_np`` after unit conversion. Unlike
         ``test_madelung_sc`` (validates against a literature *constant*),
         this test validates against an independent *implementation* of
         Ewald summation.
@@ -2203,7 +2271,7 @@ class TestEwaldExternal:
         structure, coulomb = _make_nacl_sc_fixture()
         ewald_data = build_ewald_data(structure, coulomb, tol=1e-12)
         np.testing.assert_allclose(
-            float(ewald_data.ii_energy),
+            _ewald_ii_energy_np(coulomb._effective_charges, ewald_data),
             PYMATGEN_E_II_NACL_SC_HA,
             atol=ATOL_EWALD_VS_EXTERNAL_REFERENCE,
             rtol=RTOL_EWALD_VS_EXTERNAL_REFERENCE,
@@ -2211,7 +2279,7 @@ class TestEwaldExternal:
 
     @pytest.mark.light
     def test_compute_ewald_potential_ii_vs_pymatgen_mgo_b1(self):
-        """``ewald_data.ii_energy`` matches pymatgen on MgO B1 (rocksalt, Z=+-2).
+        """The numpy ion-ion energy ``_ewald_ii_energy_np`` matches pymatgen on MgO B1 (rocksalt, Z=+-2).
 
         Same 8-atom rocksalt sublattice as
         :py:func:`test_compute_ewald_potential_ii_vs_pymatgen_nacl_sc` but with
@@ -2287,7 +2355,7 @@ class TestEwaldExternal:
         coulomb = Coulomb_potential_data(structure_data=structure, ecp_flag=False)
         ewald_data = build_ewald_data(structure, coulomb, tol=1e-12)
         np.testing.assert_allclose(
-            float(ewald_data.ii_energy),
+            _ewald_ii_energy_np(coulomb._effective_charges, ewald_data),
             PYMATGEN_E_II_MGO_B1_HA,
             atol=ATOL_EWALD_VS_EXTERNAL_REFERENCE,
             rtol=RTOL_EWALD_VS_EXTERNAL_REFERENCE,
@@ -2295,7 +2363,7 @@ class TestEwaldExternal:
 
     @pytest.mark.light
     def test_compute_ewald_potential_ii_vs_pymatgen_zno_wurtzite(self):
-        """``ewald_data.ii_energy`` matches pymatgen on wurtzite ZnO (Z=+-2).
+        """The numpy ion-ion energy ``_ewald_ii_energy_np`` matches pymatgen on wurtzite ZnO (Z=+-2).
 
         Wurtzite ZnO is a real binary ionic crystal with a hexagonal
         (non-orthorhombic) primitive cell of 4 atoms (2 Zn + 2 O). The
@@ -2379,7 +2447,7 @@ class TestEwaldExternal:
         coulomb = Coulomb_potential_data(structure_data=structure, ecp_flag=False)
         ewald_data = build_ewald_data(structure, coulomb, tol=1e-12)
         np.testing.assert_allclose(
-            float(ewald_data.ii_energy),
+            _ewald_ii_energy_np(coulomb._effective_charges, ewald_data),
             PYMATGEN_E_II_ZNO_WURTZITE_HA,
             atol=ATOL_EWALD_VS_EXTERNAL_REFERENCE,
             rtol=RTOL_EWALD_VS_EXTERNAL_REFERENCE,
@@ -2387,7 +2455,7 @@ class TestEwaldExternal:
 
     @pytest.mark.light
     def test_compute_ewald_potential_ii_vs_pymatgen_cuo_tenorite(self):
-        """``ewald_data.ii_energy`` matches pymatgen on monoclinic CuO tenorite.
+        """The numpy ion-ion energy ``_ewald_ii_energy_np`` matches pymatgen on monoclinic CuO tenorite.
 
         CuO (tenorite, space group C2/c) is a real binary ionic crystal with
         a truly monoclinic conventional cell: ``beta = 99.54`` deg means
@@ -2485,7 +2553,7 @@ class TestEwaldExternal:
         coulomb = Coulomb_potential_data(structure_data=structure, ecp_flag=False)
         ewald_data = build_ewald_data(structure, coulomb, tol=1e-12)
         np.testing.assert_allclose(
-            float(ewald_data.ii_energy),
+            _ewald_ii_energy_np(coulomb._effective_charges, ewald_data),
             PYMATGEN_E_II_CUO_TENORITE_HA,
             atol=ATOL_EWALD_VS_EXTERNAL_REFERENCE,
             rtol=RTOL_EWALD_VS_EXTERNAL_REFERENCE,
@@ -2886,6 +2954,14 @@ class TestEwaldEdgeCase:
         atol, rtol = get_tolerance("ewald", "strict")
         np.testing.assert_allclose(np.asarray(E_up_reg), np.asarray(E_up_ref), atol=atol, rtol=rtol)
         np.testing.assert_allclose(np.asarray(E_dn_reg), np.asarray(E_dn_ref), atol=atol, rtol=rtol)
+        # Both routes build every nonzero distance as sqrt(sum v^2), so the reduction is
+        # exact, and so is the one of the debug twins.
+        np.testing.assert_array_equal(np.asarray(E_up_reg), np.asarray(E_up_ref))
+        np.testing.assert_array_equal(np.asarray(E_dn_reg), np.asarray(E_dn_ref))
+        twin = _compute_ewald_potential_ei_discretized_debug(coulomb, r_up, r_dn, ewald_data, 0.0)
+        twin_ref = _compute_ewald_potential_ei_debug(coulomb, r_up, r_dn, ewald_data)
+        np.testing.assert_array_equal(twin[0], twin_ref[0])
+        np.testing.assert_array_equal(twin[1], twin_ref[1])
 
 
 class TestEwaldError:
@@ -3710,13 +3786,13 @@ class TestEwaldSlabVacuum:
 
     @pytest.mark.light
     def test_compute_ewald_potential_ii_vs_pymatgen_nacl_slab_vacuum(self):
-        """``ewald_data.ii_energy`` matches pymatgen on a NaCl bilayer slab
+        """The numpy ion-ion energy ``_ewald_ii_energy_np`` matches pymatgen on a NaCl bilayer slab
         floating in 36 Bohr of vacuum (aspect ratio 4.33)."""
         structure = _make_nacl_slab_structure()
         coulomb = Coulomb_potential_data(structure_data=structure, ecp_flag=False)
         ewald_data = build_ewald_data(structure, coulomb, tol=1e-12)
         np.testing.assert_allclose(
-            float(ewald_data.ii_energy),
+            _ewald_ii_energy_np(coulomb._effective_charges, ewald_data),
             PYMATGEN_E_II_NACL_SLAB_VAC_HA,
             atol=ATOL_EWALD_VS_EXTERNAL_REFERENCE,
             rtol=RTOL_EWALD_VS_EXTERNAL_REFERENCE,
@@ -3731,13 +3807,13 @@ class TestEwaldSlabVacuum:
         ],
     )
     def test_compute_ewald_potential_ii_vs_pymatgen_water_lih(self, which: str, reference: float):
-        """``ewald_data.ii_energy`` matches pymatgen on the charged,
+        """The numpy ion-ion energy ``_ewald_ii_energy_np`` matches pymatgen on the charged,
         background-neutralised 19-atom slabs with one water molecule."""
         structure = _make_water_lih_structure(which)
         coulomb = Coulomb_potential_data(structure_data=structure, ecp_flag=False)
         ewald_data = build_ewald_data(structure, coulomb, tol=1e-12)
         np.testing.assert_allclose(
-            float(ewald_data.ii_energy),
+            _ewald_ii_energy_np(coulomb._effective_charges, ewald_data),
             reference,
             atol=ATOL_BIT_EXACT,
             rtol=RTOL_EWALD_VS_PYMATGEN_CHARGED_SLAB,

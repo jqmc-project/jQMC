@@ -79,7 +79,7 @@ def test_fast_local_energy_assembles_jastrow_periodic_ecp_terms(pattern):
 
     Synthetic canonical 002/004/006/008 use parameter-set Hamiltonians without
     any TREXIO file. Retain the old Jastrow-free molecular tests. Rows include open and
-    periodic cells, SD/AGPn, unrestricted/empty-down spin, AO/MO J3 and DTN.
+    periodic cells, SD/AGPn, unrestricted/empty-down spin, AO J3 and DTN.
     Draw one PCG64(seed=864) normal(scale=0.6) configuration per input, with
     no cond(G) screening. The freshly computed inverse belongs to exactly
     that configuration; this is assembly parity, not a carried-inverse test.

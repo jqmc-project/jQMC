@@ -1,0 +1,24 @@
+id: NUM-MPC-ANISOTROPIC-GRID-001
+kind: numerical
+name: Fixture regression bound of the MPC table and energy on anisotropic grids against a grid-free reference
+plain_language: For one fixed fixture only (the diag(5,6,7) Bohr box, one doubly occupied MO over the 125 plane waves with
+  integer components in [-2, 2], cutoff 12 Ha), the production V_LR table nodes and the canonical MPC e-e energy of two
+  electrons on table nodes, built on the explicit anisotropic grids (12,16,24), (24,16,12) and (16,24,12), agree with an
+  independent reference that sums over every G of the cutoff sphere with a box-face quadrature kernel and the exact
+  Fourier coefficients of the density, within the named central regression bounds
+  ATOL_MPC_ANISOTROPIC_GRID_TABLE_FIXTURE_REGRESSION and ATOL_MPC_ANISOTROPIC_GRID_ENERGY_FIXTURE_REGRESSION (rtol
+  zero) in both precision modes. The reference holds no grid, so the per-axis handling of the density sample positions,
+  the reciprocal-vector grid, the cutoff mask and the table assembly is checked; these bounds are adopted because every
+  measured fault that reads one axis's grid size for another's exceeds them, and they are not a first-principles
+  accuracy bound for any other cell, density or grid.
+verdict_methods:
+- VM-NUM-REVIEWED-REGRESSION-001
+required_evidence:
+- verdict_method: VM-NUM-REVIEWED-REGRESSION-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_mpc_independent_reference.py::test_anisotropic_grid_table_and_energy_match_independent_reference
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {grid_name: 12-16-24}
+    - {grid_name: 24-16-12}
+    - {grid_name: 16-24-12}

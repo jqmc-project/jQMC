@@ -1,17 +1,24 @@
 id: IMPL-WORKFLOW-MCMC-AUTO-RESUME-FAILURE-001
 kind: implementation
-name: Automatic MCMC relaunch validates fetched continuation failures before using cached statistics
+name: Automatic MCMC relaunch validates fetched continuation failures before using checkpoint statistics
 plain_language: >-
-  When automatic MCMC is relaunched with a fetched continuation output containing
-  FloatingPointError and lacking Program ends, it reports FAILED before returning
-  cached convergence, calibrating automatic Dt, or submitting another continuation. Finite energy/error and
+  When automatic MCMC is relaunched with a fetched continuation whose jqmc run in
+  jqmc_output.jsonl ended with a FloatingPointError error record instead of an end record,
+  it reports FAILED, naming the continuation's input file, before returning
+  convergence computed from the checkpoint, calibrating automatic Dt, or submitting another continuation. Finite energy/error and
   a readable checkpoint left by an earlier successful run do not override the
-  abnormal output. The check applies whether the cached target is already reached
-  or another production run would be needed. Normal fetched outputs retain both
-  behaviors: cached convergence completes with no submission, while an unmet target
-  permits the next continuation. Both explicit and automatic Dt exercise these four result/output combinations through the public run entry point. This is a precision-independent Python workflow contract, owned by the full precision lane.
+  abnormal run. The check applies whether the target is already reached
+  or another production run would be needed. Normally ended fetched runs retain both
+  behaviors: a reached target completes with no submission, while an unmet target
+  permits the next continuation. Both explicit and automatic Dt exercise these four result/run combinations through the public run entry point.
+  A job recorded as completed remotely but not fetched yet has no local run; through the same entry point
+  it is fetched on relaunch instead of being judged abnormal. A relaunch reports the energy evaluated from the current
+  checkpoint, never an energy recorded in workflow_state.toml, even when the recorded measurement counter and binning
+  options match the checkpoint. This is a precision-independent Python workflow contract, judged in full and mixed precision.
 verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001]
 required_evidence:
 - verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
   nodes:
   - pytest_node: tests/test_jqmc_workflow/test_mcmc_auto_resume_failure.py::test_auto_relaunch_validates_fetched_continuation_before_reusing_checkpoint
+  - pytest_node: tests/test_jqmc_workflow/test_mcmc_auto_resume_failure.py::test_auto_relaunch_fetches_a_job_that_completed_before_it_was_fetched
+  - pytest_node: tests/test_jqmc_workflow/test_mcmc_auto_resume_failure.py::test_auto_relaunch_takes_the_energy_from_the_checkpoint_not_a_recorded_value

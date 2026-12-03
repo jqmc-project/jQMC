@@ -73,30 +73,6 @@ fn bump_route_counter(counter: &AtomicU64) {
     }
 }
 
-/// Always-on (not gated by `GFMC_ROUTE_COUNTERS_ON`) witness that a
-/// projection mesh took the full-value J3 slow fallback (no streaming J3 state
-/// / unsupported candidate class). Production reads and clears it through
-/// `jqmc_rs.gfmc_take_j3_slow_fallback_seen()` to log a once-per-run warning,
-/// since that route silently costs O(10-100x) in LRDMC wall time. Set once per
-/// mesh evaluation (a plain relaxed store; no read-modify-write contention).
-static GFMC_J3_SLOW_FALLBACK_SEEN: AtomicBool = AtomicBool::new(false);
-
-/// Count a J3 slow-fallback mesh evaluation (route counter, test window only)
-/// and raise the always-on production witness [`GFMC_J3_SLOW_FALLBACK_SEEN`].
-#[inline]
-fn note_j3_slow_fallback(counter: &AtomicU64) {
-    bump_route_counter(counter);
-    if !GFMC_J3_SLOW_FALLBACK_SEEN.load(Ordering::Relaxed) {
-        GFMC_J3_SLOW_FALLBACK_SEEN.store(true, Ordering::Relaxed);
-    }
-}
-
-/// Return whether any projection mesh took the J3 slow fallback since the last
-/// call, and clear the witness (see [`GFMC_J3_SLOW_FALLBACK_SEEN`]).
-pub fn gfmc_take_j3_slow_fallback_seen() -> bool {
-    GFMC_J3_SLOW_FALLBACK_SEEN.swap(false, Ordering::Relaxed)
-}
-
 /// Candidate-group consumptions of the streaming DTN mesh cache
 /// (`compute_dtn_ratio_mesh_cached` calls through a [`MeshFastState`]).
 static GFMC_DTN_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
@@ -126,11 +102,6 @@ static GFMC_CAND_REFRESH_PGTOPW: AtomicU64 = AtomicU64::new(0);
 /// class is unsupported (empty placeholder, simultaneous PW+B-spline leaves,
 /// or a periodic leaf without a PBC cell). No silent fallback.
 static GFMC_CAND_DET_SLOW: AtomicU64 = AtomicU64::new(0);
-/// Fast-mesh evaluations with a J3 term that could not use a candidate table
-/// (streaming J3 state absent -- MO-wrapped / non-contiguous `j_matrix` /
-/// unsupported periodic representation -- or a basis class without a J3
-/// candidate batch). These take the full-value or per-point J3 fallback.
-static GFMC_J3_SLOW_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 /// Builds of the basis-generic determinant derivative cache
 /// (`init_det_grad_lap_cache_folded`); the molecular twin is counted by
 /// `det_fast_intervals` engagement as before.
@@ -202,13 +173,6 @@ static GFMC_CPLX_CAND_REFRESH_PGTOPW: AtomicU64 = AtomicU64::new(0);
 /// pGTO+B-spline composite, or empty placeholder -- out of scope for the
 /// candidate tables). No silent fallback.
 static GFMC_CPLX_CAND_DET_SLOW: AtomicU64 = AtomicU64::new(0);
-/// Complex fast-mesh evaluations with a J3 term whose orb class has no
-/// candidate batch (falls back to per-point `j3_ao_re_single`).
-static GFMC_CPLX_J3_SLOW_FALLBACKS: AtomicU64 = AtomicU64::new(0);
-/// Complex projection intervals where `mesh_fast_state_complex` declined to
-/// build (non-contiguous `j_matrix` gate) -- the whole interval runs on the
-/// byte-exact reference path.
-static GFMC_CPLX_STATE_GATE_MISS: AtomicU64 = AtomicU64::new(0);
 // Complex continuum-kinetic derivative-cache counters. "Build" means a
 // full derivative table was seeded (one event per spin block, counted under
 // that orbital's basis class); "Refresh" = the moved electron's column was
@@ -220,7 +184,7 @@ static GFMC_CPLX_DERIV_REFRESH_BSPLINE: AtomicU64 = AtomicU64::new(0);
 static GFMC_CPLX_DERIV_BUILD_PGTOPW: AtomicU64 = AtomicU64::new(0);
 static GFMC_CPLX_DERIV_REFRESH_PGTOPW: AtomicU64 = AtomicU64::new(0);
 /// Complex e_L evaluations that ran the per-sub-step
-/// `grads_and_laplacian_ln_det_complex` full rebuild while a fast state
+/// `grads_and_laplacian_ratio_det_complex` full rebuild while a fast state
 /// existed (unsupported det basis class). No silent fallback.
 static GFMC_CPLX_DERIV_DET_SLOW: AtomicU64 = AtomicU64::new(0);
 /// Complex-path DTN grad/lap cache events (basis-agnostic: DTN is a pure
@@ -334,18 +298,15 @@ static RS_INTERVAL_GINV_CARRY_DECLINES: AtomicU64 = AtomicU64::new(0);
 /// determinant / incremental-Jastrow candidate mesh (`MeshFastStateC`), the same
 /// mesh the native complex e_L uses.
 static RS_ECP_PARAM_FAST_MESHES: AtomicU64 = AtomicU64::new(0);
-/// Mesh CANDIDATES evaluated on the full-recompute reference mesh
-/// (`complex_ecp::compute_ecp_nonlocal_mesh_complex(.., None)`): each one costs a full
-/// Jastrow value and a full complex geminal determinant. Non-zero only on a
-/// `mesh_fast_state_complex` gate miss or under the test-only
-/// `JQMC_ECP_PARAM_FORCE_REFERENCE` hook.
+/// Reserved legacy counter slot for full-recompute ECP parameter-gradient mesh
+/// candidates. The reference route was removed; this counter remains zero so the
+/// append-only route-counter index contract stays stable.
 static RS_ECP_PARAM_REF_MESH_CANDIDATES: AtomicU64 = AtomicU64::new(0);
 /// ECP parameter-gradient J1 / J2 / J3 `j_matrix` mesh reduces (one event per
 /// reduce, real and twist) that applied the exact one-electron O_k increment.
 static RS_ECP_PARAM_OK_INCREMENTAL: AtomicU64 = AtomicU64::new(0);
-/// Full J1 / J2 / J3 `j_matrix` O_k evaluations (all electrons) inside those mesh
-/// reduces: one per candidate plus the base under the reference reduce, zero on the
-/// incremental route.
+/// Reserved legacy counter slot for full J1 / J2 / J3 `j_matrix` O_k evaluations.
+/// The reference route was removed; this counter remains zero.
 static RS_ECP_PARAM_OK_FULL_EVALS: AtomicU64 = AtomicU64::new(0);
 /// FAST-route ECP non-local (electron, non-local term) pairs whose radial factor
 /// `|v_t(r)| >= FAST_ECP_NONLOCAL_RADIAL_CUT` (quadrature evaluated).
@@ -390,37 +351,19 @@ static RS_CPLX_DET_BASE_CARRY_STEPS: AtomicU64 = AtomicU64::new(0);
 /// `JQMC_RS_DET_COMPLEX_FRESH_BASE` hook).
 static RS_CPLX_DET_BASE_CARRY_DECLINES: AtomicU64 = AtomicU64::new(0);
 
-/// Test-only reference hook for the ECP parameter-gradient Jastrow reduces: when
-/// `JQMC_ECP_PARAM_FORCE_REFERENCE` is set, the twist kernels evaluate every candidate
-/// on the full-recompute reference mesh and the J1 / J2 / J3 `j_matrix` reduces
-/// recompute the full O_k per candidate (no one-electron O_k increments), so an A/B test can
-/// compare the fast route against it on identical inputs. Read once per kernel call.
+/// Record one production twist ECP parameter-gradient mesh.
 #[inline]
-pub(crate) fn ecp_param_force_reference() -> bool {
-    std::env::var_os("JQMC_ECP_PARAM_FORCE_REFERENCE").is_some()
-}
-
-/// Record one twist ECP parameter-gradient mesh: `None` = fast mesh, `Some(n)` =
-/// `n` candidates on the reference mesh.
-#[inline]
-pub(crate) fn record_ecp_param_mesh(reference_candidates: Option<usize>) {
+pub(crate) fn record_ecp_param_mesh() {
     if GFMC_ROUTE_COUNTERS_ON.load(Ordering::Relaxed) {
-        match reference_candidates {
-            None => RS_ECP_PARAM_FAST_MESHES.fetch_add(1, Ordering::Relaxed),
-            Some(n) => RS_ECP_PARAM_REF_MESH_CANDIDATES.fetch_add(n as u64, Ordering::Relaxed),
-        };
+        RS_ECP_PARAM_FAST_MESHES.fetch_add(1, Ordering::Relaxed);
     }
 }
 
-/// Record one J1 / J2 / J3 ECP O_k mesh reduce: `None` = incremental, `Some(n)` =
-/// `n` full O_k evaluations.
+/// Record one production incremental J1 / J2 / J3 ECP O_k mesh reduce.
 #[inline]
-pub(crate) fn record_ecp_param_ok(full_evals: Option<usize>) {
+pub(crate) fn record_ecp_param_ok() {
     if GFMC_ROUTE_COUNTERS_ON.load(Ordering::Relaxed) {
-        match full_evals {
-            None => RS_ECP_PARAM_OK_INCREMENTAL.fetch_add(1, Ordering::Relaxed),
-            Some(n) => RS_ECP_PARAM_OK_FULL_EVALS.fetch_add(n as u64, Ordering::Relaxed),
-        };
+        RS_ECP_PARAM_OK_INCREMENTAL.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -589,49 +532,77 @@ pub(crate) fn record_interval_ginv_carry(engaged: bool) {
 
 /// Snapshot of the GFMC route counters, index order (append-only):
 ///  0 dtn_cache_hits
-///  1 det_fast_intervals            (molecular fast-table intervals)
-///  2 reduced_state_intervals      (non-molecular intervals)
-///  3 cand_build_molecular          4 cand_refresh_molecular
-///  5 cand_build_periodic_pgto      6 cand_refresh_periodic_pgto
-///  7 cand_build_bspline            8 cand_refresh_bspline
-///  9 cand_build_pgto_pw           10 cand_refresh_pgto_pw
-/// 11 cand_det_slow_path           12 j3_slow_fallbacks
-/// 13 det_grad_generic_builds
-/// 14 cplx_state_intervals         (complex carried-state intervals)
-/// 15 cplx_cand_build_pgto         16 cplx_cand_refresh_pgto
-/// 17 cplx_cand_build_bspline      18 cplx_cand_refresh_bspline
-/// 19 cplx_cand_build_pgto_pw      20 cplx_cand_refresh_pgto_pw
-/// 21 cplx_cand_det_slow_path      22 cplx_j3_slow_fallbacks
-/// 23 cplx_state_gate_miss
-/// 24 cplx_deriv_build_pgto        25 cplx_deriv_refresh_pgto
-/// 26 cplx_deriv_build_bspline     27 cplx_deriv_refresh_bspline
-/// 28 cplx_deriv_build_pgto_pw     29 cplx_deriv_refresh_pgto_pw
-/// 30 cplx_deriv_det_slow_path     (complex det derivative cache)
-/// 31 cplx_dtn_grad_builds         32 cplx_dtn_grad_refreshes
-/// 33 cplx_dtn_grad_slow_path      34 cplx_dtn_mesh_hits
-/// 35 cplx_j12_grad_builds         36 cplx_j12_grad_refreshes
-/// 37 cplx_j12_grad_slow_path      38 cplx_j3_grad_builds
-/// 39 cplx_j3_grad_refreshes       40 cplx_j3_grad_slow_path
-/// 41 det_grad_slow                42 j12_grad_slow
-/// 43 j3_grad_slow                 44 dtn_grad_slow
-/// 45 dtn_tabpip_builds            46 dtn_tabpip_advances
-/// 47 dtn_tabpip_hits
-/// 48 j12_tabpip_kin_builds         49 j12_tabpip_kin_advances
-/// 50 j12_tabpip_kin_hits           51 j12_tabpip_kin_fallbacks
-/// 52 j12_tabpip_ecp_builds         53 j12_tabpip_ecp_advances
-/// 54 j12_tabpip_ecp_hits           55 j12_tabpip_ecp_fallbacks
-/// 56 winv_builds                    57 winv_advances
-/// 58 winv_kin_hits                  59 winv_ecp_hits
-/// 60 winv_fallbacks
-/// 61 dtn_tabpip_ecp_builds          62 dtn_tabpip_ecp_advances
-/// 63 dtn_tabpip_ecp_hits
-/// 64 force_ginv_handoffs             65 force_ginv_fallbacks
-/// 66 cand_mo_tiled                   67 cand_mo_dense
-/// 68 ecp_live_groups                 69 ecp_zero_groups
-/// 70 ecp_cut_kept_pairs              71 ecp_cut_dropped_pairs
-/// 72 dtn_far_rows
-/// 73 cplx_ecpf_grouped_jas_ratios
-pub fn gfmc_route_counters() -> [u64; 74] {
+///  1 det_fast_intervals  (molecular fast-table intervals)
+///  2 reduced_state_intervals  (non-molecular intervals)
+///  3 cand_build_molecular
+///  4 cand_refresh_molecular
+///  5 cand_build_periodic_pgto
+///  6 cand_refresh_periodic_pgto
+///  7 cand_build_bspline
+///  8 cand_refresh_bspline
+///  9 cand_build_pgto_pw
+/// 10 cand_refresh_pgto_pw
+/// 11 cand_det_slow_path
+/// 12 det_grad_generic_builds
+/// 13 cplx_state_intervals  (complex carried-state intervals)
+/// 14 cplx_cand_build_pgto
+/// 15 cplx_cand_refresh_pgto
+/// 16 cplx_cand_build_bspline
+/// 17 cplx_cand_refresh_bspline
+/// 18 cplx_cand_build_pgto_pw
+/// 19 cplx_cand_refresh_pgto_pw
+/// 20 cplx_cand_det_slow_path
+/// 21 cplx_deriv_build_pgto
+/// 22 cplx_deriv_refresh_pgto
+/// 23 cplx_deriv_build_bspline
+/// 24 cplx_deriv_refresh_bspline
+/// 25 cplx_deriv_build_pgto_pw
+/// 26 cplx_deriv_refresh_pgto_pw
+/// 27 cplx_deriv_det_slow_path  (complex det derivative cache)
+/// 28 cplx_dtn_grad_builds
+/// 29 cplx_dtn_grad_refreshes
+/// 30 cplx_dtn_grad_slow_path
+/// 31 cplx_dtn_mesh_hits
+/// 32 cplx_j12_grad_builds
+/// 33 cplx_j12_grad_refreshes
+/// 34 cplx_j12_grad_slow_path
+/// 35 cplx_j3_grad_builds
+/// 36 cplx_j3_grad_refreshes
+/// 37 cplx_j3_grad_slow_path
+/// 38 det_grad_slow
+/// 39 j12_grad_slow
+/// 40 j3_grad_slow
+/// 41 dtn_grad_slow
+/// 42 dtn_tabpip_builds
+/// 43 dtn_tabpip_advances
+/// 44 dtn_tabpip_hits
+/// 45 j12_tabpip_kin_builds
+/// 46 j12_tabpip_kin_advances
+/// 47 j12_tabpip_kin_hits
+/// 48 j12_tabpip_kin_fallbacks
+/// 49 j12_tabpip_ecp_builds
+/// 50 j12_tabpip_ecp_advances
+/// 51 j12_tabpip_ecp_hits
+/// 52 j12_tabpip_ecp_fallbacks
+/// 53 winv_builds
+/// 54 winv_advances
+/// 55 winv_kin_hits
+/// 56 winv_ecp_hits
+/// 57 winv_fallbacks
+/// 58 dtn_tabpip_ecp_builds
+/// 59 dtn_tabpip_ecp_advances
+/// 60 dtn_tabpip_ecp_hits
+/// 61 force_ginv_handoffs
+/// 62 force_ginv_fallbacks
+/// 63 cand_mo_tiled
+/// 64 cand_mo_dense
+/// 65 ecp_live_groups
+/// 66 ecp_zero_groups
+/// 67 ecp_cut_kept_pairs
+/// 68 ecp_cut_dropped_pairs
+/// 69 dtn_far_rows
+/// 70 cplx_ecpf_grouped_jas_ratios
+pub fn gfmc_route_counters() -> [u64; 71] {
     [
         GFMC_DTN_CACHE_HITS.load(Ordering::Relaxed),
         GFMC_DET_FAST_INTERVALS.load(Ordering::Relaxed),
@@ -645,7 +616,6 @@ pub fn gfmc_route_counters() -> [u64; 74] {
         GFMC_CAND_BUILD_PGTOPW.load(Ordering::Relaxed),
         GFMC_CAND_REFRESH_PGTOPW.load(Ordering::Relaxed),
         GFMC_CAND_DET_SLOW.load(Ordering::Relaxed),
-        GFMC_J3_SLOW_FALLBACKS.load(Ordering::Relaxed),
         GFMC_DET_GRAD_GENERIC_BUILDS.load(Ordering::Relaxed),
         GFMC_CPLX_STATE_INTERVALS.load(Ordering::Relaxed),
         GFMC_CPLX_CAND_BUILD_PGTO.load(Ordering::Relaxed),
@@ -655,8 +625,6 @@ pub fn gfmc_route_counters() -> [u64; 74] {
         GFMC_CPLX_CAND_BUILD_PGTOPW.load(Ordering::Relaxed),
         GFMC_CPLX_CAND_REFRESH_PGTOPW.load(Ordering::Relaxed),
         GFMC_CPLX_CAND_DET_SLOW.load(Ordering::Relaxed),
-        GFMC_CPLX_J3_SLOW_FALLBACKS.load(Ordering::Relaxed),
-        GFMC_CPLX_STATE_GATE_MISS.load(Ordering::Relaxed),
         GFMC_CPLX_DERIV_BUILD_PGTO.load(Ordering::Relaxed),
         GFMC_CPLX_DERIV_REFRESH_PGTO.load(Ordering::Relaxed),
         GFMC_CPLX_DERIV_BUILD_BSPLINE.load(Ordering::Relaxed),
@@ -727,7 +695,6 @@ pub fn gfmc_route_counters_reset() {
         &GFMC_CAND_BUILD_PGTOPW,
         &GFMC_CAND_REFRESH_PGTOPW,
         &GFMC_CAND_DET_SLOW,
-        &GFMC_J3_SLOW_FALLBACKS,
         &GFMC_DET_GRAD_GENERIC_BUILDS,
         &GFMC_CPLX_STATE_INTERVALS,
         &GFMC_CPLX_CAND_BUILD_PGTO,
@@ -737,8 +704,6 @@ pub fn gfmc_route_counters_reset() {
         &GFMC_CPLX_CAND_BUILD_PGTOPW,
         &GFMC_CPLX_CAND_REFRESH_PGTOPW,
         &GFMC_CPLX_CAND_DET_SLOW,
-        &GFMC_CPLX_J3_SLOW_FALLBACKS,
-        &GFMC_CPLX_STATE_GATE_MISS,
         &GFMC_CPLX_DERIV_BUILD_PGTO,
         &GFMC_CPLX_DERIV_REFRESH_PGTO,
         &GFMC_CPLX_DERIV_BUILD_BSPLINE,
@@ -1092,7 +1057,7 @@ mod tests {
 // ============================================================================
 
 use crate::complex_det::{
-    compute_geminal_complex, det_phase_lnabs, grads_and_laplacian_ln_det_complex,
+    compute_geminal_complex, det_phase_lnabs, grads_and_laplacian_ratio_det_complex,
     j3_grads_lap_complex, ComplexGeminal, ComplexOrb,
 };
 use crate::data::JastrowData;
@@ -1310,9 +1275,8 @@ pub fn compute_discretized_kinetic_elements(
 /// Per-member gating: the state exists for every basis
 /// and PBC. `det_state`/`ginv` init is basis-generic (`compute_single` covers
 /// GTO/pGTO images/PW/B-spline, MO or raw AO) and the SM rank-1 advance is pure
-/// algebra. `j3_state` is `None` for MO-wrapped / periodic image-tiled /
-/// non-contiguous-`j_matrix` J3 -- consumers then fall back to the full-value J3
-/// evaluation FOR J3 ONLY. The candidate AO tables and derivative caches engage
+/// algebra. `j3_state` is `Some` whenever a J3 is present
+/// ([`j3_mesh_stream_check`]). The candidate AO tables and derivative caches engage
 /// per [`CandidateBasisClass`]: molecular GTO keeps the
 /// legacy bit-identical kernels, while periodic pGTO / B-spline / pGTO+PW dets
 /// (and raw-AO periodic pGTO J3) drive the folded basis-generic kernels
@@ -1670,17 +1634,16 @@ struct EcpGeometryCache {
 /// (DTN / ECP-geometry / ECP-local / J1J2 members are basis-agnostic).
 #[inline]
 fn fast_mol_kinetic_ok_cell(gem: &GeminalData, cell_present: bool) -> bool {
+    let (Some(up), Some(dn)) = (gem.orb_up.sole_gto(), gem.orb_dn.sole_gto()) else {
+        return false;
+    };
     !cell_present
         && gem.orb_up.mo_coefficients.is_some()
         && gem.orb_dn.mo_coefficients.is_some()
-        && gem.orb_up.pw.is_none()
-        && gem.orb_dn.pw.is_none()
-        && gem.orb_up.bspline.is_none()
-        && gem.orb_dn.bspline.is_none()
-        && gem.orb_up.aos.n_image == 1
-        && gem.orb_dn.aos.n_image == 1
-        && !gem.orb_up.aos.shells.is_empty()
-        && !gem.orb_dn.aos.shells.is_empty()
+        && up.n_image == 1
+        && dn.n_image == 1
+        && !up.shells.is_empty()
+        && !dn.shells.is_empty()
 }
 
 #[inline]
@@ -1690,18 +1653,17 @@ fn fast_mol_kinetic_ok(gem: &GeminalData, pbc: Option<&crate::ewald::EwaldRef>) 
 
 #[inline]
 fn molecular_candidate_ok(orb: &OrbData, require_raw_ao: bool) -> bool {
-    orb.pw.is_none()
-        && orb.bspline.is_none()
-        && (!require_raw_ao || orb.mo_coefficients.is_none())
-        && orb.aos.n_image == 1
-        && !orb.aos.shells.is_empty()
+    (!require_raw_ao || orb.mo_coefficients.is_none())
+        && orb
+            .sole_gto()
+            .is_some_and(|aos| aos.n_image == 1 && !aos.shells.is_empty())
 }
 
 /// Candidate-route capability class of one orbital block: which
 /// per-basis candidate/derivative kernel family the projection-scoped mesh
 /// caches may drive for this orbital. `MolecularGto` is the legacy route and
 /// keeps the exact legacy kernels (bit-identical chain); the other supported
-/// classes drive the folded kernels (`compute_aos_candidate_batch_folded`,
+/// classes drive the folded kernels (`compute_aos_candidate_rows_f64`,
 /// `AosBsplineData::candidate_batch_into`, `composite_candidate_batch_into`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CandidateBasisClass {
@@ -1709,7 +1671,7 @@ enum CandidateBasisClass {
     MolecularGto,
     /// Periodic pGTO under a PBC cell (image-folded candidate kernels; a
     /// molecular-shaped leaf under a cell also lands here: the fold is the
-    /// identity and the value screen stays off at `n_image == 1`).
+    /// identity).
     PeriodicPgto,
     /// Pure B-spline leaf (0-AO GTO placeholder).
     Bspline,
@@ -1732,39 +1694,31 @@ fn candidate_basis_class(
     if require_raw_ao && orb.mo_coefficients.is_some() {
         return Unsupported;
     }
-    match (&orb.pw, &orb.bspline) {
-        (None, None) => {
-            if orb.aos.shells.is_empty() || orb.aos.num_ao == 0 {
-                Unsupported // Empty placeholder: never build an all-zero table.
-            } else if !cell_present {
-                if orb.aos.n_image == 1 {
-                    MolecularGto
-                } else {
-                    // Periodic tiling but no cell to wrap candidates with:
-                    // the folded kernels' pre-wrap contract cannot be met.
-                    Unsupported
-                }
-            } else {
-                PeriodicPgto
-            }
+    if orb.children.is_empty() || orb.ao_count() == 0 {
+        return Unsupported;
+    }
+    if let Some(aos) = orb.sole_gto() {
+        if aos.shells.is_empty() || aos.num_ao == 0 {
+            return Unsupported;
         }
-        (Some(_), None) => {
-            if orb.aos.num_ao == 0 || orb.aos.n_image == 1 || cell_present {
-                PgtoPw
-            } else {
-                Unsupported
-            }
-        }
-        (None, Some(bs)) => {
-            if orb.aos.num_ao == 0 && bs.num_ao > 0 {
-                Bspline // wraps internally in fractional space
-            } else if bs.num_ao > 0 && (orb.aos.n_image == 1 || cell_present) {
-                PgtoPw // generic composite builder also handles pGTO+B-spline
-            } else {
-                Unsupported
-            }
-        }
-        (Some(_), Some(_)) => Unsupported,
+        return if aos.n_image == 1 && !cell_present {
+            MolecularGto
+        } else if aos.n_image == 1 || cell_present {
+            PeriodicPgto
+        } else {
+            Unsupported
+        };
+    }
+    if orb.children.len() == 1 && orb.bspline_children().next().is_some() {
+        return Bspline;
+    }
+    if orb
+        .gto_children()
+        .any(|(_, aos)| aos.n_image > 1 && !cell_present)
+    {
+        Unsupported
+    } else {
+        PgtoPw
     }
 }
 
@@ -1804,13 +1758,37 @@ fn det_candidate_space(orb: &OrbData) -> CandidateSpace {
 }
 
 /// J3 candidate capability: raw-AO molecular GTO (legacy) or raw-AO periodic
-/// pGTO. Raw-AO B-spline and composite J3 candidate batches are unsupported and
-/// fall back to the per-point full-value J3 path.
+/// pGTO. [`j3_mesh_stream_check`] refuses every other class before a mesh
+/// state is built.
 fn j3_candidate_class(orb: &OrbData, cell_present: bool) -> CandidateBasisClass {
     match candidate_basis_class(orb, cell_present, true) {
         c @ (CandidateBasisClass::MolecularGto | CandidateBasisClass::PeriodicPgto) => c,
         _ => CandidateBasisClass::Unsupported,
     }
+}
+
+/// Require the projection mesh to stream the J3 through its rank-1 ratio state.
+///
+/// A molecular GTO J3 streams without a cell; a periodic pGTO J3 streams on the
+/// home-cell wrap of the Hamiltonian's Ewald cell. A periodic J3 without that
+/// cell (or any J3 basis class without a candidate batch) is a contradictory
+/// input and is refused: there is no full-value J3 fallback.
+pub(crate) fn j3_mesh_stream_check(orb: &OrbData, cell_present: bool) -> Result<(), String> {
+    if j3_candidate_class(orb, cell_present) != CandidateBasisClass::Unsupported {
+        return Ok(());
+    }
+    if orb.gto_children().any(|(_, aos)| aos.wrap_cell.is_some()) && !cell_present {
+        return Err(
+            "GFMC: a periodic pGTO J3 requires the periodic (Ewald) cell of the Hamiltonian, \
+                    but the Coulomb potential is not periodic."
+                .to_string(),
+        );
+    }
+    Err(
+        "GFMC: the J3 basis has no streaming ratio route; the J3 must be a non-empty \
+         molecular GTO or periodic pGTO basis."
+            .to_string(),
+    )
 }
 
 /// Whether the basis-generic determinant derivative cache
@@ -1823,7 +1801,7 @@ fn j3_candidate_class(orb: &OrbData, cell_present: bool) -> CandidateBasisClass 
 /// one-image molecular shell list without screening the value, and the
 /// raw-AO derivative tables keep AO rank, so the same per-hop column refresh
 /// replaces the per-sub-step full rebuild.
-fn fast_generic_det_gradlap_cell(gem: &GeminalData, cell_present: bool) -> bool {
+pub(crate) fn fast_generic_det_gradlap_cell(gem: &GeminalData, cell_present: bool) -> bool {
     use CandidateBasisClass::*;
     !fast_mol_kinetic_ok_cell(gem, cell_present)
         && matches!(
@@ -1881,27 +1859,26 @@ fn note_candidate_event(class: CandidateBasisClass, event: CandidateEvent) {
 /// in `PeriodicPgto`).
 fn complex_candidate_class(orb: &ComplexOrb) -> CandidateBasisClass {
     use CandidateBasisClass::*;
-    match (&orb.pw, &orb.bspline) {
-        (None, None) => {
-            if orb.aos.shells.is_empty() || orb.aos.num_ao == 0 {
-                Unsupported // Empty placeholder: never build an all-zero table.
-            } else {
-                PeriodicPgto
-            }
-        }
-        (Some(_), None) => {
-            PgtoPw // generic ComplexOrb::value covers pure PW and pGTO+PW
-        }
-        (None, Some(bs)) => {
-            if orb.aos.num_ao == 0 && bs.num_ao > 0 {
-                Bspline // two real splines + Bloch phase, wraps internally
-            } else if bs.num_ao > 0 {
-                PgtoPw // generic ComplexOrb::value covers pGTO+B-spline
-            } else {
-                Unsupported
-            }
-        }
-        (Some(_), Some(_)) => Unsupported,
+    if orb.children.len() != 1 {
+        return if orb.children.is_empty() {
+            Unsupported
+        } else {
+            PgtoPw
+        };
+    }
+    if let Some(gto) = orb.sole_gto() {
+        return if gto.aos.shells.is_empty() || gto.aos.num_ao == 0 {
+            Unsupported
+        } else {
+            PeriodicPgto
+        };
+    }
+    if orb.pw_children().next().is_some() {
+        return PgtoPw;
+    }
+    match orb.bspline_children().next() {
+        Some((_, bspline)) if bspline.num_ao > 0 => Bspline,
+        _ => Unsupported,
     }
 }
 
@@ -2015,13 +1992,15 @@ fn basis_ao_candidate_batch(
     positions: &[[f64; 3]],
 ) -> Array2<f64> {
     match class {
-        CandidateBasisClass::PeriodicPgto => {
-            crate::atomic_orbital::compute_aos_candidate_batch_folded(&orb.aos, positions)
-        }
+        CandidateBasisClass::PeriodicPgto => crate::atomic_orbital::compute_aos_candidate_rows_f64(
+            orb.sole_gto()
+                .expect("periodic pGTO route requires one GTO child"),
+            positions,
+        ),
         CandidateBasisClass::Bspline => {
-            let bs = orb
-                .bspline
-                .as_ref()
+            let (_, bs) = orb
+                .bspline_children()
+                .next()
                 .expect("B-spline candidate route requires the spline leaf");
             let mut out = Array2::<f64>::zeros((positions.len(), bs.num_ao));
             bs.candidate_batch_into(
@@ -2055,28 +2034,17 @@ fn basis_ao_candidate_batch(
 /// `project_candidates_to_mos` only in `Mo` space.
 ///
 /// Floating-point conventions, one per table:
-/// - (a) periodic pGTO / composite-GTO VALUE rows use the SCREENED folded
-///   batch (`LEPSBAS` image screen when `n_image > 1`): the fast-mode ~1e-9
-///   accuracy class, accepted under the fast-chain tolerance contract (the
-///   prod-vs-debug tiers are the detectors).
+/// - (a) periodic pGTO / composite-GTO VALUE rows are the unscreened fp64 value
+///   kernel of the carried seed and hop rows
+///   (`atomic_orbital::compute_aos_candidate_rows_f64`): one AO value definition,
+///   every image of the static tiling.
 /// - (b) B-spline rows use the `value_single` bit-chain -- the SAME kernel
 ///   family seeds the table and refreshes hopped rows (never the batch
 ///   `value()` fp order).
 /// - (c) MO projection is the deterministic scalar `project_candidates_to_mos`
 ///   (gfmc's AVX2 six-row `candidate_wdot` kernel is where a vector variant
 ///   can be added only after verifying its interaction with the refresh chain).
-///   Determinant candidate rows enter the carried geminal, so they take
-///   the same fused `ao_eval` value convention as its seed and hop columns (fp64
-///   body, completed AO value rounded to fp32 before any MO projection). A no-op
-///   in full precision. J3 candidate rows are NOT routed through here.
-fn round_det_candidate_aos(orb: &OrbData, aos: &mut Array2<f64>) {
-    if orb.precision_policy.is_f32("ao_eval") {
-        crate::determinant::round_to_ao_eval(
-            aos.as_slice_mut().expect("candidate AO batch contiguous"),
-        );
-    }
-}
-
+///   J3 candidate rows are NOT routed through here.
 fn det_candidate_batch(
     orb: &OrbData,
     class: CandidateBasisClass,
@@ -2094,28 +2062,27 @@ fn det_candidate_batch(
         CandidateSpace::RawAo => None,
     };
     match (class, mo) {
-        (CandidateBasisClass::MolecularGto, Some(c)) => {
-            molecular_mos_candidate_batch(&orb.aos, c, orb.mo_coefficients_t.as_ref(), positions)
-        }
-        (CandidateBasisClass::MolecularGto, None) => {
-            let mut aos = molecular_aos_candidate_batch(&orb.aos, positions);
-            round_det_candidate_aos(orb, &mut aos);
-            aos
-        }
+        (CandidateBasisClass::MolecularGto, Some(c)) => molecular_mos_candidate_batch(
+            orb.sole_gto()
+                .expect("molecular route requires one GTO child"),
+            c,
+            orb.mo_coefficients_t.as_ref(),
+            positions,
+        ),
+        (CandidateBasisClass::MolecularGto, None) => molecular_aos_candidate_batch(
+            orb.sole_gto()
+                .expect("molecular route requires one GTO child"),
+            positions,
+        ),
         (CandidateBasisClass::Unsupported, _) => {
             unreachable!("unsupported det class must take the slow path")
         }
-        (class, None) => {
-            let mut aos = basis_ao_candidate_batch(orb, class, positions);
-            round_det_candidate_aos(orb, &mut aos);
-            aos
-        }
+        (class, None) => basis_ao_candidate_batch(orb, class, positions),
         (class, Some(c)) => {
-            let mut aos = crate::timed!(
+            let aos = crate::timed!(
                 "cand.basis_ao",
                 basis_ao_candidate_batch(orb, class, positions)
             );
-            round_det_candidate_aos(orb, &mut aos);
             // Release-mode shape contract: a composite whose MO columns do not span the
             // concatenated AO stack must fail loudly, not project
             // garbage.
@@ -2182,8 +2149,8 @@ fn combined_molecular_det_refresh(
     Some((kinetic, ecp))
 }
 
-/// Raw-AO J3 candidate table: molecular legacy batch or the periodic folded
-/// batch (convention (a) above; positions pre-wrapped by the caller).
+/// Raw-AO J3 candidate table: molecular legacy batch or the periodic unscreened
+/// fp64 value rows (convention (a) above; positions pre-wrapped by the caller).
 fn j3_candidate_batch(
     orb: &OrbData,
     class: CandidateBasisClass,
@@ -2192,10 +2159,14 @@ fn j3_candidate_batch(
 ) -> Array2<f64> {
     note_candidate_event(class, event);
     match class {
-        CandidateBasisClass::MolecularGto => molecular_aos_candidate_batch(&orb.aos, positions),
-        CandidateBasisClass::PeriodicPgto => {
-            crate::atomic_orbital::compute_aos_candidate_batch_folded(&orb.aos, positions)
-        }
+        CandidateBasisClass::MolecularGto => molecular_aos_candidate_batch(
+            orb.sole_gto().expect("molecular J3 requires one GTO child"),
+            positions,
+        ),
+        CandidateBasisClass::PeriodicPgto => crate::atomic_orbital::compute_aos_candidate_rows_f64(
+            orb.sole_gto().expect("periodic J3 requires one GTO child"),
+            positions,
+        ),
         _ => unreachable!("J3 candidate route is molecular or periodic pGTO raw-AO only"),
     }
 }
@@ -2892,10 +2863,6 @@ fn molecular_mos_candidate_batch(
             "gfmc.det_candidate_ao",
             molecular_aos_candidate_batch_t(orb_aos, positions, scratch)
         );
-        // Fused `ao_eval` value convention of the carried geminal.
-        if orb_aos.precision_policy.is_f32("ao_eval") {
-            crate::determinant::round_to_ao_eval(&mut scratch.aot);
-        }
         let mut out = Array2::<f64>::zeros((nv, nm));
         let ct = coeff_t.and_then(|ct| {
             (ct.nrows() == na && ct.ncols() == nm)
@@ -3055,7 +3022,10 @@ impl MeshFastState {
     ) -> crate::gfmc_forces::FastScreen {
         // The force's screened kernels are the molecular Cartesian ones.
         let molecular = self.cell.is_none();
-        let cart = |o: &OrbData| o.aos.kind == crate::atomic_orbital::AoKind::Cart;
+        let cart = |o: &OrbData| {
+            o.sole_gto()
+                .is_some_and(|aos| aos.kind == crate::atomic_orbital::AoKind::Cart)
+        };
         crate::gfmc_forces::FastScreen {
             det: molecular
                 && fast_mol_kinetic_ok_cell(gem, false)
@@ -3283,13 +3253,11 @@ impl MeshFastState {
         self.ensure_j3_wdot_cache(Some((orb, jm)));
         let wdot = self.j3_wdot_cache.borrow();
         match wdot.as_ref() {
-            Some(w) if orb.mo_coefficients.is_none() => {
-                crate::jastrow_factor::contract_j3_grad_lap_cache_with_q(
-                    cache.as_mut().expect("J3 derivative cache initialized"),
-                    &w.up.view(),
-                    &w.dn.view(),
-                )
-            }
+            Some(w) => crate::jastrow_factor::contract_j3_grad_lap_cache_with_q(
+                cache.as_mut().expect("J3 derivative cache initialized"),
+                &w.up.view(),
+                &w.dn.view(),
+            ),
             _ => crate::jastrow_factor::contract_j3_grad_lap_cache(
                 jm,
                 self.j3_state.as_ref().expect("J3 ratio state initialized"),
@@ -3434,7 +3402,7 @@ impl MeshFastState {
                         )
                     }
                 ),
-                None => crate::timed!("gfmc.adv_det_orb", orb.compute_single_fused(wrapped_newpos)),
+                None => crate::timed!("gfmc.adv_det_orb", orb.compute_single(wrapped_newpos)),
             }
         };
         crate::timed!("gfmc.adv_det_inverse", {
@@ -3513,48 +3481,30 @@ impl MeshFastState {
                 "gfmc.adv_j3_state",
                 crate::jastrow_factor::advance_j3_ratio_state_with_delta(jm, st, is_up, e, &col,)
             );
-            let (current_up, current_dn) = if orb.mo_coefficients.is_none() {
-                match self.j3_wdot_cache.borrow_mut().as_mut() {
-                    Some(cache) => crate::timed!(
-                        "gfmc.adv_j3_wdot",
-                        advance_j3_wdot_cache(cache, st, is_up, e, &d)
-                    ),
-                    None => j3_current_dots(st, &d),
-                }
-            } else {
-                // A MO-wrapped J3 cache stores projected q rows; the common
-                // raw-basis increment cannot be added without projection.
-                *self.j3_wdot_cache.borrow_mut() = None;
-                j3_current_dots(st, &d)
+            let (current_up, current_dn) = match self.j3_wdot_cache.borrow_mut().as_mut() {
+                Some(cache) => crate::timed!(
+                    "gfmc.adv_j3_wdot",
+                    advance_j3_wdot_cache(cache, st, is_up, e, &d)
+                ),
+                None => j3_current_dots(st, &d),
             };
             if let Some(cache) = self.j3_grad_cache.borrow_mut().as_mut() {
-                crate::timed!(
-                    "gfmc.adv_j3_grad",
-                    if orb.mo_coefficients.is_none() {
-                        let wdot = self.j3_wdot_cache.borrow();
-                        let w = wdot
-                            .as_ref()
-                            .expect("raw-AO J3 derivative route carries q rows");
-                        crate::jastrow_factor::advance_j3_grad_lap_cache_with_q_delta(
-                            orb,
-                            cache,
-                            &w.up.view(),
-                            &w.dn.view(),
-                            &d,
-                            is_up,
-                            e,
-                            wrapped_newpos,
-                        )
-                    } else {
-                        crate::jastrow_factor::update_j3_grad_lap_cache(
-                            orb,
-                            cache,
-                            is_up,
-                            e,
-                            wrapped_newpos,
-                        )
-                    }
-                );
+                crate::timed!("gfmc.adv_j3_grad", {
+                    let wdot = self.j3_wdot_cache.borrow();
+                    let w = wdot
+                        .as_ref()
+                        .expect("raw-AO J3 derivative route carries q rows");
+                    crate::jastrow_factor::advance_j3_grad_lap_cache_with_q_delta(
+                        orb,
+                        cache,
+                        &w.up.view(),
+                        &w.dn.view(),
+                        &d,
+                        is_up,
+                        e,
+                        wrapped_newpos,
+                    )
+                });
             }
             *self.j3_pending_delta.borrow_mut() = Some(J3PendingDelta {
                 d,
@@ -3716,15 +3666,15 @@ impl MeshFastState {
         e: usize,
         newpos: &[[f64; 3]],
     ) -> Option<Vec<f64>> {
-        let (d, state) = match (&jastrow.dtn, &self.dtn_state) {
-            (Some(d), Some(state)) => (d, state),
+        let d = match (&jastrow.dtn, &self.dtn_state) {
+            (Some(d), Some(_)) => d,
             _ => return None,
         };
         if let Some(ratios) = self
             .dtn_candidate_table
             .borrow()
             .as_ref()
-            .and_then(|table| table.ratios_for_group(d, is_up, e, newpos))
+            .and_then(|table| table.ratios_for_group(is_up, e, newpos))
         {
             bump_route_counter(&GFMC_DTN_TABPIP_HITS);
             return Some(ratios);
@@ -3733,23 +3683,14 @@ impl MeshFastState {
             .ecp_dtn_candidate_table
             .borrow()
             .as_ref()
-            .and_then(|table| table.ratios_for_group(d, is_up, e, newpos))
+            .and_then(|table| table.ratios_for_group(is_up, e, newpos))
         {
             bump_route_counter(&GFMC_DTN_TABPIP_ECP_HITS);
             return Some(ratios);
         }
         let points = Array2::from_shape_fn((newpos.len(), 3), |(row, axis)| newpos[row][axis]);
         let mut ratios = vec![0.0_f64; newpos.len()];
-        crate::dtn::compute_dtn_ratio_mesh_cached(
-            d,
-            state,
-            r_up,
-            r_dn,
-            is_up,
-            e,
-            &points.view(),
-            &mut ratios,
-        );
+        crate::dtn::compute_dtn_ratio_mesh(d, r_up, r_dn, is_up, e, &points.view(), &mut ratios);
         bump_route_counter(&GFMC_DTN_CACHE_HITS);
         Some(ratios)
     }
@@ -3770,11 +3711,7 @@ impl MeshFastState {
     ) -> Vec<f64> {
         let mut out = Vec::with_capacity(newpos.len());
         let dtn_ratios = self.dtn_group_ratios(jastrow, r_up, r_dn, is_up, e, newpos);
-        // A molecular J3 reaches this point as a raw GTO basis: the production
-        // `-j3 mo` (MO-wrapped) J3 is lowered to its raw-AO equivalent at the
-        // GFMC parse boundary (`lower_molecular_mo_j3`); an MO-wrapped
-        // J3 that is NOT lowered has no streaming state and takes the slow
-        // fallback below. Reuse one AO buffer for the whole candidate group. This removes one heap allocation
+        // A molecular J3 reaches this point as a raw GTO basis. Reuse one AO buffer for the whole candidate group. This removes one heap allocation
         // per mesh point while retaining the accurate small-water AO kernel.
         // A raw-AO periodic pGTO J3 takes the image-folded candidate
         // batch on home-cell-wrapped positions (same dispatch the mesh caches
@@ -3798,47 +3735,17 @@ impl MeshFastState {
                     _ => None,
                 },
             );
-        let j3_fast = j3_fast;
-        // Slow J3 fallback: J3 present but no streaming state (MO-wrapped,
-        // periodic image-tiled, or non-contiguous `j_matrix` J3). The ratio is
-        // the full-value difference `exp(J3(r') - J3(r))` with the reference
-        // `jastrow_value_for_ratio` conventions (home-cell wrap for the AO eval,
-        // both whole values in the `jastrow_ratio` zone that owns the ratio, never
-        // `jastrow_eval`, issue #781); J1/J2 and DTN keep their cached fast
-        // forms above/below.
-        let j3_slow = match (j3, &self.j3_state) {
-            (Some((orb, jm)), None) => {
-                let f32_ratio = jastrow.precision_policy.is_f32("jastrow_ratio");
-                let ruw = orb.wrap_electrons(r_up).unwrap_or_else(|| r_up.to_owned());
-                let rdw = orb.wrap_electrons(r_dn).unwrap_or_else(|| r_dn.to_owned());
-                let au = orb.compute(&ruw.view());
-                let ad = orb.compute(&rdw.view());
-                let base = crate::jastrow_factor::compute_jastrow_three_body_value_with_policy(
-                    jm,
-                    &au.view(),
-                    &ad.view(),
-                    f32_ratio,
-                );
-                Some((orb, jm, base, f32_ratio))
-            }
-            _ => None,
-        };
-        // Owned moved-spin coordinates for the slow J3 fallback (row `e` is
-        // overwritten per candidate; all other rows stay pristine).
-        let mut j3_slow_moved = j3_slow.as_ref().map(|_| {
-            if is_up {
-                r_up.to_owned()
-            } else {
-                r_dn.to_owned()
-            }
-        });
+        // A present J3 always has its streaming state (`mesh_fast_state`).
+        assert!(
+            j3.is_none() || self.j3_state.is_some(),
+            "GFMC J3 present without its streaming ratio state"
+        );
         for (candidate, &np) in newpos.iter().enumerate() {
             let mut jr =
                 crate::jastrow_factor::jastrow_1b2b_ratio(jastrow, r_up, r_dn, is_up, e, np);
             if let (Some((jm, cols)), Some(st)) = (&j3_fast, &self.j3_state) {
                 let col = cols.row(out.len());
                 jr = crate::jastrow_factor::multiply_ratio_components(
-                    jastrow,
                     jr,
                     crate::jastrow_factor::j3_ratio_fast_linear(
                         jm,
@@ -3855,50 +3762,10 @@ impl MeshFastState {
                 } else {
                     crate::jastrow_factor::j3_ratio(jm, st, is_up, e, &col)
                 };
-                jr = crate::jastrow_factor::multiply_ratio_components(jastrow, jr, j3r);
-            } else if let (Some((orb, jm, base, f32_ratio)), Some(rm)) =
-                (&j3_slow, j3_slow_moved.as_mut())
-            {
-                rm[[e, 0]] = np[0];
-                rm[[e, 1]] = np[1];
-                rm[[e, 2]] = np[2];
-                let val = {
-                    // Reborrow BOTH parameter views locally so the moved-row
-                    // view and the pristine-spin view share one lifetime
-                    // (ArrayBase is invariant over ViewRepr, so mixing the
-                    // caller's view lifetimes with a local one does not unify).
-                    let rm_view = rm.view();
-                    let ru_reb = r_up.view();
-                    let rd_reb = r_dn.view();
-                    let (ruv, rdv): (&ArrayView2<f64>, &ArrayView2<f64>) = if is_up {
-                        (&rm_view, &rd_reb)
-                    } else {
-                        (&ru_reb, &rm_view)
-                    };
-                    let ruw = orb.wrap_electrons(ruv).unwrap_or_else(|| ruv.to_owned());
-                    let rdw = orb.wrap_electrons(rdv).unwrap_or_else(|| rdv.to_owned());
-                    let au = orb.compute(&ruw.view());
-                    let ad = orb.compute(&rdw.view());
-                    crate::jastrow_factor::compute_jastrow_three_body_value_with_policy(
-                        jm,
-                        &au.view(),
-                        &ad.view(),
-                        *f32_ratio,
-                    )
-                };
-                let j3r = if jastrow.precision_policy.is_f32("jastrow_ratio") {
-                    f64::from(((val - *base) as f32).exp())
-                } else {
-                    (val - *base).exp()
-                };
-                jr = crate::jastrow_factor::multiply_ratio_components(jastrow, jr, j3r);
+                jr = crate::jastrow_factor::multiply_ratio_components(jr, j3r);
             }
             if let Some(ratios) = &dtn_ratios {
-                jr = crate::jastrow_factor::multiply_ratio_components(
-                    jastrow,
-                    jr,
-                    ratios[candidate],
-                );
+                jr = crate::jastrow_factor::multiply_ratio_components(jr, ratios[candidate]);
             }
             out.push(jr);
         }
@@ -3926,15 +3793,10 @@ impl MeshFastState {
         debug_assert_eq!(newpos.len(), deltas.len());
         debug_assert_eq!(newpos.len(), out.len());
         let dtn_ratios = self.dtn_group_ratios(jastrow, r_up, r_dn, is_up, e, newpos);
-        let f32_ratio = jastrow.precision_policy.is_f32("jastrow_ratio");
         for s in 0..newpos.len() {
-            let mut ratio = if f32_ratio {
-                f64::from((deltas[s] as f32).exp())
-            } else {
-                deltas[s].exp()
-            };
+            let mut ratio = deltas[s].exp();
             if let Some(dtn) = &dtn_ratios {
-                ratio = crate::jastrow_factor::multiply_ratio_components(jastrow, ratio, dtn[s]);
+                ratio = crate::jastrow_factor::multiply_ratio_components(ratio, dtn[s]);
             }
             out[s] = ratio;
         }
@@ -3969,7 +3831,7 @@ impl MeshFastState {
         for s in 0..out.len() {
             let mut ratio = (out[s] + j3_deltas[s]).exp();
             if let Some(dtn) = &dtn_ratios {
-                ratio = crate::jastrow_factor::multiply_ratio_components(jastrow, ratio, dtn[s]);
+                ratio = crate::jastrow_factor::multiply_ratio_components(ratio, dtn[s]);
             }
             out[s] = ratio;
         }
@@ -3994,7 +3856,7 @@ impl MeshFastState {
     ) {
         debug_assert_eq!(out.len(), newpos.len());
         // Call sites gate the candidate-AO J3 route on `j3_state.is_some()`
-        // (see `j3_fast` in the kinetic/ECP fast meshes), so this expect holds.
+        // (always `Some` with a J3, see `mesh_fast_state`), so this expect holds.
         let st = self.j3_state.as_ref().expect("J3 state for candidate AOs");
         let n_orb = jm.nrows();
         debug_assert!(q_scratch.len() >= n_orb);
@@ -4020,17 +3882,14 @@ impl MeshFastState {
                 base
             }
         };
-        let f32_ratio = jastrow.precision_policy.is_f32("jastrow_ratio");
-        if !f32_ratio {
-            match precomputed_j12 {
-                Some(deltas) => out.copy_from_slice(deltas),
-                None => crate::jastrow_factor::jastrow_1b2b_deltas_into(
-                    jastrow, r_up, r_dn, is_up, e, newpos, out,
-                ),
-            }
+        match precomputed_j12 {
+            Some(deltas) => out.copy_from_slice(deltas),
+            None => crate::jastrow_factor::jastrow_1b2b_deltas_into(
+                jastrow, r_up, r_dn, is_up, e, newpos, out,
+            ),
         }
         let mut j3_dots = [0.0_f64; 6];
-        let batched_j3 = !f32_ratio && newpos.len() == 6;
+        let batched_j3 = newpos.len() == 6;
         if batched_j3 {
             match active_j3 {
                 Some(active) => candidate_wdot_active_into(
@@ -4043,29 +3902,7 @@ impl MeshFastState {
                 None => candidate_wdot_into(cols, &q_scratch[..n_orb], j3_base, &mut j3_dots),
             }
         }
-        for (s, &np) in newpos.iter().enumerate() {
-            if f32_ratio {
-                let col = cols.row(s);
-                let j12 = match precomputed_j12 {
-                    Some(deltas) => f64::from((deltas[s] as f32).exp()),
-                    None => {
-                        crate::jastrow_factor::jastrow_1b2b_ratio(jastrow, r_up, r_dn, is_up, e, np)
-                    }
-                };
-                let j3r = crate::jastrow_factor::j3_ratio_fast_linear(
-                    jm,
-                    st,
-                    is_up,
-                    e,
-                    col.as_slice().expect("candidate AO row contiguous"),
-                );
-                let mut jr = crate::jastrow_factor::multiply_ratio_components(jastrow, j12, j3r);
-                if let Some(ratios) = &dtn_ratios {
-                    jr = crate::jastrow_factor::multiply_ratio_components(jastrow, jr, ratios[s]);
-                }
-                out[s] = jr;
-                continue;
-            }
+        for s in 0..newpos.len() {
             let mut delta = out[s];
             if batched_j3 {
                 delta += j3_dots[s];
@@ -4087,7 +3924,7 @@ impl MeshFastState {
             }
             let mut jr = delta.exp();
             if let Some(ratios) = &dtn_ratios {
-                jr = crate::jastrow_factor::multiply_ratio_components(jastrow, jr, ratios[s]);
+                jr = crate::jastrow_factor::multiply_ratio_components(jr, ratios[s]);
             }
             out[s] = jr;
         }
@@ -4269,13 +4106,16 @@ impl MeshFastState {
             // Reuse AO/MO scratch over the candidate group. Besides eliminating
             // per-point Vec allocation, while the small-water MO projection keeps
             // the low-overhead 8-accumulator kernel.
-            let mut aos = molecular_aos_candidate_batch(&orb.aos, newpos);
-            round_det_candidate_aos(orb, &mut aos);
+            let aos = molecular_aos_candidate_batch(
+                orb.sole_gto()
+                    .expect("molecular candidate route requires one GTO child"),
+                newpos,
+            );
             return self.det_ratios_from_candidate_aos(gem, is_up, e, &aos.view());
         }
         let mut orb_mesh = Array2::<f64>::zeros((m, npts));
         for (s, np) in newpos.iter().enumerate() {
-            let col = orb.compute_single_fused(self.wrap(*np));
+            let col = orb.compute_single(self.wrap(*np));
             for a in 0..m {
                 orb_mesh[[a, s]] = col[a];
             }
@@ -4314,23 +4154,20 @@ impl MeshFastState {
     }
 }
 
-/// Build the [`MeshFastState`] for one configuration. Always succeeds: the
+/// Build the [`MeshFastState`] for one configuration: the
 /// det-side streaming state (`compute_single` path) and the DTN/J1J2/ECP cache
-/// slots are basis-agnostic and PBC-native. Only the streaming J3 ratio state
-/// carries a coverage gate: MO-wrapped J3 or a non-contiguous `j_matrix` leave
-/// `j3_state = None` and every consumer falls back to the full-value J3
-/// evaluation FOR J3 ONLY (the reference `jastrow_value_for_ratio` convention), keeping
-/// the remaining cached members live. The production molecular J3 is
-/// MO-wrapped (`-j3 mo`), so the real-path GFMC parse lowers it to raw AO
-/// (`lower_molecular_mo_j3`) before it reaches this gate; only a
-/// periodic MO-wrapped J3 still arrives here MO-wrapped. Raw-AO periodic pGTO J3
+/// slots are basis-agnostic and PBC-native. A present J3 always gets its
+/// streaming ratio state (see [`j3_mesh_stream_check`]). Raw-AO periodic pGTO J3
 /// under a PBC cell also carries a streaming state (`J3RatioState` is pure
 /// linear algebra over home-rank AO columns; init/advance evaluate at the
 /// ewald-cell-wrapped coordinate, the same wrap the det chain uses). Molecular
 /// + PBC-Gamma J1/J2, DTN, and raw-AO molecular J3 use the same streaming
 ///   ratio kernels the production MCMC sweep uses.
 ///   Base built from scratch at home-cell-wrapped positions: single-path AO
-///   matrices -> streaming det-ratio state -> consistent base geminal -> G^-1.
+///   matrices -> streaming det-ratio state -> consistent base geminal -> G^-1
+///   (the guarded seed inverse [`crate::determinant::geminal_inverse_guarded`]:
+///   equilibrated LU, SVD pseudo-inverse only when the LU fails its guard, so
+///   an exactly singular geminal gets a finite inverse).
 ///   Single-path so every SM candidate column is bit-consistent with the stored
 ///   base column (exact det_new/det_base ratio). Shared by the interval seed and
 ///   the in-interval inverse refresh, so a refreshed state equals a fresh one.
@@ -4343,44 +4180,12 @@ fn seed_det_state_and_inverse(
     // (fp64 body, completed AO value rounded) for seed, hop and candidate rows;
     // the in-interval inverse refresh re-seeds through this same function, so a refreshed
     // state equals a fresh one bitwise and G keeps one value convention.
-    let ao_up0 = crate::determinant::orb_matrix_via_single_fused(&gem.orb_up, ruw);
-    let ao_dn0 = crate::determinant::orb_matrix_via_single_fused(&gem.orb_dn, rdw);
+    let ao_up0 = crate::determinant::orb_matrix_via_single(&gem.orb_up, ruw);
+    let ao_dn0 = crate::determinant::orb_matrix_via_single(&gem.orb_dn, rdw);
     let det_state = crate::determinant::init_det_ratio_state_from_orb_mats(gem, ao_up0, ao_dn0);
     let g = crate::determinant::geminal_from_det_ratio_state(gem, &det_state);
-    let ginv = crate::determinant::inverse(&g.view());
+    let ginv = crate::determinant::geminal_inverse_guarded(&g.view());
     (det_state, ginv)
-}
-
-/// Whether a real-path J3 orbital is a MOLECULAR MO-wrapped GTO leaf
-/// (`MOs_data` over a one-image molecular GTO basis, no plane-wave / B-spline
-/// child, no wrap cell): the production `jqmc-tool convert-to -j3 mo` J3.
-/// [`mesh_fast_state`] gates its streaming J3 ratio state (and with it the
-/// kinetic/ECP candidate caches) on a raw-AO orbital, so such a J3 must be
-/// lowered with [`lower_molecular_mo_j3`] before it reaches the GFMC kernels.
-pub(crate) fn is_molecular_mo_j3(orb: &OrbData) -> bool {
-    orb.mo_coefficients.is_some()
-        && orb.pw.is_none()
-        && orb.bspline.is_none()
-        && orb.aos.wrap_cell.is_none()
-        && orb.aos.n_image == 1
-        && orb.aos.num_ao > 0
-}
-
-/// Lower a nonzero molecular MO-wrapped J3 to its exact raw-AO
-/// equivalent (`M_ao = C^T M_mo C`, `j1_ao = C^T j1_mo`, raw-AO orbital) via
-/// [`crate::gfmc_forces::lower_j3_to_ao`]. The J3 value, ratios, gradient and
-/// Laplacian are invariant under this change of basis, and the raw-AO form is
-/// the one [`mesh_fast_state`] streams (`J3RatioState` + candidate tables).
-/// Without it every kinetic/ECP mesh evaluation took the full-value J3 slow
-/// fallback (all electrons' AOs re-evaluated per candidate; ~40x slower LRDMC
-/// on the example01 water trial). Any other J3 (raw AO, periodic, composite)
-/// is returned unchanged: a periodic MO-wrapped J3 keeps its existing route.
-pub(crate) fn lower_molecular_mo_j3(orb: OrbData, jm: Array2<f64>) -> (OrbData, Array2<f64>) {
-    if !is_molecular_mo_j3(&orb) {
-        return (orb, jm);
-    }
-    crate::gfmc_forces::lower_j3_to_ao(Some(&orb), Some(&jm.view()))
-        .expect("lower_j3_to_ao returns Some for a present J3")
 }
 
 pub(crate) fn mesh_fast_state(
@@ -4391,18 +4196,19 @@ pub(crate) fn mesh_fast_state(
     r_dn: &ArrayView2<f64>,
     pbc: Option<&crate::ewald::EwaldRef>,
 ) -> MeshFastState {
-    let j3_state_ok = j3.is_some_and(|(orb, jm)| {
-        orb.mo_coefficients.is_none()
-            && jm.as_slice().is_some()
-            && (orb.wrap_electrons(r_up).is_none()
-                // Periodic raw-AO pGTO J3 streams too, provided the
-                // ewald cell is present so the init coordinates below (`ruw` /
-                // `rdw`) and every later advance/candidate wrap use one and
-                // the same home-cell convention (`MeshFastState::wrap`).
-                || (pbc.is_some()
-                    && candidate_basis_class(orb, true, true)
-                        == CandidateBasisClass::PeriodicPgto))
-    });
+    // The J3, when present, always streams: its `j_matrix` is C-contiguous from
+    // extraction and the entry points refuse a J3 without a streaming route
+    // (`j3_mesh_stream_check`), so a periodic pGTO J3 always has the Ewald cell
+    // for the home-cell wrap shared by init, advance and candidates.
+    if let Some((orb, jm)) = j3 {
+        assert!(
+            jm.is_standard_layout(),
+            "GFMC J3 j_matrix must be C-contiguous"
+        );
+        if let Err(msg) = j3_mesh_stream_check(orb, pbc.is_some()) {
+            panic!("{msg}");
+        }
+    }
     // PBC wrap plumbing: AO-eval coordinates are home-cell-wrapped (matching the batch
     // geminal's `wrap_electrons`); walker storage / Jastrow / DTN args stay unwrapped
     // (exactly the MCMC streaming convention).
@@ -4415,15 +4221,10 @@ pub(crate) fn mesh_fast_state(
         None => (r_up.to_owned(), r_dn.to_owned()),
     };
     let (det_state, ginv) = seed_det_state_and_inverse(gem, &ruw.view(), &rdw.view());
-    let j3_state = j3.filter(|_| j3_state_ok).map(|(orb, jm)| {
+    let j3_state = j3.map(|(orb, jm)| {
         let au = orb.compute(&ruw.view());
         let ad = orb.compute(&rdw.view());
-        crate::jastrow_factor::init_j3_ratio_state_with_policy(
-            jm,
-            &au.view(),
-            &ad.view(),
-            jastrow.precision_policy.is_f32("jastrow_ratio"),
-        )
+        crate::jastrow_factor::init_j3_ratio_state(jm, &au.view(), &ad.view())
     });
     let dtn_state = jastrow
         .dtn
@@ -4528,19 +4329,13 @@ pub(crate) fn compute_discretized_kinetic_elements_fast(
         bump_route_counter(&GFMC_CAND_DET_SLOW);
     }
     let j3_class = j3.map(|(orb, _)| j3_candidate_class(orb, cell_present));
-    let j3_fast = j3.is_none_or(|_| {
-        st.j3_state.is_some() && j3_class != Some(CandidateBasisClass::Unsupported)
-    });
-    if j3.is_some() && !j3_fast {
-        note_j3_slow_fallback(&GFMC_J3_SLOW_FALLBACKS);
-    }
     // One wrap site per mesh evaluation: every candidate table is
     // seeded/refreshed from these home-cell coordinates; J1/J2 deltas and DTN
     // keep the raw `allpos`. Borrow-through (bit-identical) without a cell.
     let eval_all = wrapped_candidate_positions(st, &allpos);
     let eval_pos: &[[f64; 3]] = &eval_all;
     let j12_cache_ok = crate::jastrow_factor::j12_candidate_cache_ok(jastrow);
-    let cache_ok = st.reuse_fixed_mesh && det_up_fast && det_dn_fast && j3_fast;
+    let cache_ok = st.reuse_fixed_mesh && det_up_fast && det_dn_fast;
     let mut cache_guard = cache_ok.then(|| st.kinetic_cache.borrow_mut());
     if let Some(slot) = cache_guard.as_mut() {
         let rebuild = slot.as_ref().is_none_or(|c| {
@@ -4599,12 +4394,10 @@ pub(crate) fn compute_discretized_kinetic_elements_fast(
                 _ => None,
             };
             let j3_delta = match (j3, st.j3_state.as_ref(), j3_cache.as_ref()) {
-                (Some((_, jm)), Some(state), Some(aos)) if !state.f32_arithmetic => {
-                    Some(crate::timed!(
-                        "gfmc.kin_j3_tabpip_build",
-                        fill_j3_candidate_deltas(jm, state, &aos.view(), n_up, 6)
-                    ))
-                }
+                (Some((_, jm)), Some(state), Some(aos)) => Some(crate::timed!(
+                    "gfmc.kin_j3_tabpip_build",
+                    fill_j3_candidate_deltas(jm, state, &aos.view(), n_up, 6)
+                )),
                 _ => None,
             };
             let (j12_up, j12_dn) = if j12_cache_ok {
@@ -4800,7 +4593,7 @@ pub(crate) fn compute_discretized_kinetic_elements_fast(
         None
     };
     let j3_owned = j3.and_then(|(orb, jm)| {
-        if !cache_ok && j3_fast {
+        if !cache_ok {
             Some((
                 jm,
                 crate::timed!(
@@ -4831,7 +4624,7 @@ pub(crate) fn compute_discretized_kinetic_elements_fast(
     if det_up_aos.is_some() && det_dn_aos.is_some() {
         st.ensure_det_wdot_cache(gem);
     }
-    if j3_aos.is_some() && j3_delta.is_none() && !jastrow.precision_policy.is_f32("jastrow_ratio") {
+    if j3_aos.is_some() && j3_delta.is_none() {
         st.ensure_j3_wdot_cache(j3);
     }
     let det_wdot_guard = st.det_wdot_cache.borrow();
@@ -5315,19 +5108,12 @@ pub(crate) fn compute_ecp_nonlocal_mesh_fast(
         bump_route_counter(&GFMC_CAND_DET_SLOW);
     }
     let j3_class = j3.map(|(orb, _)| j3_candidate_class(orb, cell_present));
-    let j3_fast = j3.is_none_or(|_| {
-        st.j3_state.is_some() && j3_class != Some(CandidateBasisClass::Unsupported)
-    });
-    if j3.is_some() && !j3_fast {
-        note_j3_slow_fallback(&GFMC_J3_SLOW_FALLBACKS);
-    }
     let j12_cache_ok = crate::jastrow_factor::j12_candidate_cache_ok(jastrow);
     let rows_up = rows_per_electron;
     let rows_dn = rows_per_electron;
     let cache_ok = st.reuse_fixed_mesh
         && det_up_fast
         && det_dn_fast
-        && j3_fast
         && rows_up == rows_dn
         && rows_up * n_up == all_up.len()
         && rows_dn * r_dn.nrows() == all_dn.len();
@@ -5400,12 +5186,10 @@ pub(crate) fn compute_ecp_nonlocal_mesh_fast(
                 _ => None,
             };
             let j3_delta = match (j3, st.j3_state.as_ref(), j3_cache.as_ref()) {
-                (Some((_, jm)), Some(state), Some(aos)) if !state.f32_arithmetic => {
-                    Some(crate::timed!(
-                        "gfmc.ecp_j3_tabpip_build",
-                        fill_j3_candidate_deltas(jm, state, &aos.view(), n_up, rows_up)
-                    ))
-                }
+                (Some((_, jm)), Some(state), Some(aos)) => Some(crate::timed!(
+                    "gfmc.ecp_j3_tabpip_build",
+                    fill_j3_candidate_deltas(jm, state, &aos.view(), n_up, rows_up)
+                )),
                 _ => None,
             };
             let (j12_up, j12_dn) = if j12_cache_ok {
@@ -5624,7 +5408,7 @@ pub(crate) fn compute_ecp_nonlocal_mesh_fast(
         None
     };
     let j3_owned = j3.and_then(|(orb, jm)| {
-        if !cache_ok && j3_fast {
+        if !cache_ok {
             Some((
                 jm,
                 crate::timed!(
@@ -5656,7 +5440,7 @@ pub(crate) fn compute_ecp_nonlocal_mesh_fast(
     if det_up_aos.is_some() && det_dn_aos.is_some() {
         st.ensure_det_wdot_cache(gem);
     }
-    if j3_aos.is_some() && j3_delta.is_none() && !jastrow.precision_policy.is_f32("jastrow_ratio") {
+    if j3_aos.is_some() && j3_delta.is_none() {
         st.ensure_j3_wdot_cache(j3);
     }
     let det_wdot_guard = st.det_wdot_cache.borrow();
@@ -5961,14 +5745,15 @@ fn gfmc_lrdmc_ae_state(
             }
         }
     }
-    // continuum per-electron kinetic KE_i = -1/2(grad^2lnPsi_i + |gradlnPsi_i|^2)
+    // continuum per-electron kinetic KE_i = -1/2(grad^2lnPsi_i + |gradlnPsi_i|^2),
+    // assembled directly from the determinant Laplacian ratio (`ke_cont`).
     let (gu, gd, lu, ld) = crate::timed!(
         "gfmc.det_gradlap",
         match fast_state {
             Some(st) if fast_det_gradlap_ok(gem, pbc) => st.det_grad_lap(gem, r_up, r_dn),
             _ => {
                 bump_route_counter(&GFMC_DET_GRAD_SLOW);
-                crate::determinant::compute_grads_and_laplacian_ln_det(gem, r_up, r_dn)
+                crate::determinant::compute_grads_and_laplacian_ratio_det(gem, r_up, r_dn)
             }
         }
     );
@@ -6019,12 +5804,14 @@ fn gfmc_lrdmc_ae_state(
         } else {
             (&gd, &gjd, &g3d, &ld, &ljd, &l3d)
         };
-        let mut gnorm2 = 0.0;
+        // Direct assembly from the determinant Laplacian ratio `l = grad^2 det / det`:
+        // `-1/2 (l + lap J + gJ . (gJ + 2 gD))` (issue #1384).
+        let mut cross = 0.0;
         for c in 0..3 {
-            let gc = g[[i, c]] + gj[[i, c]] + g3[[i, c]];
-            gnorm2 += gc * gc;
+            let gjc = gj[[i, c]] + g3[[i, c]];
+            cross += gjc * (gjc + 2.0 * g[[i, c]]);
         }
-        -0.5 * (l[i] + lj[i] + l3[i] + gnorm2)
+        -0.5 * (l[i] + lj[i] + l3[i] + cross)
     };
     // Per-electron el-ion (bare, discretized): molecular -Z/|r-R| vs periodic Ewald ei.
     let (ei_bare, ei_disc): (Vec<f64>, Vec<f64>) = if let Some(ps) = pot {
@@ -6368,7 +6155,7 @@ fn gfmc_lrdmc_ecp_state(
             Some(st) if fast_det_gradlap_ok(gem, pbc) => st.det_grad_lap(gem, r_up, r_dn),
             _ => {
                 bump_route_counter(&GFMC_DET_GRAD_SLOW);
-                crate::determinant::compute_grads_and_laplacian_ln_det(gem, r_up, r_dn)
+                crate::determinant::compute_grads_and_laplacian_ratio_det(gem, r_up, r_dn)
             }
         }
     );
@@ -6419,12 +6206,14 @@ fn gfmc_lrdmc_ecp_state(
         } else {
             (&gd, &gjd, &g3d, &ld, &ljd, &l3d)
         };
-        let mut gnorm2 = 0.0;
+        // Direct assembly from the determinant Laplacian ratio `l = grad^2 det / det`:
+        // `-1/2 (l + lap J + gJ . (gJ + 2 gD))` (issue #1384).
+        let mut cross = 0.0;
         for c in 0..3 {
-            let gc = g[[i, c]] + gj[[i, c]] + g3[[i, c]];
-            gnorm2 += gc * gc;
+            let gjc = gj[[i, c]] + g3[[i, c]];
+            cross += gjc * (gjc + 2.0 * g[[i, c]]);
         }
-        -0.5 * (l[i] + lj[i] + l3[i] + gnorm2)
+        -0.5 * (l[i] + lj[i] + l3[i] + cross)
     };
     // el-ion PER ELECTRON (ECP: parcutg=1 => ZV max-arg = BARE, no alat floor). Molecular
     // -Z/|r-R| vs periodic Ewald per-electron ei (bare, same as AE but max-arg stays bare).
@@ -6646,12 +6435,14 @@ fn gfmc_lrdmc_ae_complex_state(
     let shifts = lattice_shifts(alat, rt);
     let inv_2a2 = Complex64::new(-1.0 / (2.0 * alat * alat), 0.0);
     // FAST chain mode: complex Sherman-Morrison rank-1 kinetic elements off the shared
-    // base state (transparent fall-back to the reference on a coverage-gate miss).
+    // base state.
     // Complex interval drivers pass their carried per-interval state in
     // `state_in` (mirroring the real `gfmc_lrdmc_ae_state`); the stateless oracle entry
     // still builds one per evaluation.
     let built_state = if fast && state_in.is_none() {
-        mesh_fast_state_complex(gem, jastrow, j3c, j_matrix, r_up, r_dn)
+        Some(mesh_fast_state_complex(
+            gem, jastrow, j3c, j_matrix, r_up, r_dn,
+        ))
     } else {
         None
     };
@@ -6727,7 +6518,8 @@ fn gfmc_lrdmc_ae_complex_state(
             }
         }
     }
-    // 3. complex continuum KE per electron KE_i = -1/2(grad^2lnPsi_i + (gradlnPsi_i)^2) [v*v, not |v|^2].
+    // 3. complex continuum KE per electron KE_i = -1/2(grad^2lnPsi_i + (gradlnPsi_i)^2) [v*v, not |v|^2],
+    // assembled directly from the determinant Laplacian ratio (`ke_cont`).
     // gradlnPsi = gradln det (complex) + gradJ (real: J1/J2/DTN + Re'd complex J3); grad^2 likewise.
     // The carried state streams determinant and Jastrow derivative tables;
     // unsupported orbital classes keep their counted full rebuilds.
@@ -6739,7 +6531,7 @@ fn gfmc_lrdmc_ae_complex_state(
                 if fast_state.is_some() {
                     bump_route_counter(&GFMC_CPLX_DERIV_DET_SLOW);
                 }
-                grads_and_laplacian_ln_det_complex(gem, r_up, r_dn)
+                grads_and_laplacian_ratio_det_complex(gem, r_up, r_dn)
             }
         }
     );
@@ -6804,12 +6596,14 @@ fn gfmc_lrdmc_ae_complex_state(
         } else {
             (&gd, &ld, &gjd, &ljd, &g3d, &l3d)
         };
-        let mut g2 = Complex64::new(0.0, 0.0);
+        // Direct assembly from the determinant Laplacian ratio `l = grad^2 det / det`:
+        // `-1/2 (l + lap J + gJ . (gJ + 2 gD))`, algebraic products (issue #1384).
+        let mut cross = Complex64::new(0.0, 0.0);
         for c in 0..3 {
-            let gc = g[[i, c]] + Complex64::new(gj[[i, c]] + g3[[i, c]], 0.0);
-            g2 += gc * gc;
+            let gjc = gj[[i, c]] + g3[[i, c]];
+            cross += Complex64::new(gjc, 0.0) * (Complex64::new(gjc, 0.0) + 2.0 * g[[i, c]]);
         }
-        -0.5 * (l[i] + Complex64::new(lj[i] + l3[i], 0.0) + g2)
+        -0.5 * (l[i] + Complex64::new(lj[i] + l3[i], 0.0) + cross)
     };
     // 4. per-electron Ewald ei (bare + discretized) -- real. Carried interval
     // rows when the incremental potential state is present.
@@ -6958,9 +6752,6 @@ fn complex_single_move_jas_ratio(
     dtn_ratio: Option<f64>,
 ) -> f64 {
     let mut jr = match j12_delta {
-        Some(delta) if jastrow.precision_policy.is_f32("jastrow_ratio") => {
-            f64::from((delta as f32).exp())
-        }
         Some(delta) => delta.exp(),
         None => crate::jastrow_factor::jastrow_1b2b_ratio(jastrow, r_up, r_dn, is_up, e, pos),
     };
@@ -6973,7 +6764,7 @@ fn complex_single_move_jas_ratio(
             }),
         };
         if let Some(j3r) = j3r {
-            jr = crate::jastrow_factor::multiply_ratio_components(jastrow, jr, j3r);
+            jr = crate::jastrow_factor::multiply_ratio_components(jr, j3r);
         }
     }
     if let (Some(d), Some(st)) = (&jastrow.dtn, dtn_state) {
@@ -6981,7 +6772,7 @@ fn complex_single_move_jas_ratio(
             Some(r) => r,
             None => crate::dtn::compute_dtn_ratio_streaming(d, st, r_up, r_dn, is_up, e, pos),
         };
-        jr = crate::jastrow_factor::multiply_ratio_components(jastrow, jr, dtn_r);
+        jr = crate::jastrow_factor::multiply_ratio_components(jr, dtn_r);
     }
     jr
 }
@@ -7016,11 +6807,10 @@ impl ComplexJasRatioState {
             (Some(j3), Some(jm)) => {
                 let au = crate::complex_det::j3_ao_re(j3, r_up);
                 let ad = crate::complex_det::j3_ao_re(j3, r_dn);
-                Some(crate::jastrow_factor::init_j3_ratio_state_with_policy(
+                Some(crate::jastrow_factor::init_j3_ratio_state(
                     &jm.view(),
                     &au.view(),
                     &ad.view(),
-                    jastrow.precision_policy.is_f32("jastrow_ratio"),
                 ))
             }
             _ => None,
@@ -7519,15 +7309,15 @@ impl MeshFastStateC {
         e: usize,
         newpos: &[[f64; 3]],
     ) -> Option<Vec<f64>> {
-        let (d, state) = match (&jastrow.dtn, &self.dtn_state) {
-            (Some(d), Some(state)) => (d, state),
+        let d = match (&jastrow.dtn, &self.dtn_state) {
+            (Some(d), Some(_)) => d,
             _ => return None,
         };
         if let Some(ratios) = self
             .dtn_candidate_table
             .borrow()
             .as_ref()
-            .and_then(|table| table.ratios_for_group(d, is_up, e, newpos))
+            .and_then(|table| table.ratios_for_group(is_up, e, newpos))
         {
             bump_route_counter(&GFMC_DTN_TABPIP_HITS);
             return Some(ratios);
@@ -7536,23 +7326,14 @@ impl MeshFastStateC {
             .ecp_dtn_candidate_table
             .borrow()
             .as_ref()
-            .and_then(|table| table.ratios_for_group(d, is_up, e, newpos))
+            .and_then(|table| table.ratios_for_group(is_up, e, newpos))
         {
             bump_route_counter(&GFMC_DTN_TABPIP_ECP_HITS);
             return Some(ratios);
         }
         let points = Array2::from_shape_fn((newpos.len(), 3), |(row, axis)| newpos[row][axis]);
         let mut ratios = vec![0.0_f64; newpos.len()];
-        crate::dtn::compute_dtn_ratio_mesh_cached(
-            d,
-            state,
-            r_up,
-            r_dn,
-            is_up,
-            e,
-            &points.view(),
-            &mut ratios,
-        );
+        crate::dtn::compute_dtn_ratio_mesh(d, r_up, r_dn, is_up, e, &points.view(), &mut ratios);
         bump_route_counter(&GFMC_CPLX_DTN_MESH_HITS);
         Some(ratios)
     }
@@ -8048,16 +7829,16 @@ impl MeshFastStateC {
     }
 }
 
-/// Build the [`MeshFastStateC`] for one configuration, or `None` on a coverage-gate miss
-/// (caller then keeps the byte-exact reference path). The only gate mirrors the real
-/// `mesh_fast_state`'s J3 gate that still applies on the twist: a non-contiguous
-/// `j_matrix` (the rank-1 J3 tables need the contiguous coupling block). The complex AO
+/// Build the [`MeshFastStateC`] for one configuration. The J3 `j_matrix` is
+/// C-contiguous from extraction (the rank-1 J3 tables read the coupling block as a
+/// slice). The complex AO
 /// leaf does its OWN wrap/restore internally (`ComplexOrb::value`), so unlike the real
 /// path there is no home-cell wrap to replicate here.
 /// Complex twin of [`seed_det_state_and_inverse`]: the base built ONCE on the
 /// SINGLE-position AO path so every SM candidate column is fp-consistent with
-/// the stored base column (exact det_new/det_base ratio). Shared by the
-/// interval seed and the in-interval inverse refresh.
+/// the stored base column (exact det_new/det_base ratio), inverted by the
+/// guarded seed inverse [`crate::complex_det::geminal_inverse_guarded_complex`].
+/// Shared by the interval seed and the in-interval inverse refresh.
 fn seed_det_state_and_inverse_complex(
     gem: &ComplexGeminal,
     r_up: &ArrayView2<f64>,
@@ -8073,7 +7854,7 @@ fn seed_det_state_and_inverse_complex(
     let paired_up_lambda = gem.up_t_times_paired(&ao_up);
     let w = gem.w_from_dn(&ao_dn, ao_up.ncols());
     let g = ao_up.t().dot(&w);
-    let ginv = crate::complex_det::inverse_complex(&g);
+    let ginv = crate::complex_det::geminal_inverse_guarded_complex(&g.view());
     let det_state = crate::complex_det::DetRatioStateC {
         ao_up,
         ao_dn,
@@ -8090,10 +7871,7 @@ pub(crate) fn mesh_fast_state_complex(
     j_matrix: Option<&ArrayView2<f64>>,
     r_up: &ArrayView2<f64>,
     r_dn: &ArrayView2<f64>,
-) -> Option<MeshFastStateC> {
-    if let Some(jm) = j_matrix {
-        jm.as_slice()?;
-    }
+) -> MeshFastStateC {
     let (det_state, ginv) = seed_det_state_and_inverse_complex(gem, r_up, r_dn);
     mesh_fast_state_complex_from(gem, jastrow, j3c, j_matrix, r_up, r_dn, det_state, ginv)
 }
@@ -8115,9 +7893,21 @@ pub(crate) fn mesh_fast_state_complex_from(
     r_dn: &ArrayView2<f64>,
     det_state: crate::complex_det::DetRatioStateC,
     ginv: Array2<Complex64>,
-) -> Option<MeshFastStateC> {
+) -> MeshFastStateC {
+    // The J3 `j_matrix` is C-contiguous from extraction (read as a slice below).
     if let Some(jm) = j_matrix {
-        jm.as_slice()?;
+        assert!(
+            jm.is_standard_layout(),
+            "GFMC J3 j_matrix must be C-contiguous"
+        );
+    }
+    // A present J3 always streams: refuse a J3 orbital class without a candidate
+    // batch rather than falling back to a full-value J3.
+    if let Some(j3) = j3c {
+        assert!(
+            j_matrix.is_some() && complex_candidate_class(j3) != CandidateBasisClass::Unsupported,
+            "GFMC: the complex J3 basis has no streaming ratio route; the J3 must be a non-empty periodic pGTO basis"
+        );
     }
     let det_winv = init_det_wdot_cache_c(gem, &det_state, &ginv.view());
     bump_route_counter(&GFMC_WINV_BUILDS);
@@ -8125,11 +7915,10 @@ pub(crate) fn mesh_fast_state_complex_from(
         (Some(j3), Some(jm)) => {
             let au = crate::complex_det::j3_ao_re(j3, r_up);
             let ad = crate::complex_det::j3_ao_re(j3, r_dn);
-            Some(crate::jastrow_factor::init_j3_ratio_state_with_policy(
+            Some(crate::jastrow_factor::init_j3_ratio_state(
                 jm,
                 &au.view(),
                 &ad.view(),
-                jastrow.precision_policy.is_f32("jastrow_ratio"),
             ))
         }
         _ => None,
@@ -8138,7 +7927,7 @@ pub(crate) fn mesh_fast_state_complex_from(
         .dtn
         .as_ref()
         .map(|d| crate::dtn::init_dtn_ratio_state(d, r_up, r_dn));
-    Some(MeshFastStateC {
+    MeshFastStateC {
         det_state,
         ginv,
         det_winv,
@@ -8160,7 +7949,7 @@ pub(crate) fn mesh_fast_state_complex_from(
         dtn_grad_cache: std::cell::RefCell::new(None),
         j12_grad_cache: std::cell::RefCell::new(None),
         j3_grad_cache: std::cell::RefCell::new(None),
-    })
+    }
 }
 
 // ============================================================================
@@ -8169,7 +7958,7 @@ pub(crate) fn mesh_fast_state_complex_from(
 // Without a carry, the complex chunk (`run_energy_chunk(complex=True)`, native stream,
 // energy only) rebuilds the kinetic term from scratch at every local energy: fused
 // value/grad/lap of every orbital at every electron
-// (`grads_and_laplacian_ln_det_complex_with_inv`) plus the full J1/J2/DTN and J3
+// (`grads_and_laplacian_ratio_det_complex_with_inv`) plus the full J1/J2/DTN and J3
 // grad/lap. [`ComplexChunkKinCarry`] instead holds the SAME projection-scoped
 // derivative caches the complex GFMC e_L streams (`MeshFastStateC::det_grad_lap_c`,
 // `jas_part_grad_lap`, `j3_grad_lap_c`): seeded once per chunk at the chunk's start
@@ -8201,11 +7990,6 @@ enum CplxChunkJasLegs {
         j12: Option<Box<crate::jastrow_factor::J12GradLapCache>>,
         dtn: Option<crate::dtn::DtnGradLapCache>,
     },
-    /// DTN under an fp32 `jastrow_grad_lap` zone: the fresh kernel adds the
-    /// J1/J2 and DTN legs in that zone, and this chunk keeps that route (the
-    /// DTN cache itself is in the fp64 `jastrow_grad_lap_carry` zone), so the
-    /// whole Jastrow part stays fresh per e_L.
-    Fresh,
 }
 
 /// Chunk-carried complex kinetic derivative tables (see the section comment).
@@ -8241,29 +8025,26 @@ impl ComplexChunkKinCarry {
     ) -> Self {
         bump_route_counter(&RS_CPLX_KIN_CARRY_SEEDS);
         let det = crate::complex_det::init_det_grad_lap_cache_complex(gem, r_up, r_dn);
-        let dtn_f32 = jastrow
-            .dtn
-            .as_ref()
-            .is_some_and(|d| d.precision_policy.is_f32("jastrow_grad_lap"));
-        let jas = if dtn_f32 {
-            CplxChunkJasLegs::Fresh
-        } else {
-            CplxChunkJasLegs::Carried {
-                j12: crate::jastrow_factor::j12_generic_cache_ok(jastrow).then(|| {
-                    Box::new(crate::jastrow_factor::init_j12_grad_lap_cache_generic(
-                        jastrow, r_up, r_dn,
-                    ))
-                }),
-                dtn: jastrow
-                    .dtn
-                    .as_ref()
-                    .map(|d| crate::dtn::init_dtn_grad_lap_cache(d, r_up, r_dn)),
-            }
+        let jas = CplxChunkJasLegs::Carried {
+            j12: crate::jastrow_factor::j12_generic_cache_ok(jastrow).then(|| {
+                Box::new(crate::jastrow_factor::init_j12_grad_lap_cache_generic(
+                    jastrow, r_up, r_dn,
+                ))
+            }),
+            dtn: jastrow
+                .dtn
+                .as_ref()
+                .map(|d| crate::dtn::init_dtn_grad_lap_cache(d, r_up, r_dn)),
         };
         let j3 = match j3 {
             Some((orb, jm)) if complex_candidate_class(orb) != CandidateBasisClass::Unsupported => {
-                let rwu = crate::atomic_orbital::wrap_r(&orb.aos, r_up);
-                let rwd = crate::atomic_orbital::wrap_r(&orb.aos, r_dn);
+                let (rwu, rwd) = match orb.sole_gto() {
+                    Some(gto) => (
+                        crate::atomic_orbital::wrap_r(&gto.aos, r_up),
+                        crate::atomic_orbital::wrap_r(&gto.aos, r_dn),
+                    ),
+                    None => (r_up.to_owned(), r_dn.to_owned()),
+                };
                 Some(crate::complex_det::init_j3_grad_lap_cache_complex(
                     orb,
                     jm,
@@ -8314,7 +8095,8 @@ impl ComplexChunkKinCarry {
             e,
             new_pos,
         );
-        if let CplxChunkJasLegs::Carried { j12, dtn } = &mut self.jas {
+        {
+            let CplxChunkJasLegs::Carried { j12, dtn } = &mut self.jas;
             if let Some(c) = j12.as_mut() {
                 crate::jastrow_factor::update_j12_grad_lap_cache_generic(
                     jastrow,
@@ -8345,7 +8127,9 @@ impl ComplexChunkKinCarry {
                 c,
                 is_up,
                 e,
-                crate::atomic_orbital::wrap_pos(&orb.aos, new_pos),
+                orb.sole_gto().map_or(new_pos, |gto| {
+                    crate::atomic_orbital::wrap_pos(&gto.aos, new_pos)
+                }),
             );
         }
         self.moves_since_seed += 1;
@@ -8395,37 +8179,38 @@ impl ComplexChunkKinCarry {
         let (ru, rd) = (self.r_up.view(), self.r_dn.view());
         let (gd_up, gd_dn, ld_up, ld_dn) =
             crate::complex_det::contract_det_grad_lap_cache_complex(gem, &self.det);
-        let (mut gj_up, mut gj_dn, mut lj_up, mut lj_dn) = match &self.jas {
-            CplxChunkJasLegs::Fresh => {
-                crate::jastrow_factor::compute_grads_and_laplacian_jastrow_part(jastrow, &ru, &rd)
-            }
-            CplxChunkJasLegs::Carried { j12, dtn } => {
-                let (gu, gd, lu, ld) = match j12 {
-                    Some(c) => crate::jastrow_factor::clone_j12_grad_lap_cache(c),
-                    None => crate::jastrow_factor::compute_grads_and_laplacian_j12_part(
-                        jastrow, &ru, &rd,
-                    ),
-                };
-                match dtn {
-                    Some(c) => {
-                        let (dgu, dgd, dlu, dld) = crate::dtn::clone_dtn_grad_lap_cache(c);
-                        (
-                            gu + dgu,
-                            gd + dgd,
-                            lu + numpy::ndarray::Array1::from_vec(dlu),
-                            ld + numpy::ndarray::Array1::from_vec(dld),
-                        )
-                    }
-                    None => (gu, gd, lu, ld),
+        let CplxChunkJasLegs::Carried { j12, dtn } = &self.jas;
+        let (mut gj_up, mut gj_dn, mut lj_up, mut lj_dn) = {
+            let (gu, gd, lu, ld) = match j12 {
+                Some(c) => crate::jastrow_factor::clone_j12_grad_lap_cache(c),
+                None => {
+                    crate::jastrow_factor::compute_grads_and_laplacian_j12_part(jastrow, &ru, &rd)
                 }
+            };
+            match dtn {
+                Some(c) => {
+                    let (dgu, dgd, dlu, dld) = crate::dtn::clone_dtn_grad_lap_cache(c);
+                    (
+                        gu + dgu,
+                        gd + dgd,
+                        lu + numpy::ndarray::Array1::from_vec(dlu),
+                        ld + numpy::ndarray::Array1::from_vec(dld),
+                    )
+                }
+                None => (gu, gd, lu, ld),
             }
         };
         if let Some((orb, jm)) = j3 {
             let (g3u, g3d, l3u, l3d) = match &self.j3 {
                 Some(c) => crate::complex_det::contract_j3_grad_lap_cache_complex(jm, c),
                 None => {
-                    let rwu = crate::atomic_orbital::wrap_r(&orb.aos, &ru);
-                    let rwd = crate::atomic_orbital::wrap_r(&orb.aos, &rd);
+                    let (rwu, rwd) = match orb.sole_gto() {
+                        Some(gto) => (
+                            crate::atomic_orbital::wrap_r(&gto.aos, &ru),
+                            crate::atomic_orbital::wrap_r(&gto.aos, &rd),
+                        ),
+                        None => (ru.to_owned(), rd.to_owned()),
+                    };
                     j3_grads_lap_complex(orb, jm, &rwu.view(), &rwd.view())
                 }
             };
@@ -8499,16 +8284,11 @@ fn discretized_kinetic_elements_complex_fast(
     if !det_up_fast || !det_dn_fast {
         bump_route_counter(&GFMC_CPLX_CAND_DET_SLOW);
     }
-    // J3 table route: requires the streaming J3 state (present iff j3c + contiguous
-    // j_matrix at build) and a supported J3 orb class for the batched Re(AO) rows.
+    // J3 table route: the streaming J3 state and a supported J3 orb class are
+    // required at build (`mesh_fast_state_complex_from`).
     let j3_class = j3c.map(complex_candidate_class);
-    let j3_fast = j3c.is_none()
-        || (st.j3_state.is_some() && j3_class != Some(CandidateBasisClass::Unsupported));
-    if j3c.is_some() && !j3_fast {
-        note_j3_slow_fallback(&GFMC_CPLX_J3_SLOW_FALLBACKS);
-    }
     let j12_cache_ok = crate::jastrow_factor::j12_candidate_cache_ok(jastrow);
-    let cache_ok = st.reuse_fixed_mesh && det_up_fast && det_dn_fast && j3_fast;
+    let cache_ok = st.reuse_fixed_mesh && det_up_fast && det_dn_fast;
     let mut cache_guard = cache_ok.then(|| st.kinetic_cache.borrow_mut());
     if let Some(slot) = cache_guard.as_mut() {
         let mut rt_bits = [0_u64; 9];
@@ -8687,7 +8467,7 @@ fn discretized_kinetic_elements_complex_fast(
         None
     };
     let j3_owned = j3c.and_then(|orb| {
-        if !cache_ok && j3_fast && st.j3_state.is_some() {
+        if !cache_ok {
             Some(crate::timed!(
                 "gfmc.kin_j3_ao_c",
                 complex_j3_candidate_batch(
@@ -8993,11 +8773,6 @@ pub(crate) fn compute_ecp_nonlocal_mesh_complex_fast(
         bump_route_counter(&GFMC_CPLX_CAND_DET_SLOW);
     }
     let j3_class = j3c.map(complex_candidate_class);
-    let j3_fast = j3c.is_none()
-        || (st.j3_state.is_some() && j3_class != Some(CandidateBasisClass::Unsupported));
-    if j3c.is_some() && !j3_fast {
-        note_j3_slow_fallback(&GFMC_CPLX_J3_SLOW_FALLBACKS);
-    }
     // FAST AO-space w-dot determinant ratio (one-shot chunk e_L only): each spin
     // independently, recorded once per spin per evaluation where it is eligible.
     let det_up_wdot_ok = st.ecp_wdot && det_up_fast && gem.orb_up.mesh_wdot_ok();
@@ -9010,7 +8785,6 @@ pub(crate) fn compute_ecp_nonlocal_mesh_complex_fast(
     let cache_ok = st.reuse_fixed_mesh
         && det_up_fast
         && det_dn_fast
-        && j3_fast
         && rows_per_electron * n_up == all_up.len()
         && rows_per_electron * r_dn.nrows() == all_dn.len();
     let mut allpos = Vec::with_capacity(all_up.len() + all_dn.len());
@@ -9187,7 +8961,7 @@ pub(crate) fn compute_ecp_nonlocal_mesh_complex_fast(
         None
     };
     let j3_owned = j3c.and_then(|orb| {
-        if !cache_ok && j3_fast && st.j3_state.is_some() {
+        if !cache_ok {
             Some(crate::timed!(
                 "gfmc.ecp_j3_ao_c",
                 complex_j3_candidate_batch(
@@ -9497,7 +9271,9 @@ fn gfmc_lrdmc_ecp_complex_state(
     // meshes: the 6N kinetic hops and ECP T-move quadrature. Interval drivers pass
     // their carried per-interval state in `state_in`.
     let built_state = if fast && state_in.is_none() {
-        mesh_fast_state_complex(gem, jastrow, j3c, j_matrix, r_up, r_dn)
+        Some(mesh_fast_state_complex(
+            gem, jastrow, j3c, j_matrix, r_up, r_dn,
+        ))
     } else {
         None
     };
@@ -9576,7 +9352,7 @@ fn gfmc_lrdmc_ecp_complex_state(
                 if fast_state.is_some() {
                     bump_route_counter(&GFMC_CPLX_DERIV_DET_SLOW);
                 }
-                grads_and_laplacian_ln_det_complex(gem, r_up, r_dn)
+                grads_and_laplacian_ratio_det_complex(gem, r_up, r_dn)
             }
         }
     );
@@ -9641,12 +9417,14 @@ fn gfmc_lrdmc_ecp_complex_state(
         } else {
             (&gd, &ld, &gjd, &ljd, &g3d, &l3d)
         };
-        let mut g2 = Complex64::new(0.0, 0.0);
+        // Direct assembly from the determinant Laplacian ratio `l = grad^2 det / det`:
+        // `-1/2 (l + lap J + gJ . (gJ + 2 gD))`, algebraic products (issue #1384).
+        let mut cross = Complex64::new(0.0, 0.0);
         for c in 0..3 {
-            let gc = g[[i, c]] + Complex64::new(gj[[i, c]] + g3[[i, c]], 0.0);
-            g2 += gc * gc;
+            let gjc = gj[[i, c]] + g3[[i, c]];
+            cross += Complex64::new(gjc, 0.0) * (Complex64::new(gjc, 0.0) + 2.0 * g[[i, c]]);
         }
-        -0.5 * (l[i] + Complex64::new(lj[i] + l3[i], 0.0) + g2)
+        -0.5 * (l[i] + Complex64::new(lj[i] + l3[i], 0.0) + cross)
     };
     // 4. per-electron Ewald ei (ECP: ZV max-arg = BARE, no alat floor). Carried
     // interval rows when the incremental potential state is present.
@@ -10833,6 +10611,32 @@ pub(crate) struct IntervalPotState {
 }
 
 impl IntervalPotState {
+    /// Diagonal potential energy of the carried configuration: electron-electron
+    /// (Ewald from the carried structure factor under PBC, bare for molecules) plus
+    /// ion-ion plus the sums of the bare electron-ion and local-ECP rows.
+    fn potential_energy(&self, pbc: Option<&crate::ewald::EwaldRef>) -> f64 {
+        let ee = match pbc {
+            Some(p) => self
+                .ee
+                .as_ref()
+                .expect("PBC potential state carries Ewald ee")
+                .energy(p.g_factors),
+            None => self
+                .ee_molecular
+                .expect("molecular potential state carries bare ee"),
+        };
+        let ecp_local: f64 = self
+            .ecp_local
+            .as_ref()
+            .map_or(0.0, |rows| rows.iter().sum());
+        ee + self.ion_ion + self.ei_bare.iter().sum::<f64>() + ecp_local
+    }
+
+    /// Carried alat-floored electron-ion rows (empty when the composition carries none).
+    fn floored_ei_rows(&self) -> Vec<f64> {
+        self.ei_disc.clone().unwrap_or_default()
+    }
+
     /// Full build from the current configuration (interval start). `ecp` selects
     /// the composition: `Some` carries per-electron local-ECP rows and skips the
     /// discretized ei rows (the ECP ZV max-arg is bare); `None` (AE) carries both
@@ -11130,6 +10934,11 @@ pub struct GfmcIntervalOut {
     pub e_l: f64,
     /// `V_diag` at the final config (GFMC_n weighting `w_L / (V_diag - E_scf)`); 0.0 for GFMC_t.
     pub v_diag: f64,
+    /// GFMC_n: minimum over the interval's hops of `V_diag - E_scf`, the denominator of
+    /// the hop weight `b_x`; the driver refuses the interval when it is `<= 0` (issue
+    /// #1353). NaN propagates (`nan_min`, as XLA's `jnp.minimum`). `+inf` for GFMC_t,
+    /// whose weight `exp(-tau e_L)` has no such denominator.
+    pub min_v_diag_minus_e_scf: f64,
     pub r_up: Array2<f64>,
     pub r_dn: Array2<f64>,
     pub final_key: [u32; 2],
@@ -11140,9 +10949,15 @@ pub struct GfmcIntervalOut {
     /// `latest_RTs` the JAX projection carries into `grad_e_L_{t,n}_wrt_positions`.
     pub last_rt: [[f64; 3]; 3],
     /// Liveness witness of the incremental interval potential state: number of applied
-    /// one-electron potential updates. 0 on BITEXACT/debug full-recompute
+    /// one-electron potential updates. 0 on BITEXACT
     /// intervals; >0 proves the molecular or PBC incremental path stayed live.
     pub n_pot_updates: u64,
+    /// Diagonal potential energy of the returned configuration read from the
+    /// carried interval potential state (NaN when no state is carried, i.e. BITEXACT).
+    pub v_pot_diag: f64,
+    /// Carried alat-floored electron-ion rows of the returned configuration (empty
+    /// when the composition carries none).
+    pub ei_disc_rows: Vec<f64>,
     /// Projection-scoped tabpip/winv state advanced to the returned config.
     /// Force/stress uses only its carried inverse; S-prime membership remains
     /// internal to propagation.
@@ -11322,12 +11137,12 @@ pub fn gfmc_interval_n(
     random_mesh: bool,
     ecp: Option<&GfmcEcpParams<'_>>,
     pbc: Option<&crate::ewald::EwaldRef>,
-    full_recompute: bool,
 ) -> GfmcIntervalOut {
     let mut key = key0;
     let mut r_up = r_up0.to_owned();
     let mut r_dn = r_dn0.to_owned();
     let mut w_l = 1.0_f64;
+    let mut min_v_diag_minus_e_scf = f64::INFINITY;
     let mut last_kinetic_rt = RT_ID;
     let mut last_rt = RT_ID;
     let mut interval_rt: Option<[[f64; 3]; 3]> = None;
@@ -11365,10 +11180,9 @@ pub fn gfmc_interval_n(
             bump_route_counter(&GFMC_REDUCED_STATE_INTERVALS);
         }
     }
-    // Incremental interval potential state for fast chains;
-    // `full_recompute=true` is the debug/oracle twin route). The BITEXACT mode
+    // Incremental interval potential state for fast chains. The BITEXACT mode
     // keeps the byte-exact full recompute unconditionally.
-    let mut pot = if fast && !full_recompute {
+    let mut pot = if fast {
         Some(match pbc {
             Some(p) => IntervalPotState::build(
                 positions,
@@ -11436,6 +11250,8 @@ pub fn gfmc_interval_n(
         // jqmc `_body_step_core`: b_x = 1/(V_diag - E_scf) * (-V_nondiag); V_diag = e_L - b_L.
         let b_x = 1.0 / ((e_l - b_l) - e_scf) * (-b_l);
         w_l *= b_x;
+        // Carried projector-denominator minimum (jqmc `_body_fun_n_streaming`).
+        min_v_diag_minus_e_scf = nan_min(min_v_diag_minus_e_scf, (e_l - b_l) - e_scf);
         // Hop uniform: bit-exact threefry replay of `jax.random.uniform(move_key)`.
         let u = crate::threefry::uniform_f64(move_key, 1, 0.0, 1.0)[0];
         let (is_up, e, newpos, oldpos) =
@@ -11497,12 +11313,18 @@ pub fn gfmc_interval_n(
         // V_diag keeps the PROPAGATION composition for w/(V_diag - E_scf).
         e_l: e_fin_meas,
         v_diag: e_fin_prop - b_fin,
+        min_v_diag_minus_e_scf,
         r_up,
         r_dn,
         final_key: key,
         n_substeps: num_per_meas,
         last_rt,
-        n_pot_updates: pot.map(|ps| ps.n_updates).unwrap_or(0),
+        n_pot_updates: pot.as_ref().map(|ps| ps.n_updates).unwrap_or(0),
+        v_pot_diag: pot.as_ref().map_or(f64::NAN, |ps| ps.potential_energy(pbc)),
+        ei_disc_rows: pot
+            .as_ref()
+            .map(IntervalPotState::floored_ei_rows)
+            .unwrap_or_default(),
         chain_state,
     }
 }
@@ -11529,7 +11351,6 @@ pub fn gfmc_interval_t(
     random_mesh: bool,
     ecp: Option<&GfmcEcpParams<'_>>,
     pbc: Option<&crate::ewald::EwaldRef>,
-    full_recompute: bool,
 ) -> GfmcIntervalOut {
     let mut key = key0;
     let mut r_up = r_up0.to_owned();
@@ -11565,34 +11386,28 @@ pub fn gfmc_interval_t(
             bump_route_counter(&GFMC_REDUCED_STATE_INTERVALS);
         }
     }
-    // Incremental interval potential state; the escape-time
-    // chain is FAST-only by construction). `full_recompute=true` selects the
-    // debug/oracle twin. NOTE: the potential enters ONLY the diagonal e_L (and
-    // hence w_L) -- b_L and the hop cdf are untouched, so the sub-step count
-    // and the walk are identical between the two routes.
-    let mut pot = if !full_recompute {
-        Some(match pbc {
-            Some(p) => IntervalPotState::build(
-                positions,
-                eff_charges,
-                &r_up.view(),
-                &r_dn.view(),
-                alat,
-                ecp,
-                p,
-            ),
-            None => IntervalPotState::build_molecular(
-                positions,
-                eff_charges,
-                &r_up.view(),
-                &r_dn.view(),
-                alat,
-                ecp,
-            ),
-        })
-    } else {
-        None
-    };
+    // Incremental interval potential state (the escape-time chain is
+    // FAST-only by construction). The potential enters ONLY the diagonal e_L
+    // (and hence w_L) -- b_L and the hop cdf are untouched.
+    let mut pot = Some(match pbc {
+        Some(p) => IntervalPotState::build(
+            positions,
+            eff_charges,
+            &r_up.view(),
+            &r_dn.view(),
+            alat,
+            ecp,
+            p,
+        ),
+        None => IntervalPotState::build_molecular(
+            positions,
+            eff_charges,
+            &r_up.view(),
+            &r_dn.view(),
+            alat,
+            ecp,
+        ),
+    });
     while tau_left > 0.0 {
         count += 1;
         // jqmc `_projection_t_core` split order: rotation / xi (escape) / move.
@@ -11683,12 +11498,18 @@ pub fn gfmc_interval_t(
         w_l,
         e_l: e_l_last,
         v_diag: 0.0,
+        min_v_diag_minus_e_scf: f64::INFINITY,
         r_up,
         r_dn,
         final_key: key,
         n_substeps: count,
         last_rt,
-        n_pot_updates: pot.map(|ps| ps.n_updates).unwrap_or(0),
+        n_pot_updates: pot.as_ref().map(|ps| ps.n_updates).unwrap_or(0),
+        v_pot_diag: pot.as_ref().map_or(f64::NAN, |ps| ps.potential_energy(pbc)),
+        ei_disc_rows: pot
+            .as_ref()
+            .map(IntervalPotState::floored_ei_rows)
+            .unwrap_or_default(),
         chain_state,
     }
 }
@@ -11720,6 +11541,8 @@ pub struct GfmcIntervalOutComplex {
     pub w_l: f64,
     pub e_l: Complex64,
     pub v_diag: f64,
+    /// See [`GfmcIntervalOut::min_v_diag_minus_e_scf`] (Re-projected `V_diag`).
+    pub min_v_diag_minus_e_scf: f64,
     pub r_up: Array2<f64>,
     pub r_dn: Array2<f64>,
     pub final_key: [u32; 2],
@@ -11729,6 +11552,12 @@ pub struct GfmcIntervalOutComplex {
     pub last_rt: [[f64; 3]; 3],
     /// Incremental-potential liveness counter (see [`GfmcIntervalOut::n_pot_updates`]).
     pub n_pot_updates: u64,
+    /// Diagonal potential energy of the returned configuration read from the
+    /// carried interval potential state (NaN when no state is carried, i.e. BITEXACT).
+    pub v_pot_diag: f64,
+    /// Carried alat-floored electron-ion rows of the returned configuration (empty
+    /// when the composition carries none).
+    pub ei_disc_rows: Vec<f64>,
     pub(crate) chain_state: Option<MeshFastStateC>,
 }
 
@@ -11903,12 +11732,12 @@ pub fn gfmc_interval_n_complex(
     random_mesh: bool,
     ecp: Option<&GfmcEcpParams<'_>>,
     pbc: &crate::ewald::EwaldRef,
-    full_recompute: bool,
 ) -> GfmcIntervalOutComplex {
     let mut key = key0;
     let mut r_up = r_up0.to_owned();
     let mut r_dn = r_dn0.to_owned();
     let mut w_l = 1.0_f64;
+    let mut min_v_diag_minus_e_scf = f64::INFINITY;
     let mut last_kinetic_rt = RT_ID;
     let mut last_rt = RT_ID;
     let mut interval_rt: Option<[[f64; 3]; 3]> = None;
@@ -11921,25 +11750,28 @@ pub fn gfmc_interval_n_complex(
     // Mirroring the real driver, the complex state is built once per projection
     // interval and advanced after every hop; the candidate
     // AO tables and the ECP geometry/local caches live across the interval's fixed
-    // mesh rotation with per-hop refresh of the moved electron's rows. A build
-    // decline (non-contiguous `j_matrix`) leaves the interval on the per-substep
-    // path (counted, never silent).
+    // mesh rotation with per-hop refresh of the moved electron's rows.
     let fast = injected_rts.is_none();
     let mut chain_state = if fast {
-        mesh_fast_state_complex(gem, jastrow, j3c, j_matrix, &r_up.view(), &r_dn.view())
+        Some(mesh_fast_state_complex(
+            gem,
+            jastrow,
+            j3c,
+            j_matrix,
+            &r_up.view(),
+            &r_dn.view(),
+        ))
     } else {
         None
     };
     if let Some(st) = chain_state.as_mut() {
         st.reuse_fixed_mesh = true;
         bump_route_counter(&GFMC_CPLX_STATE_INTERVALS);
-    } else if fast {
-        bump_route_counter(&GFMC_CPLX_STATE_GATE_MISS);
     }
     // Incremental interval potential state. The Ewald and local-ECP
     // pieces of the complex-twist diagonal are REAL and identical to the real
     // interval's; the state enters only the diagonal e_L / w_L.
-    let mut pot = if fast && !full_recompute {
+    let mut pot = if fast {
         Some(IntervalPotState::build(
             positions,
             eff_charges,
@@ -11994,6 +11826,7 @@ pub fn gfmc_interval_n_complex(
         // Re-projected discrete projector (fixed-phase): V_diag = Re(e_L - b_L).
         let b_x = 1.0 / ((e_l.re - b_l.re) - e_scf) * (-b_l.re);
         w_l *= b_x;
+        min_v_diag_minus_e_scf = nan_min(min_v_diag_minus_e_scf, (e_l.re - b_l.re) - e_scf);
         let u = crate::threefry::uniform_f64(move_key, 1, 0.0, 1.0)[0];
         let (is_up, e, newpos, oldpos) =
             interval_hop_complex(&elements, &cands, u, alat, &rt, &mut r_up, &mut r_dn);
@@ -12053,12 +11886,20 @@ pub fn gfmc_interval_n_complex(
         // novar=0 split (complex twin): meas e_L; prop V_diag.
         e_l: e_fin_meas,
         v_diag: e_fin_prop.re - b_fin.re,
+        min_v_diag_minus_e_scf,
         r_up,
         r_dn,
         final_key: key,
         n_substeps: num_per_meas,
         last_rt,
-        n_pot_updates: pot.map(|ps| ps.n_updates).unwrap_or(0),
+        n_pot_updates: pot.as_ref().map(|ps| ps.n_updates).unwrap_or(0),
+        v_pot_diag: pot
+            .as_ref()
+            .map_or(f64::NAN, |ps| ps.potential_energy(Some(pbc))),
+        ei_disc_rows: pot
+            .as_ref()
+            .map(IntervalPotState::floored_ei_rows)
+            .unwrap_or_default(),
         chain_state,
     }
 }
@@ -12081,7 +11922,6 @@ pub fn gfmc_interval_t_complex(
     random_mesh: bool,
     ecp: Option<&GfmcEcpParams<'_>>,
     pbc: &crate::ewald::EwaldRef,
-    full_recompute: bool,
 ) -> GfmcIntervalOutComplex {
     let mut key = key0;
     let mut r_up = r_up0.to_owned();
@@ -12096,31 +11936,25 @@ pub fn gfmc_interval_t_complex(
     // Mirroring real `gfmc_interval_t`, carry one complex state per escape-time
     // projection interval and advance it after every hop;
     // candidate tables reusable because the rotation is fixed within the interval.
-    let mut chain_state = crate::timed!(
+    let mut chain_state = Some(crate::timed!(
         "gfmc.state_build_c",
         mesh_fast_state_complex(gem, jastrow, j3c, j_matrix, &r_up.view(), &r_dn.view())
-    );
+    ));
     if let Some(st) = chain_state.as_mut() {
         st.reuse_fixed_mesh = true;
         bump_route_counter(&GFMC_CPLX_STATE_INTERVALS);
-    } else {
-        bump_route_counter(&GFMC_CPLX_STATE_GATE_MISS);
     }
     // The incremental interval potential state reuses the complex diagonal's
     // real Ewald and local-ECP pieces from the real interval.
-    let mut pot = if !full_recompute {
-        Some(IntervalPotState::build(
-            positions,
-            eff_charges,
-            &r_up.view(),
-            &r_dn.view(),
-            alat,
-            ecp,
-            pbc,
-        ))
-    } else {
-        None
-    };
+    let mut pot = Some(IntervalPotState::build(
+        positions,
+        eff_charges,
+        &r_up.view(),
+        &r_dn.view(),
+        alat,
+        ecp,
+        pbc,
+    ));
     while tau_left > 0.0 {
         count += 1;
         let s = crate::threefry::split(key, 2);
@@ -12209,12 +12043,20 @@ pub fn gfmc_interval_t_complex(
         w_l,
         e_l: e_l_last,
         v_diag: 0.0,
+        min_v_diag_minus_e_scf: f64::INFINITY,
         r_up,
         r_dn,
         final_key: key,
         n_substeps: count,
         last_rt,
-        n_pot_updates: pot.map(|ps| ps.n_updates).unwrap_or(0),
+        n_pot_updates: pot.as_ref().map(|ps| ps.n_updates).unwrap_or(0),
+        v_pot_diag: pot
+            .as_ref()
+            .map_or(f64::NAN, |ps| ps.potential_energy(Some(pbc))),
+        ei_disc_rows: pot
+            .as_ref()
+            .map(IntervalPotState::floored_ei_rows)
+            .unwrap_or_default(),
         chain_state,
     }
 }
@@ -12333,10 +12175,7 @@ pub fn debug_det_grad_lap_chain(
 
 /// Complex twin of [`debug_det_grad_lap_chain`] for [`MeshFastStateC`]: the
 /// carried `det_grad_lap_c` result versus a fresh state built at the current
-/// configuration, plus the matrix-product contraction of the carried cache
-/// ([`crate::complex_det::contract_det_grad_lap_cache_complex_matmul`], the
-/// carried `kin_ginv` and value state), which isolates the carried contraction
-/// weights. Errors when the geminal does not take the streamed route
+/// configuration. Errors when the geminal does not take the streamed route
 /// (`complex_det_gradlap_ok`) or the state build declines.
 #[allow(clippy::too_many_arguments)]
 pub fn debug_det_grad_lap_chain_complex(
@@ -12348,15 +12187,7 @@ pub fn debug_det_grad_lap_chain_complex(
     r_dn0: &ArrayView2<f64>,
     hops: &[(bool, usize, [f64; 3])],
     checkpoints: &[usize],
-) -> Result<
-    Vec<(
-        usize,
-        DetGradLapComplex,
-        DetGradLapComplex,
-        DetGradLapComplex,
-    )>,
-    String,
-> {
+) -> Result<Vec<(usize, DetGradLapComplex, DetGradLapComplex)>, String> {
     if !complex_det_gradlap_ok(gem) {
         return Err(
             "complex geminal does not take the streamed determinant derivative route".into(),
@@ -12365,24 +12196,15 @@ pub fn debug_det_grad_lap_chain_complex(
     let mut r_up = r_up0.to_owned();
     let mut r_dn = r_dn0.to_owned();
     let fresh = |ru: &Array2<f64>, rd: &Array2<f64>| -> Result<DetGradLapComplex, String> {
-        let st = mesh_fast_state_complex(gem, jastrow, j3c, j_matrix, &ru.view(), &rd.view())
-            .ok_or("complex chain state build declined")?;
+        let st = mesh_fast_state_complex(gem, jastrow, j3c, j_matrix, &ru.view(), &rd.view());
         Ok(st.det_grad_lap_c(gem, &ru.view(), &rd.view()))
     };
-    let twin = |st: &MeshFastStateC| -> DetGradLapComplex {
-        let cache = st.det_grad_cache.borrow();
-        crate::complex_det::contract_det_grad_lap_cache_complex_matmul(
-            gem,
-            cache.as_ref().expect("complex det derivative cache seeded"),
-        )
-    };
-    let mut st = mesh_fast_state_complex(gem, jastrow, j3c, j_matrix, &r_up.view(), &r_dn.view())
-        .ok_or("complex chain state build declined")?;
+    let mut st = mesh_fast_state_complex(gem, jastrow, j3c, j_matrix, &r_up.view(), &r_dn.view());
     st.reuse_fixed_mesh = true;
     let mut out = Vec::new();
     let carried = st.det_grad_lap_c(gem, &r_up.view(), &r_dn.view());
     if checkpoints.contains(&0) {
-        out.push((0, carried, fresh(&r_up, &r_dn)?, twin(&st)));
+        out.push((0, carried, fresh(&r_up, &r_dn)?));
     }
     for (k, &(is_up, e, newpos)) in hops.iter().enumerate() {
         let old = probe_apply_hop(&mut r_up, &mut r_dn, is_up, e, newpos)?;
@@ -12400,7 +12222,7 @@ pub fn debug_det_grad_lap_chain_complex(
         );
         let carried = st.det_grad_lap_c(gem, &r_up.view(), &r_dn.view());
         if checkpoints.contains(&(k + 1)) {
-            out.push((k + 1, carried, fresh(&r_up, &r_dn)?, twin(&st)));
+            out.push((k + 1, carried, fresh(&r_up, &r_dn)?));
         }
     }
     Ok(out)
@@ -12789,8 +12611,7 @@ pub fn debug_mesh_chain_complex(
         )
     };
     let build = |ru: &Array2<f64>, rd: &Array2<f64>| -> Result<MeshFastStateC, String> {
-        let mut st = mesh_fast_state_complex(gem, jastrow, j3c, j_matrix, &ru.view(), &rd.view())
-            .ok_or("complex chain state build declined")?;
+        let mut st = mesh_fast_state_complex(gem, jastrow, j3c, j_matrix, &ru.view(), &rd.view());
         st.reuse_fixed_mesh = true;
         Ok(st)
     };
@@ -12908,12 +12729,8 @@ mod det_winv_chain_tests {
         }
         let aos_up = Array2::from_shape_fn((n_orb, n_up), |_| rng.normal_ish());
         let aos_dn = Array2::from_shape_fn((n_orb, n_dn), |_| rng.normal_ish());
-        let mut state = crate::jastrow_factor::init_j3_ratio_state_with_policy(
-            &jm.view(),
-            &aos_up.view(),
-            &aos_dn.view(),
-            false,
-        );
+        let mut state =
+            crate::jastrow_factor::init_j3_ratio_state(&jm.view(), &aos_up.view(), &aos_dn.view());
         let build_wdot = |state: &crate::jastrow_factor::J3RatioState| {
             let build_spin = |is_up: bool| {
                 let (aos, same, cross_same, cross_other) = if is_up {
@@ -13154,13 +12971,14 @@ mod mol_candidate_exact_tests {
     }
 
     /// The GFMC force's shell-only mesh screen
-    /// (`ao_val_grad_mesh_screened(.., prim_cut = false)`) is the AO model of this
-    /// candidate batch, the kernel the GFMC e_L contracts at the ECP mesh points,
-    /// and its gradient is that model's derivative. Independent reference: the
-    /// candidate batch itself and its centred finite difference wherever the
-    /// shell keep set is the same at both stencil points. Radii span the points
-    /// where tight shells switch off and where a kept shell holds a primitive the
-    /// VMC primitive screen (`prim_val`) would drop, so the two screens differ.
+    /// (`ao_val_grad_mesh_screened(.., prim_cut = false)`): its value is the AO model of
+    /// this candidate batch, the kernel the GFMC e_L contracts at the ECP mesh points, and
+    /// its gradient is the unscreened AO gradient on the derivative screen
+    /// (`pz_deriv r^2 <= LEPSBAS`), an exact zero elsewhere. Independent references: the
+    /// candidate batch itself and the exact `ao_grad_fused`. Radii span the points where
+    /// tight shells switch off, where a kept shell holds a primitive the VMC primitive
+    /// screen (`prim_val`) would drop, and where the value screen drops a shell whose
+    /// gradient the derivative screen keeps.
     #[test]
     fn force_shell_screen_is_candidate_batch_model() {
         use crate::atomic_orbital::LEPSBAS;
@@ -13169,9 +12987,7 @@ mod mol_candidate_exact_tests {
         // units) are resolved; the test requires that they are.
         let atol = crate::central_setting_f64("ATOL_BIT_EXACT");
         let rtol = crate::central_setting_f64("RTOL_REDUCTION_ORDER");
-        let fd_atol = crate::central_setting_f64("ATOL_FD_VS_ANALYTIC_TIGHT");
-        let fd_rtol = crate::central_setting_f64("RTOL_FD_VS_ANALYTIC_TIGHT");
-        let h = 1.0e-5; // finite-difference input, not a tolerance
+        let g_atol = crate::central_setting_f64("ATOL_REDUCTION_ORDER");
         let close = |a: f64, b: f64, at: f64, rt: f64| (a - b).abs() <= at + rt * b.abs();
         let dirs = [
             [0.6, 0.8, 0.0],
@@ -13182,17 +12998,6 @@ mod mol_candidate_exact_tests {
         let mut prim_screen_resolved = false;
         for high_l in [false, true] {
             let d = crate::atomic_orbital::tests::vgl_test_data_l(AoKind::Cart, 1, 0.0, high_l);
-            let alive = |p: [f64; 3]| -> Vec<bool> {
-                d.shells
-                    .iter()
-                    .map(|sh| {
-                        let r2 = (p[0] - sh.center[0]).powi(2)
-                            + (p[1] - sh.center[1]).powi(2)
-                            + (p[2] - sh.center[2]).powi(2);
-                        sh.pz_val * r2 <= LEPSBAS
-                    })
-                    .collect()
-            };
             let mut pts = Vec::new();
             for &rad in &[0.15, 0.4, 0.8, 1.2, 1.7, 2.5, 3.5, 5.0, 7.0, 9.5] {
                 for u in dirs {
@@ -13200,18 +13005,24 @@ mod mol_candidate_exact_tests {
                 }
             }
             // Just beyond the radius where the VMC screen drops a primitive of a
-            // shell that stays kept: the dropped primitive is largest there.
+            // shell that stays kept (the dropped primitive is largest there), and just
+            // beyond the value cut of every shell (the derivative screen may keep it).
             for sh in &d.shells {
-                for &pv in &sh.prim_val {
-                    if pv > sh.pz_val {
-                        let rad = (LEPSBAS / pv).sqrt() * 1.001; // geometry, not a tolerance
-                        let u = dirs[0];
-                        pts.push([
-                            sh.center[0] + rad * u[0],
-                            sh.center[1] + rad * u[1],
-                            sh.center[2] + rad * u[2],
-                        ]);
-                    }
+                let mut cuts: Vec<f64> = sh
+                    .prim_val
+                    .iter()
+                    .copied()
+                    .filter(|&pv| pv > sh.pz_val)
+                    .collect();
+                cuts.push(sh.pz_val);
+                for pv in cuts {
+                    let rad = (LEPSBAS / pv).sqrt() * 1.001; // geometry, not a tolerance
+                    let u = dirs[0];
+                    pts.push([
+                        sh.center[0] + rad * u[0],
+                        sh.center[1] + rad * u[1],
+                        sh.center[2] + rad * u[2],
+                    ]);
                 }
             }
             let n = pts.len();
@@ -13219,21 +13030,43 @@ mod mol_candidate_exact_tests {
             let (val, grad) = crate::ao_cart_deriv::ao_val_grad_mesh_screened(&d, &r.view(), false)
                 .into_dense(d.num_ao);
             let batch = molecular_aos_candidate_batch(&d, &pts);
+            let g_ref = crate::ao_cart_deriv::ao_grad_fused(&d, &r.view());
             // The VMC screen's tables differ from this model beyond the bound.
             let (val_vmc, _) = crate::ao_cart_deriv::ao_val_grad_mesh_screened(&d, &r.view(), true)
                 .into_dense(d.num_ao);
             prim_screen_resolved |= (0..n)
                 .any(|v| (0..d.num_ao).any(|a| !close(val_vmc[[a, v]], batch[[v, a]], atol, rtol)));
-            let (mut n_prim_only, mut n_shell_dead, mut n_fd) = (0usize, 0usize, 0usize);
+            let (mut n_prim_only, mut n_shell_dead, mut n_value_dead_deriv_kept) =
+                (0usize, 0usize, 0usize);
             for (v, &p) in pts.iter().enumerate() {
                 for sh in &d.shells {
                     let r2 = (p[0] - sh.center[0]).powi(2)
                         + (p[1] - sh.center[1]).powi(2)
                         + (p[2] - sh.center[2]).powi(2);
+                    let der_alive = sh.pz_deriv * r2 <= LEPSBAS;
                     if sh.pz_val * r2 > LEPSBAS {
                         n_shell_dead += 1;
+                        if der_alive {
+                            n_value_dead_deriv_kept += 1;
+                        }
                     } else if sh.prim_val.iter().any(|&z| z * r2 > LEPSBAS) {
                         n_prim_only += 1;
+                    }
+                    for &a in &sh.aos {
+                        for k in 0..3 {
+                            let (got, want) = (grad[k][[a, v]], g_ref[k][[a, v]]);
+                            if der_alive {
+                                assert!(
+                                    close(got, want, g_atol, rtol),
+                                    "high_l={high_l} grad ao={a} v={v} d={k}: {got} vs exact {want}"
+                                );
+                            } else {
+                                assert_eq!(
+                                    got, 0.0,
+                                    "high_l={high_l} grad off the derivative screen"
+                                );
+                            }
+                        }
                     }
                 }
                 for a in 0..d.num_ao {
@@ -13244,31 +13077,10 @@ mod mol_candidate_exact_tests {
                         batch[[v, a]]
                     );
                 }
-                for k in 0..3 {
-                    let (mut pp, mut pm) = (p, p);
-                    pp[k] += h;
-                    pm[k] -= h;
-                    if alive(pp) != alive(p) || alive(pm) != alive(p) {
-                        continue; // keep set changes inside the stencil
-                    }
-                    let (bp, bm) = (
-                        molecular_aos_candidate_batch(&d, &[pp]),
-                        molecular_aos_candidate_batch(&d, &[pm]),
-                    );
-                    for a in 0..d.num_ao {
-                        let fd = (bp[[0, a]] - bm[[0, a]]) / (2.0 * h);
-                        assert!(
-                            close(fd, grad[k][[a, v]], fd_atol, fd_rtol),
-                            "high_l={high_l} grad ao={a} v={v} d={k}: FD {fd} vs {}",
-                            grad[k][[a, v]]
-                        );
-                    }
-                    n_fd += 1;
-                }
             }
             assert!(
-                n_prim_only > 0 && n_shell_dead > 0 && n_fd > 0,
-                "screen not exercised: {n_prim_only} {n_shell_dead} {n_fd}"
+                n_prim_only > 0 && n_shell_dead > 0 && n_value_dead_deriv_kept > 0,
+                "screen not exercised: {n_prim_only} {n_shell_dead} {n_value_dead_deriv_kept}"
             );
         }
         assert!(

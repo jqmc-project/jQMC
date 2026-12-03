@@ -102,7 +102,7 @@ import jqmc_rs
 
 pytestmark = [pytest.mark.with_chdir]
 
-from jqmc._precision import get_tolerance_min, get_tolerance_xla_rust_consistency, is_mixed_precision_enabled
+from jqmc._precision import get_tolerance_min, get_tolerance_xla_rust_consistency
 from jqmc._setting import ATOL_BIT_EXACT, RTOL_BIT_EXACT
 from jqmc.determinant import _init_det_ratio_streaming_state, compute_geminal_all_elements
 from jqmc.jastrow_factor import (
@@ -140,7 +140,7 @@ _AO_ZONES = ("det_ratio", "det_eval", "ao_eval")  # streaming AO / paired caches
 # magnitude above every named tolerance on every channel, so "the test goes red"
 # is a statement about the assertions, not about a tolerance boundary.
 _MUTATION_REL = 5.0e-2
-_NEAR_NODE_GAPS = (1.0e-4,) if is_mixed_precision_enabled() else (1.0e-4, 1.0e-6)
+_NEAR_NODE_GAPS = (1.0e-4, 1.0e-6)
 
 _HAM_CACHE: dict[str, object] = {}
 
@@ -454,7 +454,9 @@ def test_forced_reject(pattern):
     Dt_large = 8.0
     num_moves = 10
     reached = False
-    for seed in range(6):
+    # Twelve seeds: with unit-norm AOs (the J3 function of mol_cart_sd_j123 reads them)
+    # seed 11 is the first all-reject sweep of that row (measured).
+    for seed in range(12):
         r_up, r_dn = _draw_cfg(ham, seed)
         xla, rs = _run_and_compare(
             pattern, r_up, r_dn, seed=seed + 100, num_moves=num_moves, Dt=Dt_large, tag=f"{pattern}/forced-reject/s{seed}"

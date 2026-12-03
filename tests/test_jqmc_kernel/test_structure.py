@@ -53,15 +53,12 @@ from jqmc._setting import (
 from jqmc.structure import (
     Structure_data,
     _find_nearest_index_jnp,
-    _find_nearest_index_np,
     _find_nearest_nucleus_indices_jnp,
     _find_nearest_nucleus_indices_np,
     _get_min_dist_rel_R_cart_jnp,
     _get_min_dist_rel_R_cart_np,
-    _min_image_fractional_parallelepiped,
     _minimum_image_displacement,
     _minimum_image_displacement_debug,
-    _primitive_image_list,
     _primitive_image_list_debug,
     _primitive_image_list_indices,
     _primitive_image_list_indices_per_atom,
@@ -76,7 +73,7 @@ from tests.conftest import (
     brute_force_mic,
     make_pbc_structure,
 )
-from tests._image_list_oracle import image_indices as independent_image_indices, sorted_indices
+from tests._image_list_oracle import image_indices as independent_image_indices
 
 
 def _make_pbc_structure():
@@ -184,7 +181,7 @@ class TestStructureBasics:
             rtol=rtol,
         )
 
-        idx_np = _find_nearest_index_np(structure, r_cart)
+        idx_np = _find_nearest_nucleus_indices_np(structure, r_cart, 1)[0]
         idx_jnp = int(np.asarray(_find_nearest_index_jnp(structure, r_cart)))
         assert idx_np == idx_jnp
 
@@ -207,7 +204,7 @@ class TestStructureBasics:
         structure = _make_pbc_structure()
         r_cart = np.array([9.1, 0.0, 0.0])
 
-        idx_np = _find_nearest_index_np(structure, r_cart)
+        idx_np = _find_nearest_nucleus_indices_np(structure, r_cart, 1)[0]
         idx_jnp = int(np.asarray(_find_nearest_index_jnp(structure, r_cart)))
         assert idx_np == idx_jnp == 1
 
@@ -379,9 +376,7 @@ class TestStructureLattice:
 
 
 class TestStructureMIC:
-    """General-MIC vs brute-force, prod-vs-debug, orthorhombic equivalence,
-    oblique distinctness, parallelepiped range.
-    """
+    """General-MIC vs brute-force, prod-vs-debug, derivatives, seam probe and consumers."""
 
     @pytest.mark.light
     @pytest.mark.parametrize(
@@ -548,7 +543,7 @@ class TestStructureMIC:
             np.testing.assert_allclose(got_np, ref, atol=atol, rtol=rtol)
             np.testing.assert_allclose(got_jnp, ref, atol=atol, rtol=rtol)
             distances.append(float(np.linalg.norm(ref)))
-        assert int(_find_nearest_index_np(structure, point)) == int(np.argmin(distances))
+        assert int(_find_nearest_nucleus_indices_np(structure, point, 1)[0]) == int(np.argmin(distances))
         assert int(_find_nearest_index_jnp(structure, point)) == int(np.argmin(distances))
 
         nearest = []
@@ -568,100 +563,6 @@ class TestStructureMIC:
                 )
             )
         np.testing.assert_allclose(structure._median_nn_distance(), np.median(nearest), atol=atol, rtol=rtol)
-
-    @pytest.mark.light
-    def test_orthorhombic_general_equals_parallelepiped_wrap(self):
-        """On the orthorhombic ``cubic_10bohr`` fixture the parallelepiped
-        fractional wrap and the general WS MIC coincide (the two methods
-        only diverge on oblique cells).
-        """
-        cell = CELL_FIXTURES["cubic_10bohr"]
-        inv_cell = np.linalg.inv(cell)
-        n_max = EXPECTED_N_MAX["cubic_10bohr"]
-        rng = np.random.default_rng(seed=20260605)
-        atol, rtol = get_tolerance("local_energy", "strict")
-        for probe in range(20):
-            probe_label = str(probe)
-            diff = rng.uniform(-2.0, 2.0, size=3)
-            general = np.asarray(
-                _minimum_image_displacement(
-                    jnp.asarray(diff),
-                    jnp.asarray(cell),
-                    jnp.asarray(inv_cell),
-                    n_max,
-                )
-            )
-            para_frac = np.asarray(
-                _min_image_fractional_parallelepiped(
-                    jnp.asarray(diff),
-                    jnp.asarray(inv_cell),
-                )
-            )
-            para_cart = para_frac @ cell
-            np.testing.assert_allclose(general, para_cart, atol=atol, rtol=rtol)
-
-    @pytest.mark.light
-    @pytest.mark.parametrize("cell_name", ["primitive_fcc_si", "triclinic_skewed"])
-    def test_parallelepiped_helper_distinct_from_ws_on_oblique(self, cell_name):
-        """On oblique cells (FCC primitive, triclinic) the parallelepiped
-        wrap and the general WS MIC can disagree; this divergence is why the
-        general algorithm is used. Find at least one random
-        probe where the two differ.
-        """
-        cell = CELL_FIXTURES[cell_name]
-        inv_cell = np.linalg.inv(cell)
-        n_max = EXPECTED_N_MAX[cell_name]
-        rng = np.random.default_rng(seed=20260606)
-        for _ in range(200):
-            diff = rng.uniform(-3.0, 3.0, size=3)
-            general = np.asarray(
-                _minimum_image_displacement(
-                    jnp.asarray(diff),
-                    jnp.asarray(cell),
-                    jnp.asarray(inv_cell),
-                    n_max,
-                )
-            )
-            para_frac = np.asarray(
-                _min_image_fractional_parallelepiped(
-                    jnp.asarray(diff),
-                    jnp.asarray(inv_cell),
-                )
-            )
-            para_cart = para_frac @ cell
-            if not np.allclose(general, para_cart, atol=ATOL_DEBUG_VS_PRODUCTION, rtol=RTOL_NONVACUITY_DISTINCTION):
-                break
-        assert not np.allclose(general, para_cart, atol=ATOL_DEBUG_VS_PRODUCTION, rtol=RTOL_NONVACUITY_DISTINCTION), (
-            f"{cell_name}: expected at least one probe where parallelepiped "
-            f"wrap differs from general WS MIC; if this is unexpectedly clean "
-            f"the reason for the general WS MIC needs to be revisited."
-        )
-        # Distinctness alone is not the mathematical oracle. Both helpers must
-        # also give their defining values on this same selected probe.
-        atol, rtol = get_tolerance_min(("local_energy",), level="strict")
-        np.testing.assert_allclose(general, brute_force_mic(diff, cell), atol=atol, rtol=rtol, equal_nan=False)
-        fractional = np.linalg.solve(cell.T, diff)
-        expected_para = (fractional - np.floor(fractional + 0.5)) @ cell
-        np.testing.assert_allclose(para_cart, expected_para, atol=atol, rtol=rtol, equal_nan=False)
-
-    @pytest.mark.light
-    def test_parallelepiped_fractional_in_unit_box(self):
-        """``_min_image_fractional_parallelepiped`` always returns
-        fractional coordinates in ``[-1/2, 1/2)`` along each axis.
-        """
-        cell = CELL_FIXTURES["primitive_fcc_si"]
-        inv_cell = np.linalg.inv(cell)
-        rng = np.random.default_rng(seed=20260607)
-        for _ in range(50):
-            diff = rng.uniform(-10.0, 10.0, size=3)
-            frac = np.asarray(
-                _min_image_fractional_parallelepiped(
-                    jnp.asarray(diff),
-                    jnp.asarray(inv_cell),
-                )
-            )
-            assert np.all(frac >= -0.5 - ATOL_PYTHON_FP64_LOOSE)
-            assert np.all(frac < 0.5 + ATOL_PYTHON_FP64_LOOSE)
 
 
 # ---------------------------------------------------------------------------
@@ -685,9 +586,8 @@ class TestStructureImageList:
         via an explicit sort + insert; here we only check membership.
         """
         cell = CELL_FIXTURES[cell_name]
-        structure = make_pbc_structure(cell)
-        images = structure.primitive_image_list(exponent=1.0, angular_L=1)
-        assert np.any(np.all(images == 0.0, axis=1)), f"{cell_name}: image set must contain T_0 = (0, 0, 0)"
+        images = _primitive_image_list_indices(cell, exponent=1.0, angular_L=1)
+        assert np.any(np.all(images == 0, axis=1)), f"{cell_name}: image set must contain T_0 = (0, 0, 0)"
         # This contract is specifically about membership of the origin, not
         # approximate agreement of an entire image array with a reference.
         origin = images[np.argmin(np.sum(images**2, axis=1))]
@@ -697,16 +597,15 @@ class TestStructureImageList:
     @pytest.mark.light
     @pytest.mark.parametrize("cell_name", list(CELL_FIXTURES))
     def test_primitive_image_list_production_vs_debug(self, cell_name):
-        """``_primitive_image_list`` and ``_primitive_image_list_debug``
-        return the same image set (modulo row ordering, which the production
-        helper may permute via numpy mask operations).
+        """``_primitive_image_list_indices`` and ``_primitive_image_list_debug``
+        return the same image set, as integer indices in the same
+        (lexicographic) row order.
         """
         cell = CELL_FIXTURES[cell_name]
-        prod = _primitive_image_list(cell, exponent=1.0, angular_L=1)
+        prod = _primitive_image_list_indices(cell, exponent=1.0, angular_L=1)
         debug = _primitive_image_list_debug(cell, exponent=1.0, angular_L=1)
-        prod_set = {tuple(np.round(row, 9)) for row in prod}
-        debug_set = {tuple(np.round(row, 9)) for row in debug}
-        assert prod_set == debug_set
+        debug_indices = np.rint(debug @ np.linalg.inv(cell)).astype(np.int64)
+        np.testing.assert_array_equal(prod, debug_indices)
 
     @pytest.mark.light
     @pytest.mark.parametrize(
@@ -726,10 +625,11 @@ class TestStructureImageList:
         Cubic, primitive FCC and triclinic cells cover selected compact/diffuse
         s and non-s shells. The reference uses an SVD candidate bound and an
         independently solved Gaussian-envelope radius; the integer rows must
-        agree exactly, including multiplicity. No electron positions are needed.
+        agree exactly as arrays, including multiplicity and the lexicographic
+        row order. No electron positions are needed.
         """
         cell = CELL_FIXTURES[cell_name]
-        actual = sorted_indices(_primitive_image_list_indices(cell, exponent, angular_l, AO_IMAGE_TRUNCATION_ATOL))
+        actual = _primitive_image_list_indices(cell, exponent, angular_l, AO_IMAGE_TRUNCATION_ATOL)
         reference = independent_image_indices(cell, exponent, angular_l, AO_IMAGE_TRUNCATION_ATOL)
         np.testing.assert_array_equal(actual, reference)
 
@@ -753,10 +653,11 @@ class TestStructureImageList:
 
         A fixed diffuse s shell in cubic, primitive FCC and triclinic cells
         probes the shifted unit box, independently of the production candidate
-        grid and coordinate descent. Atom coordinates are not electron positions.
+        grid and coordinate descent. The rows agree as arrays, in lexicographic
+        order. Atom coordinates are not electron positions.
         """
         cell = CELL_FIXTURES[cell_name]
-        actual = sorted_indices(_primitive_image_list_indices_per_atom(cell, 0.1, 0, fractional_atom, AO_IMAGE_TRUNCATION_ATOL))
+        actual = _primitive_image_list_indices_per_atom(cell, 0.1, 0, fractional_atom, AO_IMAGE_TRUNCATION_ATOL)
         reference = independent_image_indices(cell, 0.1, 0, AO_IMAGE_TRUNCATION_ATOL, fractional_atom)
         np.testing.assert_array_equal(actual, reference)
 
@@ -764,15 +665,11 @@ class TestStructureImageList:
     def test_primitive_image_list_grows_with_diffuse_exponent(self):
         """Smaller ``alpha`` -> larger ``r_cut`` -> at least as many images."""
         cell = CELL_FIXTURES["cubic_10bohr"]
-        images_compact = _primitive_image_list(cell, exponent=5.0, angular_L=0)
-        images_diffuse = _primitive_image_list(cell, exponent=0.1, angular_L=0)
+        images_compact = _primitive_image_list_indices(cell, exponent=5.0, angular_L=0)
+        images_diffuse = _primitive_image_list_indices(cell, exponent=0.1, angular_L=0)
         assert len(images_diffuse) >= len(images_compact)
-        np.testing.assert_array_equal(
-            sorted_indices(images_compact), independent_image_indices(cell, 5.0, 0, AO_IMAGE_TRUNCATION_ATOL) @ np.asarray(cell)
-        )
-        np.testing.assert_array_equal(
-            sorted_indices(images_diffuse), independent_image_indices(cell, 0.1, 0, AO_IMAGE_TRUNCATION_ATOL) @ np.asarray(cell)
-        )
+        np.testing.assert_array_equal(images_compact, independent_image_indices(cell, 5.0, 0, AO_IMAGE_TRUNCATION_ATOL))
+        np.testing.assert_array_equal(images_diffuse, independent_image_indices(cell, 0.1, 0, AO_IMAGE_TRUNCATION_ATOL))
 
     @pytest.mark.light
     def test_primitive_image_list_grows_with_higher_L(self):
@@ -784,28 +681,20 @@ class TestStructureImageList:
         cell = CELL_FIXTURES["cubic_10bohr"]
         # Moderate alpha: polynomial-correction term is sub-Bohr, so L=0 and L=1
         # both fall inside the same nearest-neighbour shell -> equal counts.
-        images_l0_mod = _primitive_image_list(cell, exponent=1.0, angular_L=0)
-        images_l1_mod = _primitive_image_list(cell, exponent=1.0, angular_L=1)
+        images_l0_mod = _primitive_image_list_indices(cell, exponent=1.0, angular_L=0)
+        images_l1_mod = _primitive_image_list_indices(cell, exponent=1.0, angular_L=1)
         assert len(images_l1_mod) >= len(images_l0_mod)
         # Diffuse alpha: polynomial-correction term reaches the next shell -> strict.
         # Pin ``tol`` (independent of the production default
         # ``AO_IMAGE_TRUNCATION_ATOL``) so the L=1 polynomial correction crosses the
         # next image shell regardless of how the production default is tuned.
-        images_l0_diff = _primitive_image_list(cell, exponent=0.05, angular_L=0, tol=ATOL_PYTHON_FP64_LOOSE)
-        images_l1_diff = _primitive_image_list(cell, exponent=0.05, angular_L=1, tol=ATOL_PYTHON_FP64_LOOSE)
+        images_l0_diff = _primitive_image_list_indices(cell, exponent=0.05, angular_L=0, tol=ATOL_PYTHON_FP64_LOOSE)
+        images_l1_diff = _primitive_image_list_indices(cell, exponent=0.05, angular_L=1, tol=ATOL_PYTHON_FP64_LOOSE)
         assert len(images_l1_diff) > len(images_l0_diff)
-        np.testing.assert_array_equal(
-            sorted_indices(images_l0_mod), independent_image_indices(cell, 1.0, 0, AO_IMAGE_TRUNCATION_ATOL) @ np.asarray(cell)
-        )
-        np.testing.assert_array_equal(
-            sorted_indices(images_l1_mod), independent_image_indices(cell, 1.0, 1, AO_IMAGE_TRUNCATION_ATOL) @ np.asarray(cell)
-        )
-        np.testing.assert_array_equal(
-            sorted_indices(images_l0_diff), independent_image_indices(cell, 0.05, 0, ATOL_PYTHON_FP64_LOOSE) @ np.asarray(cell)
-        )
-        np.testing.assert_array_equal(
-            sorted_indices(images_l1_diff), independent_image_indices(cell, 0.05, 1, ATOL_PYTHON_FP64_LOOSE) @ np.asarray(cell)
-        )
+        np.testing.assert_array_equal(images_l0_mod, independent_image_indices(cell, 1.0, 0, AO_IMAGE_TRUNCATION_ATOL))
+        np.testing.assert_array_equal(images_l1_mod, independent_image_indices(cell, 1.0, 1, AO_IMAGE_TRUNCATION_ATOL))
+        np.testing.assert_array_equal(images_l0_diff, independent_image_indices(cell, 0.05, 0, ATOL_PYTHON_FP64_LOOSE))
+        np.testing.assert_array_equal(images_l1_diff, independent_image_indices(cell, 0.05, 1, ATOL_PYTHON_FP64_LOOSE))
 
     @pytest.mark.light
     def test_primitive_image_radius_s_orbital_matches_closed_form(self):
@@ -835,14 +724,14 @@ class TestStructureImageList:
 
     @pytest.mark.light
     def test_primitive_image_list_default_tol_uses_setting(self):
-        """Default ``tol`` of ``primitive_image_list`` is sourced from
+        """Default ``tol`` of ``_primitive_image_list_indices`` is sourced from
         ``jqmc._setting.AO_IMAGE_TRUNCATION_ATOL`` -- changing the setting
         must flow through the helper without per-call updates.
         """
         cell = CELL_FIXTURES["cubic_10bohr"]
-        structure = make_pbc_structure(cell)
-        images_default = structure.primitive_image_list(exponent=1.0, angular_L=0)
-        images_explicit = structure.primitive_image_list(
+        images_default = _primitive_image_list_indices(cell, exponent=1.0, angular_L=0)
+        images_explicit = _primitive_image_list_indices(
+            cell,
             exponent=1.0,
             angular_L=0,
             tol=AO_IMAGE_TRUNCATION_ATOL,

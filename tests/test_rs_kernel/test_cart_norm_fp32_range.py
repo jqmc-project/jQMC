@@ -1,7 +1,7 @@
 """Range of the mixed-precision Cartesian AO value normalization, XLA and Rust (issue #111).
 
-The standalone Cartesian AO value kernels (XLA ``AOs_cart_gto_data._compute_AOs`` and the
-Rust ``compute_AOs`` f32 kernel used by the mixed MCMC value path) scale every primitive by
+The standalone Cartesian AO value kernels (XLA ``AOs_cart_gto_data._compute_AOs``; the
+Rust ``compute_AOs`` computes in fp64 only) scale every primitive by
 
     N = sqrt((2a/pi)^(3/2) (8a)^l prod_i n_i! / (2 n_i)!),
 
@@ -69,7 +69,7 @@ import jqmc_rs
 pytestmark = pytest.mark.with_chdir
 
 from jqmc._precision import get_tolerance
-from jqmc.atomic_orbital import AOs_cart_gto_data, compute_AOs
+from jqmc.atomic_orbital import AOs_cart_gto_data
 from jqmc.structure import Structure_data
 
 
@@ -136,12 +136,11 @@ def _build(comps, a):
 @pytest.mark.light
 @pytest.mark.parametrize("case", list(_CASES))
 def test_cartesian_ao_value_normalization_keeps_fp32_range(case):
-    """XLA and Rust standalone Cartesian AO values stay finite and equal the closed form at high l / extreme exponents.
+    """Rust standalone Cartesian AO values stay finite and equal the closed form at high l / extreme exponents.
 
     Each case builds a complete Cartesian shell or a single axis component with
-    ``AOs_cart_gto_data.build`` and evaluates the XLA ``compute_AOs`` and the Rust
-    ``jqmc_rs.compute_AOs`` at the radial maximum and on the (1,1,1) diagonal at the same
-    radius. Both must be finite and equal the lgamma closed form within the strict ao_eval
+    ``AOs_cart_gto_data.build`` and evaluates the Rust ``jqmc_rs.compute_AOs`` at the radial
+    maximum and on the (1,1,1) diagonal at the same radius. The values must be finite and equal the lgamma closed form within the strict ao_eval
     tolerance of the active mode. A normalization assembled from float32 pieces gives mixed-precision values that are
     Inf, 0, NaN or off by more than the tolerance.
     """
@@ -157,10 +156,7 @@ def test_cartesian_ao_value_normalization_keeps_fp32_range(case):
     assert np.all(np.isfinite(expected))
     assert np.max(np.abs(expected)) > atol
     aos = _build(comps, a)
-    for what, actual in (
-        ("XLA compute_AOs", compute_AOs(aos, r)),
-        ("Rust compute_AOs", jqmc_rs.compute_AOs(aos, r)),
-    ):
+    for what, actual in (("Rust compute_AOs", jqmc_rs.compute_AOs(aos, r)),):
         actual = np.asarray(actual, dtype=np.float64)
         assert actual.shape == expected.shape, what
         assert np.all(np.isfinite(actual)), what

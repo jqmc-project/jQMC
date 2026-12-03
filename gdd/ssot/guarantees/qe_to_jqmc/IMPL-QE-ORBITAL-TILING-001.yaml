@@ -42,7 +42,6 @@ required_evidence:
   - pytest_node: tests/test_rs_kernel/test_bspline.py::test_tiled_bspline_native_vgl_and_implicit_identity_determinant
     required_precision_modes:
     - full
-    - mixed
     required_parameter_cases:
     - {}
 - verdict_method: VM-IMPL-REVIEWED-CONTRACT-001

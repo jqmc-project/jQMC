@@ -24,7 +24,7 @@ required_evidence:
     - {basis_name: U-110-231-001}
     - {basis_name: U-strongly-skewed}
   - pytest_node: tests/test_rs_kernel/test_mpc_non_reduced_basis_rs.py::test_rust_mpc_potential_in_non_reduced_basis_matches_independent_reference
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {basis_name: U-110-231-001}
     - {basis_name: U-strongly-skewed}

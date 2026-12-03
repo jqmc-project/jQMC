@@ -12,8 +12,8 @@ plain_language: 'The native complex-twist VMC Pulay stress (vmc_grad_ln_psi_eps_
   and the MCMC driver''s default non-local mesh with the identity rotation, all nine entries of both stresses equal
   reverse-mode strain AD of Re ln Psi and of Re e_L with the cell, nuclei and electrons strained together, in the
   same precision. Every reference entry must be finite and distinguishable from zero. Full is judged against the
-  independent AD reference. This mathematical guarantee applies only to full precision at strict; paired mixed
-  numerical coverage is owned by NUM-RS-COMPLEX-EXTRA-FIRST-COMPOSITE-DERIVATIVE-MIXED-FIDELITY-001.'
+  independent AD reference. The Rust route computes in fp64 only;
+  this guarantee is judged in full precision at strict.'
 verdict_methods: [VM-MATH-AD-ORACLE-001]
 required_evidence:
 - verdict_method: VM-MATH-AD-ORACLE-001
@@ -27,7 +27,7 @@ required_evidence:
     - {pattern: pgto_bspline_twist_jnone, order: extra_first}
     executable_checks:
       pulay-stress-vs-strain-ad:
-        site: tests/test_rs_kernel/test_vmc_complex_extra_first_stress.py::test_vmc_complex_composite_stress_matches_strain_ad_in_both_child_orders#comparison-2
+        site: tests/test_rs_kernel/test_vmc_complex_extra_first_stress.py::test_vmc_complex_composite_stress_matches_strain_ad_in_both_child_orders#comparison-1
         comparator: numpy.testing.assert_allclose
         actual: {role: rust-complex-vmc-pulay-stress, expression: pulay}
         reference: {role: same-precision-strain-autodiff-of-re-ln-psi, expression: pulay_reference}
@@ -36,7 +36,7 @@ required_evidence:
             policy: CMP-ZONE-ALLCLOSE-STRICT-001
             zones: [ao_eval, ao_grad_lap, det_eval]
       hf-stress-vs-strain-ad:
-        site: tests/test_rs_kernel/test_vmc_complex_extra_first_stress.py::test_vmc_complex_composite_stress_matches_strain_ad_in_both_child_orders#comparison-3
+        site: tests/test_rs_kernel/test_vmc_complex_extra_first_stress.py::test_vmc_complex_composite_stress_matches_strain_ad_in_both_child_orders#comparison-2
         comparator: numpy.testing.assert_allclose
         actual: {role: rust-complex-vmc-hf-stress, expression: hf}
         reference: {role: same-precision-strain-autodiff-of-re-local-energy, expression: hf_reference}

@@ -2,7 +2,7 @@ id: MATH-TILING-EXPLICIT-SUPERCELL-001
 kind: mathematical
 name: Tiled orbitals agree with explicitly expanded physical-supercell representations
 plain_language: >-
-  PW+pGTO composite blocks are also required, with both Cartesian and spherical
+  PW+pGTO and B-spline+pGTO composite blocks are also required, with both Cartesian and spherical
   GTO children where parameterized; independent supercell J3 remains separate.
   At fixed electron positions and the same physical Hamiltonian, primitive-block
   storage agrees with an ordinary explicitly expanded supercell representation.
@@ -14,7 +14,7 @@ plain_language: >-
   providers. Values, gradients, Laplacians, determinants, kinetic and local energies
   agree in Gamma and general (+k_s,-k_s) sectors, for restricted and independent
   spin coefficients. B-spline cases use diagonal tiling on a skew primitive cell;
-  pGTO cases use non-diagonal tiling. PW is covered by explicit reciprocal-space
+  pGTO cases use non-diagonal tiling; the B-spline+pGTO composite uses diagonal tiling. PW is covered by explicit reciprocal-space
   construction and real eight-k QE/Ewald/ccECP energy comparison. This requires
   equality of the same represented orbitals, not separately optimized supercell
   SCF solutions. Dense reference allocations are confined to tests. Native
@@ -53,6 +53,10 @@ required_evidence:
     - {backend: composite_sphe, sector: general, restricted: true}
     - {backend: composite_sphe, sector: gamma, restricted: false}
     - {backend: composite_sphe, sector: general, restricted: false}
+    - {backend: composite_bspline, sector: gamma, restricted: true}
+    - {backend: composite_bspline, sector: general, restricted: true}
+    - {backend: composite_bspline, sector: gamma, restricted: false}
+    - {backend: composite_bspline, sector: general, restricted: false}
 
   - pytest_node: tests/test_jqmc_kernel/test_orbital_tiling.py::test_ragged_pw_matches_explicit_supercell_vgl_determinant_and_kinetic
     required_precision_modes: [full, mixed]

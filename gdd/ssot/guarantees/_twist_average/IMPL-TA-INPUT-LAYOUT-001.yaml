@@ -4,7 +4,9 @@ name: Twist-average input layout
 plain_language: The twist-average input round-trips through writer and reader preserving independent complex SD spin channels,
   per-twist Hamiltonians load, the single/combined layout is selected without version metadata, the incremental writer equals the batch entry point, and every
   malformed payload (non-canonical SD, inconsistent time reversal, lambda payloads, extra MO rows, missing required content, incomplete
-  or duplicate twists) is rejected.
+  or duplicate twists) is rejected. jqmc exports the readers (is_twist_average_input, load_twist_average_input and its
+  TwistInputMeta header, load_twist, normalize_twist_weights) as these same objects.
+  The two independent complex SD round-trips prepare the up and down rows orthonormal in the overlap at their respective stored twists (up at +k, down at -k) before the round-trip comparison.
 verdict_methods:
 - VM-IMPL-ROUTE-PARITY-001
 - VM-IMPL-REVIEWED-CONTRACT-001
@@ -21,6 +23,7 @@ required_evidence:
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_twist_average.py::TestTwistAverageInputLayout::test_is_twist_average_input_distinguishes_combined_and_single
   - pytest_node: tests/test_jqmc_kernel/test_twist_average.py::TestCheckpointHelpers::test_cli_auto_dispatch_selects_combined_input
+  - pytest_node: tests/test_jqmc_kernel/test_twist_average.py::test_jqmc_exports_the_twist_average_input_readers
 - verdict_method: VM-ERROR-DISPOSITION-001
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_twist_average.py::TestTwistAverageInputLayout::test_twist_writer_rejects_noncanonical_sd_mo_rows

@@ -78,14 +78,7 @@ pytestmark = pytest.mark.with_chdir
 import jax
 import jax.numpy as jnp
 
-import jqmc.jastrow_factor as jastrow_factor_module
-from jqmc._precision import (
-    get_dtype_np,
-    get_tolerance,
-    get_tolerance_min,
-    get_tolerance_xla_rust_consistency,
-    precision_policy_snapshot,
-)
+from jqmc._precision import get_dtype_np, get_tolerance, get_tolerance_min, get_tolerance_xla_rust_consistency
 from jqmc.jastrow_factor import (
     Jastrow_data,
     Jastrow_one_body_data,
@@ -243,12 +236,9 @@ class TestDTNGradLaplacianParity:
         """Rust per-electron grads / Laplacians match the XLA analytic
         production kernel ``compute_grads_and_laplacian_Jastrow_DTN``.
 
-        Rust vs XLA uses the ``independent_fp32`` pair: in mixed precision the
-        two backends are separate fp32 implementations of the zone, so their
-        difference is bounded by twice the single-route strict pair. The XLA
-        lattice-translation invariance compares one route with itself and keeps
-        the strict pair."""
-        pair_atol, pair_rtol = get_tolerance_xla_rust_consistency(_ZONES_GRAD_LAP, level="independent_fp32")
+        Rust computes in fp64 only, so Rust-vs-XLA and XLA
+        lattice-translation invariance use the strict full-precision pair."""
+        pair_atol, pair_rtol = get_tolerance_xla_rust_consistency(_ZONES_GRAD_LAP, level="strict")
         atol, rtol = get_tolerance_xla_rust_consistency(_ZONES_GRAD_LAP, level="strict")
         sd = _structure(key)
         data = _build_dtn(sd, preset=preset, cutoff_smoothness=4, seed=7)
@@ -289,7 +279,7 @@ class TestDTNGradLaplacianParity:
 
 
 @pytest.mark.light
-@pytest.mark.parametrize("backend", ["xla", "rust"])
+@pytest.mark.parametrize("backend", ["rust"])
 @pytest.mark.gdd_electron_configuration(
     mode="required",
     position_source="explicit",
@@ -588,13 +578,9 @@ class TestDTNBroadParity:
         reason="seeded draws plus named near-cutoff and coalescence placements of one electron",
     )
     def test_dtn_broad_value_gradient_ratio_parity(self, geometry, C, shape):
-        """Rust DTN value and single-move ratio equal XLA at the strict pair, the gradient at the independent-fp32 pair.
-
-        The mixed gradient is two separate fp32 implementations of the zone,
-        whose difference is bounded by twice the single-route strict pair.
-        """
+        """Rust DTN value, gradient and single-move ratio equal XLA at the strict full-precision pair."""
         av, rv = get_tolerance_xla_rust_consistency(_ZONES_VALUE, level="strict")
-        ag, rg = get_tolerance_xla_rust_consistency(_ZONES_GRAD_LAP, level="independent_fp32")
+        ag, rg = get_tolerance_xla_rust_consistency(_ZONES_GRAD_LAP, level="strict")
         ar, rr = get_tolerance_xla_rust_consistency(_ZONES_RATIO, level="strict")
         data = _cusp_probe_dtn(geometry, C, shape)
         step = np.array([0.3, -0.2, 0.1])
@@ -712,15 +698,11 @@ def _rust_arithmetic_dtype(values):
 
 
 class TestDTNZoneDtypeConformance:
-    """Each DTN kernel entry point computes in its zone's declared dtype on BOTH backends.
+    """Each Rust DTN kernel entry point computes in its zone's declared dtype (fp64).
 
-    A standalone ``jqmc_rs`` DTN kernel reads the precision captured at
-    construction (``configure_native_precision``), not ``jqmc._precision``;
-    a harness that configured only Python compared an fp64 Rust kernel with an
-    fp32 XLA kernel.  Backend parity cannot see that (the two agree to fp32
-    accuracy), so the dtype is asserted directly: XLA by the dtype of the
-    kernel's arithmetic primitives and of its result, Rust by the exact fp32
-    representability of its result.
+    Backend parity cannot see a kernel computing in another dtype (the two agree to
+    fp32 accuracy), so the dtype is asserted directly by the exact fp32
+    representability of the result.
     """
 
     @pytest.mark.light
@@ -728,57 +710,12 @@ class TestDTNZoneDtypeConformance:
     @pytest.mark.parametrize("geometry", ["molecular", "periodic"])
     @pytest.mark.gdd_electron_configuration(mode="required", position_source="seeded-random")
     def test_dtn_entry_computes_in_declared_zone_dtype(self, geometry, entry):
-        """XLA arithmetic, XLA result and Rust arithmetic all use ``get_dtype_np(zone)``."""
+        """Rust arithmetic uses ``get_dtype_np(zone)`` (float64: the Rust route computes in fp64 only)."""
         declared = str(np.dtype(get_dtype_np(_DTN_ENTRY_ZONES[entry])))
         data, r_up, r_dn, new = _dtn_entry_inputs(geometry)
-        fn = _xla_dtn_entry(entry, data)
-        args = (jnp.asarray(r_up), jnp.asarray(r_dn), jnp.asarray(new))
-
-        xla_arithmetic = _jaxpr_float_dtypes(jax.make_jaxpr(fn)(*args), _DTN_ARITHMETIC_PRIMITIVES)
-        assert xla_arithmetic == {declared}, (geometry, entry, "xla-arithmetic", xla_arithmetic, declared)
-        xla_results = {str(leaf.dtype) for leaf in jax.tree_util.tree_leaves(fn(*args))}
-        assert xla_results == {declared}, (geometry, entry, "xla-result", xla_results, declared)
         rust_arithmetic = _rust_arithmetic_dtype(_rust_dtn_entry(entry, data, r_up, r_dn, new))
         assert rust_arithmetic == declared, (geometry, entry, "rust-arithmetic", rust_arithmetic, declared)
         jax.clear_caches()
-
-    @pytest.mark.light
-    @pytest.mark.parametrize("entry", ["value", "grad_lap"])
-    @pytest.mark.gdd_electron_configuration(mode="required", position_source="seeded-random")
-    def test_dtype_verdict_rejects_rust_forced_to_the_other_dtype(self, entry):
-        """Negative control: the Rust kernel built under the opposite precision policy fails the verdict."""
-        self.test_dtn_entry_computes_in_declared_zone_dtype("molecular", entry)
-        python_policy = precision_policy_snapshot()
-        flipped = dict(python_policy)
-        zone = _DTN_ENTRY_ZONES[entry]
-        flipped[zone] = "float64" if python_policy[zone] == "float32" else "float32"
-        try:
-            jqmc_rs.configure_native_precision(flipped)
-            with pytest.raises(AssertionError, match="rust-arithmetic"):
-                self.test_dtn_entry_computes_in_declared_zone_dtype("molecular", entry)
-        finally:
-            jqmc_rs.configure_native_precision(python_policy)
-
-    @pytest.mark.light
-    @pytest.mark.parametrize("entry", ["value", "grad_lap"])
-    @pytest.mark.gdd_electron_configuration(mode="required", position_source="seeded-random")
-    def test_dtype_verdict_rejects_xla_forced_to_the_other_dtype(self, monkeypatch, entry):
-        """Negative control: the XLA kernel traced with the opposite zone dtype fails the verdict."""
-        self.test_dtn_entry_computes_in_declared_zone_dtype("molecular", entry)
-        zone = _DTN_ENTRY_ZONES[entry]
-        other = jnp.float64 if np.dtype(get_dtype_np(zone)) == np.float32 else jnp.float32
-        real_get_dtype_jnp = jastrow_factor_module.get_dtype_jnp
-        monkeypatch.setattr(
-            jastrow_factor_module,
-            "get_dtype_jnp",
-            lambda name: other if name == zone else real_get_dtype_jnp(name),
-        )
-        jax.clear_caches()
-        try:
-            with pytest.raises(AssertionError, match="xla-arithmetic"):
-                self.test_dtn_entry_computes_in_declared_zone_dtype("molecular", entry)
-        finally:
-            jax.clear_caches()
 
 
 # ---------------------------------------------------------------------------
@@ -884,8 +821,8 @@ def test_rust_periodic_dtn_default_value_is_basis_independent_on_oblique_lattice
     parallelepiped wrap picks a longer image inside a cutoff; three bases per lattice, one
     of them far from reduced). For each lattice, the Rust kernels in every basis must
     equal the XLA production values in the first basis. Grad/lap backend parity
-    uses the independent-fp32 pair for two separately rounded implementations;
-    Rust basis invariance keeps the strict pair. The XLA reference is itself
+    uses the strict full-precision pair; Rust basis invariance keeps that pair.
+    The XLA reference is itself
     checked against brute-force minimum-image distances and for basis
     independence by the XLA test.
     """
@@ -893,7 +830,7 @@ def test_rust_periodic_dtn_default_value_is_basis_independent_on_oblique_lattice
 
     atol_v, rtol_v = get_tolerance_xla_rust_consistency(_ZONES_VALUE, level="strict")
     atol_g, rtol_g = get_tolerance_xla_rust_consistency(_ZONES_GRAD_LAP, level="strict")
-    pair_atol_g, pair_rtol_g = get_tolerance_xla_rust_consistency(_ZONES_GRAD_LAP, level="independent_fp32")
+    pair_atol_g, pair_rtol_g = get_tolerance_xla_rust_consistency(_ZONES_GRAD_LAP, level="strict")
     for lattice_name, basis_names in DTN_WS_LATTICE_CASES:
         reference = None
         rust_reference = None

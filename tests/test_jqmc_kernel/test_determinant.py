@@ -56,6 +56,7 @@ if project_root not in sys.path:
 from jqmc._precision import get_tolerance, get_tolerance_min
 from jqmc._setting import (
     ATOL_FD_VS_ANALYTIC_TIGHT,
+    ATOL_NORMALIZED_TRUNCATED_OCCUPATIONS,
     ATOL_PYTHON_FP64_AGGREGATOR_LOOSE,
     ATOL_PYTHON_FP64_LOOSE,
     ATOL_PYTHON_FP64_TIGHT,
@@ -63,6 +64,7 @@ from jqmc._setting import (
     RTOL_FD_VS_ANALYTIC_TIGHT,
     RTOL_PYTHON_FP64_AGGREGATOR_LOOSE,
     RTOL_PYTHON_FP64_LOOSE,
+    RTOL_PYTHON_FP64_ZERO,
     RTOL_SD_DIRECT_FACTOR_ORACLE,
 )
 from jqmc.atomic_orbital import (
@@ -114,6 +116,8 @@ from jqmc.determinant import (
 from jqmc.molecular_orbital import MOs_data
 from jqmc.structure import Structure_data
 from jqmc.trexio_wrapper import read_trexio_file
+from jqmc.wavefunction import Wavefunction_data
+from tests._pairing_matrix_norm import normalized_pairing, orbital_gram
 from tests.test_jqmc_kernel.optimizer_metadata_helpers import make_test_block
 
 # JAX float64
@@ -417,6 +421,10 @@ class TestGeminalAOBasisTransforms:
         num_electron_dn = 5
 
         lambda_matrix = rng.uniform(-0.2, 0.2, size=(aos_sphe.num_ao, aos_sphe.num_ao))
+        # Constructed normalized: <G|G> = N_dn in the AO overlap of the fixture.
+        lambda_matrix = normalized_pairing(
+            lambda_matrix, aos_sphe.num_ao, num_electron_dn, orbital_gram(aos_sphe), orbital_gram(aos_sphe)
+        )
         geminal_sph = Geminal_data(
             num_electron_up=num_electron_up,
             num_electron_dn=num_electron_dn,
@@ -515,6 +523,10 @@ class TestGeminalMOBasisTransforms:
         num_electron_up = 6
         num_electron_dn = 6
         lambda_matrix = rng.uniform(-0.2, 0.2, size=(mos_sphe.num_mo, mos_sphe.num_mo))
+        # Constructed normalized: <G|G> = N_dn in the Gram of the fixture's MOs.
+        lambda_matrix = normalized_pairing(
+            lambda_matrix, mos_sphe.num_mo, num_electron_dn, orbital_gram(mos_sphe), orbital_gram(mos_sphe)
+        )
         geminal_sph = Geminal_data(
             num_electron_up=num_electron_up,
             num_electron_dn=num_electron_dn,
@@ -717,12 +729,7 @@ class TestDeterminantFastUpdate:
     )
     @pytest.mark.light
     def test_compute_grads_and_laplacian_ln_Det_fast_vs_fast_debug(self, trexio_file: str):
-        """Guardrail: compute_grads_and_laplacian_ln_Det_fast == _fast_debug.
-
-        Renamed from test_grads_and_laplacian_fast_update so the fast/_fast_debug
-        pair follows the discoverable ..._fast_vs_fast_debug naming convention;
-        the comparison itself is unchanged.
-        """
+        """Guardrail: compute_grads_and_laplacian_ln_Det_fast == _fast_debug."""
         fixture_rng = np.random.RandomState(20260923)
         (
             _,
@@ -1565,6 +1572,11 @@ class TestGeminalBlockUpdateSymmetry:
         np.testing.assert_array_equal(stored, expected)
 
 
+def _stepped(geminal, block):
+    """One optimizer step of ``block``: the owner update, then the canonical form the optimizer restores."""
+    return Wavefunction_data(geminal_data=geminal.apply_block_update(block)).canonicalized().geminal_data
+
+
 class TestParameterGradientAssembly:
     @pytest.mark.light
     @pytest.mark.parametrize("num_walkers", [1, 2, 4])
@@ -1670,7 +1682,12 @@ class TestDeterminantStreamingState:
         screened before the comparison so this strict statement is made only
         while ``cond_2(G)`` is within the declared well-conditioned domain.
         At the final positions, independently re-evaluated orbitals must yield
-        the cached G and carried inverse.  The carried inverse itself, without
+        the cached G, and the carried inverse must equal the inverse of that
+        re-evaluated G in the scale-free form of pole order 1 (an inverse has a
+        pole at a determinant node; the re-evaluated G may differ from the
+        cached one in the last bits of its orbital values, which moves the bare
+        inverse by eps * cond(G) along the near-node direction only).  The
+        carried inverse itself, without
         refreshing it, must give the fresh eval-G inverse's fast derivatives
         under det_grad_lap strict.  Full-recomputation gradients and Laplacians
         must also agree in the same precision mode using the existing strict
@@ -1723,6 +1740,7 @@ class TestDeterminantStreamingState:
         A_inv = jnp.asarray(_fresh_svd_inverse(det_state))
         worst_relative_error = 0.0
         observed_cond = []
+        residual_checked_hops = []
 
         for hop in range(150):
             hop_label = str(hop)
@@ -1781,7 +1799,10 @@ class TestDeterminantStreamingState:
             np.testing.assert_allclose(A_inv, A_fresh, atol=atol, rtol=rtol)
             residual = np.asarray(_cached_g(det_state)) @ np.asarray(A_inv) - np.eye(n_up)
             assert np.max(np.abs(residual)) <= max(atol, rtol * cond_g)
+            residual_checked_hops.append(hop_label)
 
+        # The conditioned residual bound was checked at every hop of the chain.
+        assert residual_checked_hops == [str(hop) for hop in range(150)]
         assert len(observed_cond) == 150
         assert max(observed_cond) <= max_cond_g
         assert np.isfinite(worst_relative_error)
@@ -1794,8 +1815,22 @@ class TestDeterminantStreamingState:
         cond_final = float(np.linalg.cond(G_final, p=2))
         assert np.isfinite(cond_final)
         assert cond_final <= max_cond_g
+        # Issue #1436: the inverse has a pole at a determinant node, so it is
+        # compared in the scale-free form of pole order 1 (GDD rebuild, T9):
+        # ``X s`` with ``s = 1 / X[p]``, ``p`` the largest ``|X|`` of the
+        # reference, each side its own ``X``; ``s`` itself is compared too.
+        fresh_inverse = np.linalg.inv(G_final)
+        p = np.unravel_index(np.argmax(np.abs(fresh_inverse)), fresh_inverse.shape)
+        carried_scale, fresh_scale = 1.0 / np.asarray(A_inv)[p], 1.0 / fresh_inverse[p]
         np.testing.assert_allclose(
-            A_inv, np.linalg.inv(G_final), atol=atol, rtol=rtol, err_msg="carried final-position inverse"
+            np.asarray(A_inv) * carried_scale,
+            fresh_inverse * fresh_scale,
+            atol=atol,
+            rtol=rtol,
+            err_msg="carried final-position inverse, scale-free form",
+        )
+        np.testing.assert_allclose(
+            carried_scale, fresh_scale, atol=atol, rtol=rtol, err_msg="carried final-position inverse scale"
         )
 
         # Do not replace A_inv by the fresh reference: this is the inverse that
@@ -3000,6 +3035,66 @@ class TestSDData:
             )
 
     @pytest.mark.light
+    @pytest.mark.parametrize(
+        "trexio_file",
+        [
+            pytest.param("H2_ae_ccpvdz_cart.h5", id="molecular-cartesian"),
+            pytest.param("lithium_k025.h5", id="periodic-complex-bloch-time-reversal"),
+        ],
+    )
+    def test_SD_data_implicit_identity_grads_and_laplacian_match_dense_identity(self, trexio_file: str):
+        """An SD on implicit-identity MOs has the ln det gradients and Laplacians of the dense ``C = I`` SD.
+
+        Both SDs fill every orbital of the same AO leaf (``N_up = N_dn =
+        num_ao``); the down-spin channel is the time-reversal partner. The
+        dense SD evaluates its orbitals through the coefficient-contraction
+        branch, so it is an independent reference for the implicit-identity
+        orbital derivatives consumed by the kinetic-energy primitive.
+        """
+        _, aos_data, *_ = read_trexio_file(
+            trexio_file=os.path.join(os.path.dirname(os.path.dirname(__file__)), "trexio_example_files", trexio_file),
+            store_tuple=True,
+        )
+        num_ao = aos_data.num_ao
+        implicit = MOs_data.build_identity(aos_data=aos_data)
+        dense = MOs_data.build(
+            aos_data=aos_data,
+            mo_coefficients=np.eye(num_ao, dtype=implicit.mo_coefficients.dtype),
+        )
+        sd_implicit = SD_data.build(num_electron_up=num_ao, num_electron_dn=num_ao, mos_up=implicit)
+        sd_dense = SD_data.build(num_electron_up=num_ao, num_electron_dn=num_ao, mos_up=dense)
+
+        rng = np.random.default_rng(20261124)
+        structure = aos_data.structure_data
+        if structure.pbc_flag:
+            cell = np.asarray(structure.cell)
+            r_up = rng.uniform(0.0, 1.0, size=(num_ao, 3)) @ cell
+            r_dn = rng.uniform(0.0, 1.0, size=(num_ao, 3)) @ cell
+        else:
+            r_up = 1.3 * rng.standard_normal((num_ao, 3))
+            r_dn = 1.3 * rng.standard_normal((num_ao, 3))
+
+        atol, rtol = get_tolerance_min(["mo_grad", "mo_lap", "det_grad_lap"], "strict")
+        expected = compute_grads_and_laplacian_ln_Det(sd_dense, r_up, r_dn)
+        for block in expected:
+            assert np.isfinite(np.asarray(block)).all()
+            assert np.max(np.abs(np.asarray(block))) > ATOL_NONVACUITY_DISTINCTION
+        for gradient in expected[:2]:
+            gradient = np.asarray(gradient)
+            assert not np.allclose(
+                gradient[:, 0], gradient[:, 1], atol=ATOL_NONVACUITY_DISTINCTION, rtol=RTOL_NONVACUITY_DISTINCTION
+            )
+            assert not np.allclose(
+                gradient[:, 1], gradient[:, 2], atol=ATOL_NONVACUITY_DISTINCTION, rtol=RTOL_NONVACUITY_DISTINCTION
+            )
+
+        actual = compute_grads_and_laplacian_ln_Det(sd_implicit, r_up, r_dn)
+        for comparison_index, (actual_block, expected_block) in enumerate(zip(actual, expected, strict=True)):
+            comparison_iteration = str(comparison_index)  # noqa: F841 - captured by the GDD iteration receipt
+            np.testing.assert_allclose(np.asarray(actual_block), np.asarray(expected_block), atol=atol, rtol=rtol)
+        jax.clear_caches()
+
+    @pytest.mark.light
     def test_SD_data_build_defaults_and_sanity(self):
         """``SD_data.build`` for closed-shell."""
         mos = _build_minimal_mos_data(num_mo=3)
@@ -3080,8 +3175,22 @@ class TestGeminalConversions:
 
     @pytest.mark.light
     def test_to_AGPn_truncate_rank(self):
-        """``to_AGPn(geminal, n=k)`` truncates ``lambda_diag`` to top-k."""
-        mos = _build_minimal_mos_data(num_mo=5)
+        """``to_AGPn(geminal, n=k)`` truncates ``lambda_diag`` to top-k, normalized to <G|G> = N_dn.
+
+        Five MOs on the H2 cc-pVDZ basis, made orthonormal with a NumPy Loewdin
+        step in the AO overlap, so ``<G|G> = sum_k lambda_k^2``.
+        """
+        _, aos, _, _, _, _ = read_trexio_file(
+            trexio_file=os.path.join(
+                os.path.dirname(os.path.dirname(__file__)), "trexio_example_files", "H2_ae_ccpvdz_cart.h5"
+            ),
+            store_tuple=True,
+        )
+        overlap = np.asarray(compute_overlap_matrix(aos))
+        coefficients = np.random.default_rng(31).normal(size=(5, aos.num_ao))
+        eigenvalues, eigenvectors = np.linalg.eigh(coefficients @ overlap @ coefficients.T)
+        coefficients = (eigenvectors / np.sqrt(eigenvalues)) @ eigenvectors.T @ coefficients
+        mos = MOs_data(num_mo=5, aos_data=aos, mo_coefficients=coefficients)
         agpn = AGPn_data.build(
             num_electron_up=2,
             num_electron_dn=2,
@@ -3091,7 +3200,15 @@ class TestGeminalConversions:
             time_reversal=False,
         )
         truncated = to_AGPn(agpn, n=3)
-        np.testing.assert_array_equal(np.asarray(truncated.lambda_diag), np.array([1.0, 1.0, 0.5]))
+        retained = np.array([1.0, 1.0, 0.5])
+        # The overlap and both normalizations are fp64 in both precision modes:
+        # the measured difference is 7.8e-16 (full and mixed).
+        np.testing.assert_allclose(
+            np.asarray(truncated.lambda_diag),
+            retained * np.sqrt(2.0 / np.sum(retained**2)),
+            atol=ATOL_NORMALIZED_TRUNCATED_OCCUPATIONS,
+            rtol=RTOL_PYTHON_FP64_ZERO,
+        )
         assert truncated.num_mo == 3
 
     @pytest.mark.light
@@ -3177,7 +3294,13 @@ class TestGeminalConversions:
         agpn = to_AGPn(agp_padded, n=n_occ)
         assert isinstance(agpn, AGPn_data)
         assert agpn.num_mo == n_occ
-        np.testing.assert_array_equal(np.asarray(agpn.lambda_diag), np.ones(n_occ, dtype=np.float64))
+        # The truncation normalizes <G|G> = N_occ, already satisfied: equal up to rounding.
+        np.testing.assert_allclose(
+            np.asarray(agpn.lambda_diag),
+            np.ones(n_occ, dtype=np.float64),
+            atol=ATOL_PYTHON_FP64_TIGHT,
+            rtol=RTOL_PYTHON_FP64_ZERO,
+        )
 
         # Convention B + S-orthonormality.  The achievable agreement here is
         # bounded by the weakest zone on the build path: AO primitive storage
@@ -3314,7 +3437,7 @@ class TestAGPnDataIntegration:
             sync_scope="sampler",
         )
 
-        new_agpn = agpn.apply_block_update(block)
+        new_agpn = _stepped(agpn, block)
         C_new = np.asarray(new_agpn.orb_data_up_spin.mo_coefficients)
         S = np.asarray(compute_overlap_matrix(mos_up.aos_data))
 
@@ -3351,7 +3474,7 @@ class TestAGPnDataIntegration:
             sync_scope="sampler",
         )
 
-        new_sd = sd.apply_block_update(block)
+        new_sd = _stepped(sd, block)
         C_new = np.asarray(new_sd.orb_data_up_spin.mo_coefficients)
         S = np.asarray(compute_overlap_matrix(sd.orb_data_up_spin.aos_data))
 
@@ -3362,11 +3485,12 @@ class TestAGPnDataIntegration:
     @pytest.mark.light
     @pytest.mark.parametrize("case", ["rohf_up", "uhf_dn"])
     def test_SD_data_open_shell_apply_block_update_matches_numpy_retraction(self, case):
-        """Open-shell SD block updates against a numpy Loewdin retraction.
+        """Open-shell SD steps (owner update, then canonicalization) against numpy Loewdin.
 
         ``rohf_up``: N atom, 3 up / 2 dn, ``time_reversal=True``.  After an
         ``mo_coefficients_up`` step the dn rows must be the first ``n_dn``
-        retracted up rows (``n_dn < n_up``, so a wrong row slice is visible).
+        orthonormalized up rows (``n_dn < n_up``, so a wrong row slice is
+        visible); the up rows are orthonormalized in two stages.
         ``uhf_dn``: N atom UHF SD (``time_reversal=False``).  An
         ``mo_coefficients_dn`` step must retract only the dn rows.
 
@@ -3390,12 +3514,24 @@ class TestAGPnDataIntegration:
         rng = np.random.default_rng(5)
         stepped = C0 + 5e-2 * rng.standard_normal(C0.shape)
         block = make_test_block(name, stepped, field="real", derivative_policy="direct_real", sync_scope="sampler")
-        new_sd = sd.apply_block_update(block)
+        new_sd = _stepped(sd, block)
 
         S = np.asarray(compute_overlap_matrix(aos), dtype=np.float64)
         S = 0.5 * (S + S.T)
-        w, V = np.linalg.eigh(stepped @ S @ stepped.T)
-        retracted = (V * w**-0.5) @ V.T @ stepped
+
+        def loewdin(rows):
+            w, V = np.linalg.eigh(rows @ S @ rows.T)
+            return (V * w**-0.5) @ V.T @ rows
+
+        if case == "rohf_up":
+            # Two stages, so the dn determinant (the paired rows) changes by a constant only:
+            # the paired rows first, then the unpaired rows projected out of them.
+            paired = loewdin(stepped[: sd.num_occ_dn])
+            unpaired = stepped[sd.num_occ_dn :]
+            unpaired = loewdin(unpaired - (unpaired @ S @ paired.T) @ paired)
+            retracted = np.vstack([paired, unpaired])
+        else:
+            retracted = loewdin(stepped)
 
         C_up = np.asarray(new_sd.orb_data_up_spin.mo_coefficients)
         C_dn = np.asarray(new_sd.orb_data_dn_spin.mo_coefficients)
@@ -3519,7 +3655,7 @@ class TestAGPnDataIntegration:
 
         atol, rtol = get_tolerance("det_eval", "strict")
         for geminal in (sd, agpn):
-            new_g = geminal.apply_block_update(block)
+            new_g = _stepped(geminal, block)
             C_new = np.asarray(new_g.orb_data_up_spin.mo_coefficients)
             S = np.asarray(compute_overlap_matrix(mos_up.aos_data))
             M = C_new.conj() @ S @ C_new.T
@@ -3607,7 +3743,7 @@ class TestAGPnDataIntegration:
 
         atol, rtol = get_tolerance("det_eval", "strict")
         for geminal in (sd, agpn):
-            new_g = geminal.apply_block_update(block)
+            new_g = _stepped(geminal, block)
             C_new = np.asarray(new_g.orb_data_up_spin.mo_coefficients)
             assert np.iscomplexobj(C_new), "Complex dtype must survive the retraction."
             S = np.asarray(compute_overlap_matrix(mos_up.aos_data))
@@ -3837,7 +3973,7 @@ class TestVariationalParameterBlock:
         )
         atol, rtol = get_tolerance("det_eval", "strict")
         for source in (geminal_data,):
-            updated = source.apply_block_update(block)
+            updated = _stepped(source, block)
             C_dn_post = np.asarray(updated.orb_data_dn_spin.mo_coefficients)
 
             S_dn = np.asarray(compute_overlap_matrix(updated.orb_data_dn_spin.aos_data))

@@ -30,11 +30,12 @@ Submodules
    jqmc.jqmc_tool
    jqmc.molecular_orbital
    jqmc.mpc
+   jqmc.orbital_selection
    jqmc.orbital_tiling
    jqmc.orbital_tiling_geometry
    jqmc.orbital_tiling_hdf5
    jqmc.orbital_tiling_sources
-   jqmc.output_parser
+   jqmc.output_json
    jqmc.pgto_exponent_optimizer
    jqmc.pw_pgto_projection
    jqmc.qe_orbital_tiling

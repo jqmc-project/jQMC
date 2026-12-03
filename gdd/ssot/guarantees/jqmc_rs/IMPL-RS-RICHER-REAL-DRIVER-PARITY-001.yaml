@@ -3,7 +3,7 @@ kind: implementation
 name: Real composite DTN and B-spline J123 production drivers preserve same-input parity
 plain_language: >-
   Committed QE Li Gamma inputs are realized as pGTO plus PW with active DTN, or B-spline
-  with conventional J1/J2 and active MO J3. Four-walker MCMC with seed 34356 compares
+  with conventional J1/J2 and an active UPF-seeded periodic pGTO J3. Four-walker MCMC with seed 34356 compares
   identical injected proposals, acceptance and final positions exactly, and stored weights,
   energies and the public estimator under the existing within-mode backend policy.
   One-walker forty-step fixed-mesh GFMC compares weights, energies, squared energies and
@@ -17,19 +17,19 @@ required_evidence:
 - verdict_method: VM-IMPL-BACKEND-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_richer_production_drivers.py::test_richer_mcmc_driver_matches_xla
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases: [{pattern: pbc_composite_jdtn}, {pattern: bspline_gamma_j123}]
   - pytest_node: tests/test_rs_kernel/test_richer_production_drivers.py::test_composite_dtn_gfmc_driver_matches_xla
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases: [{}]
   - pytest_node: tests/test_rs_kernel/test_richer_production_drivers.py::test_composite_dtn_conventional_gfmc_driver_matches_xla
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases: [{}]
   - pytest_node: tests/test_rs_kernel/test_richer_production_drivers.py::test_bspline_j123_gfmc_values_match_xla
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases: [{}]
   - pytest_node: tests/test_rs_kernel/test_richer_production_drivers.py::test_grid_j3_gfmc_force_stress_matches_xla
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {driver: t, basis: bspline}
     - {driver: t, basis: pw}

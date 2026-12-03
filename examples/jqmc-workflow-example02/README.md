@@ -83,9 +83,10 @@ and, because it is set, selects the `lrdmc-bra` (GFMC_n) driver.
 VMC uses 256 walkers per rank and SR with
 `delta=0.350, epsilon=0.001, use_lm=True` (accelerated SR, since the
 subspace dimension is left at its default 0); it optimizes J2 and J3 with the
-determinant fixed. VMC and MCMC use 30 warmup measurements and 10 bins; LRDMC
-uses 25 warmup measurements, 10 bins and a 5-measurement correcting-factor
-history (the code minimums). These settings are chosen for throughput
+determinant fixed. VMC and MCMC use 30 warmup measurements and 10 bins (the
+recommended minimums, which the code does not enforce); LRDMC uses 25 warmup
+measurements, 10 bins and a 5-measurement correcting-factor history (the
+minimums the code enforces). These settings are chosen for throughput
 comparison, not for converged scientific estimates.
 
 ## Optimized-trial handoff and continuation

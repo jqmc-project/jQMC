@@ -34,15 +34,13 @@
 //! Hellmann--Feynman derivatives use the continuous measurement local energy;
 //! lattice clipping and S-prime membership belong only to propagation. Pulay
 //! terms remain pure wave-function derivatives. This mirrors the production
-//! and debug routes in `jqmc_gfmc.py`.
+//! behavior in `jqmc_gfmc.py`.
 
-use crate::complex_det::det_ratio_complex;
 use numpy::ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 
 use crate::ao_cart_deriv::{ao_grad, pgto_grad, pgto_grad_screened, AoScreen, DerivScreens};
 use crate::atomic_orbital::AosGtoData;
 use crate::data::{JastrowData, JastrowOneBodyData, JastrowTwoBodyData};
-use crate::determinant::{compute_geminal_all_elements, det_sign_lnabs};
 use crate::determinant::{GeminalData, OrbData};
 use crate::ewald::{inv3, min_image};
 use crate::forces::{
@@ -51,8 +49,7 @@ use crate::forces::{
 use crate::forces_ecp::leg_and_deriv;
 use crate::forces_pbc::{bspline_det_egrad_side, pgto_det_force_egrad};
 use crate::param_grad_el::{
-    det_grad_field, det_grad_field_gi, gem_forward, gem_forward_gi, geminal_reverse_w,
-    jastrow_grads, jastrow_grads_recomputed_channels,
+    det_grad_field, det_grad_field_gi, gem_forward_gi, geminal_reverse_w, jastrow_grads,
 };
 use crate::stress::{tfull_grad_wrt_r_w, vbare_grad_wrt_r};
 
@@ -83,8 +80,6 @@ pub struct J3Pbc<'a> {
     pub t_mol: ArrayView2<'a, f64>,
     pub jm: ArrayView2<'a, f64>,
     pub home: &'a [usize],
-    pub pw: Option<crate::forces_pbc::J3Extra<'a>>,
-    pub gto_first: bool,
 }
 
 /// Periodic J3 context for the STRESS kernels (adds `kernel` = per-cart-AO kernel
@@ -96,8 +91,6 @@ pub struct J3StressPbc<'a> {
     pub jm: ArrayView2<'a, f64>,
     pub home: &'a [usize],
     pub kernel: &'a [usize],
-    pub pw: Option<crate::forces_pbc::J3Extra<'a>>,
-    pub gto_first: bool,
 }
 
 /// dln|Psi|/dR (Pulay, `(n_atom,3)`) at one config: det + J1 + J3 (DTN unsupported here --
@@ -168,25 +161,6 @@ pub fn lnpsi_drift(
     lnpsi_drift_gi(gem, jastrow, j3_orb, j3_jm, r_up, r_dn, None)
 }
 
-/// Determinant drift plus the Jastrow channels that must be RECOMPUTED per
-/// configuration. A force mesh pairs this with
-/// `jastrow_drift_move_delta` for the channels that expose a rank-one delta;
-/// between them every channel is counted exactly once
-/// without exposing channel-specific branching to callers.
-#[allow(dead_code)]
-fn lnpsi_drift_recomputed_channels(
-    gem: &GeminalData,
-    jastrow: Option<&JastrowData>,
-    j3_orb: Option<&OrbData>,
-    j3_jm: Option<&ArrayView2<f64>>,
-    r_up: &ArrayView2<f64>,
-    r_dn: &ArrayView2<f64>,
-) -> (Array2<f64>, Array2<f64>) {
-    let (gd_up, gd_dn) = det_grad_field(gem, r_up, r_dn);
-    let (gj_up, gj_dn) = jastrow_grads_recomputed_channels(jastrow, j3_orb, j3_jm, r_up, r_dn);
-    (gd_up + &gj_up, gd_dn + &gj_dn)
-}
-
 /// `lnpsi_drift` reusing a caller-supplied BASE geminal inverse for the determinant
 /// drift (`det_grad_field_gi`); the Jastrow drift is inverse-free. `None` == fresh LU.
 pub fn lnpsi_drift_gi(
@@ -230,9 +204,8 @@ pub fn gfmc_grad_ln_psi(
 /// the Jastrow (J1/J2/J3/DTN) pieces are inverse-free. `None` == fresh LU (the current
 /// `gfmc_grad_ln_psi` semantics). Used by the native MCMC Pulay force so the base
 /// `O_R`/`O_r` reuse the sweep inverse (near-singular-stable, no fresh LU -> no NaN;
-/// avoiding a second near-singular solve). The J3 path shares the
-/// AO-basis `grad_j3_wrt_r`/`jastrow_grads` kernels, which already handle an MO-wrapped
-/// production J3 (verified bit-exact vs the JAX Pulay oracle) -- no `as_raw_ao` needed.
+/// avoiding a second near-singular solve). The J3 path shares the AO-basis
+/// `grad_j3_wrt_r`/`jastrow_grads` kernels.
 #[allow(clippy::too_many_arguments)]
 pub fn gfmc_grad_ln_psi_gi(
     gem: &GeminalData,
@@ -249,22 +222,11 @@ pub fn gfmc_grad_ln_psi_gi(
     g_inv: Option<&ArrayView2<f64>>,
 ) -> (Array2<f64>, Array2<f64>, Array2<f64>) {
     let dtn = jastrow.and_then(|j| j.dtn.as_ref());
-    // Lower an MO-wrapped J3 to its AO-equivalent so the Pulay `grad_j3_wrt_r`
-    // (`dln|Psi|/dR`) is exact for a production `mos_data` J3 -- `grad_j3_wrt_r` mixes
-    // MO-value coeffs with raw-AO gradients indexed by MO index, silently wrong when
-    // `num_mo != num_ao`. Raw-AO / `None` J3 -> a no-op clone (bit-identical). The
-    // drift (`jastrow_grads`) is MO-correct on its own; the AO-equivalent J3 keeps it so.
-    let _j3_ao: Option<(OrbData, Array2<f64>)> =
-        crate::timed!("f.pp_lower_j3", lower_j3_to_ao(j3_orb, j3_jm));
-    let _j3_ao_view = _j3_ao.as_ref().map(|(_, m)| m.view());
-    // `lower_j3_to_ao` returns `Some` iff a J3 is present, so the else arm is only the
-    // no-J3 case -> `(None, None)` (mirrors `vmc_diag_grads`; avoids a lifetime clash
-    // between the borrowed-view arm and the original-param arm).
-    let (j3_orb, j3_jm): (Option<&OrbData>, Option<&ArrayView2<f64>>) =
-        match (&_j3_ao, &_j3_ao_view) {
-            (Some((o, _)), Some(v)) => (Some(o), Some(v)),
-            _ => (None, None),
-        };
+    // A J3 is present only with both its orbital and its j_matrix.
+    let (j3_orb, j3_jm) = match (j3_orb, j3_jm) {
+        (Some(o), Some(m)) => (Some(o), Some(m)),
+        _ => (None, None),
+    };
     let d_r = lnpsi_pulay_r_gi(
         gem, j1, j3_orb, j3_jm, dtn, r_up, r_dn, nuc_up, nuc_dn, nuc_j3, n_atom, g_inv,
     );
@@ -807,17 +769,12 @@ fn gfmc_diag_grads(
 // potential is NOT alat-discretized) is added by the py caller on top of the diag.
 // ============================================================================
 
-/// Lower an MO-wrapped J3 orbital to its AO-equivalent: raw-AO orbital + AO-space
-/// j_matrix `M_ao = C^T M_mo C`, `j1_ao = C^T j1_mo` (last column). The J3
-/// value/grad/lap are invariant under this change of basis, and `R` enters only via
-/// the (R-independent-`C`) AO centers, so the AO-basis J3 force kernels (`j3_side`
-/// raw AOs, `tfull` J3, kinetic drift, AND `grad_j3_wrt_r` Pulay) stay exact AND
-/// consistent. Production J3 (`orb_data=mos_data`) is MO-wrapped: `grad_j3_wrt_r`
-/// mixes MO-value coeffs (`compute`) with raw-AO gradients (`ao_grad`) indexed by MO
-/// index, so `num_mo != num_ao` silently corrupts the Pulay `dln|Psi|/dR` (the drift
-/// path `jastrow_grads` is MO-correct on its own). `as_raw_ao` is a no-op clone for a
-/// raw-AO J3, so `None`/raw-AO callers are bit-identical. Returns an OWNED
-/// `(orbital, j_matrix)` so downstream borrows share one local lifetime.
+/// Fold an orbital transform `C` (`orbital = C * AO`, the sphe->cart transform of a
+/// spherical J3 leaf) into the J3 coupling: raw-AO orbital + AO-space j_matrix
+/// `M_ao = C^T M C`, `j1_ao = C^T j1` (last column). The J3 value/grad/lap are invariant
+/// under this change of basis. Without `C` the orbital and j_matrix are returned as
+/// owned copies. Returns an OWNED `(orbital, j_matrix)` so downstream borrows share one
+/// local lifetime.
 pub fn lower_j3_to_ao(
     j3_orb: Option<&OrbData>,
     j3_jm: Option<&ArrayView2<f64>>,
@@ -931,19 +888,11 @@ pub fn vmc_diag_grads_with_forward(
     let n_dn = r_dn.nrows();
     let n_e = n_up + n_dn;
     let n_atom = positions.nrows();
-    // The J3 the ECP mesh receives is the caller's leaf: share its tables only
-    // when lowering is the identity (raw-AO J3).
-    let j3_raw_ao = j3_orb.is_none_or(|o| o.mo_coefficients.is_none());
-    // Lower an MO-wrapped J3 to its AO-equivalent (see `lower_j3_to_ao`) so the
-    // AO-basis J3 force kernels stay exact for a production `mos_data` J3.
-    let _j3_owned: Option<(OrbData, Array2<f64>)> =
-        crate::timed!("f.hf_lower_j3", lower_j3_to_ao(j3_orb, j3_jm));
-    let _j3_jm_view = _j3_owned.as_ref().map(|(_, m)| m.view());
-    let (j3_orb, j3_jm): (Option<&OrbData>, Option<&ArrayView2<f64>>) =
-        match (&_j3_owned, &_j3_jm_view) {
-            (Some((o, _)), Some(v)) => (Some(o), Some(v)),
-            _ => (None, None),
-        };
+    // A J3 is present only with both its orbital and its j_matrix.
+    let (j3_orb, j3_jm) = match (j3_orb, j3_jm) {
+        (Some(o), Some(m)) => (Some(o), Some(m)),
+        _ => (None, None),
+    };
     let j3 = match (j3_orb, j3_jm) {
         (Some(o), Some(m)) => Some((o, m)),
         _ => None,
@@ -1113,14 +1062,12 @@ pub fn vmc_diag_grads_with_forward(
     // Exact (unscreened) Jastrow drift `jastrow_grads`. The FAST build screened only
     // its J3 part, so without that screen the build's field IS it; with it, the
     // J1/J2/DTN part plus `coef.gradA` (the fp64 `jastrow_grads` J3 kernel's
-    // contraction; its f32 zone keeps the kernel itself).
+    // contraction).
     let (gj_up, gj_dn) = if !has_j {
         (Array2::zeros((n_up, 3)), Array2::zeros((n_dn, 3)))
     } else if screen.j3 && j3.is_some() {
         match (&j3_tab, &j3_coef, j3_orb) {
-            (Some(t), Some((cu, cd)), Some(orb))
-                if !orb.precision_policy.is_f32("jastrow_grad_lap") =>
-            {
+            (Some(t), Some((cu, cd)), Some(_)) => {
                 let (pu, pd, _, _) =
                     crate::jastrow_factor::compute_grads_and_laplacian_jastrow_part(
                         jastrow_full,
@@ -1170,7 +1117,7 @@ pub fn vmc_diag_grads_with_forward(
             du: det_du,
             dd: det_dd,
         },
-        jas: (has_j && j3_raw_ao).then(|| MeshJasShared {
+        jas: has_j.then(|| MeshJasShared {
             gj_up,
             gj_dn,
             j3: j3_tab,
@@ -1231,8 +1178,9 @@ pub fn vmc_grad_e_l_ae(
 // jnone => no Jastrow anywhere (drift = det only, ratio = det only, jr = 1).
 // ============================================================================
 
-/// Periodic det Pulay `dln|detG|/dR` `(n_atom,3)` at one config (lndet cotangents
-/// WG / G_i_n_vQ -> pgto_det_force_side, bar_lap=0).
+/// Periodic det Pulay `dln|detG|/dR` `(n_atom,3)` at one config from its value bars
+/// `(bar_up, bar_dn)` = lndet cotangents WG / G_i_n_vQ ([`gem_value_bars_pbc`], or the bars
+/// of a geminal forward the caller also uses) -> pgto_det_force_side, bar_lap=0.
 #[allow(
     clippy::too_many_arguments,
     reason = "per-spin leaves, cell and configuration inputs"
@@ -1245,10 +1193,11 @@ fn pbc_lndet_pulay(
     n_atom: usize,
     r_up: &ArrayView2<f64>,
     r_dn: &ArrayView2<f64>,
-    g_inv: Option<&ArrayView2<f64>>,
+    bar_up: &Array2<f64>,
+    bar_dn: &Array2<f64>,
 ) -> Array2<f64> {
-    pbc_lndet_pulay_drift_sel(
-        gem, up_leaves, dn_leaves, cell, n_atom, r_up, r_dn, g_inv, true, false,
+    pbc_lndet_pulay_drift_bars(
+        gem, up_leaves, dn_leaves, cell, n_atom, r_up, r_dn, bar_up, bar_dn, true, false,
     )
     .0
     .unwrap()
@@ -1290,6 +1239,27 @@ fn pbc_lndet_pulay_drift_sel(
     want_drift: bool,
 ) -> (Option<Array2<f64>>, Option<(Array2<f64>, Array2<f64>)>) {
     let (bar_up, bar_dn) = gem_value_bars_pbc(gem, r_up, r_dn, g_inv);
+    pbc_lndet_pulay_drift_bars(
+        gem, up_leaves, dn_leaves, cell, n_atom, r_up, r_dn, &bar_up, &bar_dn, want_pulay,
+        want_drift,
+    )
+}
+
+/// [`pbc_lndet_pulay_drift_sel`] given the value bars `(bar_up, bar_dn)`.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn pbc_lndet_pulay_drift_bars(
+    gem: &GeminalData,
+    up_leaves: &[PgtoLeaf],
+    dn_leaves: &[PgtoLeaf],
+    cell: &ArrayView2<f64>,
+    n_atom: usize,
+    r_up: &ArrayView2<f64>,
+    r_dn: &ArrayView2<f64>,
+    bar_up: &Array2<f64>,
+    bar_dn: &Array2<f64>,
+    want_pulay: bool,
+    want_drift: bool,
+) -> (Option<Array2<f64>>, Option<(Array2<f64>, Array2<f64>)>) {
     let mut pulay = want_pulay.then(|| Array2::<f64>::zeros((n_atom, 3)));
     let mut e_up = want_drift.then(|| Array2::<f64>::zeros((r_up.nrows(), 3)));
     let mut e_dn = want_drift.then(|| Array2::<f64>::zeros((r_dn.nrows(), 3)));
@@ -1298,7 +1268,7 @@ fn pbc_lndet_pulay_drift_sel(
         pgto_det_force_egrad(
             aos,
             c,
-            &bar_up,
+            bar_up,
             None,
             None,
             r_up,
@@ -1313,7 +1283,7 @@ fn pbc_lndet_pulay_drift_sel(
         pgto_det_force_egrad(
             aos,
             c,
-            &bar_dn,
+            bar_dn,
             None,
             None,
             r_dn,
@@ -1329,19 +1299,19 @@ fn pbc_lndet_pulay_drift_sel(
             let zu = Array2::<f64>::zeros(bar_up.raw_dim());
             let zd = Array2::<f64>::zeros(bar_dn.raw_dim());
             // B-spline geminal child (fixed cell-fractional grid; electron-axis drift nonzero).
-            if let Some(bs) = &gem.orb_up.bspline {
-                let bmo = gem.orb_up.bspline_mo_block();
-                bspline_det_egrad_side(bs, bmo.as_ref(), &bar_up, &zu, None, r_up, &mut e_up);
+            for (child, bs) in gem.orb_up.bspline_children() {
+                let bmo = gem.orb_up.child_coeff_block(child);
+                bspline_det_egrad_side(bs, bmo.as_ref(), bar_up, &zu, None, r_up, &mut e_up);
             }
-            if let Some(bs) = &gem.orb_dn.bspline {
-                let bmo = gem.orb_dn.bspline_mo_block();
-                bspline_det_egrad_side(bs, bmo.as_ref(), &bar_dn, &zd, None, r_dn, &mut e_dn);
+            for (child, bs) in gem.orb_dn.bspline_children() {
+                let bmo = gem.orb_dn.child_coeff_block(child);
+                bspline_det_egrad_side(bs, bmo.as_ref(), bar_dn, &zd, None, r_dn, &mut e_dn);
             }
             // Composite plane-wave child (R-independent; electron-axis drift dvalue/dr = -sin(theta)*G).
             let zg_up = [zu.clone(), zu.clone(), zu.clone()];
             let zg_dn = [zd.clone(), zd.clone(), zd.clone()];
-            pw_det_egrad_side(&gem.orb_up, &bar_up, &zu, &zg_up, r_up, &mut e_up);
-            pw_det_egrad_side(&gem.orb_dn, &bar_dn, &zd, &zg_dn, r_dn, &mut e_dn);
+            pw_det_egrad_side(&gem.orb_up, bar_up, &zu, &zg_up, r_up, &mut e_up);
+            pw_det_egrad_side(&gem.orb_dn, bar_dn, &zd, &zg_dn, r_dn, &mut e_dn);
             Some((e_up, e_dn))
         }
         _ => None,
@@ -1364,7 +1334,10 @@ fn pbc_lnpsi_pulay(
     r_dn: &ArrayView2<f64>,
     g_inv: Option<&ArrayView2<f64>>,
 ) -> Array2<f64> {
-    let det = pbc_lndet_pulay(gem, up_leaves, dn_leaves, cell, n_atom, r_up, r_dn, g_inv);
+    let (bar_up, bar_dn) = gem_value_bars_pbc(gem, r_up, r_dn, g_inv);
+    let det = pbc_lndet_pulay(
+        gem, up_leaves, dn_leaves, cell, n_atom, r_up, r_dn, &bar_up, &bar_dn,
+    );
     pbc_lnpsi_pulay_from_det(det, jas, j3, cell, n_atom, r_up, r_dn)
 }
 
@@ -1392,8 +1365,6 @@ fn pbc_lnpsi_pulay_from_det(
             c.home,
             n_atom,
             cell,
-            c.pw,
-            c.gto_first,
         );
     }
     if let Some(d) = &jas.dtn {
@@ -1473,8 +1444,6 @@ fn pbc_drift_from_det(
             r_up,
             r_dn,
             cell,
-            c.pw,
-            c.gto_first,
         );
         gj_up = gj_up + j3u;
         gj_dn = gj_dn + j3d;
@@ -1512,7 +1481,6 @@ pub fn gfmc_grad_e_l_ecp_pbc(
     grid_points: &ArrayView2<f64>,
     nn: usize,
     dltmove: bool,
-    batch_j3: Option<(&OrbData, &ArrayView2<f64>)>,
 ) -> GfmcElGrads {
     let n_up = r_up.nrows();
     let n_atom = positions.nrows();
@@ -1520,8 +1488,6 @@ pub fn gfmc_grad_e_l_ecp_pbc(
     let inv = inv3(cell);
     let _ = alat;
 
-    // Pure PW/B-spline J3 has no atom-centered J3Pbc context. Its borrowed
-    // batch leaf still supplies kinetic cross terms and ECP ratio derivatives.
     // ---- smooth base: periodic det+J kinetic + Ewald ee/ei/ii force ----
     // One base geminal forward shared by the kinetic and the ECP mesh force.
     let fwd = gem_forward_pbc(gem, r_up, r_dn, None);
@@ -1539,7 +1505,6 @@ pub fn gfmc_grad_e_l_ecp_pbc(
             r_dn,
             None,
             None,
-            batch_j3,
             Some(&fwd),
         )
     );
@@ -1611,7 +1576,6 @@ pub fn gfmc_grad_e_l_ecp_pbc(
         nn,
         dltmove,
         None,
-        batch_j3,
         Some(&fwd),
         &mut d_r,
         &mut d_re,
@@ -1620,67 +1584,6 @@ pub fn gfmc_grad_e_l_ecp_pbc(
     let d_rup = d_re.slice(numpy::ndarray::s![0..n_up, ..]).to_owned();
     let d_rdn = d_re.slice(numpy::ndarray::s![n_up.., ..]).to_owned();
     GfmcElGrads { d_r, d_rup, d_rdn }
-}
-
-/// Compatibility debug entry for [`gfmc_grad_e_l_ecp_pbc`].
-/// Both routes share the novar=0 measurement kernel.
-#[allow(clippy::too_many_arguments)]
-pub fn gfmc_grad_e_l_ecp_pbc_debug(
-    gem: &GeminalData,
-    jas: &JastrowData,
-    j3: Option<&J3Pbc>,
-    up_leaves: &[PgtoLeaf],
-    dn_leaves: &[PgtoLeaf],
-    positions: &ArrayView2<f64>,
-    z_eff: &[f64],
-    r_up: &ArrayView2<f64>,
-    r_dn: &ArrayView2<f64>,
-    alat: f64,
-    rt: &[[f64; 3]; 3],
-    ew: &crate::ewald::EwaldRef,
-    nuc_l: &[i64],
-    e_l_p: &[f64],
-    c_l_p: &[f64],
-    p_l_p: &[f64],
-    nuc_n: &[i64],
-    am_n: &[i64],
-    e_n: &[f64],
-    c_n: &[f64],
-    p_n: &[f64],
-    weights: &[f64],
-    grid_points: &ArrayView2<f64>,
-    nn: usize,
-    dltmove: bool,
-    batch_j3: Option<(&OrbData, &ArrayView2<f64>)>,
-) -> GfmcElGrads {
-    gfmc_grad_e_l_ecp_pbc(
-        gem,
-        jas,
-        j3,
-        up_leaves,
-        dn_leaves,
-        positions,
-        z_eff,
-        r_up,
-        r_dn,
-        alat,
-        rt,
-        ew,
-        nuc_l,
-        e_l_p,
-        c_l_p,
-        p_l_p,
-        nuc_n,
-        am_n,
-        e_n,
-        c_n,
-        p_n,
-        weights,
-        grid_points,
-        nn,
-        dltmove,
-        batch_j3,
-    )
 }
 
 // ============================================================================
@@ -1725,7 +1628,6 @@ pub fn vmc_grad_e_l_pbc(
     rt: &[[f64; 3]; 3],
     nn: usize,
     g_inv: Option<&ArrayView2<f64>>,
-    batch_j3: Option<(&OrbData, &ArrayView2<f64>)>,
 ) -> GfmcElGrads {
     let n_up = r_up.nrows();
     let n_atom = positions.nrows();
@@ -1756,7 +1658,6 @@ pub fn vmc_grad_e_l_pbc(
             r_dn,
             None,
             g_inv,
-            batch_j3,
             Some(&fwd),
         )
     );
@@ -1826,7 +1727,6 @@ pub fn vmc_grad_e_l_pbc(
                 nn,
                 false,
                 g_inv,
-                batch_j3,
                 Some(&fwd),
                 &mut d_r,
                 &mut d_re,
@@ -2135,9 +2035,8 @@ where
 /// orbital values of the FAST sweep (`mcmc::fast_orb_matrix`, the values the determinant state
 /// and the swept inverse `g_inv` carry) and the FAST folded kinetic gradients / Laplacians
 /// (`compute_aos_single_value_grad_lap_fast_cut_folded_into`, the e_L kinetic tables), so the
-/// derivative kernels contract the reverse of the screened energy. Without a supplied inverse
-/// under an fp32 `ao_eval` zone, G is built from that kernel's own value output instead (the
-/// fused convention, #758). Otherwise the exact [`gem_forward_gi`].
+/// derivative kernels contract the reverse of the screened energy. Otherwise the exact
+/// [`gem_forward_gi`].
 pub(crate) fn gem_forward_pbc(
     gem: &GeminalData,
     r_up: &ArrayView2<f64>,
@@ -2151,18 +2050,12 @@ pub(crate) fn gem_forward_pbc(
     }
     let tables = |orb: &OrbData, r: &ArrayView2<f64>| {
         let rw = orb.wrap_electrons(r).unwrap_or_else(|| r.to_owned());
-        let na = orb.aos.num_ao;
+        let aos = orb.sole_gto().expect("periodic GTO fast path");
+        let na = aos.num_ao;
         let ne = rw.nrows();
-        // Value table owning G and its inverse. With a supplied running inverse (or an fp64
-        // `ao_eval` zone, where the sweep values are the screened e_L values) it is the FAST
-        // sweep's own value table. Without one under an fp32 `ao_eval` zone, the sweep values
-        // are zone-local fp32 arithmetic while the derivative tables below are fp64, so G, its
-        // fresh inverse and those derivatives would describe two different geminal matrices
-        // (#758, as `gem_forward_gi` and #681): take the value output of the same FAST kernel
-        // instead, rounded to `ao_eval` at the completed AO value (the fused convention).
-        let fused_value = g_inv.is_none() && orb.precision_policy.is_f32("ao_eval");
-        let ov = (!fused_value).then(|| crate::mcmc::fast_orb_matrix(orb, &rw.view()));
-        let mut vt = fused_value.then(|| Array2::<f64>::zeros((na, ne)));
+        // Value table owning G and its inverse: the FAST sweep's own value table
+        // (the screened e_L values).
+        let ov = crate::mcmc::fast_orb_matrix(orb, &rw.view());
         let mut scratch = Vec::new();
         let (mut v, mut gx, mut gy, mut gz, mut lap) = (
             vec![0.0; na],
@@ -2175,7 +2068,7 @@ pub(crate) fn gem_forward_pbc(
         let mut stacked = Array2::<f64>::zeros((na, 4 * ne));
         for e in 0..ne {
             crate::atomic_orbital::compute_aos_single_value_grad_lap_fast_cut_folded_into(
-                &orb.aos,
+                aos,
                 [rw[[e, 0]], rw[[e, 1]], rw[[e, 2]]],
                 &mut scratch,
                 &mut v,
@@ -2190,12 +2083,6 @@ pub(crate) fn gem_forward_pbc(
                 stacked[[a, 2 * ne + e]] = gz[a];
                 stacked[[a, 3 * ne + e]] = lap[a];
             }
-            if let Some(vt) = vt.as_mut() {
-                crate::determinant::round_to_ao_eval(&mut v);
-                for a in 0..na {
-                    vt[[a, e]] = v[a];
-                }
-            }
         }
         let c = orb
             .mo_coefficients
@@ -2205,11 +2092,6 @@ pub(crate) fn gem_forward_pbc(
         let sl = |k: usize| {
             y.slice(numpy::ndarray::s![.., k * ne..(k + 1) * ne])
                 .to_owned()
-        };
-        let ov = match (ov, vt) {
-            (Some(ov), _) => ov,
-            (None, Some(vt)) => c.dot(&vt),
-            (None, None) => unreachable!("one FAST value table is always formed"),
         };
         (ov, [sl(0), sl(1), sl(2)], sl(3))
     };
@@ -2270,30 +2152,7 @@ fn gem_value_bars_pbc(
     }
     let vals = |orb: &OrbData, r: &ArrayView2<f64>| {
         let rw = orb.wrap_electrons(r).unwrap_or_else(|| r.to_owned());
-        if g_inv.is_some() || !orb.precision_policy.is_f32("ao_eval") {
-            return crate::mcmc::fast_orb_matrix(orb, &rw.view());
-        }
-        // No supplied inverse under an fp32 `ao_eval` zone: the value output of the FAST
-        // derivative kernels, rounded at the completed AO value, as in [`gem_forward_pbc`].
-        let (na, ne) = (orb.aos.num_ao, rw.nrows());
-        let mut vt = Array2::<f64>::zeros((na, ne));
-        let (mut scratch, mut v) = (Vec::new(), vec![0.0; na]);
-        for e in 0..ne {
-            crate::atomic_orbital::compute_aos_single_value_fast_cut_folded_into(
-                &orb.aos,
-                [rw[[e, 0]], rw[[e, 1]], rw[[e, 2]]],
-                &mut scratch,
-                &mut v,
-            );
-            crate::determinant::round_to_ao_eval(&mut v);
-            for a in 0..na {
-                vt[[a, e]] = v[a];
-            }
-        }
-        orb.mo_coefficients
-            .as_ref()
-            .expect("FAST periodic forward needs MO")
-            .dot(&vt)
+        crate::mcmc::fast_orb_matrix(orb, &rw.view())
     };
     let ou = vals(&gem.orb_up, r_up);
     let od = vals(&gem.orb_dn, r_dn);
@@ -2318,15 +2177,14 @@ fn gem_value_bars_pbc(
 /// `ao_eval` precision) on a Cartesian leaf, whose cart pgto force leaves carry exactly the
 /// e_L's shell table; [`DerivScreens::EXACT`] otherwise (molecular, composite, B-spline, and
 /// spherical bases, whose e_L screen keys on the spherical shells rather than on the
-/// cart-lowered force leaves). Under an fp32 `ao_eval` zone the FAST orbital values are the
-/// screened fp32 sweep values (`mcmc::fast_orb_matrix`), the derivative tables stay fp64.
+/// cart-lowered force leaves).
 pub(crate) fn fast_screens(o: &OrbData, scr: DerivScreens) -> DerivScreens {
-    let fast = o.aos.n_image > 1
-        && o.pw.is_none()
-        && o.bspline.is_none()
-        && o.mo_coefficients.is_some()
-        && !o.aos.shells.is_empty()
-        && o.aos.kind == crate::atomic_orbital::AoKind::Cart;
+    let fast = o.sole_gto().is_some_and(|aos| {
+        aos.n_image > 1
+            && o.mo_coefficients.is_some()
+            && !aos.shells.is_empty()
+            && aos.kind == crate::atomic_orbital::AoKind::Cart
+    });
     if fast {
         scr
     } else {
@@ -2362,10 +2220,9 @@ struct MeshDetFastPbc<'a> {
     n_up: usize,
     n_dn: usize,
     n_atom: usize,
-    // Composite pgto(+)pw: the PW child has NO nuclear dependence (det Pulay from the pgto
-    // leaves alone; PW -> 0) but DOES contribute the electron-axis drift -- so a composite
-    // candidate reconstructs the drift at MO level (`gou`/`godn`, which include the PW block)
-    // instead of the pgto-leaf-only `leaf_drift`. Pure-pgto keeps the leaf drift path.
+    // Any PW or multi-child orbital reconstructs each candidate at orbital level. This
+    // includes raw PW, pgto(+)pw (PW contributes electron drift but no nuclear Pulay), and
+    // repeated pGTO children; none can use the single-GTO fused candidate evaluator.
     is_composite: bool,
     /// The base `ou`/`od`, `G` and its inverse come from the fused value/grad/lap value
     /// table (no supplied running inverse; [`gem_forward_pbc`] -> `gem_forward_gi`). The
@@ -2423,16 +2280,19 @@ impl<'a> MeshDetFastPbc<'a> {
         // sphe-pgto OR composite pgto(+)pw (the PW child is drift-only, handled at MO level).
         // B-spline is still full-recompute (no analytic pgto-leaf + the spline drift needs a
         // dedicated column update -- out of this fast path).
-        if gem.orb_up.bspline.is_some() || gem.orb_dn.bspline.is_some() {
+        if gem.orb_up.has_bspline() || gem.orb_dn.has_bspline() {
             return None;
         }
-        let is_composite = gem.orb_up.pw.is_some() || gem.orb_dn.pw.is_some();
+        let is_composite = gem.orb_up.has_pw()
+            || gem.orb_dn.has_pw()
+            || gem.orb_up.children.len() > 1
+            || gem.orb_dn.children.len() > 1;
         let f = match fwd {
             Some(f) => f.clone(),
             None => gem_forward_pbc(gem, r_up, r_dn, g_inv),
         };
-        let su = fast_screens(&gem.orb_up, DerivScreens::FAST).value;
-        let sd = fast_screens(&gem.orb_dn, DerivScreens::FAST).value;
+        let su = fast_screens(&gem.orb_up, DerivScreens::FAST).deriv;
+        let sd = fast_screens(&gem.orb_dn, DerivScreens::FAST).deriv;
         let ga_up = up_leaves
             .iter()
             .map(|(aos, _, _)| pgto_grad_screened(aos, r_up, cell, su))
@@ -2482,10 +2342,8 @@ impl<'a> MeshDetFastPbc<'a> {
                     .map(|(aos, _, home)| crate::mesh_vgs::ShellGeom::new(aos, home, None))
                     .collect()
             };
-            if std::env::var("JQMC_RS_MESH_TABLES").is_err() {
-                m.geom_up = geoms(up_leaves);
-                m.geom_dn = geoms(dn_leaves);
-            }
+            m.geom_up = geoms(up_leaves);
+            m.geom_dn = geoms(dn_leaves);
         }
         Some(m)
     }
@@ -2536,8 +2394,8 @@ impl<'a> MeshDetFastPbc<'a> {
         let pts: Vec<[f64; 3]> = (0..nv)
             .map(|v| [rw[[v, 0]], rw[[v, 1]], rw[[v, 2]]])
             .collect();
-        let screen = fast_screens(orb, DerivScreens::MESH).value;
-        if screen == AoScreen::None {
+        let screen = fast_screens(orb, DerivScreens::MESH);
+        if screen.value == AoScreen::None {
             return None;
         }
         let mut out = crate::mesh_vgs::MeshVgs::new(nv, Some(self.n_atom), false, None);
@@ -2751,9 +2609,9 @@ impl<'a> MeshDetFastPbc<'a> {
             .wrap_electrons(&rmat.view())
             .unwrap_or_else(|| rmat.clone());
         // Pure pgto: the moved orbital value under the e_L's ECP-mesh screen (the same
-        // shell + primitive `pz_val` cut as `dot_aos_multi_cutoff_cart`), so the candidate
-        // ratio and its gradient columns below are the value and derivative of ONE
-        // screened AO set. A composite keeps the orbital evaluator (its PW block).
+        // shell + primitive `pz_val` cut as `dot_aos_multi_cutoff_cart`), the candidate
+        // ratio; its gradient columns on the derivative screen, as the base tables. A
+        // composite keeps the orbital evaluator (its PW block).
         let moved_leaves: &[PgtoLeaf] = if spin_up {
             self.up_leaves
         } else {
@@ -2804,7 +2662,10 @@ impl<'a> MeshDetFastPbc<'a> {
             (Some(m), _) => m,
             (None, Some(mv)) if self.fused_base => mv,
             (None, _) if self.fused_base => {
-                let av = crate::atomic_orbital::compute_aos_fused_value(&orb.aos, &rmw.view());
+                let av = crate::atomic_orbital::compute_aos_fused_value(
+                    orb.sole_gto().expect("pure GTO fused candidate path"),
+                    &rmw.view(),
+                );
                 match &orb.mo_coefficients {
                     None => av,
                     Some(c) => crate::determinant::matmul(&c.view(), &av.view()),
@@ -3233,15 +3094,14 @@ impl<'a> MeshDetStressPbc<'a> {
         let rw_up = crate::mcmc::wrap_rows(r_up, cell, &inv);
         let rw_dn = crate::mcmc::wrap_rows(r_dn, cell, &inv);
         // Fused mode: pure pgto under the FAST e_L screens on both spins.
-        let pure = gem.orb_up.pw.is_none()
-            && gem.orb_dn.pw.is_none()
-            && gem.orb_up.bspline.is_none()
-            && gem.orb_dn.bspline.is_none()
+        let pure = !gem.orb_up.has_pw()
+            && !gem.orb_dn.has_pw()
+            && !gem.orb_up.has_bspline()
+            && !gem.orb_dn.has_bspline()
             && fast_screens(&gem.orb_up, DerivScreens::MESH).value != AoScreen::None
             && fast_screens(&gem.orb_dn, DerivScreens::MESH).value != AoScreen::None
             && !leaves_up.is_empty()
-            && !leaves_dn.is_empty()
-            && std::env::var("JQMC_RS_MESH_TABLES").is_err();
+            && !leaves_dn.is_empty();
         let geoms =
             |leaves: &[crate::stress_pbc::StressLeaf]| -> Option<Vec<crate::mesh_vgs::ShellGeom>> {
                 leaves
@@ -3280,7 +3140,7 @@ impl<'a> MeshDetStressPbc<'a> {
             });
         }
         // one fused sweep per leaf: kernel-rank grad `gk` + its fold `gf` (== pgto_grad),
-        // under the FAST e_L value screen (the base orbital the energy uses).
+        // on the FAST derivative screen (the e_L's kinetic gradient screen).
         let tables = |aos: &AosGtoData, rw: &Array2<f64>, scr: DerivScreens| {
             let t = crate::ao_cart_deriv::pgto_strain_tables(aos, &rw.view(), false, false, scr);
             DetStrainTables {
@@ -3383,7 +3243,7 @@ impl<'a> MeshDetStressPbc<'a> {
         } else {
             (self.leaves_dn, gd, self.fast.orb_dn, &self.base_bar_dn)
         };
-        let screen = fast_screens(orb, DerivScreens::MESH).value;
+        let screen = fast_screens(orb, DerivScreens::MESH);
         let barcol = bar.column(li);
         let mut val = vec![0.0_f64; nv];
         let mut grad = vec![[0.0_f64; 3]; nv];
@@ -3568,7 +3428,8 @@ impl<'a> MeshDetStressPbc<'a> {
         } else {
             self.leaves_dn
         };
-        // under the e_L's ECP-mesh value screen (the moved orbital the energy uses).
+        // value on the e_L's ECP-mesh value screen (the moved orbital the energy uses), strain
+        // tables on the derivative screen.
         let mov_orb = if is_up {
             self.fast.orb_up
         } else {
@@ -3767,11 +3628,6 @@ fn ecp_nonlocal_force_pbc(
     nn: usize,
     dltmove: bool,
     g_inv: Option<&ArrayView2<f64>>,
-    // PURE PW/B-spline J3 leaf (home None -> not a cart `j3`). It enters the reflected-config VALUE
-    // ratio (`j3ref` below) and the electron drift (`pbc_drift` result), but carries NO nuclear
-    // Pulay (dAO/dR = 0), so `pbc_lnpsi_pulay` is untouched. The real twin of the complex
-    // `gfmc_ecp_nonlocal_force_complex` `batch_j3` channel.
-    batch_j3: Option<(&OrbData, &ArrayView2<f64>)>,
     fwd: Option<&crate::param_grad_el::GemFwd>,
     d_r: &mut Array2<f64>,
     d_re: &mut Array2<f64>,
@@ -3779,24 +3635,6 @@ fn ecp_nonlocal_force_pbc(
     let n_up = r_up.nrows();
     let n_e = n_up + r_dn.nrows();
     let n_atom = positions.nrows();
-    // Add the PURE leaf J3 electron drift onto a J3-less base drift (`pbc_drift` sees only the cart
-    // `j3`, None for these leaves). A no-op when `batch_j3` is None. dR-Pulay stays 0 (dAO/dR = 0).
-    let add_batch_drift = |du: Array2<f64>,
-                           dd: Array2<f64>,
-                           ru: &ArrayView2<f64>,
-                           rd: &ArrayView2<f64>|
-     -> (Array2<f64>, Array2<f64>) {
-        match batch_j3 {
-            None => (du, dd),
-            Some((orb, jm)) => {
-                let (j3u, j3d, _, _) =
-                    crate::jastrow_factor::compute_grads_and_laplacian_jastrow_three_body(
-                        orb, jm, ru, rd,
-                    );
-                (du + &j3u, dd + &j3d)
-            }
-        }
-    };
     let elec = |gi: usize| -> [f64; 3] {
         if gi < n_up {
             [r_up[[gi, 0]], r_up[[gi, 1]], r_up[[gi, 2]]]
@@ -3849,58 +3687,31 @@ fn ecp_nonlocal_force_pbc(
     // `compute_geminal_all_elements` home-cell-wraps the electron INTERNALLY (jqmc `compute_AOs`
     // convention), so a walker roamed far from the home cell does not underflow the det ratio.
     // Cache base determinant fields; each candidate is a single-electron rank-1 hop.
-    // `None` (composite PW / B-spline) => fall back to the per-candidate full recompute.
+    // `None` (composite PW / B-spline) => the per-candidate recompute: each candidate's
+    // determinant fields from the ratio-weighted inverse `N' = R G'^{-1}` off the base inverse
+    // (issue #1332, D3), as numerators (`R` times the field) weighted by the ratio-free weight.
     let mesh_fast = MeshDetFastPbc::new(
         gem, up_leaves, dn_leaves, cell, r_up, r_dn, n_atom, g_inv, fwd,
     );
-    // Base log-det anchor of the full-recompute det ratio (only without the rank-1 cache).
-    let (sd, ld) = if mesh_fast.is_none() {
-        det_sign_lnabs(&compute_geminal_all_elements(gem, r_up, r_dn).view())
-    } else {
-        (1.0, 0.0)
-    };
-    // The reflected-config VALUE ratio's J3 comes from EITHER a cart-lowerable `j3` OR a PURE
-    // PW/B-spline `batch_j3` leaf; both feed `jastrow_value_for_ratio` identically as `(&OrbData, &j_matrix)`.
-    let (j3o, j3m): (Option<&OrbData>, Option<Array2<f64>>) = match (j3, batch_j3) {
-        (Some(c), _) => (Some(c.orb), Some(c.jm.to_owned())),
-        (None, Some((o, m))) => (Some(o), Some(m.to_owned())),
-        (None, None) => (None, None),
-    };
-    let j3m_v = j3m.as_ref().map(|m| m.view());
-    let j3ref = j3m_v.as_ref().map(|m| (j3o.unwrap(), m));
+    // Base `(G, X)` of the recomputed candidates, built on first use.
+    let recompute_base = std::cell::OnceCell::new();
     // Cache base Jastrow fields (value / J3 coupling / Pulay /
     // drift anchors); each candidate's periodic Jastrow value/Pulay/drift becomes a
     // one-electron delta instead of a full `jastrow_value_for_ratio` + `grad_j3_wrt_r_pbc` +
-    // `grad_j3_wrt_r_e_pbc` recompute. `None` (DTN / MO-J3 / composite / B-spline) or
-    // `JQMC_RS_ECPF_SLOW=1` -> the full-recompute reference path below.
-    let has_j = jas.one_body.is_some()
-        || jas.two_body.is_some()
-        || jas.dtn.is_some()
-        || j3.is_some()
-        || batch_j3.is_some();
-    // A pure PW/B-spline `batch_j3` leaf (`j3 == None`) cannot use the one-electron Jastrow path:
-    // `MeshJasFastPbc::new` is passed the cart `j3` (None here) and would silently drop the batch
-    // J3 from its candidate value/Pulay/drift. Force the full-recompute reference path (which threads
-    // the batch J3 through `j3ref` / `add_batch_drift`) whenever a batch leaf is active.
-    let mesh_jas = if has_j && batch_j3.is_none() && std::env::var("JQMC_RS_ECPF_SLOW").is_err() {
+    // `grad_j3_wrt_r_e_pbc` recompute. Every periodic Jastrow leaf (J1/J2, DTN, pGTO J3)
+    // is covered, so there is no recompute route; `None` means no Jastrow.
+    let has_j =
+        jas.one_body.is_some() || jas.two_body.is_some() || jas.dtn.is_some() || j3.is_some();
+    let mesh_jas = has_j.then(|| {
         crate::timed!(
             "ecpf.jas_base_pbc",
             MeshJasFastPbc::new(jas, j3, cell, r_up, r_dn, n_atom)
         )
-    } else {
-        None
-    };
-    // Base jastrow value: ONLY the fallback per-candidate `exp(jnew - jd)` ratio needs
-    // it (the O(Ne^2*nao^2) periodic J3 bilinear); the one-electron path emits the
-    // ratio directly, so never pay it when the cache covers this configuration.
-    let jd = if mesh_jas.is_some() {
-        0.0
-    } else {
-        crate::coulomb_potential::jastrow_value_for_ratio(jas, j3ref, r_up, r_dn)
-    };
+        .expect("periodic ECP force: J3 leaf outside the one-electron mesh coverage (non-pGTO)")
+    });
     // base ln|Psi| gradients: full (det+J) and det-only (for the dltmove SP branch).
-    // The BASE config reuses `g_inv` (VMC observable, near-singular-stable); the
-    // moved-config mesh re-evals below stay fresh (a shifted electron -> new geminal).
+    // The BASE config reuses `g_inv` (VMC observable, near-singular-stable); a recomputed
+    // candidate takes `R G'^{-1}` off the base inverse (`recompute_base`).
     // The pure-pgto determinant part comes from the mesh cache's base fields (same
     // forward + pgto-grad tables, bit-identical), so only the Jastrow parts are added here.
     let (base_pulay_f, (base_du_f, base_dd_f)) =
@@ -3910,10 +3721,7 @@ fn ecp_nonlocal_force_pbc(
             // drift kernels of `pbc_lnpsi_pulay_from_det` / `pbc_drift_from_det`).
             Some((dp, du, dd)) => match mesh_jas.as_ref() {
                 Some(mj) => (dp + &mj.base_jp, (du + &mj.base_gju, dd + &mj.base_gjd)),
-                None => (
-                    pbc_lnpsi_pulay_from_det(dp, jas, j3, cell, n_atom, r_up, r_dn),
-                    pbc_drift_from_det(du, dd, jas, j3, cell, r_up, r_dn),
-                ),
+                None => (dp, (du, dd)),
             },
             None => (
                 pbc_lnpsi_pulay(
@@ -3922,13 +3730,15 @@ fn ecp_nonlocal_force_pbc(
                 pbc_drift(gem, jas, j3, up_leaves, dn_leaves, cell, r_up, r_dn, g_inv),
             ),
         };
-    let (base_du_f, base_dd_f) = add_batch_drift(base_du_f, base_dd_f, r_up, r_dn);
     let (base_pulay_d, base_du_d, base_dd_d) = if dltmove {
         // det-only base: the rank-1 mesh's cached base fields when available.
         match mesh_fast.as_ref().and_then(|m| m.base_pulay_drift()) {
             Some(b) => b,
             None => {
-                let p = pbc_lndet_pulay(gem, up_leaves, dn_leaves, cell, n_atom, r_up, r_dn, g_inv);
+                let (bar_up, bar_dn) = gem_value_bars_pbc(gem, r_up, r_dn, g_inv);
+                let p = pbc_lndet_pulay(
+                    gem, up_leaves, dn_leaves, cell, n_atom, r_up, r_dn, &bar_up, &bar_dn,
+                );
                 let (du, dd) = crate::param_grad_el::det_grad_field_gi(gem, r_up, r_dn, g_inv);
                 (p, du, dd)
             }
@@ -4013,7 +3823,7 @@ fn ecp_nonlocal_force_pbc(
                     dang_dri[d] =
                         aprime * (-uhat[d]) + acos * (g[d] / (nrm * dnv) + cosv * uhat[d] / nrm);
                 }
-                // Moved config -- only the fallback (full-recompute) branches consume it.
+                // Moved config -- only the recompute branches consume it.
                 let mk_mu_md = || {
                     let (mut mu, mut md) = (r_up.to_owned(), r_dn.to_owned());
                     if is_up {
@@ -4034,34 +3844,53 @@ fn ecp_nonlocal_force_pbc(
                 // (value ratio + Pulay/drift, base + delta) when `jas_res` is `Some`.
                 let jas_v = jas_res.as_ref().map(|jr| &jr[v]);
                 let fast = det_res.as_ref().map(|dr| &dr[v]);
-                let det_ratio = match fast {
-                    Some(fc) => fc.ratio,
-                    None => {
-                        let (mu, md) = mk_mu_md();
-                        let (sn, ln) = det_sign_lnabs(
-                            &compute_geminal_all_elements(gem, &mu.view(), &md.view()).view(),
-                        );
-                        sn * sd * (ln - ld).exp()
-                    }
+                // Recomputed candidate: the moved configuration, its ratio and `N' = R G'^{-1}`.
+                let recompute = || {
+                    let (mu, md) = mk_mu_md();
+                    let base = recompute_base.get_or_init(|| {
+                        crate::determinant::moved_numerator_base(gem, r_up, r_dn, g_inv)
+                    });
+                    let (r, num) = crate::determinant::moved_ratio_weighted_inverse(
+                        gem,
+                        base,
+                        &mu.view(),
+                        &md.view(),
+                        is_up,
+                        li,
+                    );
+                    (mu, md, r, num)
+                };
+                let mut moved = fast.is_none().then(recompute);
+                let det_ratio = match (fast, moved.as_ref()) {
+                    (Some(fc), _) => fc.ratio,
+                    (None, Some((_, _, r, _))) => *r,
+                    (None, None) => unreachable!("candidate without determinant fields"),
                 };
                 let jr = match jas_v {
                     Some((jr, _, _, _)) => *jr,
-                    None => {
-                        let (mu, md) = mk_mu_md();
-                        (crate::coulomb_potential::jastrow_value_for_ratio(
-                            jas,
-                            j3ref,
-                            &mu.view(),
-                            &md.view(),
-                        ) - jd)
-                            .exp()
-                    }
+                    None => 1.0,
                 };
                 let det_amp = ang * det_ratio;
                 // tmove -> full ratio; dltmove -> det-only (SP, det_amp>=0) / full (FN)
                 let use_full = !dltmove || det_amp < 0.0;
-                let ratio = if use_full { det_ratio * jr } else { det_ratio };
+                let jfac = if use_full { jr } else { 1.0 };
+                let ratio = det_ratio * jfac;
                 let coeff = ang * ratio;
+                // A det-only (SP) rank-1 candidate without its bar deltas is recomputed too.
+                if moved.is_none()
+                    && !use_full
+                    && !fast.is_some_and(|fc| fc.d_bars.is_some() || det_grp.is_some())
+                {
+                    moved = Some(recompute());
+                }
+                // Weight of the mesh fields and factor of their base: the rank-1 candidate's
+                // fields are ratio-free, weighted by `coeff`; a recomputed candidate's fields
+                // are numerators (its ratio `r` times the field), weighted by the ratio-free
+                // `ang * jfac` against `r` times the base.
+                let (scale, base_f) = match moved.as_ref() {
+                    None => (coeff, 1.0),
+                    Some((_, _, r, _)) => (ang * jfac, *r),
+                };
                 if let (Some(fc), Some(_)) = (fast, det_grp.as_ref()) {
                     betas[v] = coeff / fc.ratio;
                 }
@@ -4078,92 +3907,64 @@ fn ecp_nonlocal_force_pbc(
                 let (pm, dmu, dmd, base_pulay, base_du, base_dd) = if use_full {
                     match fast.map(|fc| (fc.ratio, &fc.pulay, &fc.du, &fc.dd)) {
                         Some((_, pm_det, dmu_det, dmd_det)) => {
-                            // Determinant (rank-1) plus Jastrow: the one-electron update (base + delta)
-                            // when covered, else the full periodic recompute.
-                            if let Some((_, pj, gu, gd)) = jas_v {
-                                let pm = pm_det + pj;
-                                let dmu = dmu_det + gu;
-                                let dmd = dmd_det + gd;
-                                (pm, dmu, dmd, &base_pulay_f, &base_du_f, &base_dd_f)
-                            } else {
-                                let (mu, md) = mk_mu_md();
-                                let mut pm = pm_det.clone();
-                                if let Some(j1) = &jas.one_body {
-                                    pm += &grad_j1_wrt_r_pbc(j1, &mu.view(), &md.view());
+                            // Determinant (rank-1) plus Jastrow: the one-electron update (base + delta).
+                            match jas_v {
+                                Some((_, pj, gu, gd)) => {
+                                    let pm = pm_det + pj;
+                                    let dmu = dmu_det + gu;
+                                    let dmd = dmd_det + gd;
+                                    (pm, dmu, dmd, &base_pulay_f, &base_du_f, &base_dd_f)
                                 }
-                                if let Some(c) = j3 {
-                                    pm += &crate::forces_pbc::grad_j3_wrt_r_pbc(
-                                        c.cart_j3,
-                                        &c.t_mol.to_owned(),
-                                        &c.jm,
-                                        &mu.view(),
-                                        &md.view(),
-                                        c.home,
-                                        n_atom,
-                                        cell,
-                                        c.pw,
-                                        c.gto_first,
-                                    );
-                                }
-                                if let Some(d) = &jas.dtn {
-                                    pm += &crate::forces_dtn::grad_j_dtn_wrt_r_atom(
-                                        d,
-                                        &mu.view(),
-                                        &md.view(),
-                                    );
-                                }
-                                let (mut gju, mut gjd) =
-                                    jastrow_grads(Some(jas), None, None, &mu.view(), &md.view());
-                                if let Some(c) = j3 {
-                                    let (j3u, j3d) = crate::forces_pbc::grad_j3_wrt_r_e_pbc(
-                                        c.cart_j3,
-                                        &c.t_mol.to_owned(),
-                                        &c.jm,
-                                        &mu.view(),
-                                        &md.view(),
-                                        cell,
-                                        c.pw,
-                                        c.gto_first,
-                                    );
-                                    gju = gju + j3u;
-                                    gjd = gjd + j3d;
-                                }
-                                let dmu = dmu_det + &gju;
-                                let dmd = dmd_det + &gjd;
-                                // A PURE PW/B-spline `batch_j3` leaf (j3 == None here) still contributes
-                                // its electron drift (dR-Pulay is 0); mesh_jas was disabled so this
-                                // full-Jastrow-recompute branch owns the batch add.
-                                let (dmu, dmd) = add_batch_drift(dmu, dmd, &mu.view(), &md.view());
-                                (pm, dmu, dmd, &base_pulay_f, &base_du_f, &base_dd_f)
+                                None => (
+                                    pm_det.clone(),
+                                    dmu_det.clone(),
+                                    dmd_det.clone(),
+                                    &base_pulay_f,
+                                    &base_du_f,
+                                    &base_dd_f,
+                                ),
                             }
                         }
                         None => {
-                            let (mu, md) = mk_mu_md();
-                            let pm = pbc_lnpsi_pulay(
+                            // Numerators: the determinant fields at `N'` plus `r` times the
+                            // Jastrow fields.
+                            let (mu, md, r, num) = moved.as_ref().unwrap();
+                            let (p_det, du_det, dd_det) = pbc_lndet_pulay_drift(
                                 gem,
-                                jas,
-                                j3,
                                 up_leaves,
                                 dn_leaves,
                                 cell,
                                 n_atom,
                                 &mu.view(),
                                 &md.view(),
-                                None,
+                                Some(&num.view()),
                             );
-                            let (dmu, dmd) = pbc_drift(
-                                gem,
+                            let pj = pbc_lnpsi_pulay_from_det(
+                                Array2::zeros((n_atom, 3)),
                                 jas,
                                 j3,
-                                up_leaves,
-                                dn_leaves,
+                                cell,
+                                n_atom,
+                                &mu.view(),
+                                &md.view(),
+                            );
+                            let (gju, gjd) = pbc_drift_from_det(
+                                Array2::zeros((n_up, 3)),
+                                Array2::zeros((n_e - n_up, 3)),
+                                jas,
+                                j3,
                                 cell,
                                 &mu.view(),
                                 &md.view(),
-                                None,
                             );
-                            let (dmu, dmd) = add_batch_drift(dmu, dmd, &mu.view(), &md.view());
-                            (pm, dmu, dmd, &base_pulay_f, &base_du_f, &base_dd_f)
+                            (
+                                p_det + &(pj * *r),
+                                du_det + &(gju * *r),
+                                dd_det + &(gjd * *r),
+                                &base_pulay_f,
+                                &base_du_f,
+                                &base_dd_f,
+                            )
                         }
                     }
                 } else if let Some(fc) = fast.filter(|fc| fc.d_bars.is_some() || det_grp.is_some())
@@ -4177,8 +3978,13 @@ fn ecp_nonlocal_force_pbc(
                         &base_du_d,
                         &base_dd_d,
                     )
-                } else {
-                    let (mu, md) = mk_mu_md();
+                } else if let Some((mu, md, _, num)) = moved.as_ref() {
+                    // det-only (SP) recomputed candidate: the determinant numerators at `N'`,
+                    // its Pulay and drift from ONE geminal forward. A candidate is recomputed
+                    // only for B-spline or composite orbitals, whose screens are exact, so
+                    // these are the bars `gem_value_bars_pbc` forms.
+                    let f = gem_forward_gi(gem, &mu.view(), &md.view(), Some(&num.view()));
+                    let bar_dn = f.gq.slice(numpy::ndarray::s![0..f.n_dn, ..]).t().to_owned();
                     let pm = pbc_lndet_pulay(
                         gem,
                         up_leaves,
@@ -4187,10 +3993,13 @@ fn ecp_nonlocal_force_pbc(
                         n_atom,
                         &mu.view(),
                         &md.view(),
-                        None,
+                        &f.wg,
+                        &bar_dn,
                     );
-                    let (dmu, dmd) = det_grad_field(gem, &mu.view(), &md.view());
+                    let (dmu, dmd) = crate::param_grad_el::det_grad_field_from_fwd(&f);
                     (pm, dmu, dmd, &base_pulay_d, &base_du_d, &base_dd_d)
+                } else {
+                    unreachable!("det-only rank-1 candidate without its fields")
                 };
                 let drift_mesh = |ee: usize, c: usize| -> f64 {
                     if ee < n_up {
@@ -4214,21 +4023,23 @@ fn ecp_nonlocal_force_pbc(
                 for ee in 0..n_e {
                     if ee == gi {
                         for d in 0..3 {
-                            d_re[[gi, d]] += coeff * (-dm_dot_g * uhat[d] - drift_base(gi, d));
+                            d_re[[gi, d]] +=
+                                scale * (-dm_dot_g * uhat[d] - base_f * drift_base(gi, d));
                         }
                     } else {
                         for d in 0..3 {
-                            d_re[[ee, d]] += coeff * (drift_mesh(ee, d) - drift_base(ee, d));
+                            d_re[[ee, d]] +=
+                                scale * (drift_mesh(ee, d) - base_f * drift_base(ee, d));
                         }
                     }
                 }
                 for ib in 0..n_atom {
                     for c in 0..3 {
-                        let mut val = pm[[ib, c]] - base_pulay[[ib, c]];
+                        let mut val = pm[[ib, c]] - base_f * base_pulay[[ib, c]];
                         if ib == ia {
                             val += drift_mesh(gi, c) + dm_dot_g * uhat[c];
                         }
-                        d_r[[ib, c]] += coeff * val;
+                        d_r[[ib, c]] += scale * val;
                     }
                 }
             }
@@ -4279,36 +4090,37 @@ fn pw_det_egrad_side(
     r: &ArrayView2<f64>,
     out: &mut Array2<f64>,
 ) {
-    let pw = match &orb.pw {
-        Some(p) => p,
-        None => return,
-    };
-    let c_pw_owned = orb.pw_coeff_block();
-    let c_pw = c_pw_owned.view();
-    // MO-rank cotangents -> PW-rank
-    let cm_orb = c_pw.t().dot(bar_orb);
-    let cm_lap = c_pw.t().dot(bar_lap);
-    let cm_gou = [
-        c_pw.t().dot(&bar_gou[0]),
-        c_pw.t().dot(&bar_gou[1]),
-        c_pw.t().dot(&bar_gou[2]),
-    ];
-    let n_e = r.nrows();
-    for e in 0..n_e {
-        let (re0, re1, re2) = (r[[e, 0]], r[[e, 1]], r[[e, 2]]);
-        for k in 0..pw.num_ao {
-            let (gk0, gk1, gk2) = (pw.gx[k], pw.gy[k], pw.gz[k]);
-            let theta = gk0 * re0 + gk1 * re1 + gk2 * re2 - pw.phase[k];
-            let (s, cth) = theta.sin_cos();
-            let g2 = pw.g2[k];
-            let orb_k = cm_orb[[k, e]];
-            let lap_k = cm_lap[[k, e]];
-            let gou_dot =
-                cm_gou[0][[k, e]] * gk0 + cm_gou[1][[k, e]] * gk1 + cm_gou[2][[k, e]] * gk2;
-            let gk = [gk0, gk1, gk2];
-            for d in 0..3 {
-                out[[e, d]] +=
-                    (-s * gk[d]) * orb_k + (g2 * s * gk[d]) * lap_k - gou_dot * cth * gk[d];
+    for (child, pw) in orb.pw_children() {
+        let c_pw_owned = orb.child_coeff_block(child);
+        let c_pw = c_pw_owned
+            .as_ref()
+            .expect("PW composite coefficient block")
+            .view();
+        // MO-rank cotangents -> PW-rank
+        let cm_orb = c_pw.t().dot(bar_orb);
+        let cm_lap = c_pw.t().dot(bar_lap);
+        let cm_gou = [
+            c_pw.t().dot(&bar_gou[0]),
+            c_pw.t().dot(&bar_gou[1]),
+            c_pw.t().dot(&bar_gou[2]),
+        ];
+        let n_e = r.nrows();
+        for e in 0..n_e {
+            let (re0, re1, re2) = (r[[e, 0]], r[[e, 1]], r[[e, 2]]);
+            for k in 0..pw.num_ao {
+                let (gk0, gk1, gk2) = (pw.gx[k], pw.gy[k], pw.gz[k]);
+                let theta = gk0 * re0 + gk1 * re1 + gk2 * re2 - pw.phase[k];
+                let (s, cth) = theta.sin_cos();
+                let g2 = pw.g2[k];
+                let orb_k = cm_orb[[k, e]];
+                let lap_k = cm_lap[[k, e]];
+                let gou_dot =
+                    cm_gou[0][[k, e]] * gk0 + cm_gou[1][[k, e]] * gk1 + cm_gou[2][[k, e]] * gk2;
+                let gk = [gk0, gk1, gk2];
+                for d in 0..3 {
+                    out[[e, d]] +=
+                        (-s * gk[d]) * orb_k + (g2 * s * gk[d]) * lap_k - gou_dot * cth * gk[d];
+                }
             }
         }
     }
@@ -4330,7 +4142,6 @@ pub(crate) fn pbc_kinetic_withj_grads(
     r_dn: &ArrayView2<f64>,
     w: Option<&[f64]>,
     g_inv: Option<&ArrayView2<f64>>,
-    batch_j3: Option<(&OrbData, &ArrayView2<f64>)>,
     // The base geminal forward when the caller already has it ([`gem_forward_pbc`]).
     fwd: Option<&crate::param_grad_el::GemFwd>,
 ) -> (Array2<f64>, Array2<f64>) {
@@ -4345,14 +4156,11 @@ pub(crate) fn pbc_kinetic_withj_grads(
         }
     };
     // The J3 drift must ride the FULL drift (det cotangents + `cotm`) so its cross terms with the
-    // J1/J2/det kinetic force are captured -- for a cart J3 via `c.orb`, for a PURE PW/B-spline J3
-    // via `batch_j3` (its cart force/kinetic self-term is served by `j3_leaf_egrad_side` below,
-    // NOT the cart `j3_pbc_egrad_side`).
+    // J1/J2/det kinetic force are captured (cart J3 via `c.orb`).
     // det cotangents with the full Jastrow drift incl J3 (bar_gou != 0 for withJ)
-    let (gj_up, gj_dn) = match (j3, batch_j3) {
-        (Some(c), _) => jastrow_grads(Some(jas), Some(c.orb), Some(&c.jm), r_up, r_dn),
-        (None, Some((o, m))) => jastrow_grads(Some(jas), Some(o), Some(m), r_up, r_dn),
-        (None, None) => jastrow_grads(Some(jas), None, None, r_up, r_dn),
+    let (gj_up, gj_dn) = match j3 {
+        Some(c) => jastrow_grads(Some(jas), Some(c.orb), Some(&c.jm), r_up, r_dn),
+        None => jastrow_grads(Some(jas), None, None, r_up, r_dn),
     };
     let (w_up, w_dn) = match w {
         None => (None, None),
@@ -4405,8 +4213,8 @@ pub(crate) fn pbc_kinetic_withj_grads(
     // B-spline geminal: the nuclear det side is 0 (dAO/dR = 0, empty pgto leaves), but the
     // electron-axis kinetic force is nonzero (the electron moves through the fixed grid).
     // Project through the B-spline MO SUB-block (composite-aware; see pbc_kinetic_det_grads).
-    if let Some(bs) = &gem.orb_up.bspline {
-        let bmo = gem.orb_up.bspline_mo_block();
+    for (child, bs) in gem.orb_up.bspline_children() {
+        let bmo = gem.orb_up.child_coeff_block(child);
         bspline_det_egrad_side(
             bs,
             bmo.as_ref(),
@@ -4417,8 +4225,8 @@ pub(crate) fn pbc_kinetic_withj_grads(
             &mut e_up,
         );
     }
-    if let Some(bs) = &gem.orb_dn.bspline {
-        let bmo = gem.orb_dn.bspline_mo_block();
+    for (child, bs) in gem.orb_dn.bspline_children() {
+        let bmo = gem.orb_dn.child_coeff_block(child);
         bspline_det_egrad_side(
             bs,
             bmo.as_ref(),
@@ -4476,260 +4284,7 @@ pub(crate) fn pbc_kinetic_withj_grads(
     let (jr, jre) = pbc_jastrow_kinetic_grads(jas, j3, &cotm, r_up, r_dn, cell, n_atom, w);
     d_r += &jr;
     d_re += &jre;
-    // PURE PW/B-spline J3 kinetic SELF force (electron axis; the cart `pbc_jastrow_kinetic_grads`
-    // J3 block is inactive here since `j3 == None`). The nuclear (dR) self side is 0 (dAO/dR = 0);
-    // the J3 dR contribution already rode `cotm` into the J1/J2/det kinetic force above.
-    if let Some((orb, jm)) = batch_j3 {
-        j3_leaf_egrad_side(orb, jm, r_up, r_dn, &cotm, w, &mut d_re);
-    }
     (d_r, d_re)
-}
-
-/// J3 kinetic ELECTRON force `dT_J3/dr` (accumulate into `dt (Ne,3)`) for a PURE PW / B-spline
-/// J3 leaf -- the leaf-owning analog of the cart [`crate::forces_pbc::j3_pbc_egrad_side`].
-///
-/// The J3 bilinear coefficient cotangents (`bcoef`/`bgo`/`blo`, and the `bar_a` M-contraction +
-/// cross-spin `bar_s`) are LEAF-INDEPENDENT: they are built from the J3 orbital VALUE/GRAD/LAP
-/// (`orb_value_grad_lap`, the same evaluator the determinant kinetic path and the J3 drift use)
-/// and the full drift `cot = gJ + gD`. The leaf's second-derivative fields (grad AO,
-/// grad(grad AO)=Hessian, grad(grad^2 AO)=gradlap) are supplied by the SAME
-/// [`bspline_det_egrad_side`] / [`pw_det_egrad_side`] the determinant kinetic force uses -- the
-/// final contraction is identical (`bar_orb.gradAO + bar_lap.grad(grad^2AO) + bar_gou.grad(gradAO)`),
-/// so no new second-derivative math is written; `bar_orb = bar_a + bar_s`, `bar_lap = blo`,
-/// `bar_gou = bgo`. The NUCLEAR (dR) side is 0 for these atom-center-free leaves (dAO/dR = 0);
-/// the J3 dR contribution rides the J1/J2/det cross terms via the full drift `cot` in the caller.
-/// `w` = S' mask (None => 1). NB: the electron coordinate is home-cell WRAPPED (matching
-/// `compute_grads_and_laplacian_jastrow_three_body`) so `orb_value_grad_lap` and the leaf
-/// egrad fields see the SAME in-cell coordinate.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn j3_leaf_egrad_side(
-    orb: &OrbData,
-    j_matrix: &ArrayView2<f64>,
-    r_up: &ArrayView2<f64>,
-    r_dn: &ArrayView2<f64>,
-    cot: &Array2<f64>,
-    w: Option<&[f64]>,
-    dt: &mut Array2<f64>,
-) {
-    use numpy::ndarray::{Array1, Axis};
-    let ruw = orb.wrap_electrons(r_up).unwrap_or_else(|| r_up.to_owned());
-    let rdw = orb.wrap_electrons(r_dn).unwrap_or_else(|| r_dn.to_owned());
-    let (ru, rd) = (ruw.view(), rdw.view());
-    let (a_up, gxu, gyu, gzu, lo_u) = crate::determinant::orb_value_grad_lap(orb, &ru);
-    let (a_dn, gxd, gyd, gzd, lo_d) = crate::determinant::orb_value_grad_lap(orb, &rd);
-    let go_u = [gxu, gyu, gzu];
-    let go_d = [gxd, gyd, gzd];
-    let orb_n = a_up.nrows();
-    let n_up = a_up.ncols();
-    let n_dn = a_dn.ncols();
-    let ku = crate::forces_pbc::k_strict_lower(n_up);
-    let kd = crate::forces_pbc::k_strict_lower(n_dn);
-    let m = j_matrix.slice(numpy::ndarray::s![.., 0..orb_n]).to_owned();
-    let j1col = j_matrix.column(orb_n).to_owned();
-    let s_up = a_up.sum_axis(Axis(1));
-    let s_dn = a_dn.sum_axis(Axis(1));
-    let m_s_dn = m.dot(&s_dn);
-    let mt_s_up = m.t().dot(&s_up);
-    let mk = |a: &Array2<f64>, k: &Array2<f64>, cross: &Array1<f64>| -> Array2<f64> {
-        let mut g = m.dot(a).dot(k) + m.t().dot(a).dot(&k.t());
-        let nc = a.ncols();
-        for p in 0..orb_n {
-            for c in 0..nc {
-                g[[p, c]] += j1col[p] + cross[p];
-            }
-        }
-        g
-    };
-    let coef_up = mk(&a_up, &ku, &m_s_dn);
-    let coef_dn = mk(&a_dn, &kd, &mt_s_up);
-    let side = |coef: &Array2<f64>,
-                go: &[Array2<f64>; 3],
-                lo: &Array2<f64>,
-                off: usize|
-     -> (Array2<f64>, [Array2<f64>; 3], Array2<f64>) {
-        let nc = coef.ncols();
-        let mut bcoef = Array2::<f64>::zeros((orb_n, nc));
-        let mut bgo = [
-            Array2::<f64>::zeros((orb_n, nc)),
-            Array2::<f64>::zeros((orb_n, nc)),
-            Array2::<f64>::zeros((orb_n, nc)),
-        ];
-        let mut blo = Array2::<f64>::zeros((orb_n, nc));
-        for a in 0..orb_n {
-            for k in 0..nc {
-                let wk = w.map_or(1.0, |w| w[off + k]);
-                let mut acc = 0.0;
-                for d in 0..3 {
-                    acc += cot[[off + k, d]] * go[d][[a, k]];
-                    bgo[d][[a, k]] = -wk * cot[[off + k, d]] * coef[[a, k]];
-                }
-                bcoef[[a, k]] = wk * (-0.5 * lo[[a, k]] - acc);
-                blo[[a, k]] = -0.5 * wk * coef[[a, k]];
-            }
-        }
-        (bcoef, bgo, blo)
-    };
-    let (bcoef_u, bgo_u, blo_u) = side(&coef_up, &go_u, &lo_u, 0);
-    let (bcoef_d, bgo_d, blo_d) = side(&coef_dn, &go_d, &lo_d, n_up);
-    // bar_a (value-cotangent, M-contracted) + cross-spin row-sum bar_s, both AT ORBITAL RANK.
-    let mut bar_orb_u = m.t().dot(&bcoef_u).dot(&ku.t()) + m.dot(&bcoef_u).dot(&ku);
-    let mut bar_orb_d = m.t().dot(&bcoef_d).dot(&kd.t()) + m.dot(&bcoef_d).dot(&kd);
-    let bar_s_dn = m.t().dot(&bcoef_u.sum_axis(Axis(1))); // up bcoef -> dn electrons
-    let bar_s_up = m.dot(&bcoef_d.sum_axis(Axis(1))); // dn bcoef -> up electrons
-    for a in 0..orb_n {
-        for k in 0..n_up {
-            bar_orb_u[[a, k]] += bar_s_up[a];
-        }
-        for k in 0..n_dn {
-            bar_orb_d[[a, k]] += bar_s_dn[a];
-        }
-    }
-    // Delegate the grad / Hessian / gradlap field contraction to the SAME leaf egrad kernels the
-    // determinant kinetic force uses (bar_orb=grad, bar_lap=gradlap, bar_gou=Hessian).
-    let mut e_up = Array2::<f64>::zeros((n_up, 3));
-    let mut e_dn = Array2::<f64>::zeros((n_dn, 3));
-    if let Some(bs) = &orb.bspline {
-        let bmo = orb.bspline_mo_block();
-        bspline_det_egrad_side(
-            bs,
-            bmo.as_ref(),
-            &bar_orb_u,
-            &blo_u,
-            Some(&bgo_u),
-            &ru,
-            &mut e_up,
-        );
-        bspline_det_egrad_side(
-            bs,
-            bmo.as_ref(),
-            &bar_orb_d,
-            &blo_d,
-            Some(&bgo_d),
-            &rd,
-            &mut e_dn,
-        );
-    }
-    if orb.pw.is_some() {
-        pw_det_egrad_side(orb, &bar_orb_u, &blo_u, &bgo_u, &ru, &mut e_up);
-        pw_det_egrad_side(orb, &bar_orb_d, &blo_d, &bgo_d, &rd, &mut e_dn);
-    }
-    for e in 0..n_up {
-        for d in 0..3 {
-            dt[[e, d]] += e_up[[e, d]];
-        }
-    }
-    for e in 0..n_dn {
-        for d in 0..3 {
-            dt[[n_up + e, d]] += e_dn[[e, d]];
-        }
-    }
-}
-
-/// J3 kinetic STRAIN `dT_J3/deps` (3x3, accumulate into `out`) for a PURE PW / B-spline J3 leaf --
-/// the leaf-owning analog of the cart [`crate::stress_pbc::j3_pbc_kstress_w`].
-///
-/// The J3 bilinear cotangents (`bgo` = gou/gradient field cotangent, `blo` = lap field cotangent)
-/// are LEAF-INDEPENDENT: `coef = dJ3/dA` from the orbital VALUE (`orb.compute`) and the drift
-/// `bg = -(gJ+gD)`, exactly as `j3_pbc_kstress_w`. The **value** field-strain (`bar_a`) is 0 for
-/// these leaves (the PW/B-spline AO value is affine-strain-invariant -- fractional coords fixed),
-/// so ONLY the lap + gou metric responses survive; those are supplied by the SAME
-/// [`crate::stress_pbc::bspline_kstress_side`] / [`crate::stress_pbc::pw_lap_stress`]+
-/// [`crate::stress_pbc::pw_gou_stress`] the determinant kinetic stress uses (no new strain math).
-/// `w` = S' mask (None => 1). Electron coords home-cell WRAPPED (value convention).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn j3_leaf_kstress_side(
-    orb: &OrbData,
-    j_matrix: &ArrayView2<f64>,
-    r_up: &ArrayView2<f64>,
-    r_dn: &ArrayView2<f64>,
-    bg_up: &Array2<f64>,
-    bg_dn: &Array2<f64>,
-    w: Option<&[f64]>,
-    out: &mut Array2<f64>,
-) {
-    use numpy::ndarray::{Array1, Axis};
-    let ruw = orb.wrap_electrons(r_up).unwrap_or_else(|| r_up.to_owned());
-    let rdw = orb.wrap_electrons(r_dn).unwrap_or_else(|| r_dn.to_owned());
-    let (ru, rd) = (ruw.view(), rdw.view());
-    let a_up = orb.compute(&ru);
-    let a_dn = orb.compute(&rd);
-    let orb_n = a_up.nrows();
-    let n_up = a_up.ncols();
-    let n_dn = a_dn.ncols();
-    let ku = crate::forces_pbc::k_strict_lower(n_up);
-    let kd = crate::forces_pbc::k_strict_lower(n_dn);
-    let m = j_matrix.slice(numpy::ndarray::s![.., 0..orb_n]).to_owned();
-    let j1col = j_matrix.column(orb_n).to_owned();
-    let s_up = a_up.sum_axis(Axis(1));
-    let s_dn = a_dn.sum_axis(Axis(1));
-    let m_s_dn = m.dot(&s_dn);
-    let mt_s_up = m.t().dot(&s_up);
-    let coef = |a: &Array2<f64>, k: &Array2<f64>, cross: &Array1<f64>| -> Array2<f64> {
-        let mut g = m.dot(a).dot(k) + m.t().dot(a).dot(&k.t());
-        let nc = a.ncols();
-        for p in 0..orb_n {
-            for c in 0..nc {
-                g[[p, c]] += j1col[p] + cross[p];
-            }
-        }
-        g
-    };
-    let coef_up = coef(&a_up, &ku, &m_s_dn);
-    let coef_dn = coef(&a_dn, &kd, &mt_s_up);
-    // Kinetic strain cotangents (bar_a value term = 0 for affine-invariant PW/B-spline value):
-    // bgo = w * bg * coef (gou field), blo = -0.5 * w * coef (lap field).
-    let side =
-        |coef: &Array2<f64>, bg: &Array2<f64>, off: usize| -> ([Array2<f64>; 3], Array2<f64>) {
-            let nc = coef.ncols();
-            let mut bgo = [
-                Array2::<f64>::zeros((orb_n, nc)),
-                Array2::<f64>::zeros((orb_n, nc)),
-                Array2::<f64>::zeros((orb_n, nc)),
-            ];
-            let mut blo = Array2::<f64>::zeros((orb_n, nc));
-            for a in 0..orb_n {
-                for k in 0..nc {
-                    let wk = w.map_or(1.0, |v| v[off + k]);
-                    for d in 0..3 {
-                        bgo[d][[a, k]] = wk * bg[[k, d]] * coef[[a, k]];
-                    }
-                    blo[[a, k]] = wk * (-0.5) * coef[[a, k]];
-                }
-            }
-            (bgo, blo)
-        };
-    let (bgo_u, blo_u) = side(&coef_up, bg_up, 0);
-    let (bgo_d, blo_d) = side(&coef_dn, bg_dn, n_up);
-    if orb.bspline.is_some() {
-        crate::stress_pbc::bspline_kstress_side(orb, &blo_u, Some(&bgo_u), &ru, out);
-        crate::stress_pbc::bspline_kstress_side(orb, &blo_d, Some(&bgo_d), &rd, out);
-    }
-    if let Some(pw) = &orb.pw {
-        let c_pw = orb.pw_coeff_block();
-        let cpw = c_pw.view();
-        crate::stress_pbc::pw_lap_stress(pw, &cpw.t().dot(&blo_u), &ru, out);
-        crate::stress_pbc::pw_gou_stress(
-            pw,
-            &[
-                cpw.t().dot(&bgo_u[0]),
-                cpw.t().dot(&bgo_u[1]),
-                cpw.t().dot(&bgo_u[2]),
-            ],
-            &ru,
-            out,
-        );
-        crate::stress_pbc::pw_lap_stress(pw, &cpw.t().dot(&blo_d), &rd, out);
-        crate::stress_pbc::pw_gou_stress(
-            pw,
-            &[
-                cpw.t().dot(&bgo_d[0]),
-                cpw.t().dot(&bgo_d[1]),
-                cpw.t().dot(&bgo_d[2]),
-            ],
-            &rd,
-            out,
-        );
-    }
 }
 
 /// Jastrow-side periodic kinetic force `(d(Sum_e w_e*kc^J_e)/dR (n_atom,3), d/dr (n_e,3))` from a
@@ -4884,8 +4439,6 @@ pub(crate) fn pbc_jastrow_kinetic_grads(
             cell,
             c.home,
             w,
-            c.pw,
-            c.gto_first,
             &mut d_r,
         );
         crate::forces_pbc::j3_pbc_egrad_side(
@@ -4897,8 +4450,6 @@ pub(crate) fn pbc_jastrow_kinetic_grads(
             cotm,
             w,
             cell,
-            c.pw,
-            c.gto_first,
             &mut d_re,
         );
     }
@@ -5120,11 +4671,9 @@ impl From<crate::param_grad_el::GemFwd> for MeshFwd {
 /// standalone value-only tables that inverse is maintained from.  Without one,
 /// G and its fresh inverse come from the fused value/grad/lap value table, the
 /// same table the kinetic forward (`gem_forward_gi`) inverts: the base drift
-/// contracts G^{-1} with the fp64 AO gradient tables (`MeshBase`), and in mixed
-/// precision the standalone value kernel (fp32 arithmetic) would describe a
-/// different geminal matrix (jqmc `determinant._orbital_value_grad_lap_tables`,
-/// #681).  Both value tables are fp32-rounded in mixed; only the arithmetic that
-/// produced them differs.  No MO gradient table is formed.
+/// contracts G^{-1} with the fp64 AO gradient tables (`MeshBase`)
+/// (jqmc `determinant._orbital_value_grad_lap_tables`, #681).
+/// No MO gradient table is formed.
 fn gem_forward_mesh_gi(
     gem: &GeminalData,
     r_up: &ArrayView2<f64>,
@@ -5133,7 +4682,10 @@ fn gem_forward_mesh_gi(
 ) -> MeshFwd {
     let fused_value = |orb: &OrbData, r: &ArrayView2<f64>| -> Array2<f64> {
         // Molecular pure-gto leaves only (asserted by `MeshDetFast::new_with_forward`).
-        let av = crate::atomic_orbital::compute_aos_fused_value(&orb.aos, r);
+        let av = crate::atomic_orbital::compute_aos_fused_value(
+            orb.sole_gto().expect("molecular GTO mesh path"),
+            r,
+        );
         match &orb.mo_coefficients {
             None => av,
             Some(c) => crate::determinant::matmul(&c.view(), &av.view()),
@@ -5814,14 +5366,14 @@ impl<'a> MeshDetFast<'a> {
         shared: Option<MeshDetShared>,
     ) -> Self {
         assert!(
-            gem.orb_up.pw.is_none()
-                && gem.orb_up.bspline.is_none()
-                && gem.orb_dn.pw.is_none()
-                && gem.orb_dn.bspline.is_none()
-                && forward_gem.orb_up.pw.is_none()
-                && forward_gem.orb_up.bspline.is_none()
-                && forward_gem.orb_dn.pw.is_none()
-                && forward_gem.orb_dn.bspline.is_none(),
+            !gem.orb_up.has_pw()
+                && !gem.orb_up.has_bspline()
+                && !gem.orb_dn.has_pw()
+                && !gem.orb_dn.has_bspline()
+                && !forward_gem.orb_up.has_pw()
+                && !forward_gem.orb_up.has_bspline()
+                && !forward_gem.orb_dn.has_pw()
+                && !forward_gem.orb_dn.has_bspline(),
             "MeshDetFast: molecular pure-gto orbitals required"
         );
         let (f, ga_up, ga_dn, pre) = match shared {
@@ -5841,8 +5393,14 @@ impl<'a> MeshDetFast<'a> {
                 let (ga_up, ga_dn) = crate::timed!(
                     "db.ao_grad",
                     (
-                        ao_grad(&gem.orb_up.aos, r_up),
-                        ao_grad(&gem.orb_dn.aos, r_dn)
+                        ao_grad(
+                            gem.orb_up.sole_gto().expect("molecular GTO mesh path"),
+                            r_up
+                        ),
+                        ao_grad(
+                            gem.orb_dn.sole_gto().expect("molecular GTO mesh path"),
+                            r_dn
+                        )
                     )
                 );
                 (f, ga_up, ga_dn, None)
@@ -5925,18 +5483,18 @@ impl<'a> MeshDetFast<'a> {
         // exact zeros) are stored; `rows` maps them to AO indices.
         let (rows, ao, ga1) = crate::timed!(
             "dc.ao_eval",
-            if screen && same && mol_cart_screen_leaf(&value_orb.aos) {
-                let t = crate::ao_cart_deriv::ao_val_grad_mesh_screened(
-                    &value_orb.aos,
-                    &r.view(),
-                    prim_cut,
-                );
+            if screen && same && value_orb.sole_gto().is_some_and(mol_cart_screen_leaf) {
+                let aos = value_orb.sole_gto().expect("screened GTO mesh path");
+                let t = crate::ao_cart_deriv::ao_val_grad_mesh_screened(aos, &r.view(), prim_cut);
                 (Some(t.rows), t.val, t.grad)
             } else {
                 (
                     None,
                     value_orb.eval_aos(&r.view()), // (num_ao, nv)
-                    crate::ao_cart_deriv::ao_grad_fused(&deriv_orb.aos, &r.view()),
+                    crate::ao_cart_deriv::ao_grad_fused(
+                        deriv_orb.sole_gto().expect("GTO derivative mesh path"),
+                        &r.view(),
+                    ),
                 )
             }
         );
@@ -5945,7 +5503,10 @@ impl<'a> MeshDetFast<'a> {
         let gao = if same {
             &ga1
         } else {
-            let (gx, gy, gz) = crate::atomic_orbital::compute_aos_grad(&value_orb.aos, &r.view());
+            let (gx, gy, gz) = crate::atomic_orbital::compute_aos_grad(
+                value_orb.sole_gto().expect("GTO value mesh path"),
+                &r.view(),
+            );
             gao_own = [gx, gy, gz];
             &gao_own
         };
@@ -6174,26 +5735,18 @@ fn drift_dn<T: numpy::ndarray::LinalgScalar + std::ops::AddAssign>(
 /// terms (`mesh - base`, the only thing the force consumes) match a full
 /// recompute to fp-association noise -- the dispatch/parity suites compare at
 /// `get_tolerance_min` zones. DTN IS covered (exact one-electron u/chi/f move delta,
-/// `compute_dtn_ratio_mesh` + the move-delta drift/Pulay kernels below). NOT covered
-/// (constructor returns `None` -> the caller keeps the full-recompute path): an
-/// MO-wrapped J3 leaf, a periodic-wrap J3 leaf, or any periodic J1/J2 cell (this is
-/// the MOLECULAR kernel).
+/// `compute_dtn_ratio_mesh` + the move-delta drift/Pulay kernels below). The constructor
+/// returns `None` for a periodic-wrap J3 leaf or any periodic J1/J2 cell (this is the
+/// MOLECULAR kernel, so such an input is a caller error).
 struct MeshJasFast<'a, 'v> {
     jdata: &'a JastrowData,
     j3: Option<MeshJasFastJ3<'a, 'v>>,
-    /// One atom-centric DTN neighbor state shared by every mesh candidate.
-    /// `None` is the dense oracle/fallback route (`cap` absent or `cap >= Ne`).
-    dtn_state: Option<crate::dtn::DtnRatioState>,
     n_up: usize,
     n_dn: usize,
     n_atom: usize,
     /// Full Jastrow drift at the base config (`jastrow_grads`, J1+J2+J3).
     base_gju: Array2<f64>,
     base_gjd: Array2<f64>,
-    /// Under an fp32 `jastrow_grad_lap` zone: the base-configuration term cache of the fp32 DTN
-    /// gradient, built on the first candidate, so each candidate's DTN drift delta re-sums only
-    /// the terms its move touches (bit-identical to [`crate::dtn::dtn_drift_move_delta`]).
-    dtn_terms: std::sync::OnceLock<crate::dtn::DtnGradTermsF32>,
 }
 
 /// The mesh candidates of one `(electron, atom)` group, Jastrow part.
@@ -6270,7 +5823,8 @@ impl<'a, 'v> MeshJasFast<'a, 'v> {
         }
         let j3 = match (j3_orb, j3_jm) {
             (Some(orb), Some(jm)) => {
-                if orb.mo_coefficients.is_some()
+                if orb.sole_gto().is_none()
+                    || orb.mo_coefficients.is_some()
                     || orb.wrap_electrons(r_up).is_some()
                     || jm.as_slice().is_none()
                 {
@@ -6288,18 +5842,19 @@ impl<'a, 'v> MeshJasFast<'a, 'v> {
                 };
                 let state = crate::timed!(
                     "jb.j3_state",
-                    crate::jastrow_factor::init_j3_ratio_state_with_policy(
-                        jm,
-                        &a_up.view(),
-                        &a_dn.view(),
-                        jdata.precision_policy.is_f32("jastrow_ratio"),
-                    )
+                    crate::jastrow_factor::init_j3_ratio_state(jm, &a_up.view(), &a_dn.view(),)
                 );
                 let (ga_up, ga_dn) = match ga_in {
                     Some(g) => g,
                     None => (
-                        crate::timed!("jb.ao_grad", ao_grad(&orb.aos, r_up)),
-                        crate::timed!("jb.ao_grad", ao_grad(&orb.aos, r_dn)),
+                        crate::timed!(
+                            "jb.ao_grad",
+                            ao_grad(orb.sole_gto().expect("GTO J3 mesh path"), r_up)
+                        ),
+                        crate::timed!(
+                            "jb.ao_grad",
+                            ao_grad(orb.sole_gto().expect("GTO J3 mesh path"), r_dn)
+                        ),
                     ),
                 };
                 let nao = a_up.nrows();
@@ -6336,11 +5891,6 @@ impl<'a, 'v> MeshJasFast<'a, 'v> {
             }
             _ => None,
         };
-        let dtn_state = jdata.dtn.as_ref().and_then(|d| {
-            d.precision_policy
-                .is_f32("jastrow_ratio")
-                .then(|| crate::dtn::init_dtn_ratio_state(d, r_up, r_dn))
-        });
         // Base drift anchor (moved electron's candidate drift = base + exact delta).
         let has_j = jdata.one_body.is_some()
             || jdata.two_body.is_some()
@@ -6359,13 +5909,11 @@ impl<'a, 'v> MeshJasFast<'a, 'v> {
         Some(MeshJasFast {
             jdata,
             j3,
-            dtn_state,
             n_up: r_up.nrows(),
             n_dn: r_dn.nrows(),
             n_atom,
             base_gju,
             base_gjd,
-            dtn_terms: std::sync::OnceLock::new(),
         })
     }
 
@@ -6416,15 +5964,16 @@ impl<'a, 'v> MeshJasFast<'a, 'v> {
             // `screen`: the caller's e_L contracts the J3 mesh AOs with the FAST value
             // screen (`ecp_j3_wdot_all`, log-ratio `delta.coeff_li` in fp64); take the
             // values, gradients and ratio on that same screened model.
-            let screened = screen && mol_cart_screen_leaf(&j3.orb.aos);
+            let j3_aos = j3.orb.sole_gto().expect("GTO J3 mesh path");
+            let screened = screen && mol_cart_screen_leaf(j3_aos);
             let (a_new, ga_new) = if screened {
                 // `delta = a_new - a_old` is dense, so are its tables.
-                crate::ao_cart_deriv::ao_val_grad_mesh_screened(&j3.orb.aos, &rmat.view(), prim_cut)
+                crate::ao_cart_deriv::ao_val_grad_mesh_screened(j3_aos, &rmat.view(), prim_cut)
                     .into_dense(n_orb)
             } else {
                 (
-                    j3.orb.compute(&rmat.view()), // (nao, nv)
-                    crate::ao_cart_deriv::ao_grad_fused(&j3.orb.aos, &rmat.view()), // [3](nao, nv)
+                    j3.orb.compute(&rmat.view()),                              // (nao, nv)
+                    crate::ao_cart_deriv::ao_grad_fused(j3_aos, &rmat.view()), // [3](nao, nv)
                 )
             };
             let (aos_old, w_same, ga_same) = if is_up {
@@ -6476,13 +6025,8 @@ impl<'a, 'v> MeshJasFast<'a, 'v> {
                 }
             }
             for v in 0..nv {
-                let ratio = if j3.state.f32_arithmetic && !screened {
-                    let aos_new_col: Vec<f64> = (0..n_orb).map(|c| a_new[[c, v]]).collect();
-                    crate::jastrow_factor::j3_ratio(&j3.jm, &j3.state, is_up, li, &aos_new_col)
-                } else {
-                    tv[v].exp()
-                };
-                jr[v] = crate::jastrow_factor::multiply_ratio_components(self.jdata, jr[v], ratio);
+                let ratio = tv[v].exp();
+                jr[v] = crate::jastrow_factor::multiply_ratio_components(jr[v], ratio);
             }
             MeshJasGroupJ3 {
                 delta,
@@ -6503,41 +6047,23 @@ impl<'a, 'v> MeshJasFast<'a, 'v> {
                     .collect::<Vec<f64>>(),
             )
             .unwrap();
-            match &self.dtn_state {
-                Some(state) => crate::dtn::compute_dtn_ratio_mesh_cached(
-                    dd,
-                    state,
-                    r_up,
-                    r_dn,
-                    is_up,
-                    li,
-                    &mesh.view(),
-                    &mut ratios,
-                ),
-                None => crate::dtn::compute_dtn_ratio_mesh(
-                    dd,
-                    r_up,
-                    r_dn,
-                    is_up,
-                    li,
-                    &mesh.view(),
-                    &mut ratios,
-                ),
-            }
+            crate::dtn::compute_dtn_ratio_mesh(
+                dd,
+                r_up,
+                r_dn,
+                is_up,
+                li,
+                &mesh.view(),
+                &mut ratios,
+            );
             for (v, &new_pos) in new_positions.iter().enumerate() {
                 let (pulay, gju, gjd) = &mut extra[v];
-                jr[v] =
-                    crate::jastrow_factor::multiply_ratio_components(self.jdata, jr[v], ratios[v]);
+                jr[v] = crate::jastrow_factor::multiply_ratio_components(jr[v], ratios[v]);
                 *pulay += &crate::forces_dtn::grad_j_dtn_wrt_r_atom_move_delta(
                     dd, r_up, r_dn, is_up, li, new_pos,
                 );
-                let (du, dd2) = if dd.precision_policy.is_f32("jastrow_grad_lap") {
-                    self.dtn_terms
-                        .get_or_init(|| crate::dtn::DtnGradTermsF32::new(dd, r_up, r_dn))
-                        .move_delta(dd, r_up, r_dn, is_up, li, new_pos)
-                } else {
-                    crate::dtn::dtn_drift_move_delta(dd, r_up, r_dn, is_up, li, new_pos)
-                };
+                let (du, dd2) =
+                    crate::dtn::dtn_drift_move_delta(dd, r_up, r_dn, is_up, li, new_pos);
                 *gju += &du;
                 *gjd += &dd2;
             }
@@ -6833,9 +6359,7 @@ impl<'a, 'v> MeshJasFast<'a, 'v> {
 ///    `smooth_dist` + `EPS_SAFE_DISTANCE` clamp (mesh = base + exact table delta).
 ///
 /// DTN IS covered (cell-aware min-image u/chi/f move delta -- see the constructor
-/// doc). `None` (constructor) -> the caller keeps the full-recompute path: an
-/// MO-wrapped / composite (PW) / B-spline J3 leaf (the delta cannot serve the pGTO
-/// cart-lowering exactly). `JQMC_RS_ECPF_SLOW=1` forces the reference path at the caller.
+/// doc).
 struct MeshJasFastPbc<'a> {
     jdata: &'a JastrowData,
     /// Own-cell Williamson metric for the J1 nuclear terms (`None` = Euclidean).
@@ -6849,10 +6373,6 @@ struct MeshJasFastPbc<'a> {
     base_jp: Array2<f64>,
     base_gju: Array2<f64>,
     base_gjd: Array2<f64>,
-    /// Under an fp32 `jastrow_grad_lap` zone: the base-configuration term cache of the fp32 DTN
-    /// gradient, built on the first candidate, so each candidate's DTN drift delta re-sums only
-    /// the terms its move touches (bit-identical to [`crate::dtn::dtn_drift_move_delta`]).
-    dtn_terms: std::sync::OnceLock<crate::dtn::DtnGradTermsF32>,
 }
 
 struct MeshJasFastPbcJ3<'a> {
@@ -6862,8 +6382,6 @@ struct MeshJasFastPbcJ3<'a> {
     home: &'a [usize],
     cell: Array2<f64>,
     n_orb: usize,
-    /// J3 coefficients retained for the zone-aware rank-1 ratio leaf.
-    jm: Array2<f64>,
     /// VALUE-side ratio state (wrapped `orb.compute` AOs -- the `jastrow_value_for_ratio` path).
     val_state: crate::jastrow_factor::J3RatioState,
     /// PGTO-side state (cart-lowered full-image AOs -- the Pulay/drift coefficient path).
@@ -6929,8 +6447,7 @@ impl<'a> MeshJasFastPbc<'a> {
         // MO/PW/B-spline keep the full path).
         let j3 = match j3ctx {
             Some(c) => {
-                if c.orb.mo_coefficients.is_some() || c.orb.pw.is_some() || c.orb.bspline.is_some()
-                {
+                if c.orb.mo_coefficients.is_some() || c.orb.has_pw() || c.orb.has_bspline() {
                     return None;
                 }
                 let jm = c.jm.view();
@@ -6948,12 +6465,8 @@ impl<'a> MeshJasFastPbc<'a> {
                     .unwrap_or_else(|| r_dn.to_owned());
                 let av_up = c.orb.compute(&ruw.view());
                 let av_dn = c.orb.compute(&rdw.view());
-                let val_state = crate::jastrow_factor::init_j3_ratio_state_with_policy(
-                    &jm,
-                    &av_up.view(),
-                    &av_dn.view(),
-                    jdata.precision_policy.is_f32("jastrow_ratio"),
-                );
+                let val_state =
+                    crate::jastrow_factor::init_j3_ratio_state(&jm, &av_up.view(), &av_dn.view());
                 // PGTO-side AOs + gradients: the cart-lowered full-image leaf.
                 // value + gradient of the cart-lowered leaf from one fused sweep per spin.
                 let dvu =
@@ -6962,12 +6475,8 @@ impl<'a> MeshJasFastPbc<'a> {
                     crate::ao_cart_deriv::pgto_derivs(c.cart_j3, r_dn, cell, true, false, false);
                 let ap_up = t_mol.dot(dvu.val.as_ref().unwrap());
                 let ap_dn = t_mol.dot(dvd.val.as_ref().unwrap());
-                let pg_state = crate::jastrow_factor::init_j3_ratio_state_with_policy(
-                    &jm,
-                    &ap_up.view(),
-                    &ap_dn.view(),
-                    jdata.precision_policy.is_f32("jastrow_ratio"),
-                );
+                let pg_state =
+                    crate::jastrow_factor::init_j3_ratio_state(&jm, &ap_up.view(), &ap_dn.view());
                 let (gpu, gpd) = (&dvu.grad, &dvd.grad);
                 let ga_up = [t_mol.dot(&gpu[0]), t_mol.dot(&gpu[1]), t_mol.dot(&gpu[2])];
                 let ga_dn = [t_mol.dot(&gpd[0]), t_mol.dot(&gpd[1]), t_mol.dot(&gpd[2])];
@@ -6990,12 +6499,8 @@ impl<'a> MeshJasFastPbc<'a> {
                     .map(|o| j1col[o] + pg_state.cross_up[o] + pg_state.cross_dn[o])
                     .collect();
                 let j3c = jm.slice(numpy::ndarray::s![.., 0..n_orb]).to_owned();
-                let geom = if std::env::var("JQMC_RS_MESH_TABLES").is_err() {
-                    j3_cart_home(c.cart_j3, &t_mol, c.home)
-                        .and_then(|h| crate::mesh_vgs::ShellGeom::new(c.cart_j3, &h, None))
-                } else {
-                    None
-                };
+                let geom = j3_cart_home(c.cart_j3, &t_mol, c.home)
+                    .and_then(|h| crate::mesh_vgs::ShellGeom::new(c.cart_j3, &h, None));
                 Some(MeshJasFastPbcJ3 {
                     orb: c.orb,
                     cart_j3: c.cart_j3,
@@ -7003,7 +6508,6 @@ impl<'a> MeshJasFastPbc<'a> {
                     home: c.home,
                     cell: cell_o,
                     n_orb,
-                    jm: jm.to_owned(),
                     val_state,
                     pg_state,
                     j3c,
@@ -7042,8 +6546,6 @@ impl<'a> MeshJasFastPbc<'a> {
                 c.home,
                 n_atom,
                 cell,
-                c.pw,
-                c.gto_first,
             );
         }
         if let Some(d) = &jdata.dtn {
@@ -7063,8 +6565,6 @@ impl<'a> MeshJasFastPbc<'a> {
                 r_up,
                 r_dn,
                 cell,
-                c.pw,
-                c.gto_first,
             );
             base_gju = base_gju + j3u;
             base_gjd = base_gjd + j3d;
@@ -7080,7 +6580,6 @@ impl<'a> MeshJasFastPbc<'a> {
             base_jp,
             base_gju,
             base_gjd,
-            dtn_terms: std::sync::OnceLock::new(),
         })
     }
 
@@ -7171,7 +6670,7 @@ impl<'a> MeshJasFastPbc<'a> {
                         j3.cart_j3,
                         &pts,
                         crate::mesh_vgs::Weights::Shared(wc.as_slice().unwrap()),
-                        AoScreen::None,
+                        DerivScreens::EXACT,
                         Some(geom),
                         &mut o,
                     );
@@ -7234,31 +6733,20 @@ impl<'a> MeshJasFastPbc<'a> {
             for v in 0..nv {
                 let (jr, pulay, gju, gjd) = &mut out[v];
                 // VALUE ratio: term1 = j1^T.dv ; term23 = Sum_{m != li} vmv ; term4 = cross_v^T.dv
-                let ratio = if j3.val_state.f32_arithmetic {
-                    let aos_new_col: Vec<f64> = (0..n_orb).map(|c| av_new[[c, v]]).collect();
-                    crate::jastrow_factor::j3_ratio(
-                        &j3.jm.view(),
-                        &j3.val_state,
-                        is_up,
-                        li,
-                        &aos_new_col,
-                    )
-                } else {
-                    let mut term1 = 0.0;
-                    let mut term4 = 0.0;
-                    for c in 0..n_orb {
-                        term1 += j3.j1col[c] * dv[[c, v]];
-                        term4 += cross_v[c] * dv[[c, v]];
+                let mut term1 = 0.0;
+                let mut term4 = 0.0;
+                for c in 0..n_orb {
+                    term1 += j3.j1col[c] * dv[[c, v]];
+                    term4 += cross_v[c] * dv[[c, v]];
+                }
+                let mut term23 = 0.0;
+                for m in 0..vmv.ncols() {
+                    if m != li {
+                        term23 += vmv[[v, m]];
                     }
-                    let mut term23 = 0.0;
-                    for m in 0..vmv.ncols() {
-                        if m != li {
-                            term23 += vmv[[v, m]];
-                        }
-                    }
-                    (term1 + term23 + term4).exp()
-                };
-                *jr = crate::jastrow_factor::multiply_ratio_components(self.jdata, *jr, ratio);
+                }
+                let ratio = (term1 + term23 + term4).exp();
+                *jr = crate::jastrow_factor::multiply_ratio_components(*jr, ratio);
                 // Pulay delta (PGTO coefficient), scatter -dP by the per-AO home atom.
                 for d in 0..3 {
                     for c in 0..n_orb {
@@ -7332,17 +6820,12 @@ impl<'a> MeshJasFastPbc<'a> {
             );
             for (v, &new_pos) in new_positions.iter().enumerate() {
                 let (jr, pulay, gju, gjd) = &mut out[v];
-                *jr = crate::jastrow_factor::multiply_ratio_components(self.jdata, *jr, ratios[v]);
+                *jr = crate::jastrow_factor::multiply_ratio_components(*jr, ratios[v]);
                 *pulay += &crate::forces_dtn::grad_j_dtn_wrt_r_atom_move_delta(
                     dd, r_up, r_dn, is_up, li, new_pos,
                 );
-                let (du, dd2) = if dd.precision_policy.is_f32("jastrow_grad_lap") {
-                    self.dtn_terms
-                        .get_or_init(|| crate::dtn::DtnGradTermsF32::new(dd, r_up, r_dn))
-                        .move_delta(dd, r_up, r_dn, is_up, li, new_pos)
-                } else {
-                    crate::dtn::dtn_drift_move_delta(dd, r_up, r_dn, is_up, li, new_pos)
-                };
+                let (du, dd2) =
+                    crate::dtn::dtn_drift_move_delta(dd, r_up, r_dn, is_up, li, new_pos);
                 *gju += &du;
                 *gjd += &dd2;
             }
@@ -7509,9 +6992,7 @@ impl<'a> MeshJasFastPbc<'a> {
 ///    (`pgto_grad`/kernel-rank AO gradient) are re-evaluated ONLY for the moved electron.
 ///
 /// J1/J2 drift + value strain stay on the cheap full kernels (no AO sweep; `jastrow_grads`
-/// J1/J2 + `jastrow_strain`). DTN / MO-J3 / composite-PW /
-/// B-spline J3 -> `None` (caller keeps the full recompute), matching [`MeshJasFastPbc`];
-/// `JQMC_RS_ECPF_SLOW=1` forces the reference path at the caller.
+/// J1/J2 + `jastrow_strain`).
 struct MeshJasStressPbc<'a> {
     mj: MeshJasFastPbc<'a>,
     positions: Array2<f64>,
@@ -7657,8 +7138,6 @@ impl<'a> MeshJasStressPbc<'a> {
                     c.home,
                     c.kernel,
                     positions,
-                    c.pw,
-                    c.gto_first,
                     &mut base_strain,
                 );
                 let home_cart = c.home.to_vec();
@@ -7679,15 +7158,11 @@ impl<'a> MeshJasStressPbc<'a> {
                 let bcast_dn = strain_bcast(
                     c.cart_j3, &gf_dn, &gk_dn, &rw_dn, &home_cart, &tvec, positions,
                 );
-                let geom = if std::env::var("JQMC_RS_MESH_TABLES").is_err() {
-                    crate::mesh_vgs::ShellGeom::new(
-                        c.cart_j3,
-                        &home_cart,
-                        Some((&kernel, positions)),
-                    )
-                } else {
-                    None
-                };
+                let geom = crate::mesh_vgs::ShellGeom::new(
+                    c.cart_j3,
+                    &home_cart,
+                    Some((&kernel, positions)),
+                );
                 Some(MeshJasStressJ3 {
                     geom,
                     c0_val,
@@ -7803,18 +7278,10 @@ impl<'a> MeshJasStressPbc<'a> {
                 &mut ratios,
             );
             let g_idx = if is_up { li } else { r_up.nrows() + li };
-            // Moved electron's DTN gradient row: the fp64 drift row, or under an fp32
-            // `jastrow_grad_lap` zone the matching row of the fp32 analytic gradient leaf
-            // (`dtn_grad_row_f32`, bit-identical to that row of the full fp32 kernel); the old
+            // Moved electron's DTN gradient row: the fp64 drift row; the old
             // row once per group.
-            let f32_row = dd.precision_policy.is_f32("jastrow_grad_lap");
-            let drift_row = |pos: [f64; 3]| {
-                if f32_row {
-                    crate::dtn::dtn_grad_row_f32(dd, r_up, r_dn, g_idx, pos)
-                } else {
-                    crate::stress_pbc::dtn_drift_row(dd, r_up, r_dn, g_idx, pos)
-                }
-            };
+            let drift_row =
+                |pos: [f64; 3]| crate::stress_pbc::dtn_drift_row(dd, r_up, r_dn, g_idx, pos);
             let row_old = {
                 let p = if is_up { r_up.row(li) } else { r_dn.row(li) };
                 drift_row([p[0], p[1], p[2]])
@@ -7828,11 +7295,7 @@ impl<'a> MeshJasStressPbc<'a> {
                 new_positions,
             );
             for (v, delta) in deltas.iter().enumerate() {
-                out[v].0 = crate::jastrow_factor::multiply_ratio_components(
-                    self.mj.jdata,
-                    out[v].0,
-                    ratios[v],
-                );
+                out[v].0 = crate::jastrow_factor::multiply_ratio_components(out[v].0, ratios[v]);
                 out[v].2 += &(base_strain + delta);
                 // moved row of the DTN drift delta: the moved electron's DTN gradient at the
                 // candidate minus at its configuration position (the old part once per group).
@@ -7921,7 +7384,7 @@ impl<'a> MeshJasStressPbc<'a> {
                 cart,
                 &pts,
                 crate::mesh_vgs::Weights::Shared(cm_li.as_slice().unwrap()),
-                AoScreen::None,
+                DerivScreens::EXACT,
                 Some(geom),
                 &mut o,
             );
@@ -8029,31 +7492,20 @@ impl<'a> MeshJasStressPbc<'a> {
         for v in 0..nv {
             let (jr, drift, strain) = &mut out[v];
             // ---- J3 VALUE ratio factor ----
-            let ratio = if j3.val_state.f32_arithmetic {
-                let aos_new_col: Vec<f64> = (0..n_orb).map(|o| av_new[[o, v]]).collect();
-                crate::jastrow_factor::j3_ratio(
-                    &j3.jm.view(),
-                    &j3.val_state,
-                    is_up,
-                    li,
-                    &aos_new_col,
-                )
-            } else {
-                let mut term1 = 0.0;
-                let mut term4 = 0.0;
-                for o in 0..n_orb {
-                    term1 += j3.j1col[o] * dv[[o, v]];
-                    term4 += cross_v[o] * dv[[o, v]];
+            let mut term1 = 0.0;
+            let mut term4 = 0.0;
+            for o in 0..n_orb {
+                term1 += j3.j1col[o] * dv[[o, v]];
+                term4 += cross_v[o] * dv[[o, v]];
+            }
+            let mut term23 = 0.0;
+            for m in 0..vmv.ncols() {
+                if m != li {
+                    term23 += vmv[[v, m]];
                 }
-                let mut term23 = 0.0;
-                for m in 0..vmv.ncols() {
-                    if m != li {
-                        term23 += vmv[[v, m]];
-                    }
-                }
-                (term1 + term23 + term4).exp()
-            };
-            *jr = crate::jastrow_factor::multiply_ratio_components(self.mj.jdata, *jr, ratio);
+            }
+            let ratio = (term1 + term23 + term4).exp();
+            *jr = crate::jastrow_factor::multiply_ratio_components(*jr, ratio);
             // ---- J3 batch DRIFT of the moved electron ----
             for (d, g) in [&gvx, &gvy, &gvz].iter().enumerate() {
                 let mut sdr = 0.0;
@@ -8112,11 +7564,11 @@ impl<'a> MeshJasStressPbc<'a> {
 /// value screen of `dot_aos_multi_cutoff_cart` (shell kept iff
 /// `pz_val*r^2 <= LEPSBAS`, primitive kept iff `prim_val[q]*r^2 <= LEPSBAS`), and
 /// the kinetic uses the FAST derivative screen (`pz_deriv*r^2 <= LEPSBAS`,
-/// `compute_aos_grad_lap_fast_cut`). When set, the force takes the corresponding
-/// AO quantities on the SAME keep sets
+/// `compute_aos_grad_lap_fast_cut`). When set, the force takes the mesh AO values on
+/// the value keep set and every AO derivative on the derivative keep set
 /// ([`crate::ao_cart_deriv::ao_val_grad_mesh_screened`],
-/// [`crate::ao_cart_deriv::ao_deriv_bundle_fast_cut`]), i.e. it differentiates the
-/// screened terms that e_L evaluates. Default (both off): exact unscreened AOs (the
+/// [`crate::ao_cart_deriv::ao_deriv_bundle_fast_cut`]): values use the value screen,
+/// derivatives the derivative screen. Default (both off): exact unscreened AOs (the
 /// bit-exact / binding routes). The GFMC e_L (`gfmc::MeshFastState::force_screen`)
 /// screens its ECP mesh AOs per shell only (`mesh_shell_only`).
 #[derive(Clone, Copy, Default, Debug)]
@@ -8182,7 +7634,6 @@ pub fn ecp_nonlocal_force_mol(
     let j1 = jastrow_full.one_body.as_ref();
     let dtn = jastrow_full.dtn.as_ref();
     let has_j = j1.is_some() || jastrow_full.two_body.is_some() || dtn.is_some() || j3.is_some();
-    let jas_opt: Option<&JastrowData> = if has_j { Some(jastrow_full) } else { None };
     let mut d_r = Array2::<f64>::zeros((n_atom, 3));
     let mut d_re = Array2::<f64>::zeros((n_e, 3));
     // grid virial `Sum (dV_nl/dgp_v)(x)gp_v` of the ECP quadrature directions. Diagnostic only:
@@ -8251,11 +7702,9 @@ pub fn ecp_nonlocal_force_mol(
         )
     );
     // Cache base Jastrow fields (J3 coupling tables + drift anchors); each
-    // candidate's Jastrow value/Pulay/drift is a one-column update instead of a
-    // full recompute (`None` -> uncovered leaf (MO-J3/periodic) -> full-recompute path).
-    // `JQMC_RS_ECPF_SLOW=1` forces the full-recompute reference path for A/B debugging
-    // for the one-electron update; instrumentation only, never set in production).
-    let mesh_jas = if has_j && std::env::var("JQMC_RS_ECPF_SLOW").is_err() {
+    // candidate's Jastrow value/Pulay/drift is a one-column update. Every molecular
+    // Jastrow leaf (J1/J2, DTN, raw-AO GTO J3) is covered, so there is no recompute route.
+    let mesh_jas = has_j.then(|| {
         crate::timed!(
             "ecpf.jas_base",
             MeshJasFast::new(
@@ -8269,49 +7718,17 @@ pub fn ecp_nonlocal_force_mol(
                 shared_jas
             )
         )
-    } else {
-        None
-    };
-    // Full-recompute Jastrow fallback (has_j but no one-electron update): base value,
-    // Pulay and drift, ONLY computed when used -- the base value is the
-    // O(Ne^2*nao^2) scalar J3 bilinear (1.8 s on the water20 dense-J3 cell).
-    let jas_fallback = has_j && mesh_jas.is_none();
-    let jas_pulay_full = |mu: &ArrayView2<f64>, md: &ArrayView2<f64>| -> Array2<f64> {
-        let mut p = Array2::<f64>::zeros((n_atom, 3));
-        if let Some(j1) = j1 {
-            p += &crate::timed!("ecpf.j1_pulay", grad_j1_wrt_r(j1, mu, md));
-        }
-        if let (Some(o), Some(m), Some(nc)) = (j3_orb, j3_jm, nuc_j3) {
-            p += &crate::timed!("ecpf.j3_pulay", grad_j3_wrt_r(o, m, mu, md, nc, n_atom));
-        }
-        if let Some(d) = dtn {
-            p += &crate::forces_dtn::grad_j_dtn_wrt_r_atom(d, mu, md);
-        }
-        p
-    };
-    let (jd, base_jp_fb) = if jas_fallback {
-        (
-            crate::timed!(
-                "ecpf.base_jval",
-                crate::coulomb_potential::jastrow_value_for_ratio(jastrow_full, j3, r_up, r_dn)
-            ),
-            jas_pulay_full(r_up, r_dn),
+        .expect(
+            "molecular ECP force: Jastrow leaf outside the one-electron mesh coverage \
+             (periodic J1/J2/J3 or non-AO J3 leaf)",
         )
-    } else {
-        (0.0, Array2::zeros((0, 0)))
-    };
+    });
     // base ln|Psi| drifts (full = det+Jastrow; det = det only). Computed once.
     let (base_det_du, base_det_dd) = crate::timed!("ecpf.base_drift_det", mesh_fast.base_drift());
-    let (base_ju, base_jd) = if let Some(mj) = &mesh_jas {
+    let (base_ju, base_jd) = match &mesh_jas {
         // the identical `jastrow_grads` call MeshJasFast::new anchors on
-        (mj.base_gju.clone(), mj.base_gjd.clone())
-    } else if has_j {
-        crate::timed!(
-            "ecpf.base_jgrads",
-            jastrow_grads(jas_opt, j3_orb, j3_jm, r_up, r_dn)
-        )
-    } else {
-        (Array2::zeros((n_up, 3)), Array2::zeros((n_e - n_up, 3)))
+        Some(mj) => (mj.base_gju.clone(), mj.base_gjd.clone()),
+        None => (Array2::zeros((n_up, 3)), Array2::zeros((n_e - n_up, 3))),
     };
     let base_du_f = &base_det_du + &base_ju;
     let base_dd_f = &base_det_dd + &base_jd;
@@ -8326,9 +7743,6 @@ pub fn ecp_nonlocal_force_mol(
     // contraction against the big AO-gradient tables once per configuration.
     let mut det_acc = mesh_fast.new_acc();
     let mut jas_acc = mesh_jas.as_ref().map(|mj| mj.new_acc());
-    let mut fb_pulay = Array2::<f64>::zeros((n_atom, 3));
-    let mut fb_du = Array2::<f64>::zeros((n_up, 3));
-    let mut fb_dd = Array2::<f64>::zeros((n_e - n_up, 3));
     let mut beta = vec![0.0_f64; nv];
     let mut wj = vec![0.0_f64; nv];
 
@@ -8401,7 +7815,6 @@ pub fn ecp_nonlocal_force_mol(
                 let g = gp[v];
                 let dnv = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt();
                 let cosv = (-rel[0] * g[0] - rel[1] * g[1] - rel[2] * g[2]) / (nrm * dnv);
-                let new_pos = new_positions[v];
                 // angular sum + its nrm/cosv derivatives over channels at this atom
                 let (mut ang, mut aprime, mut acos) = (0.0_f64, 0.0_f64, 0.0_f64);
                 for t in 0..nuc_n.len() {
@@ -8435,37 +7848,9 @@ pub fn ecp_nonlocal_force_mol(
                     dang_dri[d] =
                         aprime * (-uhat[d]) + acos * (g[d] / (nrm * dnv) + cosv * uhat[d] / nrm);
                 }
-                // moved config (fallback Jastrow full recompute only)
-                let moved_cfg = || {
-                    let (mut mu, mut md) = (r_up.to_owned(), r_dn.to_owned());
-                    if is_up {
-                        mu[[gi, 0]] = new_pos[0];
-                        mu[[gi, 1]] = new_pos[1];
-                        mu[[gi, 2]] = new_pos[2];
-                    } else {
-                        let k = gi - n_up;
-                        md[[k, 0]] = new_pos[0];
-                        md[[k, 1]] = new_pos[1];
-                        md[[k, 2]] = new_pos[2];
-                    }
-                    (mu, md)
-                };
                 let det_ratio = det_g.ratio[v];
                 let jr = match &jas_g {
                     Some(jg) => jg.jr[v],
-                    None if jas_fallback => {
-                        let (mu, md) = moved_cfg();
-                        let jnew = crate::timed!(
-                            "ecpf.jval",
-                            crate::coulomb_potential::jastrow_value_for_ratio(
-                                jastrow_full,
-                                j3,
-                                &mu.view(),
-                                &md.view()
-                            )
-                        );
-                        (jnew - jd).exp()
-                    }
                     None => 1.0,
                 };
                 let det_amp = ang * det_ratio;
@@ -8487,27 +7872,6 @@ pub fn ecp_nonlocal_force_mol(
                     if let Some(jg) = &jas_g {
                         for (d, dm_d) in dm.iter_mut().enumerate() {
                             *dm_d += jg.moved[v][d];
-                        }
-                    } else if jas_fallback {
-                        let (mu, md) = moved_cfg();
-                        let pj = jas_pulay_full(&mu.view(), &md.view());
-                        let (gju, gjd) = crate::timed!(
-                            "ecpf.jgrads",
-                            jastrow_grads(jas_opt, j3_orb, j3_jm, &mu.view(), &md.view())
-                        );
-                        fb_pulay.scaled_add(coeff, &(pj - &base_jp_fb));
-                        fb_du.scaled_add(coeff, &(&gju - &base_ju));
-                        fb_dd.scaled_add(coeff, &(&gjd - &base_jd));
-                        let jm = row(&gju, &gjd, gi);
-                        let jb = row(&base_ju, &base_jd, gi);
-                        for d in 0..3 {
-                            dm[d] += jm[d];
-                            // the moved row is handled per candidate below
-                            if is_up {
-                                fb_du[[li, d]] -= coeff * (jm[d] - jb[d]);
-                            } else {
-                                fb_dd[[li, d]] -= coeff * (jm[d] - jb[d]);
-                            }
                         }
                     }
                 }
@@ -8559,9 +7923,6 @@ pub fn ecp_nonlocal_force_mol(
     if let (Some(mj), Some(acc)) = (&mesh_jas, jas_acc) {
         add(mj.finish(acc));
     }
-    if jas_fallback {
-        add((fb_pulay, fb_du, fb_dd));
-    }
     (d_re, d_r, grid_stress)
 }
 
@@ -8596,11 +7957,9 @@ pub fn gfmc_stress_ecp_jnone(
     dltmove: bool,
 ) -> Array2<f64> {
     let jnone = JastrowData {
-        precision_policy: gem.orb_up.precision_policy,
         one_body: None,
         two_body: None,
         three_body: None,
-        three_body_complex_only: false,
         dtn: None,
     };
 
@@ -8778,7 +8137,6 @@ fn gfmc_stress_ecp_pbc_jnone_route(
     weights: &[f64],
     grid_points: &ArrayView2<f64>,
     nn: usize,
-    debug: bool,
 ) -> Array2<f64> {
     use crate::stress_pbc::pgto_kstress_side_screened;
     let n_up = r_up.nrows();
@@ -8839,8 +8197,10 @@ fn gfmc_stress_ecp_pbc_jnone_route(
         // no gou cross; PW det value Pulay is strain-invariant -> sigma_PP needs none).
         let pw_kin =
             |orb: &OrbData, bar_lap: &Array2<f64>, r: &ArrayView2<f64>, o: &mut Array2<f64>| {
-                if let Some(pw) = &orb.pw {
-                    let c_pw_owned = orb.pw_coeff_block();
+                for (child, pw) in orb.pw_children() {
+                    let c_pw_owned = orb
+                        .child_coeff_block(child)
+                        .expect("PW stress coefficient block");
                     let c_pw = c_pw_owned.view();
                     crate::stress_pbc::pw_lap_stress(pw, &c_pw.t().dot(bar_lap), r, o);
                 }
@@ -8852,10 +8212,10 @@ fn gfmc_stress_ecp_pbc_jnone_route(
         // no determinant-value Pulay term; the Laplacian metric response is the
         // complete jnone contribution.  `bspline_kstress_side` selects only the
         // B-spline MO block from the full composite-rank reverse cotangent.
-        if gem.orb_up.bspline.is_some() {
+        if gem.orb_up.has_bspline() {
             crate::stress_pbc::bspline_kstress_side(&gem.orb_up, &b.bar_lap_up, None, r_up, &mut o);
         }
-        if gem.orb_dn.bspline.is_some() {
+        if gem.orb_dn.has_bspline() {
             crate::stress_pbc::bspline_kstress_side(&gem.orb_dn, &b.bar_lap_dn, None, r_dn, &mut o);
         }
         o
@@ -8927,7 +8287,7 @@ fn gfmc_stress_ecp_pbc_jnone_route(
         ew.n_max,
         nn,
     );
-    let _ = (alat, debug);
+    let _ = alat;
     sigma
 }
 
@@ -8979,60 +8339,6 @@ pub fn gfmc_stress_ecp_pbc_jnone(
         weights,
         grid_points,
         nn,
-        false,
-    )
-}
-
-/// Frozen full-recompute S' oracle for [`gfmc_stress_ecp_pbc_jnone`].
-#[allow(clippy::too_many_arguments)]
-pub fn gfmc_stress_ecp_pbc_jnone_debug(
-    gem: &GeminalData,
-    leaves_up: &[crate::stress_pbc::StressLeaf],
-    leaves_dn: &[crate::stress_pbc::StressLeaf],
-    positions: &ArrayView2<f64>,
-    z_eff: &[f64],
-    r_up: &ArrayView2<f64>,
-    r_dn: &ArrayView2<f64>,
-    alat: f64,
-    rt: &[[f64; 3]; 3],
-    ew: &crate::ewald::EwaldRef,
-    nuc_l: &[i64],
-    e_l_p: &[f64],
-    c_l_p: &[f64],
-    p_l_p: &[f64],
-    nuc_n: &[i64],
-    am_n: &[i64],
-    e_n: &[f64],
-    c_n: &[f64],
-    p_n: &[f64],
-    weights: &[f64],
-    grid_points: &ArrayView2<f64>,
-    nn: usize,
-) -> Array2<f64> {
-    gfmc_stress_ecp_pbc_jnone_route(
-        gem,
-        leaves_up,
-        leaves_dn,
-        positions,
-        z_eff,
-        r_up,
-        r_dn,
-        alat,
-        rt,
-        ew,
-        nuc_l,
-        e_l_p,
-        c_l_p,
-        p_l_p,
-        nuc_n,
-        am_n,
-        e_n,
-        c_n,
-        p_n,
-        weights,
-        grid_points,
-        nn,
-        true,
     )
 }
 
@@ -9072,126 +8378,19 @@ fn gfmc_stress_ecp_pbc_withj_route(
     j2: Option<&JastrowTwoBodyData>,
     dtn: Option<&crate::dtn::JastrowDtnData>,
     j3: Option<&J3StressPbc>,
-    batch_j3: Option<(&OrbData, &ArrayView2<f64>)>,
-    debug: bool,
 ) -> Array2<f64> {
-    use crate::stress_pbc::{
-        dtn_value_strain, j3_pbc_value_strain, jastrow_strain, pgto_det_stress_side_screened,
-        pgto_kstress_side_screened,
-    };
+    use crate::stress_pbc::pgto_kstress_side_screened;
     let n_up = r_up.nrows();
     let n_dn = r_dn.nrows();
     let n_e = n_up + n_dn;
     let cell = &ew.cell;
-    let inv = inv3(cell);
     let nmax = ew.n_max;
-    let (j3o, j3m) = match (j3, batch_j3) {
-        (Some(c), _) => (Some(c.orb), Some(c.jm.view())),
-        (None, Some((orb, jm))) => (Some(orb), Some(jm.view())),
-        (None, None) => (None, None),
+    let (j3o, j3m) = match j3 {
+        Some(c) => (Some(c.orb), Some(c.jm.view())),
+        None => (None, None),
     };
-    let j3ke = j3o.zip(j3m.as_ref());
     // Pure grid-orbital J3 is affine-value invariant, but its kinetic metric
     // response and full mesh-ratio drift remain live under strain.
-
-    // full ln|Psi| strain-Pulay (det + J1/J2 cell-strain) at a config
-    let spp_full = |ru: &ArrayView2<f64>, rd: &ArrayView2<f64>| -> Array2<f64> {
-        let f = gem_forward(gem, ru, rd);
-        let bu = f.wg.clone();
-        let bd = f.gq.slice(numpy::ndarray::s![0..f.n_dn, ..]).t().to_owned();
-        let mut o = Array2::<f64>::zeros((3, 3));
-        for (aos, c, home, ker) in leaves_up {
-            pgto_det_stress_side_screened(
-                aos,
-                c,
-                &bu,
-                ru,
-                cell,
-                home,
-                ker,
-                positions,
-                fast_screens(&gem.orb_up, DerivScreens::FAST),
-                &mut o,
-            );
-        }
-        for (aos, c, home, ker) in leaves_dn {
-            pgto_det_stress_side_screened(
-                aos,
-                c,
-                &bd,
-                rd,
-                cell,
-                home,
-                ker,
-                positions,
-                fast_screens(&gem.orb_dn, DerivScreens::FAST),
-                &mut o,
-            );
-        }
-        jastrow_strain(j1, j2, ru, rd, &mut o);
-        if let Some(d) = dtn {
-            o += &dtn_value_strain(d, ru, rd);
-        }
-        if let Some(c) = j3 {
-            j3_pbc_value_strain(
-                c.cart_j3,
-                &c.t_mol.to_owned(),
-                &c.jm,
-                ru,
-                rd,
-                cell,
-                c.home,
-                c.kernel,
-                positions,
-                c.pw,
-                c.gto_first,
-                &mut o,
-            );
-        }
-        o
-    };
-    // det-only strain-Pulay (dltmove SP branch)
-    let spp_det = |ru: &ArrayView2<f64>, rd: &ArrayView2<f64>| -> Array2<f64> {
-        let f = gem_forward(gem, ru, rd);
-        let bu = f.wg.clone();
-        let bd = f.gq.slice(numpy::ndarray::s![0..f.n_dn, ..]).t().to_owned();
-        let mut o = Array2::<f64>::zeros((3, 3));
-        for (aos, c, home, ker) in leaves_up {
-            pgto_det_stress_side_screened(
-                aos,
-                c,
-                &bu,
-                ru,
-                cell,
-                home,
-                ker,
-                positions,
-                fast_screens(&gem.orb_up, DerivScreens::FAST),
-                &mut o,
-            );
-        }
-        for (aos, c, home, ker) in leaves_dn {
-            pgto_det_stress_side_screened(
-                aos,
-                c,
-                &bd,
-                rd,
-                cell,
-                home,
-                ker,
-                positions,
-                fast_screens(&gem.orb_dn, DerivScreens::FAST),
-                &mut o,
-            );
-        }
-        o
-    };
-    // full drift (det + J1/J2/J3/DTN) per electron at a config
-    let drift_full = |ru: &ArrayView2<f64>, rd: &ArrayView2<f64>| -> (Array2<f64>, Array2<f64>) {
-        let (gd_up, gd_dn) = det_grad_field(gem, ru, rd);
-        let (gj_up, gj_dn) = jastrow_grads(Some(jas), j3o, j3m.as_ref(), ru, rd);
-        (gd_up + &gj_up, gd_dn + &gj_dn)
-    };
 
     // full withJ periodic kinetic stress, per-electron weighted (w=None => all)
     // One base geminal forward (fresh LU; the FAST e_L tables when the e_L screens) for the
@@ -9251,8 +8450,10 @@ fn gfmc_stress_ecp_pbc_withj_route(
                       bar_gou: &[Array2<f64>; 3],
                       r: &ArrayView2<f64>,
                       o: &mut Array2<f64>| {
-            if let Some(pw) = &orb.pw {
-                let c_pw_owned = orb.pw_coeff_block();
+            for (child, pw) in orb.pw_children() {
+                let c_pw_owned = orb
+                    .child_coeff_block(child)
+                    .expect("PW stress coefficient block");
                 let c_pw = c_pw_owned.view();
                 let cm_lap_pw = c_pw.t().dot(bar_lap);
                 crate::stress_pbc::pw_lap_stress(pw, &cm_lap_pw, r, o);
@@ -9270,7 +8471,7 @@ fn gfmc_stress_ecp_pbc_withj_route(
         // Laplacian metric response plus the determinant/Jastrow drift cross.
         // The helper slices the B-spline MO block out of the full composite
         // cotangent, so this is additive with the pGTO side above, not a fallback.
-        if gem.orb_up.bspline.is_some() {
+        if gem.orb_up.has_bspline() {
             crate::stress_pbc::bspline_kstress_side(
                 &gem.orb_up,
                 &b.bar_lap_up,
@@ -9279,7 +8480,7 @@ fn gfmc_stress_ecp_pbc_withj_route(
                 &mut o,
             );
         }
-        if gem.orb_dn.bspline.is_some() {
+        if gem.orb_dn.has_bspline() {
             crate::stress_pbc::bspline_kstress_side(
                 &gem.orb_dn,
                 &b.bar_lap_dn,
@@ -9324,15 +8525,8 @@ fn gfmc_stress_ecp_pbc_withj_route(
                 c.home,
                 c.kernel,
                 positions,
-                c.pw,
-                c.gto_first,
                 &mut o,
             );
-        }
-        if let Some((orb, jm)) = batch_j3 {
-            let bg_up = -&cot.slice(numpy::ndarray::s![0..n_up, ..]).to_owned();
-            let bg_dn = -&cot.slice(numpy::ndarray::s![n_up.., ..]).to_owned();
-            j3_leaf_kstress_side(orb, jm, r_up, r_dn, &bg_up, &bg_dn, w, &mut o);
         }
         o
     };
@@ -9375,87 +8569,9 @@ fn gfmc_stress_ecp_pbc_withj_route(
     );
 
     // ---- ECP non-local stress (withJ mesh ratio; fixed quadrature directions) ----
-    if !debug {
-        // Production: the shared rank-1 mesh (fresh base LU, as below), the VMC stress core
-        // with this interval's rotated quadrature and the dltmove split.
-        let gp: Vec<[f64; 3]> = (0..weights.len())
-            .map(|v| {
-                let mut out = [0.0_f64; 3];
-                for c in 0..3 {
-                    for k in 0..3 {
-                        out[c] += grid_points[[v, k]] * rt[k][c];
-                    }
-                }
-                out
-            })
-            .collect();
-        sigma += &crate::timed!(
-            "gs.ecp_nl",
-            ecp_nonlocal_stress_mesh_pbc(
-                gem,
-                jas,
-                j3,
-                leaves_up,
-                leaves_dn,
-                positions,
-                r_up,
-                r_dn,
-                cell,
-                nmax,
-                nuc_n,
-                am_n,
-                e_n,
-                c_n,
-                p_n,
-                weights,
-                &gp,
-                nn,
-                dltmove,
-                None,
-                true,
-                batch_j3,
-                Some(&fwd),
-            )
-        );
-        let _ = alat;
-        return sigma;
-    }
-    // Frozen full-recompute oracle (`gfmc_stress_ecp_pbc_withj_debug`).
-    let jd0 = crate::coulomb_potential::jastrow_value_for_ratio(jas, j3ke, r_up, r_dn);
-    let (s0, l0) = det_sign_lnabs(&compute_geminal_all_elements(gem, r_up, r_dn).view());
-    let base_pulay_f = spp_full(r_up, r_dn);
-    let base_pulay_d = spp_det(r_up, r_dn);
-    let uniq: Vec<usize> = {
-        let mut u: Vec<usize> = nuc_n.iter().map(|&x| x as usize).collect();
-        u.sort_unstable();
-        u.dedup();
-        u
-    };
-    let nearest_set = |re: [f64; 3]| -> Vec<usize> {
-        if nn == 0 || nn >= uniq.len() {
-            return uniq.clone();
-        }
-        let mut dd: Vec<(f64, usize)> = uniq
-            .iter()
-            .map(|&ia| {
-                let d = min_image(
-                    [
-                        re[0] - positions[[ia, 0]],
-                        re[1] - positions[[ia, 1]],
-                        re[2] - positions[[ia, 2]],
-                    ],
-                    cell,
-                    &inv,
-                    nmax,
-                );
-                (d[0] * d[0] + d[1] * d[1] + d[2] * d[2], ia)
-            })
-            .collect();
-        dd.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-        dd.iter().take(nn).map(|&(_, ia)| ia).collect()
-    };
-    let nv = weights.len();
-    let gp: Vec<[f64; 3]> = (0..nv)
+    // Production: the shared rank-1 mesh, the VMC stress core with this
+    // interval's rotated quadrature and the dltmove split.
+    let gp: Vec<[f64; 3]> = (0..weights.len())
         .map(|v| {
             let mut out = [0.0_f64; 3];
             for c in 0..3 {
@@ -9466,112 +8582,36 @@ fn gfmc_stress_ecp_pbc_withj_route(
             out
         })
         .collect();
-    for gi in 0..n_e {
-        let is_up = gi < n_up;
-        let re = if is_up {
-            [r_up[[gi, 0]], r_up[[gi, 1]], r_up[[gi, 2]]]
-        } else {
-            let k = gi - n_up;
-            [r_dn[[k, 0]], r_dn[[k, 1]], r_dn[[k, 2]]]
-        };
-        for &ia in &nearest_set(re) {
-            let rel0 = [
-                positions[[ia, 0]] - re[0],
-                positions[[ia, 1]] - re[1],
-                positions[[ia, 2]] - re[2],
-            ];
-            let rel = min_image(rel0, cell, &inv, nmax);
-            let nrm = (rel[0] * rel[0] + rel[1] * rel[1] + rel[2] * rel[2]).sqrt();
-            for v in 0..nv {
-                let vg = gp[v];
-                let vgn = (vg[0] * vg[0] + vg[1] * vg[1] + vg[2] * vg[2]).sqrt();
-                let cth = -(rel[0] * vg[0] + rel[1] * vg[1] + rel[2] * vg[2]) / (nrm * vgn);
-                // accumulate ECP angular factors over l-terms on atom ia
-                let (mut ang, mut aprime, mut acos) = (0.0_f64, 0.0_f64, 0.0_f64);
-                for t in 0..nuc_n.len() {
-                    if nuc_n[t] as usize != ia {
-                        continue;
-                    }
-                    let l = am_n[t];
-                    let (pe, be, ce) = (p_n[t], e_n[t], c_n[t]);
-                    let expf = (-be * nrm * nrm).exp();
-                    let vl = ce * nrm.powf(pe - 2.0) * expf;
-                    let vlp = ce
-                        * ((pe - 2.0) * nrm.powf(pe - 3.0) - 2.0 * be * nrm.powf(pe - 1.0))
-                        * expf;
-                    let (pl, dpl) = leg_and_deriv(l, cth);
-                    let wv = ((2 * l + 1) as f64) * weights[v];
-                    ang += vl * wv * pl;
-                    aprime += vlp * wv * pl;
-                    acos += vl * wv * dpl;
-                }
-                let rp = [
-                    re[0] + rel[0] + nrm * vg[0],
-                    re[1] + rel[1] + nrm * vg[1],
-                    re[2] + rel[2] + nrm * vg[2],
-                ];
-                let (mu, md) = {
-                    let (mut mu, mut md) = (r_up.to_owned(), r_dn.to_owned());
-                    if is_up {
-                        mu[[gi, 0]] = rp[0];
-                        mu[[gi, 1]] = rp[1];
-                        mu[[gi, 2]] = rp[2];
-                    } else {
-                        let k = gi - n_up;
-                        md[[k, 0]] = rp[0];
-                        md[[k, 1]] = rp[1];
-                        md[[k, 2]] = rp[2];
-                    }
-                    (mu, md)
-                };
-                let (sm, lm) = det_sign_lnabs(
-                    &compute_geminal_all_elements(gem, &mu.view(), &md.view()).view(),
-                );
-                let det_ratio = sm * s0 * (lm - l0).exp();
-                let det_amp = ang * det_ratio;
-                let use_full = !dltmove || det_amp < 0.0;
-                let jr = (crate::coulomb_potential::jastrow_value_for_ratio(
-                    jas,
-                    j3ke,
-                    &mu.view(),
-                    &md.view(),
-                ) - jd0)
-                    .exp();
-                let ratio = if use_full { det_ratio * jr } else { det_ratio };
-                // mesh Pulay + drift matching the ratio's Jastrow inclusion
-                let (pulay_m, dmu, dmd, pulay_base) = if use_full {
-                    let (du, dd) = drift_full(&mu.view(), &md.view());
-                    (spp_full(&mu.view(), &md.view()), du, dd, &base_pulay_f)
-                } else {
-                    let (du, dd) = det_grad_field(gem, &mu.view(), &md.view());
-                    (spp_det(&mu.view(), &md.view()), du, dd, &base_pulay_d)
-                };
-                let drift = if is_up {
-                    [dmu[[gi, 0]], dmu[[gi, 1]], dmu[[gi, 2]]]
-                } else {
-                    let k = gi - n_up;
-                    [dmd[[k, 0]], dmd[[k, 1]], dmd[[k, 2]]]
-                };
-                let drift_vg = drift[0] * vg[0] + drift[1] * vg[1] + drift[2] * vg[2];
-                for c in 0..3 {
-                    for d in 0..3 {
-                        let dcth =
-                            -(vg[c] * rel[d]) / (nrm * vgn) - cth * rel[c] * rel[d] / (nrm * nrm);
-                        let da = aprime * rel[c] * rel[d] / nrm + acos * dcth;
-                        let mesh_wf = pulay_m[[c, d]] - drift[c] * nrm * vg[d]
-                            + (rel[c] * rel[d] / nrm) * drift_vg;
-                        let dln_ratio = mesh_wf - pulay_base[[c, d]];
-                        sigma[[c, d]] += ratio * (da + ang * dln_ratio);
-                    }
-                }
-            }
-        }
-    }
-
-    let _ = (alat, debug);
+    sigma += &crate::timed!(
+        "gs.ecp_nl",
+        ecp_nonlocal_stress_mesh_pbc(
+            gem,
+            jas,
+            j3,
+            leaves_up,
+            leaves_dn,
+            positions,
+            r_up,
+            r_dn,
+            cell,
+            nmax,
+            nuc_n,
+            am_n,
+            e_n,
+            c_n,
+            p_n,
+            weights,
+            &gp,
+            nn,
+            dltmove,
+            None,
+            true,
+            Some(&fwd),
+        )
+    );
+    let _ = alat;
     sigma
 }
-
 #[allow(clippy::too_many_arguments)]
 pub fn gfmc_stress_ecp_pbc_withj(
     gem: &GeminalData,
@@ -9602,7 +8642,6 @@ pub fn gfmc_stress_ecp_pbc_withj(
     j2: Option<&JastrowTwoBodyData>,
     dtn: Option<&crate::dtn::JastrowDtnData>,
     j3: Option<&J3StressPbc>,
-    batch_j3: Option<(&OrbData, &ArrayView2<f64>)>,
 ) -> Array2<f64> {
     gfmc_stress_ecp_pbc_withj_route(
         gem,
@@ -9633,75 +8672,6 @@ pub fn gfmc_stress_ecp_pbc_withj(
         j2,
         dtn,
         j3,
-        batch_j3,
-        false,
-    )
-}
-
-/// Frozen full-recompute S' oracle for [`gfmc_stress_ecp_pbc_withj`].
-#[allow(clippy::too_many_arguments)]
-pub fn gfmc_stress_ecp_pbc_withj_debug(
-    gem: &GeminalData,
-    jas: &JastrowData,
-    leaves_up: &[crate::stress_pbc::StressLeaf],
-    leaves_dn: &[crate::stress_pbc::StressLeaf],
-    positions: &ArrayView2<f64>,
-    z_eff: &[f64],
-    r_up: &ArrayView2<f64>,
-    r_dn: &ArrayView2<f64>,
-    alat: f64,
-    rt: &[[f64; 3]; 3],
-    ew: &crate::ewald::EwaldRef,
-    nuc_l: &[i64],
-    e_l_p: &[f64],
-    c_l_p: &[f64],
-    p_l_p: &[f64],
-    nuc_n: &[i64],
-    am_n: &[i64],
-    e_n: &[f64],
-    c_n: &[f64],
-    p_n: &[f64],
-    weights: &[f64],
-    grid_points: &ArrayView2<f64>,
-    nn: usize,
-    dltmove: bool,
-    j1: Option<&JastrowOneBodyData>,
-    j2: Option<&JastrowTwoBodyData>,
-    dtn: Option<&crate::dtn::JastrowDtnData>,
-    j3: Option<&J3StressPbc>,
-    batch_j3: Option<(&OrbData, &ArrayView2<f64>)>,
-) -> Array2<f64> {
-    gfmc_stress_ecp_pbc_withj_route(
-        gem,
-        jas,
-        leaves_up,
-        leaves_dn,
-        positions,
-        z_eff,
-        r_up,
-        r_dn,
-        alat,
-        rt,
-        ew,
-        nuc_l,
-        e_l_p,
-        c_l_p,
-        p_l_p,
-        nuc_n,
-        am_n,
-        e_n,
-        c_n,
-        p_n,
-        weights,
-        grid_points,
-        nn,
-        dltmove,
-        j1,
-        j2,
-        dtn,
-        j3,
-        batch_j3,
-        true,
     )
 }
 
@@ -9793,8 +8763,6 @@ pub fn vmc_grad_ln_psi_eps_pbc(
             c.home,
             c.kernel,
             positions,
-            c.pw,
-            c.gto_first,
             &mut o,
         );
     }
@@ -9833,7 +8801,6 @@ pub fn vmc_grad_e_l_eps_pbc(
     nn: usize,
     g_inv: Option<&ArrayView2<f64>>,
     fast_mesh: bool,
-    batch_j3: Option<(&OrbData, &ArrayView2<f64>)>,
 ) -> Array2<f64> {
     use crate::stress_pbc::{jastrow_kstress_w, pgto_kstress_side_screened};
     let cell = &ew.cell;
@@ -9842,13 +8809,10 @@ pub fn vmc_grad_e_l_eps_pbc(
     let n_dn = r_dn.nrows();
     let n_e = n_up + n_dn;
     // The J3 drift rides the FULL drift (kinetic cotangents) so its cross terms with the
-    // J1/J2/det kinetic strain are captured -- cart J3 via `c.orb`, PURE PW/B-spline via `batch_j3`
-    // (its J3 kinetic SELF-strain is served by `j3_leaf_kstress_side` inside `kin_stress`, not the
-    // cart `j3_pbc_kstress_w`).
-    let (j3o, j3m) = match (j3, batch_j3) {
-        (Some(c), _) => (Some(c.orb), Some(c.jm.to_owned())),
-        (None, Some((o, mm))) => (Some(o), Some(mm.to_owned())),
-        (None, None) => (None, None),
+    // J1/J2/det kinetic strain are captured (cart J3 via `c.orb`).
+    let (j3o, j3m) = match j3 {
+        Some(c) => (Some(c.orb), Some(c.jm.to_owned())),
+        None => (None, None),
     };
     let j3m_v = j3m.as_ref().map(|m| m.view());
     let j1 = jas.one_body.as_ref();
@@ -9900,8 +8864,10 @@ pub fn vmc_grad_e_l_eps_pbc(
                       bar_gou: &[Array2<f64>; 3],
                       r: &ArrayView2<f64>,
                       o: &mut Array2<f64>| {
-            if let Some(pw) = &orb.pw {
-                let c_pw_owned = orb.pw_coeff_block();
+            for (child, pw) in orb.pw_children() {
+                let c_pw_owned = orb
+                    .child_coeff_block(child)
+                    .expect("PW stress coefficient block");
                 let c_pw = c_pw_owned.view();
                 let cm_lap_pw = c_pw.t().dot(bar_lap);
                 crate::stress_pbc::pw_lap_stress(pw, &cm_lap_pw, r, o);
@@ -9919,7 +8885,7 @@ pub fn vmc_grad_e_l_eps_pbc(
         // response, sharing the SAME g_inv-reused kinetic reverse cotangents as the pgto/pw sides
         // (`bar_lap`/`bar_gou`). The B-spline VALUE Pulay is frac-invariant (0), so nothing is
         // added to the Pulay stress; only this kinetic piece survives.
-        if gem.orb_up.bspline.is_some() {
+        if gem.orb_up.has_bspline() {
             crate::stress_pbc::bspline_kstress_side(
                 &gem.orb_up,
                 &b.bar_lap_up,
@@ -9928,7 +8894,7 @@ pub fn vmc_grad_e_l_eps_pbc(
                 &mut o,
             );
         }
-        if gem.orb_dn.bspline.is_some() {
+        if gem.orb_dn.has_bspline() {
             crate::stress_pbc::bspline_kstress_side(
                 &gem.orb_dn,
                 &b.bar_lap_dn,
@@ -9970,17 +8936,8 @@ pub fn vmc_grad_e_l_eps_pbc(
                 c.home,
                 c.kernel,
                 positions,
-                c.pw,
-                c.gto_first,
                 &mut o,
             );
-        }
-        // PURE PW/B-spline J3 kinetic SELF-strain (the cart `j3_pbc_kstress_w` above is inactive
-        // for a batch leaf since `j3 == None`); `bg = -(gJ+gD) = -cot`.
-        if let Some((orb, jm)) = batch_j3 {
-            let bg_up = -&cot.slice(numpy::ndarray::s![0..n_up, ..]).to_owned();
-            let bg_dn = -&cot.slice(numpy::ndarray::s![n_up.., ..]).to_owned();
-            j3_leaf_kstress_side(orb, jm, r_up, r_dn, &bg_up, &bg_dn, None, &mut o);
         }
         o
     };
@@ -10057,7 +9014,6 @@ pub fn vmc_grad_e_l_eps_pbc(
         false,
         g_inv,
         fast_mesh,
-        batch_j3,
         Some(&fwd),
     );
     sigma
@@ -10095,7 +9051,6 @@ fn ecp_nonlocal_stress_mesh_pbc(
     dltmove: bool,
     g_inv: Option<&ArrayView2<f64>>,
     fast_mesh: bool,
-    batch_j3: Option<(&OrbData, &ArrayView2<f64>)>,
     // The base geminal forward at `g_inv` when the caller already has it.
     fwd: Option<&crate::param_grad_el::GemFwd>,
 ) -> Array2<f64> {
@@ -10105,16 +9060,13 @@ fn ecp_nonlocal_stress_mesh_pbc(
     let inv = inv3(cell);
     let n_up = r_up.nrows();
     let n_e = n_up + r_dn.nrows();
-    let (j3o, j3m) = match (j3, batch_j3) {
-        (Some(c), _) => (Some(c.orb), Some(c.jm.to_owned())),
-        (None, Some((o, mm))) => (Some(o), Some(mm.to_owned())),
-        (None, None) => (None, None),
+    let (j3o, j3m) = match j3 {
+        Some(c) => (Some(c.orb), Some(c.jm.to_owned())),
+        None => (None, None),
     };
     let j3m_v = j3m.as_ref().map(|m| m.view());
-    // The reflected-config VALUE ratio's J3 (`jd0` + per-candidate `jr`) comes from EITHER a
-    // cart-lowerable `j3` OR a PURE PW/B-spline `batch_j3` leaf; both feed `jastrow_value_for_ratio`
-    // identically as `(&OrbData, &j_matrix)`. (The batch leaf's VALUE STRAIN-Pulay is 0,
-    // affine-invariant, so `spp_full` correctly excludes it -- only the value RATIO carries it.)
+    // The reflected-config VALUE ratio's J3 (`jd0` + per-candidate `jr`) feeds
+    // `jastrow_value_for_ratio` as `(&OrbData, &j_matrix)`.
     let j3val_ref = j3m_v.as_ref().map(|m| (j3o.unwrap(), m));
     let j1 = jas.one_body.as_ref();
     let j2 = jas.two_body.as_ref();
@@ -10173,8 +9125,6 @@ fn ecp_nonlocal_stress_mesh_pbc(
                 c.home,
                 c.kernel,
                 positions,
-                c.pw,
-                c.gto_first,
                 o,
             );
         }
@@ -10206,8 +9156,7 @@ fn ecp_nonlocal_stress_mesh_pbc(
     // Cache base Jastrow strain/drift/value fields; each candidate's
     // periodic Jastrow value ratio + moved-electron J3 drift + J1/J2/J3 value strain becomes a
     // one-electron delta instead of a full `jastrow_value_for_ratio` + `jastrow_grads` +
-    // `j3_pbc_value_strain` recompute. `None` (MO-J3 / composite-PW / B-spline J3) or
-    // `JQMC_RS_ECPF_SLOW=1` -> the full-recompute reference path below. Gated on `fast_mesh`
+    // `j3_pbc_value_strain` recompute. Gated on `fast_mesh`
     // (the `fast_mesh=false` A/B oracle keeps the full recompute for both det AND Jastrow).
     // Long-lived [`J3Pbc`] bridge (drops the stress-only `kernel`) so the shared value/pGTO
     // rank-1 state inside `MeshJasStressPbc` can borrow it for the whole mesh loop.
@@ -10217,32 +9166,22 @@ fn ecp_nonlocal_stress_mesh_pbc(
         t_mol: c.t_mol,
         jm: c.jm,
         home: c.home,
-        pw: c.pw,
-        gto_first: c.gto_first,
     });
-    // A pure PW/B-spline `batch_j3` leaf (`j3 == None`) cannot use the one-electron Jastrow path:
-    // `MeshJasStressPbc::new` is passed the cart `j3` (None here) and would silently drop the batch
-    // J3 from its candidate value ratio / drift delta / value-strain delta (exposed whenever J1/J2/DTN
-    // are also present, which would otherwise keep the cached path active). Force the full-recompute reference
-    // path -- which threads the batch J3 through `j3val_ref` / the drift -- for any batch leaf.
-    let mesh_jas_stress = if fast_mesh
-        && batch_j3.is_none()
-        && (j1.is_some() || j2.is_some() || dtn.is_some() || j3.is_some())
-        && std::env::var("JQMC_RS_ECPF_SLOW").is_err()
-    {
-        MeshJasStressPbc::new(
-            jas,
-            j3_force_bridge.as_ref(),
-            j3,
-            cell,
-            positions,
-            r_up,
-            r_dn,
-            positions.nrows(),
-        )
-    } else {
-        None
-    };
+    let mesh_jas_stress =
+        if fast_mesh && (j1.is_some() || j2.is_some() || dtn.is_some() || j3.is_some()) {
+            MeshJasStressPbc::new(
+                jas,
+                j3_force_bridge.as_ref(),
+                j3,
+                cell,
+                positions,
+                r_up,
+                r_dn,
+                positions.nrows(),
+            )
+        } else {
+            None
+        };
     // Fused determinant mode: the base det strain cancels between the candidates and the
     // base Pulay, so only the Jastrow strain is evaluated at the base configuration.
     let det_fused = mesh_det_stress.as_ref().is_some_and(|m| m.fused.is_some());
@@ -10252,11 +9191,12 @@ fn ecp_nonlocal_stress_mesh_pbc(
     } else {
         0.0
     };
-    let (s0, l0) = if mesh_det_stress.is_none() {
-        det_sign_lnabs(&compute_geminal_all_elements(gem, r_up, r_dn).view())
-    } else {
-        (1.0, 0.0)
-    };
+    // Base `(G, X)` of the recomputed candidates (only without the rank-1 cache): each
+    // candidate's determinant fields from the ratio-weighted inverse `N' = R G'^{-1}` off the
+    // base inverse, as numerators (`R` times the field; issue #1332, D3).
+    let recompute_base = mesh_det_stress
+        .is_none()
+        .then(|| crate::determinant::moved_numerator_base(gem, r_up, r_dn, g_inv));
     let base_pulay_f = if det_fused {
         let mut o = Array2::<f64>::zeros((3, 3));
         jas_strain(r_up, r_dn, &mut o);
@@ -10430,9 +9370,11 @@ fn ecp_nonlocal_stress_mesh_pbc(
                     }
                     o
                 };
-                // (ratio, mesh strain Pulay, moved-electron drift, base strain Pulay); the
-                // fast path's delta-bar det strain is folded in after the loop (`det_acc`).
-                let (ratio, pulay_m, drift, pulay_base) = match &det_res {
+                // (ratio, mesh strain Pulay, moved-electron drift, base strain Pulay, numerator
+                // weight); the fast path's delta-bar det strain is folded in after the loop
+                // (`det_acc`). A recomputed candidate's Pulay and drift are numerators (`R` times
+                // the field), with `Some((ratio-free weight, R))`.
+                let (ratio, pulay_m, drift, pulay_base, numerator) = match &det_res {
                     Some(dres) => {
                         let dc = &dres[v];
                         let det_amp = ang * dc.ratio;
@@ -10481,20 +9423,29 @@ fn ecp_nonlocal_stress_mesh_pbc(
                         if let Some(g) = g_new.as_mut() {
                             g.column_mut(v).scaled_add(ratio * ang, &dc.bar_li);
                         }
-                        (ratio, pm, drift, base)
+                        (ratio, pm, drift, base, None)
                     }
                     None => {
-                        // full-recompute (fresh inverse per candidate) -- the comparison oracle.
-                        let (sm, lm) = det_sign_lnabs(
-                            &compute_geminal_all_elements(gem, &mu.view(), &md.view()).view(),
+                        // Per-candidate recompute (the comparison oracle): the determinant
+                        // fields at `N'`, plus `R` times the Jastrow fields.
+                        let (det_ratio, num) = crate::determinant::moved_ratio_weighted_inverse(
+                            gem,
+                            recompute_base.as_ref().unwrap(),
+                            &mu.view(),
+                            &md.view(),
+                            is_up,
+                            li,
                         );
-                        let det_ratio = sm * s0 * (lm - l0).exp();
                         let det_amp = ang * det_ratio;
                         let use_full = !dltmove || det_amp < 0.0;
+                        let mut pulay_m = spp_det(&mu.view(), &md.view(), Some(&num.view()));
+                        let (gd_up, gd_dn) =
+                            det_grad_field_gi(gem, &mu.view(), &md.view(), Some(&num.view()));
+                        let mut drift = moved_row(&gd_up, &gd_dn);
                         if use_full {
-                            let pulay_m = spp_full(&mu.view(), &md.view(), None);
-                            let (gd_up, gd_dn) =
-                                det_grad_field_gi(gem, &mu.view(), &md.view(), None);
+                            let mut js = Array2::<f64>::zeros((3, 3));
+                            jas_strain(&mu.view(), &md.view(), &mut js);
+                            pulay_m += &(js * det_ratio);
                             let (gj_up, gj_dn) = jastrow_grads(
                                 Some(jas),
                                 j3o,
@@ -10502,14 +9453,26 @@ fn ecp_nonlocal_stress_mesh_pbc(
                                 &mu.view(),
                                 &md.view(),
                             );
-                            let drift = moved_row(&(gd_up + &gj_up), &(gd_dn + &gj_dn));
+                            let jrow = moved_row(&gj_up, &gj_dn);
+                            for cc in 0..3 {
+                                drift[cc] += det_ratio * jrow[cc];
+                            }
                             let jr = (jas_value(&mu.view(), &md.view()) - jd0).exp();
-                            (det_ratio * jr, pulay_m, drift, &base_pulay_f)
+                            (
+                                det_ratio * jr,
+                                pulay_m,
+                                drift,
+                                &base_pulay_f,
+                                Some((ang * jr, det_ratio)),
+                            )
                         } else {
-                            let pulay_m = spp_det(&mu.view(), &md.view(), None);
-                            let (gd_up, gd_dn) =
-                                det_grad_field_gi(gem, &mu.view(), &md.view(), None);
-                            (det_ratio, pulay_m, moved_row(&gd_up, &gd_dn), &base_pulay_d)
+                            (
+                                det_ratio,
+                                pulay_m,
+                                drift,
+                                &base_pulay_d,
+                                Some((ang, det_ratio)),
+                            )
                         }
                     }
                 };
@@ -10521,8 +9484,10 @@ fn ecp_nonlocal_stress_mesh_pbc(
                         let da = aprime * rel[c] * rel[d] / nrm + acos * dcth;
                         let mesh_wf = pulay_m[[c, d]] - drift[c] * nrm * vg[d]
                             + (rel[c] * rel[d] / nrm) * drift_vg;
-                        let dln_ratio = mesh_wf - pulay_base[[c, d]];
-                        sigma[[c, d]] += ratio * (da + ang * dln_ratio);
+                        sigma[[c, d]] += match numerator {
+                            None => ratio * (da + ang * (mesh_wf - pulay_base[[c, d]])),
+                            Some((w, r)) => ratio * da + w * (mesh_wf - r * pulay_base[[c, d]]),
+                        };
                     }
                 }
             }
@@ -10557,7 +9522,7 @@ fn ecp_nonlocal_stress_mesh_pbc(
 // complex J3 electron-axis kinetic force + masked/S'-weighted complex J3 kinetic
 // reverse). GFMC_t and GFMC_n share this reduction (the differentiated e_L^t is identical).
 // ============================================================================
-use crate::complex_det::{compute_geminal_complex, det_phase_lnabs, ComplexGeminal, ComplexOrb};
+use crate::complex_det::{ComplexGeminal, ComplexOrb};
 use numpy::Complex64;
 
 /// Complex-twist J3 context: the complex Bloch-sphe J3 leaf orbital + real j_matrix + the
@@ -10573,7 +9538,7 @@ pub struct J3PbcComplex<'a> {
 /// Complex det `(grad, lap)` fields at a config: reuse the caller-supplied complex
 /// geminal inverse (`gi = Some`, the MCMC sweep's running Sherman-Morrison inverse --
 /// near-singular-stable, no fresh LU) or rebuild a fresh one (`None`, mesh/candidate
-/// configs). Bit-identical to `grads_and_laplacian_ln_det_complex` when `gi` is `None`.
+/// configs). Bit-identical to `grads_and_laplacian_ratio_det_complex` when `gi` is `None`.
 #[allow(clippy::type_complexity)]
 fn det_grads_lap_c(
     gem: &ComplexGeminal,
@@ -10588,9 +9553,9 @@ fn det_grads_lap_c(
 ) {
     match gi {
         Some(v) => {
-            crate::complex_det::grads_and_laplacian_ln_det_complex_with_inv(gem, r_up, r_dn, v)
+            crate::complex_det::grads_and_laplacian_ratio_det_complex_with_inv(gem, r_up, r_dn, v)
         }
-        None => crate::complex_det::grads_and_laplacian_ln_det_complex(gem, r_up, r_dn),
+        None => crate::complex_det::grads_and_laplacian_ratio_det_complex(gem, r_up, r_dn),
     }
 }
 
@@ -10724,23 +9689,15 @@ fn complex_kinetic_force(
     nuc_dn: &[usize],
     w: Option<&[f64]>,
     gi: Option<&ArrayView2<Complex64>>,
-    batch_j3: Option<(&crate::complex_det::ComplexOrb, &ArrayView2<f64>)>,
     // The base complex geminal forward at `gi` when the caller already has it.
     fwd: Option<&crate::complex_det::ComplexGemFwd>,
 ) -> (Array2<f64>, Array2<f64>) {
     let n_up = r_up.nrows();
     let n_e = n_up + r_dn.nrows();
-    // The det-side bar_gou seed (and cot) needs the FULL Jastrow drift incl the complex J3 -- either
-    // a cart-lowerable J3 (`j3`, home Some) OR a PURE PW/B-spline complex J3 leaf (`batch_j3`, home
-    // None: its dR-Pulay is 0, so it never rides the cart `j3` path).
+    // The det-side bar_gou seed (and cot) needs the FULL Jastrow drift incl the complex J3.
     let (mut gj_up, mut gj_dn) = jastrow_grads(Some(jas), None, None, r_up, r_dn);
     if let Some(c) = j3 {
         let (g3u, g3d, _, _) = crate::complex_det::j3_grads_lap_complex(c.orb, &c.jm, r_up, r_dn);
-        gj_up += &g3u;
-        gj_dn += &g3d;
-    }
-    if let Some((orb, jm)) = batch_j3 {
-        let (g3u, g3d, _, _) = crate::complex_det::j3_grads_lap_complex(orb, jm, r_up, r_dn);
         gj_up += &g3u;
         gj_dn += &g3d;
     }
@@ -10794,25 +9751,7 @@ fn complex_kinetic_force(
     if let Some(c) = j3 {
         let bar_gj = |e: usize, d: usize| -> f64 { -cotm[[e, d]] };
         crate::complex_det::j3_side_complex(c.orb, &c.jm, r_up, r_dn, &bar_gj, c.home, w, &mut d_r);
-        // A PURE (MO-wrapped) plane-wave / B-spline complex J3 leaf has an empty GTO block, so its
-        // electron-axis kinetic SELF-force is served by the leaf-owning `j3_leaf_egrad_side_complex`
-        // (the complex twin of the real `j3_leaf_egrad_side`); the atom-centered GTO path
-        // `j3_egrad_side_complex` covers only `j3.aos`. (The dR self side is 0 for both -- dAO/dR=0.)
-        if c.orb.aos.num_ao == 0 && (c.orb.bspline.is_some() || c.orb.pw.is_some()) {
-            crate::complex_det::j3_leaf_egrad_side_complex(
-                c.orb, &c.jm, r_up, r_dn, &cotm, w, &mut d_re,
-            );
-        } else {
-            crate::complex_det::j3_egrad_side_complex(
-                c.orb, &c.jm, r_up, r_dn, &cotm, w, &mut d_re,
-            );
-        }
-    }
-    // PURE PW/B-spline complex J3 leaf kinetic SELF electron-force (home None -> no cart dR side;
-    // its dR contribution already rode `cotm` into the J1/J2/det kinetic force above). The complex
-    // twin of the real `full_kinetic_grads` `batch_j3` electron-axis leaf force.
-    if let Some((orb, jm)) = batch_j3 {
-        crate::complex_det::j3_leaf_egrad_side_complex(orb, jm, r_up, r_dn, &cotm, w, &mut d_re);
+        crate::complex_det::j3_egrad_side_complex(c.orb, &c.jm, r_up, r_dn, &cotm, w, &mut d_re);
     }
     (d_r, d_re)
 }
@@ -10879,14 +9818,18 @@ impl<'a> MeshDetFastC<'a> {
         }
         let geom =
             |orb: &ComplexOrb, nuc: &[usize]| -> Option<Option<crate::mesh_vgs::ShellGeom>> {
-                if orb.aos.num_ao == 0 {
-                    return Some(None);
+                let mut gtos = orb.gto_children();
+                match (gtos.next(), gtos.next()) {
+                    (None, _) => Some(None),
+                    (Some((_, gto)), None) => {
+                        crate::mesh_vgs::ShellGeom::new(&gto.aos, nuc, None).map(Some)
+                    }
+                    (Some(_), Some(_)) => None,
                 }
-                crate::mesh_vgs::ShellGeom::new(&orb.aos, nuc, None).map(Some)
             };
         let ok = |orb: &ComplexOrb| crate::complex_stress::moved_group_ok(orb);
         let (mut grouped, mut geom_up, mut geom_dn) = (false, None, None);
-        if ok(&gem.orb_up) && ok(&gem.orb_dn) && std::env::var("JQMC_RS_ECPF_SLOW").is_err() {
+        if ok(&gem.orb_up) && ok(&gem.orb_dn) {
             if let (Some(gu), Some(gd)) = (geom(&gem.orb_up, nuc_up), geom(&gem.orb_dn, nuc_dn)) {
                 grouped = true;
                 geom_up = gu;
@@ -10894,7 +9837,7 @@ impl<'a> MeshDetFastC<'a> {
             }
         }
         let ga = |orb: &ComplexOrb, r: &ArrayView2<f64>| {
-            (!grouped && orb.aos.num_ao > 0).then(|| orb.ao_grad(r))
+            (!grouped && orb.gto_children().next().is_some()).then(|| orb.ao_grad(r))
         };
         let f_own = match fwd {
             Some(_) => None,
@@ -10934,11 +9877,11 @@ impl<'a> MeshDetFastC<'a> {
 
     /// Grouped mode: the `nv` candidates of electron `li` (`spin_up`) moved to `pts`, from ONE
     /// fused contraction of the moved electron over the mesh with the base bar column
-    /// `col = bar_base[:, li]` ([`crate::complex_stress::moved_group_complex`], the e_L mesh value
-    /// screen): the candidate bar column is the base column over the det ratio, so the
-    /// contracted value is the det ratio, the contracted gradient over it the moved det drift
-    /// row and the atom-resolved one (minus the base column at `r_li`, unscreened as the base
-    /// tables) over it the moved-column det Pulay. The other bar columns are linear in the
+    /// `col = bar_base[:, li]` ([`crate::complex_stress::moved_group_complex`], unscreened as the
+    /// base column and tables the candidates are folded against): the candidate bar column
+    /// is the base column over the det ratio, so the contracted value is the det ratio, the
+    /// contracted gradient over it the moved det drift row and the atom-resolved one (minus the
+    /// base column at `r_li`) over it the moved-column det Pulay. The other bar columns are linear in the
     /// moved orbital change over the ratio ([`Self::fold`]).
     fn group(
         &self,
@@ -10961,7 +9904,11 @@ impl<'a> MeshDetFastC<'a> {
         } else {
             f.gq.row(li).to_owned()
         };
-        let na = if orb.aos.num_ao > 0 { self.n_atom } else { 0 };
+        let na = if orb.gto_children().next().is_some() {
+            self.n_atom
+        } else {
+            0
+        };
         let mv = crate::complex_stress::moved_group_complex(
             orb,
             pts,
@@ -10969,7 +9916,7 @@ impl<'a> MeshDetFastC<'a> {
             geom,
             na,
             false,
-            AoScreen::MeshValue,
+            DerivScreens::EXACT,
         )?;
         let base = if na > 0 {
             Some(crate::complex_stress::moved_group_complex(
@@ -10979,7 +9926,7 @@ impl<'a> MeshDetFastC<'a> {
                 geom,
                 na,
                 false,
-                AoScreen::None,
+                DerivScreens::EXACT,
             )?)
         } else {
             None
@@ -11087,9 +10034,19 @@ impl<'a> MeshDetFastC<'a> {
                 Some(c) => c.t().dot(bar),
                 None => bar.clone(),
             };
-            let g0 = orb.gto_ao_offset();
+            let mut gtos = orb.gto_children();
+            let (child, gto) = gtos
+                .next()
+                .expect("grouped complex det force requires one Gaussian child");
+            assert!(
+                gtos.next().is_none(),
+                "grouped complex det force has one Gaussian child"
+            );
             let cm = cm
-                .slice(numpy::ndarray::s![g0..g0 + orb.aos.num_ao, ..])
+                .slice(numpy::ndarray::s![
+                    child.offset..child.offset + gto.aos.num_ao,
+                    ..
+                ])
                 .to_owned();
             let (_, atom) = crate::complex_stress::fused_complex_kin_force(
                 orb,
@@ -11186,7 +10143,11 @@ impl<'a> MeshDetFastC<'a> {
         drift.slice_mut(numpy::ndarray::s![0..n_up, ..]).assign(&du);
         drift.slice_mut(numpy::ndarray::s![n_up.., ..]).assign(&dd);
         let mut pulay = Array2::<Complex64>::zeros((self.n_atom, 3));
-        let moved_ga = (orb.aos.num_ao > 0).then(|| orb.ao_grad(&r1.view()));
+        let moved_ga = orb
+            .gto_children()
+            .next()
+            .is_some()
+            .then(|| orb.ao_grad(&r1.view()));
         let moved = moved_ga.as_ref().map(|g| (li, g));
         if let Some(ga) = &self.ga_up {
             Self::pulay_side(
@@ -11216,10 +10177,9 @@ impl<'a> MeshDetFastC<'a> {
 /// The real Jastrow side of the complex mesh force candidates: the one-electron
 /// [`MeshJasFastPbc`] when it covers the Jastrow, else the fields recomputed at the moved
 /// config with the `jastrow_ratio`-zone single-move ratio of `ratio_state` (issue #757).
-struct MeshJasC<'a, 'j, 'b, 'd> {
+struct MeshJasC<'a, 'j, 'd> {
     jas: &'a JastrowData,
     j3: Option<&'a J3PbcComplex<'j>>,
-    batch_j3: Option<(&'a crate::complex_det::ComplexOrb, &'a ArrayView2<'b, f64>)>,
     mesh: Option<&'a MeshJasFastPbc<'d>>,
     j3c: Option<&'a ComplexOrb>,
     /// Built whenever `mesh` is `None` and a Jastrow is present.
@@ -11227,7 +10187,7 @@ struct MeshJasC<'a, 'j, 'b, 'd> {
     with_j: bool,
 }
 
-impl MeshJasC<'_, '_, '_, '_> {
+impl MeshJasC<'_, '_, '_> {
     /// `(Jastrow Pulay (n_atom,3), Jastrow drift (n_e,3))` at a full config (J1/J2/DTN + J3 +
     /// the pure-leaf J3 drift).
     fn fields(
@@ -11238,12 +10198,7 @@ impl MeshJasC<'_, '_, '_, '_> {
     ) -> (Array2<f64>, Array2<f64>) {
         let mut pc = Array2::<Complex64>::zeros((n_atom, 3));
         add_jas_pulay_c(self.jas, self.j3, ru, rd, n_atom, &mut pc);
-        let (mut gu, mut gd) = jas_drift_c(self.jas, self.j3, ru, rd);
-        if let Some((orb, jm)) = self.batch_j3 {
-            let (g3u, g3d, _, _) = crate::complex_det::j3_grads_lap_complex(orb, jm, ru, rd);
-            gu += &g3u;
-            gd += &g3d;
-        }
+        let (gu, gd) = jas_drift_c(self.jas, self.j3, ru, rd);
         let gj =
             numpy::ndarray::concatenate(numpy::ndarray::Axis(0), &[gu.view(), gd.view()]).unwrap();
         (pc.mapv(|x| x.re), gj)
@@ -11525,13 +10480,9 @@ fn gfmc_ecp_nonlocal_force_complex(
     grid_points: &ArrayView2<f64>,
     nn: usize,
     dltmove: bool,
-    // Optional base-config complex inverse. `None` builds one locally; mesh
-    // candidates always rebuild fresh in this low-level ECP helper.
+    // Optional base-config complex inverse. `None` builds one locally; a recomputed mesh
+    // candidate takes `R G'^{-1}` off the base inverse (issue #1332, D3).
     gi: Option<&ArrayView2<Complex64>>,
-    // PURE PW/B-spline complex J3 leaf (home None -> not a cart `j3`). It enters the reflected-config
-    // VALUE ratio (`jval`) and the electron drift (`holo_drift_c` result), but carries NO nuclear
-    // Pulay (dAO/dR = 0), so `holo_pulay_c` is untouched.
-    batch_j3: Option<(&crate::complex_det::ComplexOrb, &ArrayView2<f64>)>,
     // The base complex geminal forward at `gi` when the caller already has it.
     fwd: Option<&crate::complex_det::ComplexGemFwd>,
 ) -> (Array2<f64>, Array2<f64>) {
@@ -11541,43 +10492,10 @@ fn gfmc_ecp_nonlocal_force_complex(
     let j1 = jas.one_body.as_ref();
     let j2 = jas.two_body.as_ref();
     let dtn = jas.dtn.as_ref();
-    let j3c: Option<&ComplexOrb> = match (j3, batch_j3) {
-        (Some(c), _) => Some(c.orb),
-        (None, Some((o, _))) => Some(o),
-        (None, None) => None,
-    };
-    let j3m_owned: Option<Array2<f64>> = match (j3, batch_j3) {
-        (Some(c), _) => Some(c.jm.to_owned()),
-        (None, Some((_, m))) => Some(m.to_owned()),
-        (None, None) => None,
-    };
+    let j3c: Option<&ComplexOrb> = j3.map(|c| c.orb);
+    let j3m_owned: Option<Array2<f64>> = j3.map(|c| c.jm.to_owned());
     let j3m = j3m_owned.as_ref().map(|a| a.view());
-    let with_j =
-        j1.is_some() || j2.is_some() || dtn.is_some() || j3.is_some() || batch_j3.is_some();
-    // Add the PURE PW/B-spline leaf J3 electron drift onto a holo-drift (`holo_drift_c` sees only
-    // the cart `j3`, None for these leaves). A no-op when `batch_j3` is None.
-    let add_batch_drift = |mut du: Array2<Complex64>,
-                           ru: &ArrayView2<f64>,
-                           rd: &ArrayView2<f64>|
-     -> Array2<Complex64> {
-        if let Some((orb, jm)) = batch_j3 {
-            let (g3u, g3d, _, _) = crate::complex_det::j3_grads_lap_complex(orb, jm, ru, rd);
-            let nu = ru.nrows();
-            for e in 0..du.nrows() {
-                for c in 0..3 {
-                    du[[e, c]] += Complex64::new(
-                        if e < nu {
-                            g3u[[e, c]]
-                        } else {
-                            g3d[[e - nu, c]]
-                        },
-                        0.0,
-                    );
-                }
-            }
-        }
-        du
-    };
+    let with_j = j1.is_some() || j2.is_some() || dtn.is_some() || j3.is_some();
     let elec = |gi: usize| -> [f64; 3] {
         if gi < n_up {
             [r_up[[gi, 0]], r_up[[gi, 1]], r_up[[gi, 2]]]
@@ -11630,10 +10548,9 @@ fn gfmc_ecp_nonlocal_force_complex(
     // One-electron mesh fields (#574): every candidate hops ONE electron, so the det ratio,
     // drift and Pulay come from the rank-1 [`MeshDetFastC`] and the real Jastrow ones from
     // [`MeshJasFastPbc`] (J1/J2/DTN; the Jastrow is real at a twist). `None` (tiled orbitals;
-    // a complex J3 or pure PW/B-spline J3 leaf for the Jastrow) -> the per-candidate full
-    // recompute below.
+    // a complex J3 for the Jastrow) -> the per-candidate full recompute below.
     let mesh_det = MeshDetFastC::new(gem, nuc_up, nuc_dn, n_atom, r_up, r_dn, gi, fwd);
-    let mesh_jas = if with_j && j3.is_none() && batch_j3.is_none() {
+    let mesh_jas = if with_j && j3.is_none() {
         MeshJasFastPbc::new(jas, None, cell, r_up, r_dn, n_atom)
     } else {
         None
@@ -11648,7 +10565,6 @@ fn gfmc_ecp_nonlocal_force_complex(
         let jctx = MeshJasC {
             jas,
             j3,
-            batch_j3,
             mesh: mesh_jas.as_ref(),
             j3c,
             ratio_state: jas_ratio_state.as_ref(),
@@ -11659,13 +10575,14 @@ fn gfmc_ecp_nonlocal_force_complex(
             p_n, weights, nn, dltmove,
         );
     }
-    let det0 = if mesh_det.is_none() {
-        det_phase_lnabs(&compute_geminal_complex(gem, r_up, r_dn))
-    } else {
-        (Complex64::new(1.0, 0.0), 0.0)
-    };
+    // Base `(G, X)` of the recomputed candidates (only without the rank-1 cache): each
+    // candidate's determinant fields from the ratio-weighted inverse `N' = R G'^{-1}` off the
+    // base inverse, as numerators (`R` times the field).
+    let recompute_base = mesh_det
+        .is_none()
+        .then(|| crate::complex_det::moved_numerator_base_c(gem, r_up, r_dn, gi));
     let base_pulay_f = holo_pulay_c(gem, jas, j3, r_up, r_dn, nuc_up, nuc_dn, n_atom, false, gi);
-    let base_du_f = add_batch_drift(holo_drift_c(gem, jas, j3, r_up, r_dn, gi), r_up, r_dn);
+    let base_du_f = holo_drift_c(gem, jas, j3, r_up, r_dn, gi);
     let base_pulay_d = if dltmove {
         holo_pulay_c(gem, jas, j3, r_up, r_dn, nuc_up, nuc_dn, n_atom, true, gi)
     } else {
@@ -11756,12 +10673,21 @@ fn gfmc_ecp_nonlocal_force_complex(
                     (mu, md)
                 };
                 let fast = mesh_det.as_ref().map(|m| m.candidate(is_up, li, new_pos));
-                let det_ratio = match &fast {
-                    Some((r, _, _)) => *r,
-                    None => det_ratio_complex(
-                        det_phase_lnabs(&compute_geminal_complex(gem, &mu.view(), &md.view())),
-                        det0,
-                    ),
+                // Recomputed candidate: its ratio and `N' = R G'^{-1}` off the base inverse.
+                let moved = recompute_base.as_ref().map(|base| {
+                    crate::complex_det::moved_ratio_weighted_inverse_c(
+                        gem,
+                        base,
+                        &mu.view(),
+                        &md.view(),
+                        is_up,
+                        li,
+                    )
+                });
+                let det_ratio = match (&fast, &moved) {
+                    (Some((r, _, _)), _) => *r,
+                    (None, Some((r, _))) => *r,
+                    (None, None) => unreachable!("candidate without determinant fields"),
                 };
                 let jas_v = jas_res.as_ref().map(|r| &r[v]);
                 let jr = match (jas_v, jas_ratio_state.as_ref()) {
@@ -11771,8 +10697,18 @@ fn gfmc_ecp_nonlocal_force_complex(
                 };
                 let det_amp = det_ratio * ang;
                 let use_full = !dltmove || det_amp.re < 0.0;
+                let jfac = if use_full { jr } else { 1.0 };
                 let ratio = if use_full { det_ratio * jr } else { det_ratio };
                 let coeff = ratio * ang;
+                // Weight of the mesh fields and factor of their base: the rank-1 candidate's
+                // fields are ratio-free, weighted by `coeff`; a recomputed candidate's are
+                // numerators (`det_ratio` times the field), weighted by the ratio-free
+                // `ang * jfac` against `det_ratio` times the base.
+                let (scale, base_f) = if fast.is_some() {
+                    (coeff, Complex64::new(1.0, 0.0))
+                } else {
+                    (Complex64::new(ang * jfac, 0.0), det_ratio)
+                };
                 let (pm, dmesh, base_pulay, base_du) = match (fast, use_full) {
                     // Rank-1 det fields plus the Jastrow ones (one-electron when covered).
                     (Some((_, mut pm, mut dmesh)), true) => {
@@ -11803,40 +10739,18 @@ fn gfmc_ecp_nonlocal_force_complex(
                                         dmesh[[e, c]] += Complex64::new(x, 0.0);
                                     }
                                 }
-                                dmesh = add_batch_drift(dmesh, &mu.view(), &md.view());
                             }
                         }
                         (pm, dmesh, &base_pulay_f, &base_du_f)
                     }
                     // dltmove SP branch: the det-only fields are the rank-1 ones as they are.
                     (Some((_, pm, dmesh)), false) => (pm, dmesh, &base_pulay_d, &base_du_d),
-                    (None, true) => (
-                        holo_pulay_c(
-                            gem,
-                            jas,
-                            j3,
-                            &mu.view(),
-                            &md.view(),
-                            nuc_up,
-                            nuc_dn,
-                            n_atom,
-                            false,
-                            None,
-                        ),
-                        add_batch_drift(
-                            holo_drift_c(gem, jas, j3, &mu.view(), &md.view(), None),
-                            &mu.view(),
-                            &md.view(),
-                        ),
-                        &base_pulay_f,
-                        &base_du_f,
-                    ),
-                    (None, false) => {
-                        let (gu, gd, _, _) = crate::complex_det::grads_and_laplacian_ln_det_complex(
-                            gem,
-                            &mu.view(),
-                            &md.view(),
-                        );
+                    // Recomputed candidate: the determinant numerators at `N'` (plus `det_ratio`
+                    // times the Jastrow fields when the ratio includes the Jastrow).
+                    (None, _) => {
+                        let num = &moved.as_ref().unwrap().1;
+                        let (gu, gd, _, _) =
+                            det_grads_lap_c(gem, &mu.view(), &md.view(), Some(&num.view()));
                         let mut dm = Array2::<Complex64>::zeros((n_e, 3));
                         for e in 0..n_e {
                             for c in 0..3 {
@@ -11847,23 +10761,37 @@ fn gfmc_ecp_nonlocal_force_complex(
                                 };
                             }
                         }
-                        (
-                            holo_pulay_c(
-                                gem,
-                                jas,
-                                j3,
-                                &mu.view(),
-                                &md.view(),
-                                nuc_up,
-                                nuc_dn,
-                                n_atom,
-                                true,
-                                None,
-                            ),
-                            dm,
-                            &base_pulay_d,
-                            &base_du_d,
-                        )
+                        let mut pm = holo_pulay_c(
+                            gem,
+                            jas,
+                            j3,
+                            &mu.view(),
+                            &md.view(),
+                            nuc_up,
+                            nuc_dn,
+                            n_atom,
+                            true,
+                            Some(&num.view()),
+                        );
+                        if use_full {
+                            let mut pj = Array2::<Complex64>::zeros((n_atom, 3));
+                            add_jas_pulay_c(jas, j3, &mu.view(), &md.view(), n_atom, &mut pj);
+                            pm += &(pj * det_ratio);
+                            let (gju, gjd) = jas_drift_c(jas, j3, &mu.view(), &md.view());
+                            for e in 0..n_e {
+                                for c in 0..3 {
+                                    let x = if e < n_up {
+                                        gju[[e, c]]
+                                    } else {
+                                        gjd[[e - n_up, c]]
+                                    };
+                                    dm[[e, c]] += det_ratio * x;
+                                }
+                            }
+                            (pm, dm, &base_pulay_f, &base_du_f)
+                        } else {
+                            (pm, dm, &base_pulay_d, &base_du_d)
+                        }
                     }
                 };
                 for d in 0..3 {
@@ -11874,21 +10802,22 @@ fn gfmc_ecp_nonlocal_force_complex(
                 for ee in 0..n_e {
                     if ee == gi {
                         for d in 0..3 {
-                            d_re[[gi, d]] += coeff * (-dm_dot_g * uhat[d] - base_du[[gi, d]]);
+                            d_re[[gi, d]] +=
+                                scale * (-dm_dot_g * uhat[d] - base_f * base_du[[gi, d]]);
                         }
                     } else {
                         for d in 0..3 {
-                            d_re[[ee, d]] += coeff * (dmesh[[ee, d]] - base_du[[ee, d]]);
+                            d_re[[ee, d]] += scale * (dmesh[[ee, d]] - base_f * base_du[[ee, d]]);
                         }
                     }
                 }
                 for ib in 0..n_atom {
                     for c in 0..3 {
-                        let mut val = pm[[ib, c]] - base_pulay[[ib, c]];
+                        let mut val = pm[[ib, c]] - base_f * base_pulay[[ib, c]];
                         if ib == ia {
                             val += dmesh[[gi, c]] + dm_dot_g * uhat[c];
                         }
-                        d_r[[ib, c]] += coeff * val;
+                        d_r[[ib, c]] += scale * val;
                     }
                 }
             }
@@ -11928,7 +10857,6 @@ pub fn gfmc_grad_e_l_ecp_pbc_complex(
     grid_points: &ArrayView2<f64>,
     nn: usize,
     dltmove: bool,
-    batch_j3: Option<(&crate::complex_det::ComplexOrb, &ArrayView2<f64>)>,
 ) -> GfmcElGrads {
     let n_up = r_up.nrows();
     let n_atom = positions.nrows();
@@ -11939,9 +10867,9 @@ pub fn gfmc_grad_e_l_ecp_pbc_complex(
     // non-local base fields below.
     let gi_base = crate::timed!(
         "f.c.ginv",
-        crate::complex_det::inverse_complex(&crate::complex_det::compute_geminal_complex(
-            gem, r_up, r_dn
-        ),)
+        crate::complex_det::geminal_inverse_guarded_complex(
+            &crate::complex_det::compute_geminal_complex(gem, r_up, r_dn).view(),
+        )
     );
     let fwd0 = crate::complex_det::complex_gem_forward(gem, r_up, r_dn, Some(&gi_base.view()));
     // ---- continuum kinetic (det complex + J1/J2/J3/DTN), both axes ----
@@ -11959,7 +10887,6 @@ pub fn gfmc_grad_e_l_ecp_pbc_complex(
             nuc_dn,
             None,
             Some(&gi_base.view()),
-            batch_j3,
             Some(&fwd0),
         )
     );
@@ -12031,7 +10958,6 @@ pub fn gfmc_grad_e_l_ecp_pbc_complex(
             dltmove,
             // Base fields use the once-built local inverse and forward.
             Some(&gi_base.view()),
-            batch_j3,
             Some(&fwd0),
         )
     );
@@ -12043,69 +10969,6 @@ pub fn gfmc_grad_e_l_ecp_pbc_complex(
     let d_rup = d_re.slice(numpy::ndarray::s![0..n_up, ..]).to_owned();
     let d_rdn = d_re.slice(numpy::ndarray::s![n_up.., ..]).to_owned();
     GfmcElGrads { d_r, d_rup, d_rdn }
-}
-
-/// Compatibility debug entry for [`gfmc_grad_e_l_ecp_pbc_complex`].
-/// Both routes share the novar=0 measurement kernel.
-#[allow(clippy::too_many_arguments)]
-pub fn gfmc_grad_e_l_ecp_pbc_complex_debug(
-    gem: &ComplexGeminal,
-    jas: &JastrowData,
-    j3: Option<&J3PbcComplex>,
-    nuc_up: &[usize],
-    nuc_dn: &[usize],
-    positions: &ArrayView2<f64>,
-    z_eff: &[f64],
-    r_up: &ArrayView2<f64>,
-    r_dn: &ArrayView2<f64>,
-    alat: f64,
-    rt: &[[f64; 3]; 3],
-    ew: &crate::ewald::EwaldRef,
-    ecp: bool,
-    nuc_l: &[i64],
-    e_l_p: &[f64],
-    c_l_p: &[f64],
-    p_l_p: &[f64],
-    nuc_n: &[i64],
-    am_n: &[i64],
-    e_n: &[f64],
-    c_n: &[f64],
-    p_n: &[f64],
-    weights: &[f64],
-    grid_points: &ArrayView2<f64>,
-    nn: usize,
-    dltmove: bool,
-    batch_j3: Option<(&crate::complex_det::ComplexOrb, &ArrayView2<f64>)>,
-) -> GfmcElGrads {
-    gfmc_grad_e_l_ecp_pbc_complex(
-        gem,
-        jas,
-        j3,
-        nuc_up,
-        nuc_dn,
-        positions,
-        z_eff,
-        r_up,
-        r_dn,
-        alat,
-        rt,
-        ew,
-        ecp,
-        nuc_l,
-        e_l_p,
-        c_l_p,
-        p_l_p,
-        nuc_n,
-        am_n,
-        e_n,
-        c_n,
-        p_n,
-        weights,
-        grid_points,
-        nn,
-        dltmove,
-        batch_j3,
-    )
 }
 
 // ============================================================================
@@ -12150,7 +11013,6 @@ pub fn vmc_grad_e_l_pbc_complex(
     rt: &[[f64; 3]; 3],
     nn: usize,
     gi: Option<&ArrayView2<Complex64>>,
-    batch_j3: Option<(&crate::complex_det::ComplexOrb, &ArrayView2<f64>)>,
 ) -> GfmcElGrads {
     let n_up = r_up.nrows();
     let n_e = n_up + r_dn.nrows();
@@ -12174,7 +11036,6 @@ pub fn vmc_grad_e_l_pbc_complex(
         nuc_dn,
         None,
         gi,
-        batch_j3,
         Some(&fwd0),
     );
     // ---- ee force: bare Ewald ee (RAW positions) ----
@@ -12242,7 +11103,6 @@ pub fn vmc_grad_e_l_pbc_complex(
             nn,
             false,
             gi,
-            batch_j3,
             Some(&fwd0),
         );
         d_r += &nl_r;
@@ -12402,9 +11262,6 @@ pub(crate) fn gfmc_ecp_nonlocal_strain_complex(
     // Optional base-config complex inverse. `None` builds one locally.
     gi: Option<&ArrayView2<Complex64>>,
     fast_mesh: bool,
-    // PURE PW/B-spline complex J3 leaf: enters the reflected VALUE ratio (`jval`) + electron drift
-    // (`holo_drift_c`); its VALUE strain-Pulay is 0 (affine-invariant), so `holo_spp_c` is untouched.
-    batch_j3: Option<(&crate::complex_det::ComplexOrb, &ArrayView2<f64>)>,
     // The base complex geminal forward at `gi` when the caller already has it.
     base_fwd: Option<&crate::complex_det::ComplexGemFwd>,
     // The base Jastrow value strain (`jas_strain_c` at the base config) when the caller has it.
@@ -12418,42 +11275,10 @@ pub(crate) fn gfmc_ecp_nonlocal_strain_complex(
     let j1 = jas.one_body.as_ref();
     let j2 = jas.two_body.as_ref();
     let dtn = jas.dtn.as_ref();
-    let j3c: Option<&ComplexOrb> = match (j3, batch_j3) {
-        (Some(c), _) => Some(c.orb),
-        (None, Some((o, _))) => Some(o),
-        (None, None) => None,
-    };
-    let j3m_owned: Option<Array2<f64>> = match (j3, batch_j3) {
-        (Some(c), _) => Some(c.jm.to_owned()),
-        (None, Some((_, m))) => Some(m.to_owned()),
-        (None, None) => None,
-    };
+    let j3c: Option<&ComplexOrb> = j3.map(|c| c.orb);
+    let j3m_owned: Option<Array2<f64>> = j3.map(|c| c.jm.to_owned());
     let j3m = j3m_owned.as_ref().map(|a| a.view());
-    let with_j =
-        j1.is_some() || j2.is_some() || dtn.is_some() || j3.is_some() || batch_j3.is_some();
-    // Add the PURE leaf J3 electron drift onto a holo-drift (`holo_drift_c` sees only cart `j3`).
-    let add_batch_drift = |mut du: Array2<Complex64>,
-                           ru: &ArrayView2<f64>,
-                           rd: &ArrayView2<f64>|
-     -> Array2<Complex64> {
-        if let Some((orb, jm)) = batch_j3 {
-            let (g3u, g3d, _, _) = crate::complex_det::j3_grads_lap_complex(orb, jm, ru, rd);
-            let nu = ru.nrows();
-            for e in 0..du.nrows() {
-                for c in 0..3 {
-                    du[[e, c]] += Complex64::new(
-                        if e < nu {
-                            g3u[[e, c]]
-                        } else {
-                            g3d[[e - nu, c]]
-                        },
-                        0.0,
-                    );
-                }
-            }
-        }
-        du
-    };
+    let with_j = j1.is_some() || j2.is_some() || dtn.is_some() || j3.is_some();
     let elec = |gi: usize| -> [f64; 3] {
         if gi < n_up {
             [r_up[[gi, 0]], r_up[[gi, 1]], r_up[[gi, 2]]]
@@ -12503,16 +11328,15 @@ pub(crate) fn gfmc_ecp_nonlocal_strain_complex(
         dd.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
         dd.iter().take(nn).map(|&(_, ia)| ia).collect()
     };
-    // Base det anchor of the full-recompute ratio (the rank-1 path below never reads it).
-    let det0 = if fast_mesh && gi.is_some() {
-        (Complex64::new(1.0, 0.0), 0.0)
-    } else {
-        det_phase_lnabs(&compute_geminal_complex(gem, r_up, r_dn))
-    };
+    // Base `(G, X)` of the per-candidate recompute (the rank-1 path below never reads it):
+    // each candidate's determinant fields from the ratio-weighted inverse `N' = R G'^{-1}` off
+    // the base inverse, as numerators (`R` times the field; issue #1332, D3).
+    let recompute_base = (!(fast_mesh && gi.is_some()))
+        .then(|| crate::complex_det::moved_numerator_base_c(gem, r_up, r_dn, gi));
     // det-only per-electron drift at a config: the complex determinant grad field alone (no
     // Jastrow), stacked up|dn into one (n_e,3) block so the mesh loop indexes it like
     // `holo_drift_c`. `g` = that config's complex inverse when one is available (base `gi`, or
-    // the rank-1-updated candidate inverse under `fast_mesh`), else `None` = fresh.
+    // the ratio-weighted `R G'^{-1}` of a recomputed candidate), else `None` = fresh.
     let det_only_drift = |ru: &ArrayView2<f64>,
                           rd: &ArrayView2<f64>,
                           g: Option<&ArrayView2<Complex64>>|
@@ -12562,18 +11386,16 @@ pub(crate) fn gfmc_ecp_nonlocal_strain_complex(
     // moved drift row and value strain from one-electron deltas (`MeshJasStressPbc`, the real
     // stress twin), instead of a full Jastrow value / gradient / strain per candidate.
     let mesh_jas = match (&sm_base, j3c) {
-        (Some(_), None) if with_j && std::env::var("JQMC_RS_ECPF_SLOW").is_err() => {
-            MeshJasStressPbc::new(
-                jas,
-                None,
-                None,
-                cell,
-                positions,
-                r_up,
-                r_dn,
-                positions.nrows(),
-            )
-        }
+        (Some(_), None) if with_j => MeshJasStressPbc::new(
+            jas,
+            None,
+            None,
+            cell,
+            positions,
+            r_up,
+            r_dn,
+            positions.nrows(),
+        ),
         _ => None,
     };
     // Without the one-electron Jastrow mesh (a J3 leaf, or no swept base inverse), the
@@ -12600,15 +11422,18 @@ pub(crate) fn gfmc_ecp_nonlocal_strain_complex(
                   home: &[usize],
                   kern: &[usize]|
      -> Option<Option<crate::mesh_vgs::ShellGeom>> {
-        if orb.aos.num_ao == 0 {
-            return Some(None);
+        let mut gtos = orb.gto_children();
+        match (gtos.next(), gtos.next()) {
+            (None, _) => Some(None),
+            (Some((_, gto)), None) => {
+                crate::mesh_vgs::ShellGeom::new(&gto.aos, home, Some((kern, positions))).map(Some)
+            }
+            (Some(_), Some(_)) => None,
         }
-        crate::mesh_vgs::ShellGeom::new(&orb.aos, home, Some((kern, positions))).map(Some)
     };
     let grouped_geoms = if rank1
         && crate::complex_stress::moved_group_ok(&gem.orb_up)
         && crate::complex_stress::moved_group_ok(&gem.orb_dn)
-        && std::env::var("JQMC_RS_ECPF_SLOW").is_err()
     {
         match (
             geom_s(&gem.orb_up, home_up, kernel_up),
@@ -12710,7 +11535,7 @@ pub(crate) fn gfmc_ecp_nonlocal_strain_complex(
                             geom,
                             0,
                             true,
-                            AoScreen::MeshValue,
+                            DerivScreens::EXACT,
                         )
                         .expect("grouped complex mesh strain: leaf covered"),
                     )
@@ -12818,6 +11643,17 @@ pub(crate) fn gfmc_ecp_nonlocal_strain_complex(
                     }
                     (mu, md)
                 };
+                // Recomputed candidate: its ratio and `N' = R G'^{-1}` off the base inverse.
+                let recomputed = recompute_base.as_ref().map(|base| {
+                    crate::complex_det::moved_ratio_weighted_inverse_c(
+                        gem,
+                        base,
+                        &mu.view(),
+                        &md.view(),
+                        is_up_e,
+                        li_e,
+                    )
+                });
                 let (det_ratio, cand_inv, ao_moved) = match &sm_base {
                     Some(_) if grp_mv.is_some() => (grp_mv.as_ref().unwrap().val[v], None, None),
                     Some((st, g0)) => {
@@ -12857,16 +11693,8 @@ pub(crate) fn gfmc_ecp_nonlocal_strain_complex(
                         }
                         (r, Some(gc), Some(ao_new))
                     }
-                    None => (
-                        det_ratio_complex(
-                            det_phase_lnabs(&compute_geminal_complex(gem, &mu.view(), &md.view())),
-                            det0,
-                        ),
-                        None,
-                        None,
-                    ),
+                    None => (recomputed.as_ref().unwrap().0, None, None),
                 };
-                let cand_gi = cand_inv.as_ref().map(|m| m.view());
                 let jr = match (grp_jas.as_ref(), jas_ratio_state.as_ref()) {
                     (Some(g), _) => g[v].0,
                     (None, Some(st)) => st.ratio(jas, j3c, r_up, r_dn, is_up_e, li_e, rp),
@@ -12878,11 +11706,14 @@ pub(crate) fn gfmc_ecp_nonlocal_strain_complex(
                 let ratio = if use_full { det_ratio * jr } else { det_ratio };
                 // Mesh strain-Pulay + drift + BASE must match the ratio's Jastrow inclusion, or the
                 // SP candidates would mix a det-only weight with a det+J `d ln ratio / d eps`.
-                // BOTH branches take the candidate inverse `cand_gi` (the rank-1 update of the base
-                // inverse under `fast_mesh`, `None` under the full-recompute oracle): the det-only
-                // variant differs from the full one only by DROPPING the Jastrow strain / drift,
-                // never by which complex det inverse it uses, so the rank-1 mesh path serves it unchanged.
-                let (pulay_m, drift, base_pulay) = match (&cand_inv, &base_wq) {
+                // BOTH branches take the same candidate determinant fields (the rank-1 update of the
+                // base inverse under `fast_mesh`, `N' = R G'^{-1}` under the recompute oracle): the
+                // det-only variant differs from the full one only by DROPPING the Jastrow strain /
+                // drift, never by which complex det inverse it uses, so the rank-1 mesh path serves it
+                // unchanged.
+                // `numerator`: `Some((ratio-free weight, R))` for a recomputed candidate, whose
+                // strain Pulay and drift are numerators (`R` times the field).
+                let (pulay_m, drift, base_pulay, numerator) = match (&cand_inv, &base_wq) {
                     (Some(_), Some(_)) | (None, Some(_))
                         if cand_inv.is_some() || grp_mv.is_some() =>
                     {
@@ -13008,80 +11839,59 @@ pub(crate) fn gfmc_ecp_nonlocal_strain_complex(
                             for c in 0..3 {
                                 drift[c] += Complex64::new(jd[c], 0.0);
                             }
-                            (pm, drift, &base_pulay_f)
+                            (pm, drift, &base_pulay_f, None)
                         } else if use_full {
                             let (gj_up, gj_dn) = jas_drift_c(jas, j3, &mu.view(), &md.view());
-                            let (bu, bd) = match batch_j3 {
-                                Some((o, m)) => {
-                                    let (g3u, g3d, _, _) = crate::complex_det::j3_grads_lap_complex(
-                                        o,
-                                        m,
-                                        &mu.view(),
-                                        &md.view(),
-                                    );
-                                    (Some(g3u), Some(g3d))
-                                }
-                                None => (None, None),
-                            };
                             for c in 0..3 {
-                                let (gj, gb) = if is_up {
-                                    (gj_up[[li, c]], bu.as_ref().map_or(0.0, |g| g[[li, c]]))
+                                let gj = if is_up {
+                                    gj_up[[li, c]]
                                 } else {
-                                    (gj_dn[[li, c]], bd.as_ref().map_or(0.0, |g| g[[li, c]]))
+                                    gj_dn[[li, c]]
                                 };
                                 drift[c] += Complex64::new(gj, 0.0);
-                                drift[c] += Complex64::new(gb, 0.0);
                             }
-                            (pm, drift, &base_pulay_f)
+                            (pm, drift, &base_pulay_f, None)
                         } else {
-                            (pm, drift, &base_pulay_d)
+                            (pm, drift, &base_pulay_d, None)
                         }
                     }
                     _ => {
-                        // Full per-candidate recompute (the comparison oracle).
-                        let spp = |det_only: bool| {
-                            holo_spp_c(
-                                gem,
-                                jas,
-                                j3,
-                                &mu.view(),
-                                &md.view(),
-                                positions,
-                                home_up,
-                                kernel_up,
-                                home_dn,
-                                kernel_dn,
-                                det_only,
-                                cand_gi.as_ref(),
-                                None,
-                            )
-                        };
-                        let (pulay_m, dcfg, base_pulay) = if use_full {
-                            (
-                                spp(false),
-                                add_batch_drift(
-                                    holo_drift_c(
-                                        gem,
-                                        jas,
-                                        j3,
-                                        &mu.view(),
-                                        &md.view(),
-                                        cand_gi.as_ref(),
-                                    ),
-                                    &mu.view(),
-                                    &md.view(),
-                                ),
-                                &base_pulay_f,
-                            )
+                        // Per-candidate recompute (the comparison oracle): the determinant
+                        // numerators at `N'`, plus `det_ratio` times the Jastrow fields.
+                        let num = &recomputed.as_ref().unwrap().1;
+                        let mut pulay_m = holo_spp_c(
+                            gem,
+                            jas,
+                            j3,
+                            &mu.view(),
+                            &md.view(),
+                            positions,
+                            home_up,
+                            kernel_up,
+                            home_dn,
+                            kernel_dn,
+                            true,
+                            Some(&num.view()),
+                            None,
+                        );
+                        let dcfg = det_only_drift(&mu.view(), &md.view(), Some(&num.view()));
+                        let mut drift = [dcfg[[gi_e, 0]], dcfg[[gi_e, 1]], dcfg[[gi_e, 2]]];
+                        if use_full {
+                            let js = jas_strain_c(jas, j3, &mu.view(), &md.view(), positions, None);
+                            pulay_m += &js.mapv(|x| det_ratio * x);
+                            let (gj_up, gj_dn) = jas_drift_c(jas, j3, &mu.view(), &md.view());
+                            for c in 0..3 {
+                                let gj = if is_up_e {
+                                    gj_up[[li_e, c]]
+                                } else {
+                                    gj_dn[[li_e, c]]
+                                };
+                                drift[c] += det_ratio * gj;
+                            }
+                            (pulay_m, drift, &base_pulay_f, Some((ang * jr, det_ratio)))
                         } else {
-                            (
-                                spp(true),
-                                det_only_drift(&mu.view(), &md.view(), cand_gi.as_ref()),
-                                &base_pulay_d,
-                            )
-                        };
-                        let drift = [dcfg[[gi_e, 0]], dcfg[[gi_e, 1]], dcfg[[gi_e, 2]]];
-                        (pulay_m, drift, base_pulay)
+                            (pulay_m, drift, &base_pulay_d, Some((ang, det_ratio)))
+                        }
                     }
                 };
                 let drift_vg: Complex64 = (0..3).map(|c| drift[c] * vg[c]).sum();
@@ -13092,9 +11902,18 @@ pub(crate) fn gfmc_ecp_nonlocal_strain_complex(
                         let da = aprime * rel[c] * rel[d] / nrm + acos * dcth;
                         let mesh_wf = pulay_m[[c, d]] - drift[c] * (nrm * vg[d])
                             + (rel[c] * rel[d] / nrm) * drift_vg;
-                        let dln_ratio = mesh_wf - base_pulay[[c, d]];
-                        sigma[[c, d]] += ratio
-                            * (Complex64::new(da, 0.0) + Complex64::new(ang, 0.0) * dln_ratio);
+                        sigma[[c, d]] += match numerator {
+                            None => {
+                                let dln_ratio = mesh_wf - base_pulay[[c, d]];
+                                ratio
+                                    * (Complex64::new(da, 0.0)
+                                        + Complex64::new(ang, 0.0) * dln_ratio)
+                            }
+                            Some((w, r)) => {
+                                ratio * Complex64::new(da, 0.0)
+                                    + w * (mesh_wf - r * base_pulay[[c, d]])
+                            }
+                        };
                     }
                 }
             }
@@ -13313,7 +12132,6 @@ fn gfmc_stress_ecp_pbc_complex_core(
     grid_points: &ArrayView2<f64>,
     nn: usize,
     dltmove: bool,
-    batch_j3: Option<(&crate::complex_det::ComplexOrb, &ArrayView2<f64>)>,
     // `Some(gi_pp)`: also return the Pulay stress `dln|Psi|/deps` (as
     // `vmc_grad_ln_psi_eps_pbc_complex` at the inverse `gi_pp`, `None` = this kernel's fresh
     // base inverse) from the same base forward and final base-table pass.
@@ -13322,21 +12140,9 @@ fn gfmc_stress_ecp_pbc_complex_core(
     let cell = &ew.cell;
     let inv = inv3(cell);
     let nmax = ew.n_max;
-    // A cart-lowerable J3 (`j3`, home Some) OR a PURE PW/B-spline complex J3 leaf (`batch_j3`, home
-    // None): the latter feeds `complex_kinetic_stress_w` with j3c/j3m Some but home/kernel None, so
-    // its kinetic SELF-strain routes through the leaf-owning `j3_leaf_kstress_side_complex`. The
-    // j_matrix is owned locally (a small copy, once) to reconcile the `j3` / `batch_j3` view
-    // lifetimes (`ArrayView` is lifetime-invariant).
-    let j3c = match (j3, batch_j3) {
-        (Some(c), _) => Some(c.orb),
-        (None, Some((orb, _))) => Some(orb),
-        (None, None) => None,
-    };
-    let j3m_owned: Option<Array2<f64>> = match (j3, batch_j3) {
-        (Some(c), _) => Some(c.jm.to_owned()),
-        (None, Some((_, jm))) => Some(jm.to_owned()),
-        (None, None) => None,
-    };
+    // The J3 j_matrix is owned locally (a small copy, once).
+    let j3c = j3.map(|c| c.orb);
+    let j3m_owned: Option<Array2<f64>> = j3.map(|c| c.jm.to_owned());
     let (j3_home, j3_kernel) = match j3 {
         Some(c) => (Some(c.home), Some(c.kernel)),
         None => (None, None),
@@ -13345,8 +12151,8 @@ fn gfmc_stress_ecp_pbc_complex_core(
     let j3m = j3m_v.as_ref();
     // One fresh base inverse and one base forward, shared by the kinetic and the non-local
     // rank-1 mesh path.
-    let gi_base = crate::complex_det::inverse_complex(
-        &crate::complex_det::compute_geminal_complex(gem, r_up, r_dn),
+    let gi_base = crate::complex_det::geminal_inverse_guarded_complex(
+        &crate::complex_det::compute_geminal_complex(gem, r_up, r_dn).view(),
     );
     let fwd0 = crate::complex_det::complex_gem_forward(gem, r_up, r_dn, Some(&gi_base.view()));
     // ---- continuum ----
@@ -13457,7 +12263,6 @@ fn gfmc_stress_ecp_pbc_complex_core(
         // two `inverse_complex` rebuilds in the complex-twist GFMC full-recompute path.
         Some(&gi_base.view()),
         true,
-        batch_j3,
         Some(&fwd0),
         base_jas.as_ref(),
         pp_bars.as_ref().map(|(a, b)| (a, b)),
@@ -13504,7 +12309,6 @@ pub fn gfmc_stress_ecp_pbc_complex(
     grid_points: &ArrayView2<f64>,
     nn: usize,
     dltmove: bool,
-    batch_j3: Option<(&crate::complex_det::ComplexOrb, &ArrayView2<f64>)>,
 ) -> Array2<f64> {
     gfmc_stress_ecp_pbc_complex_core(
         gem,
@@ -13535,7 +12339,6 @@ pub fn gfmc_stress_ecp_pbc_complex(
         grid_points,
         nn,
         dltmove,
-        batch_j3,
         None,
     )
     .0
@@ -13574,7 +12377,6 @@ pub fn gfmc_stress_ecp_pbc_complex_with_pp(
     grid_points: &ArrayView2<f64>,
     nn: usize,
     dltmove: bool,
-    batch_j3: Option<(&crate::complex_det::ComplexOrb, &ArrayView2<f64>)>,
     gi_pp: Option<&ArrayView2<Complex64>>,
 ) -> (Array2<f64>, Array2<f64>) {
     let (hf, pp) = gfmc_stress_ecp_pbc_complex_core(
@@ -13606,77 +12408,9 @@ pub fn gfmc_stress_ecp_pbc_complex_with_pp(
         grid_points,
         nn,
         dltmove,
-        batch_j3,
         Some(gi_pp),
     );
     (hf, pp.expect("Pulay stress requested"))
-}
-
-/// Compatibility debug entry for [`gfmc_stress_ecp_pbc_complex`].
-/// Both routes share the novar=0 measurement kernel.
-#[allow(clippy::too_many_arguments)]
-pub fn gfmc_stress_ecp_pbc_complex_debug(
-    gem: &ComplexGeminal,
-    jas: &JastrowData,
-    j3: Option<&J3PbcComplex>,
-    home_up: &[usize],
-    kernel_up: &[usize],
-    home_dn: &[usize],
-    kernel_dn: &[usize],
-    positions: &ArrayView2<f64>,
-    z_eff: &[f64],
-    r_up: &ArrayView2<f64>,
-    r_dn: &ArrayView2<f64>,
-    alat: f64,
-    rt: &[[f64; 3]; 3],
-    ew: &crate::ewald::EwaldRef,
-    ecp: bool,
-    nuc_l: &[i64],
-    e_l_p: &[f64],
-    c_l_p: &[f64],
-    p_l_p: &[f64],
-    nuc_n: &[i64],
-    am_n: &[i64],
-    e_n: &[f64],
-    c_n: &[f64],
-    p_n: &[f64],
-    weights: &[f64],
-    grid_points: &ArrayView2<f64>,
-    nn: usize,
-    dltmove: bool,
-    batch_j3: Option<(&crate::complex_det::ComplexOrb, &ArrayView2<f64>)>,
-) -> Array2<f64> {
-    gfmc_stress_ecp_pbc_complex(
-        gem,
-        jas,
-        j3,
-        home_up,
-        kernel_up,
-        home_dn,
-        kernel_dn,
-        positions,
-        z_eff,
-        r_up,
-        r_dn,
-        alat,
-        rt,
-        ew,
-        ecp,
-        nuc_l,
-        e_l_p,
-        c_l_p,
-        p_l_p,
-        nuc_n,
-        am_n,
-        e_n,
-        c_n,
-        p_n,
-        weights,
-        grid_points,
-        nn,
-        dltmove,
-        batch_j3,
-    )
 }
 
 /// VMC (MCMC) COMPLEX-twist Pulay stress `dln|Psi|/deps` (real 3x3, Re-projected): the
@@ -13741,26 +12475,13 @@ pub fn vmc_grad_e_l_eps_pbc_complex(
     nn: usize,
     gi: Option<&ArrayView2<Complex64>>,
     fast_mesh: bool,
-    batch_j3: Option<(&crate::complex_det::ComplexOrb, &ArrayView2<f64>)>,
 ) -> Array2<f64> {
     let cell = &ew.cell;
     let inv = inv3(cell);
     let nmax = ew.n_max;
-    // A cart-lowerable J3 (`j3`, home Some) OR a PURE PW/B-spline complex J3 leaf (`batch_j3`, home
-    // None): the latter feeds `complex_kinetic_stress_w` with j3c/j3m Some but home/kernel None, so
-    // its kinetic SELF-strain routes through the leaf-owning `j3_leaf_kstress_side_complex`. The
-    // j_matrix is owned locally (a small copy, once) to reconcile the `j3` / `batch_j3` view
-    // lifetimes (`ArrayView` is lifetime-invariant).
-    let j3c = match (j3, batch_j3) {
-        (Some(c), _) => Some(c.orb),
-        (None, Some((orb, _))) => Some(orb),
-        (None, None) => None,
-    };
-    let j3m_owned: Option<Array2<f64>> = match (j3, batch_j3) {
-        (Some(c), _) => Some(c.jm.to_owned()),
-        (None, Some((_, jm))) => Some(jm.to_owned()),
-        (None, None) => None,
-    };
+    // The J3 j_matrix is owned locally (a small copy, once).
+    let j3c = j3.map(|c| c.orb);
+    let j3m_owned: Option<Array2<f64>> = j3.map(|c| c.jm.to_owned());
     let (j3_home, j3_kernel) = match j3 {
         Some(c) => (Some(c.home), Some(c.kernel)),
         None => (None, None),
@@ -13858,7 +12579,6 @@ pub fn vmc_grad_e_l_eps_pbc_complex(
             false,
             gi,
             fast_mesh,
-            batch_j3,
             fwd0.as_ref(),
             None,
             None,

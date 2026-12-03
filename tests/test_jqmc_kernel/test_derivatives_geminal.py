@@ -137,7 +137,7 @@ def _holo_logdet(orb_up, orb_dn, lambda_diag, lambda_unpaired):
 @pytest.mark.parametrize("complex_unpaired", [False, True])
 @pytest.mark.parametrize("n,n_up,n_dn", [(5, 3, 2), (6, 4, 1)])
 def test_dln_det_dlambda_unpaired_vs_holomorphic_jvp(n, n_up, n_dn, complex_unpaired):
-    """Un-conjugated holomorphic d/d lambda_unpaired (D15): sum(D*V) == jvp along V.
+    """Un-conjugated holomorphic d/d lambda_unpaired: sum(D*V) == jvp along V.
 
     Full uses the holomorphic complex log-det so the directional derivative is the
     un-ambiguous complex-linear ``sum_{k,j} (orb_up @ M_u)[k,j] V[k,j]`` -- this
@@ -187,4 +187,38 @@ def test_closed_shell_unpaired_empty():
     d_diag, d_unp = dln_det_dlambda_bare(orb_up, orb_dn, ld, lu)
     assert d_unp.shape == (4, 0)
     assert np.all(np.isfinite(np.asarray(d_diag)))
+    jax.clear_caches()
+
+
+@pytest.mark.light
+@pytest.mark.parametrize("near_singular", [False, True], ids=["graded-column", "near-singular-graded-column"])
+def test_dln_det_dlambda_on_graded_geminal_matches_slogdet_autodiff(near_singular):
+    """Fresh-inverse lambda gradients of a badly scaled ``G`` equal ``jax.grad`` of ``slogdet``.
+
+    The last unpaired column of ``G`` is scaled by 1e-13; in the near-singular case it
+    is first moved to within 1e-3 of the other unpaired column. Without a supplied
+    inverse the kernel uses the equilibrated pseudoinverse of ``determinant._ln_det_bwd``
+    (issue #1223). The reference is the LU autodiff of ``jnp.linalg.slogdet``. An SVD of
+    the raw ``G`` resolves singular values only to ``eps * s_max`` and loses the scaled
+    direction of the near-singular case.
+    """
+    rng = np.random.default_rng(5)
+    n, n_up, n_dn = 6, 4, 2
+    orb_up = rng.normal(size=(n, n_up))
+    orb_dn = rng.normal(size=(n, n_dn))
+    lambda_diag = rng.normal(size=(n,)) + 2.0
+    lambda_unpaired = rng.normal(size=(n, n_up - n_dn))
+    if near_singular:
+        lambda_unpaired[:, 1] = lambda_unpaired[:, 0] + 1.0e-3 * rng.normal(size=n)
+    lambda_unpaired[:, 1] *= 1.0e-13
+    orb_up, orb_dn, lambda_diag, lambda_unpaired = (jnp.asarray(x) for x in (orb_up, orb_dn, lambda_diag, lambda_unpaired))
+
+    d_diag, d_unpaired = dln_det_dlambda_bare(orb_up, orb_dn, lambda_diag, lambda_unpaired)
+    ref_diag, ref_unpaired = jax.grad(
+        lambda ld, lu: jnp.linalg.slogdet(build_geminal(orb_up, orb_dn, ld, lu))[1], argnums=(0, 1)
+    )(lambda_diag, lambda_unpaired)
+
+    atol, rtol = get_tolerance_min(("det_eval",), "strict")
+    np.testing.assert_allclose(np.asarray(d_diag), np.asarray(ref_diag), atol=atol, rtol=rtol)
+    np.testing.assert_allclose(np.asarray(d_unpaired), np.asarray(ref_unpaired), atol=atol, rtol=rtol)
     jax.clear_caches()

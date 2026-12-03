@@ -8,9 +8,10 @@ plain_language: >-
   stage ends FAILED with an error naming the missing output file and the job id; the job is not
   recorded as fetched and no continuation run is submitted on top of it, so a fixed-step
   production loop cannot report fewer runs as a finished result. Jobs that ran keep their
-  behavior: every run is fetched and the stage completes. The reference is the output file on
-  disk: every job recorded as fetched has an output ending with Program ends. This is a
-  precision-independent Python workflow contract, owned by the full precision lane.
+  behavior: every run is fetched and the stage completes. The reference is the files on
+  disk: every job recorded as fetched has its output file and a run in jqmc_output.jsonl that
+  ends with an end record. This is a
+  precision-independent Python workflow contract, judged in full and mixed precision.
 verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001]
 required_evidence:
 - verdict_method: VM-IMPL-REVIEWED-CONTRACT-001

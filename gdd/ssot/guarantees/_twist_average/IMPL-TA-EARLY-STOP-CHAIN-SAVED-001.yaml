@@ -1,0 +1,31 @@
+id: IMPL-TA-EARLY-STOP-CHAIN-SAVED-001
+kind: implementation
+name: A twist stopped before it holds enough samples is saved and the run ends without a result
+plain_language: >-
+  The twist-averaged sampling drivers write the chain of every sampled twist before any statistic is formed, and
+  certify a twist file (statistics and the converged attribute) only afterwards. A twist stopped on max_time whose
+  history holds fewer rows than the requested bins need after the warmup has no statistics: its estimators are not
+  called, every rank agrees on it in one world collective, world rank 0 names the twist with its measurements, warmup
+  and bins, and the driver returns no result; this is the rule of the single-twist jobs. Two real ranks, two twists,
+  block length 2: one twist completes and is certified, the other is stopped inside a block with 6 rows after the
+  warmup for 10 bins. Its file holds the sampled steps with the block length and the partial-block count, its complete
+  rows are bit-identical to those of the uninterrupted run, the MCMC driver continues it to the uninterrupted chain at
+  the same-mode strict policy, and a restart samples only that twist again and reproduces the per-twist values and the
+  Brillouin-zone average of the uninterrupted run exactly. Before returning without a result, world rank 0 also logs
+  every stopped twist with the stop line of a run that forms its average (twist, steps done, requested steps, in
+  measurements for MCMC and branching steps for LRDMC), so jqmc_output.jsonl lists each of them as an incomplete
+  twist, whichever rank sampled it.
+verdict_methods: [VM-IMPL-ROUTE-PARITY-001, VM-ERROR-DISPOSITION-001]
+required_evidence:
+- verdict_method: VM-IMPL-ROUTE-PARITY-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_mcmc_block_history_mpi.py::test_twist_stopped_with_too_few_blocks_is_saved_and_a_restart_completes
+    required_precision_modes: [full, mixed]
+    required_execution_profiles: [{name: mpi, world_size: 2}]
+    required_parameter_cases: [{}]
+  - pytest_node: tests/test_jqmc_kernel/test_twist_average.py::test_a_twist_run_without_enough_samples_records_every_stopped_twist
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {step_unit: measurements, rank0_stopped: false}
+    - {step_unit: measurements, rank0_stopped: true}
+    - {step_unit: branching steps, rank0_stopped: false}

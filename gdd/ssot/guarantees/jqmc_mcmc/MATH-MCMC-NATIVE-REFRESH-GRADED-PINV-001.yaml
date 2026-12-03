@@ -13,13 +13,13 @@ plain_language: >-
   product beyond float64) and the in-range control a = 1e-140. Each refresh starts from a zero carried inverse
   with the production threshold SM_INVERSE_REFRESH_RESIDUAL_THRESHOLD, must report a refresh, return a finite
   inverse whose structural zeros are exactly zero, and equal the closed-form inverse row-scaled at the det_eval
-  strict pair. Full and mixed are judged separately (the native refresh is float64 in both).
+  strict pair. It is judged in full (the Rust route computes in fp64 only).
 verdict_methods: [VM-MATH-REFERENCE-001]
 required_evidence:
 - verdict_method: VM-MATH-REFERENCE-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_mcmc_large_ratio_carried_inverse_native.py::test_native_refresh_of_row_and_column_graded_geminal_is_the_exact_inverse
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {kind: real, a: 1.0e-140}
     - {kind: real, a: 1.0e-160}

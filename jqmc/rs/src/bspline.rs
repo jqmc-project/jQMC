@@ -67,8 +67,6 @@ pub struct AosBsplineData {
     /// `A[a][b] = N_a N_b M[a][b]`, `M = inv_cellT*inv_cell` (t-Hessian -> Cart Laplacian).
     pub a_mat: [[f64; 3]; 3],
     pub n_f: [f64; 3],
-    /// Construction-time arithmetic policy (see `AosGtoData::precision_policy`).
-    pub(crate) precision_policy: crate::PrecisionPolicy,
 }
 
 /// Centred uniform B-spline value/1st/2nd-deriv weights (length `order+1`) at offset
@@ -120,32 +118,6 @@ fn bspline_weights(f: f64, order: usize) -> ([f64; 6], [f64; 6], [f64; 6]) {
         panic!("Unsupported B-spline order {order} (use 3 or 5)");
     }
     (w, dw, d2)
-}
-
-#[inline]
-fn bspline_value_weights_f32(f: f32, order: usize) -> [f32; 6] {
-    let mut w = [0.0_f32; 6];
-    if order == 3 {
-        let g = 1.0_f32 / 6.0;
-        let om = 1.0 - f;
-        w[0] = om * om * om * g;
-        w[1] = (3.0 * f.powi(3) - 6.0 * f * f + 4.0) * g;
-        w[2] = (-3.0 * f.powi(3) + 3.0 * f * f + 3.0 * f + 1.0) * g;
-        w[3] = f.powi(3) * g;
-    } else if order == 5 {
-        let g = 1.0_f32 / 120.0;
-        let om = 1.0 - f;
-        let (f2, f3, f4, f5) = (f * f, f.powi(3), f.powi(4), f.powi(5));
-        w[0] = om.powi(5) * g;
-        w[1] = (26.0 - 50.0 * f + 20.0 * f2 + 20.0 * f3 - 20.0 * f4 + 5.0 * f5) * g;
-        w[2] = (66.0 - 60.0 * f2 + 30.0 * f4 - 10.0 * f5) * g;
-        w[3] = (26.0 + 50.0 * f + 20.0 * f2 - 20.0 * f3 - 20.0 * f4 + 10.0 * f5) * g;
-        w[4] = (1.0 + 5.0 * f + 10.0 * f2 + 10.0 * f3 + 5.0 * f4 - 5.0 * f5) * g;
-        w[5] = f5 * g;
-    } else {
-        panic!("Unsupported B-spline order {order} (use 3 or 5)");
-    }
-    w
 }
 
 /// Third f-derivative of the cardinal B-spline weight vector (length order+1). 1:1
@@ -404,7 +376,6 @@ impl AosBsplineData {
             cell: cell_rows,
             a_mat,
             n_f,
-            precision_policy: crate::construction_precision_policy(),
         })
     }
 
@@ -834,68 +805,6 @@ impl AosBsplineData {
         val
     }
 
-    pub(crate) fn value_with_policy(
-        &self,
-        r: &ArrayView2<f64>,
-        f32_arithmetic: bool,
-    ) -> Array2<f64> {
-        if !f32_arithmetic {
-            return self.value(r);
-        }
-        let n_e = r.nrows();
-        let nb = self.num_ao;
-        let k = self.order + 1;
-        let start = -(((self.order - 1) / 2) as i64);
-        let (_n0, n1, n2) = (self.shape[0], self.shape[1], self.shape[2]);
-        let wrap =
-            |i: i64, n: usize| -> usize { (((i % n as i64) + n as i64) % n as i64) as usize };
-        let mut val = Array2::<f64>::zeros((nb, n_e));
-        let coeffs = self.coeffs.as_slice();
-        for e in 0..n_e {
-            // Preserve coordinate precision through wrapping and grid indexing.
-            // Cast only the local offset to f32: a Cartesian home-cell round trip
-            // or a rounded fractional coordinate can displace a spline node.
-            let mut frac64 = [0.0_f64; 3];
-            for (a, frac64_a) in frac64.iter_mut().enumerate() {
-                let s = r[[e, 0]] * self.inv_cell[0][a]
-                    + r[[e, 1]] * self.inv_cell[1][a]
-                    + r[[e, 2]] * self.inv_cell[2][a];
-                *frac64_a = s - s.floor();
-            }
-            let mut tw = [[0.0_f32; 6]; 3];
-            let mut idx = [[0usize; 6]; 3];
-            for a in 0..3 {
-                let t = frac64[a] * self.n_f[a];
-                let ifl = t.floor();
-                tw[a] = bspline_value_weights_f32((t - ifl) as f32, self.order);
-                let base = ifl as i64;
-                for (p, idx_ap) in idx[a][..k].iter_mut().enumerate() {
-                    *idx_ap = wrap(base + start + p as i64, self.shape[a]);
-                }
-            }
-            let mut acc = vec![0.0_f32; nb];
-            for p0 in 0..k {
-                let i0 = idx[0][p0] * n1 * n2;
-                for p1 in 0..k {
-                    let w01 = tw[0][p0] * tw[1][p1];
-                    let i01 = i0 + idx[1][p1] * n2;
-                    for p2 in 0..k {
-                        let w = w01 * tw[2][p2];
-                        let g = i01 + idx[2][p2];
-                        let row = &coeffs[g * nb..g * nb + nb];
-                        for b in 0..nb {
-                            acc[b] += w * row[b] as f32;
-                        }
-                    }
-                }
-            }
-            for b in 0..nb {
-                val[[b, e]] = acc[b] as f64;
-            }
-        }
-        val
-    }
-
     /// `(val, gx, gy, gz, lap)`, each `(num_ao, N_e)`.
     pub fn value_grad_lap(&self, r: &ArrayView2<f64>) -> crate::atomic_orbital::ValueGradLap {
         let n_e = r.nrows();
@@ -923,7 +832,6 @@ impl AosBsplineData {
         // per-axis wrapped grid indices for the local block
         let wrap =
             |i: i64, n: usize| -> usize { (((i % n as i64) + n as i64) % n as i64) as usize };
-        let value_is_f32 = self.precision_policy.is_f32("ao_eval");
         for e in 0..n_e {
             let rc = [r[[e, 0]], r[[e, 1]], r[[e, 2]]];
             // frac = r @ inv_cell, then into [0,1)
@@ -1009,11 +917,7 @@ impl AosBsplineData {
                     + ah11[b] * amat[1][1]
                     + ah22[b] * amat[2][2]
                     + 2.0 * (ah01[b] * amat[0][1] + ah02[b] * amat[0][2] + ah12[b] * amat[1][2]);
-                val[[b, e]] = if value_is_f32 {
-                    (av[b] as f32) as f64
-                } else {
-                    av[b]
-                };
+                val[[b, e]] = av[b];
                 gx[[b, e]] = gr[0];
                 gy[[b, e]] = gr[1];
                 gz[[b, e]] = gr[2];
@@ -1079,7 +983,6 @@ impl AosBsplineData {
         let coeffs = self.coeffs.as_slice();
         let wrap =
             |i: i64, n: usize| -> usize { (((i % n as i64) + n as i64) % n as i64) as usize };
-        let value_is_f32 = self.precision_policy.is_f32("ao_eval");
         // frac = pos @ inv_cell, then into [0,1) -- identical to the batch body.
         let mut frac = [0.0_f64; 3];
         for (a, frac_a) in frac.iter_mut().enumerate() {
@@ -1166,8 +1069,6 @@ impl AosBsplineData {
                 + ah11[b] * amat[1][1]
                 + ah22[b] * amat[2][2]
                 + 2.0 * (ah01[b] * amat[0][1] + ah02[b] * amat[0][2] + ah12[b] * amat[1][2]);
-            let av = value[b];
-            value[b] = if value_is_f32 { (av as f32) as f64 } else { av };
             gx[b] = gr[0];
             gy[b] = gr[1];
             gz[b] = gr[2];
@@ -1256,7 +1157,6 @@ impl BsplineGeometry {
             cell: self.cell,
             a_mat: self.a_mat,
             n_f: self.n_f,
-            precision_policy: crate::construction_precision_policy(),
         }
     }
 
@@ -1480,35 +1380,6 @@ impl AosBsplineComplexData {
 
     /// Complex AO values `(num_ao, N_e)`.
     pub fn value(&self, r: &ArrayView2<f64>) -> Array2<Complex64> {
-        self.value_with_policy(r, self.re.precision_policy.is_f32("ao_eval"))
-    }
-
-    pub(crate) fn value_with_policy(
-        &self,
-        r: &ArrayView2<f64>,
-        f32_arithmetic: bool,
-    ) -> Array2<Complex64> {
-        if f32_arithmetic {
-            let ur = self.re.value_with_policy(r, true);
-            let ui = self.im.value_with_policy(r, true);
-            let imag_sign = self.imag_sign() as f32;
-            let mut out = Array2::<Complex64>::zeros((self.num_ao, r.nrows()));
-            for e in 0..r.nrows() {
-                // k.r grows with the distance from the home cell: form it in f64 and
-                // reduce it modulo 2 pi before the f32 cast (jqmc `_phase_in_zone`).
-                for b in 0..self.num_ao {
-                    let k = self.k_cart[b];
-                    let theta64 = k[0] * r[[e, 0]] + k[1] * r[[e, 1]] + k[2] * r[[e, 2]];
-                    let tau = std::f64::consts::TAU;
-                    let theta = (theta64 - tau * (theta64 / tau).round()) as f32;
-                    let (pr, pi) = (theta.cos(), theta.sin());
-                    let (ar, ai) = (ur[[b, e]] as f32, imag_sign * ui[[b, e]] as f32);
-                    out[[b, e]] =
-                        Complex64::new((ar * pr - ai * pi) as f64, (ar * pi + ai * pr) as f64);
-                }
-            }
-            return out;
-        }
         let n = r.nrows();
         let mut out = Array2::<Complex64>::zeros((self.num_ao, n));
         for e in 0..n {
@@ -1535,7 +1406,6 @@ impl AosBsplineComplexData {
         let mk = || Array2::<Complex64>::zeros((self.num_ao, n));
         let (mut val, mut gx, mut gy, mut gz, mut lap) = (mk(), mk(), mk(), mk(), mk());
         let ii = Complex64::new(0.0, 1.0);
-        let value_is_f32 = self.re.precision_policy.is_f32("ao_eval");
         for e in 0..n {
             for b in 0..self.num_ao {
                 let position = [r[[e, 0]], r[[e, 1]], r[[e, 2]]];
@@ -1550,11 +1420,7 @@ impl AosBsplineComplexData {
                 ];
                 let lu = Complex64::new(lr[[b, e]], imag_sign * li[[b, e]]);
                 let value = u * ph;
-                val[[b, e]] = if value_is_f32 {
-                    Complex64::new((value.re as f32) as f64, (value.im as f32) as f64)
-                } else {
-                    value
-                };
+                val[[b, e]] = value;
                 gx[[b, e]] = (gu[0] + ii * k[0] * u) * ph;
                 gy[[b, e]] = (gu[1] + ii * k[1] * u) * ph;
                 gz[[b, e]] = (gu[2] + ii * k[2] * u) * ph;
@@ -1585,7 +1451,6 @@ impl AosBsplineComplexData {
         let cb = &self.im.coeffs.as_slice()[..ca.len()];
         let wrap =
             |i: i64, n: usize| -> usize { (((i % n as i64) + n as i64) % n as i64) as usize };
-        let value_is_f32 = d.precision_policy.is_f32("ao_eval");
         let imag_sign = self.imag_sign();
         let k0 = self.k_cart[0];
         let one_k = self.k_cart.iter().all(|kk| *kk == k0);
@@ -1667,16 +1532,8 @@ impl AosBsplineComplexData {
             for b in 0..nb {
                 let ph = if one_k { ph0 } else { self.phase(b, rc) };
                 let kb = self.k_cart[b];
-                let ur = if value_is_f32 {
-                    (av_r[b] as f32) as f64
-                } else {
-                    av_r[b]
-                };
-                let ui = if value_is_f32 {
-                    (av_i[b] as f32) as f64
-                } else {
-                    av_i[b]
-                };
+                let ur = av_r[b];
+                let ui = av_i[b];
                 let u = Complex64::new(ur, imag_sign * ui);
                 let gr = cart(a0_r[b], a1_r[b], a2_r[b]);
                 let gi = cart(a0_i[b], a1_i[b], a2_i[b]);
@@ -1686,11 +1543,7 @@ impl AosBsplineComplexData {
                     Complex64::new(gr[2], imag_sign * gi[2]),
                 ];
                 let value = u * ph;
-                val[[b, e]] = if value_is_f32 {
-                    Complex64::new((value.re as f32) as f64, (value.im as f32) as f64)
-                } else {
-                    value
-                };
+                val[[b, e]] = value;
                 gx[[b, e]] = (gu[0] + ii * kb[0] * u) * ph;
                 gy[[b, e]] = (gu[1] + ii * kb[1] * u) * ph;
                 gz[[b, e]] = (gu[2] + ii * kb[2] * u) * ph;
@@ -1817,7 +1670,6 @@ pub(crate) fn synthetic_complex_bspline_for_tests(
             cell,
             a_mat,
             n_f,
-            precision_policy: crate::PrecisionPolicy::full(),
         }
     };
     let re = mk();
@@ -1879,7 +1731,6 @@ mod bspline_layout_tests {
             cell,
             a_mat,
             n_f,
-            precision_policy: crate::PrecisionPolicy::full(),
         }
     }
 

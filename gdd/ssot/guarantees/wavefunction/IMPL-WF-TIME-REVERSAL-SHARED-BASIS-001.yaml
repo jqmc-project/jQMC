@@ -1,0 +1,26 @@
+id: IMPL-WF-TIME-REVERSAL-SHARED-BASIS-001
+kind: implementation
+name: A time-reversal geminal optimizes one AO basis for both spins
+plain_language: >-
+  For a geminal with time_reversal=True the down-spin orbitals are the conjugates of the up-spin orbitals in the same AO
+  basis. lambda_basis_exp and lambda_basis_coeff are published with a linear tie that makes an up AO parameter and its dn
+  counterpart one optimizer coordinate, so after SR steps the up and dn exponents and coefficients are identical and have
+  moved. A time-reversal geminal whose up and dn Gaussian exponents or contraction coefficients already differ is rejected
+  with a ValueError when either block is published, whichever family is optimized; it is not averaged or repaired.
+verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001, VM-ERROR-DISPOSITION-001]
+required_evidence:
+- verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_ao_basis_optimization.py::test_time_reversal_geminal_basis_stays_shared_after_sr_steps
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {}
+- verdict_method: VM-ERROR-DISPOSITION-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_ao_basis_optimization.py::test_time_reversal_geminal_with_unequal_spin_bases_is_rejected
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {flag: opt_lambda_basis_exp, mismatch: exponents}
+    - {flag: opt_lambda_basis_exp, mismatch: coefficients}
+    - {flag: opt_lambda_basis_coeff, mismatch: exponents}
+    - {flag: opt_lambda_basis_coeff, mismatch: coefficients}

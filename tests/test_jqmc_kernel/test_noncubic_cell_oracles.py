@@ -379,7 +379,7 @@ def check_ewald_against_numpy(basis_name):
     recip = 2.0 * np.pi * np.linalg.inv(cell).T
     idx = ref.lattice_images_within(recip, np.zeros((1, 3)), float(ewald.g_max))
     n_complete = int(np.sum(np.any(idx != 0, axis=1)))
-    n_enum = int(np.asarray(ewald.g_vectors).shape[0])
+    n_enum = len(ewald.g_indices) // 3
     if n_enum != n_complete or not np.isclose(
         e_prod, e_ref, atol=ATOL_EWALD_VS_EXTERNAL_REFERENCE, rtol=RTOL_EWALD_VS_EXTERNAL_REFERENCE
     ):
@@ -914,13 +914,13 @@ def test_noncubic_oracles_reject_metric_and_truncation_faults(fault, monkeypatch
         with pytest.raises(AssertionError, match="periodic AO brute-force mismatch on skewed_basis_cubic6"):
             check_aos_against_bruteforce("skewed_basis_cubic6", "cart", None)
     elif fault == "halve-overlap-image-radius":
-        original = ao._primitive_image_list_indices
+        original = ao._primitive_image_list_indices_batch
         # r_cut scales as exponent**-1/2: a four-fold exponent halves the radius.
-        monkeypatch.setattr(ao, "_primitive_image_list_indices", lambda cell, e, *a: original(cell, 4.0 * e, *a))
-        ao._PERIODIC_PGTO_LATTICE_OVERLAP_CACHE.clear()
+        monkeypatch.setattr(
+            ao, "_primitive_image_list_indices_batch", lambda cell, e, *a: original(cell, [4.0 * x for x in e], *a)
+        )
         with pytest.raises(AssertionError, match="periodic overlap brute-force mismatch on triclinic_skewed"):
             check_overlap_against_bruteforce("triclinic_skewed", _TWIST)
-        ao._PERIODIC_PGTO_LATTICE_OVERLAP_CACHE.clear()
     elif fault == "orthogonal-only-minimum-image":
 
         def naive(diff, cell, inv_cell, n_max):
@@ -990,10 +990,8 @@ def test_placed_nucleus_oracles_reject_wrapped_image_selection(fault, monkeypatc
             check_face_crossing("cubic_10bohr", "sphe", _TWIST)
     else:
         monkeypatch.setattr(ao, "_lattice_cell_offsets", lambda cell, centers: np.zeros((len(centers), 3), dtype=np.int64))
-        ao._PERIODIC_PGTO_LATTICE_OVERLAP_CACHE.clear()
         with pytest.raises(AssertionError, match="placed-nucleus overlap brute-force mismatch on triclinic_skewed/far"):
             test_periodic_overlap_with_nuclei_off_the_home_cell_matches_bruteforce("triclinic_skewed", "far")
-        ao._PERIODIC_PGTO_LATTICE_OVERLAP_CACHE.clear()
     monkeypatch.undo()
     jax.clear_caches()
 

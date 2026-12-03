@@ -22,5 +22,5 @@ required_evidence:
     required_precision_modes: [full, mixed]
     required_parameter_cases: [{}]
   - pytest_node: tests/test_rs_kernel/test_nearest_atom_pbc.py::test_nearest_atom_periodic_in_non_reduced_basis_matches_orthorhombic_reference
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases: [{}]

@@ -1,0 +1,19 @@
+id: IMPL-AO-CONTRACTION-NORMALIZATION-CHAIN-001
+kind: implementation
+name: The analytic contraction-normalization chain is the derivative of its definition
+plain_language: >-
+  For contracted Cartesian, real-spherical and periodic Gaussian shells of three or more primitives, the chain the
+  analytic derivative routines apply to reach the stored exponents and coefficients equals plain automatic
+  differentiation of u = c (c^T S_l c)^{-1/2}, and its forward tangent of u in one exponent and one coefficient equals
+  a central finite difference of u rebuilt from the changed parameter.
+verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001]
+required_evidence:
+- verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_ao_unit_norm.py::test_contraction_normalization_chain_is_the_derivative_of_its_definition
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {fixture: N_ae_ccpvdz_cart.h5}
+    - {fixture: water_ccecp_ccpvqz.h5}
+    - {fixture: Li_pbc_ae_ccpvdz_cart.h5}
+    - {fixture: Li_pbc_ae_ccpvdz_sphe.h5}

@@ -93,6 +93,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
+  - pytest_node: tests/test_jqmc_kernel/test_optimizer_coordinate_map.py::test_open_shell_sd_row_action_removes_only_span_keeping_changes
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_coordinate_map.py::test_factor_tangent_obeys_independent_dense_rank_projector_oracle
     executable_checks:
       central-pair-1:
@@ -283,7 +284,7 @@ required_evidence:
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_coordinate_map.py::test_exact_sources_transform_by_forward_directional_chain_rule_for_mixed_tangents
     executable_checks:
-      d8-n-230:
+      pair-n-230:
         site: tests/test_jqmc_kernel/test_optimizer_coordinate_map.py::test_exact_sources_transform_by_forward_directional_chain_rule_for_mixed_tangents#comparison-3
         comparator: numpy.testing.assert_allclose
         actual:
@@ -295,11 +296,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
-      d8-n-228:
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+      pair-n-228:
         site: tests/test_jqmc_kernel/test_optimizer_coordinate_map.py::test_exact_sources_transform_by_forward_directional_chain_rule_for_mixed_tangents#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -315,7 +316,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-      d8-n-229:
+      pair-n-229:
         site: tests/test_jqmc_kernel/test_optimizer_coordinate_map.py::test_exact_sources_transform_by_forward_directional_chain_rule_for_mixed_tangents#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -333,7 +334,7 @@ required_evidence:
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_coordinate_map.py::test_linear_tie_is_composed_without_materializing_an_ambient_xy_unknown
     executable_checks:
-      d8-n-231:
+      pair-n-231:
         site: tests/test_jqmc_kernel/test_optimizer_coordinate_map.py::test_linear_tie_is_composed_without_materializing_an_ambient_xy_unknown#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -345,11 +346,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
-      d8-n-232:
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+      pair-n-232:
         site: tests/test_jqmc_kernel/test_optimizer_coordinate_map.py::test_linear_tie_is_composed_without_materializing_an_ambient_xy_unknown#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -361,11 +362,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
-      d8-n-233:
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+      pair-n-233:
         site: tests/test_jqmc_kernel/test_optimizer_coordinate_map.py::test_linear_tie_is_composed_without_materializing_an_ambient_xy_unknown#comparison-3
         comparator: numpy.testing.assert_allclose
         actual:
@@ -384,7 +385,7 @@ required_evidence:
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_real_coordinate_map.py::test_real_adjoint_uses_hermitian_not_transpose_sign_for_imaginary_direction
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_block_metadata.py::test_real_gamma_lambda_tie_is_symmetric_without_imaginary_coordinates
     executable_checks:
-      d8-n-234:
+      pair-n-234:
         site: tests/test_jqmc_kernel/test_optimizer_block_metadata.py::test_real_gamma_lambda_tie_is_symmetric_without_imaginary_coordinates#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -402,7 +403,7 @@ required_evidence:
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_sr_tall_real.py::test_mixed_complex_cross_term_survives_realification_before_tall_solve
     executable_checks:
-      d8-n-235:
+      pair-n-235:
         site: tests/test_jqmc_kernel/test_optimizer_sr_tall_real.py::test_mixed_complex_cross_term_survives_realification_before_tall_solve#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -414,7 +415,7 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001

@@ -1,0 +1,37 @@
+id: NUM-RS-GFMC-N-PERIODIC-CANDIDATE-ROWS-001
+kind: numerical
+name: The native GFMC_n projection keeps the non-local ECP energy of a tight periodic s orbital
+plain_language: >-
+  The periodic determinant and three-body Jastrow candidate rows of the native GFMC_n fixed-mesh projection, and the
+  carried value column of a hopped electron, are the unscreened value kernel of the carried seed rows (every image of
+  the static tiling), so no image screen removes an AO value that the carried state keeps. Input: a two-electron
+  Gamma-point single determinant in a 14-bohr cubic cell with one charge-neutral He nucleus, an ECP with a unit s
+  projector exp(-r^2/4) and a zero local channel, and the up and down electrons starting on the x and y axes at
+  r^2 = 21/6, where a normalized Cartesian s Gaussian of exponent 6 is about 2e-9 (above the 1e-12 absolute bound of
+  the FAST screens, but dropped by a relative image cut min_exp r^2 > LEPSBAS). Two orbital sets: the exponent-6 s
+  Gaussian as the determinant orbital and no Jastrow; or a diffuse s determinant orbital (exponent 0.5) with a
+  three-body Jastrow on the exponent-6 s basis that carries only its one-body column (1e5). The production
+  run_gfmc_projection_n_batch (six axial mesh points with equal weights, no mesh rotation, NN = 1, lattice spacing
+  0.025, keys [11, 23], the production inverse-refresh threshold), run once with the quadrature weights and once with
+  zero weights on the same walk, gives a non-local energy equal to the closed form sum_e exp(-r_e^2/4) at the
+  returned walker positions, before a hop and after one hop, at the strict pair of the zones it crosses resolved
+  under each policy.
+verdict_methods: [VM-MATH-REFERENCE-001]
+required_evidence:
+- verdict_method: VM-MATH-REFERENCE-001
+  nodes:
+  - pytest_node: tests/test_rs_kernel/test_gfmc_n_periodic_candidate_rows.py::test_native_gfmc_n_keeps_the_nonlocal_energy_of_a_tight_periodic_s_orbital
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {case: determinant, num_hops: 0}
+    - {case: determinant, num_hops: 1}
+    - {case: three_body_jastrow, num_hops: 0}
+    - {case: three_body_jastrow, num_hops: 1}
+    executable_checks:
+      native-gfmc-n-nonlocal-energy-vs-closed-form:
+        site: tests/test_rs_kernel/test_gfmc_n_periodic_candidate_rows.py::test_native_gfmc_n_keeps_the_nonlocal_energy_of_a_tight_periodic_s_orbital#comparison-1
+        comparator: numpy.testing.assert_allclose
+        actual: {role: native-gfmc-n-nonlocal-energy, expression: nonlocal_energy}
+        reference: {role: closed-form-nonlocal-energy, expression: reference}
+        precision:
+          full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, mo_eval, det_ratio, jastrow_eval, jastrow_ratio, coulomb]}

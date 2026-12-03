@@ -94,6 +94,7 @@ import jqmc_rs  # noqa: E402
 from jqmc import derivatives  # noqa: E402
 
 from tests.test_rs_kernel._rs_fixtures import rs_ham
+from jqmc.coulomb_potential import _ewald_cartesian_tables
 
 pytestmark = [pytest.mark.with_chdir]
 
@@ -225,9 +226,7 @@ def test_grad_eL_pbc_ecp_strain(pattern):
     w = np.asarray(icosahedron_sym_mesh_Nv12.weights, float)
     gp = np.asarray(icosahedron_sym_mesh_Nv12.grid_points, float)
     eta = float(ed.eta)
-    ri = np.asarray(ed.real_image_list, float)
-    gv = np.asarray(ed.g_vectors, float)
-    gf = np.asarray(ed.g_factors, float)
+    ri, gv, gf = _ewald_cartesian_tables(ed)
     cell = np.asarray(sd.cell, float)
     nmax = int(sd._n_max)
     z = np.asarray(cd._effective_charges, float)
@@ -267,9 +266,7 @@ def test_grad_eL_pbc_dtn_strain_uchi():
     w = np.asarray(icosahedron_sym_mesh_Nv12.weights, float)
     gp = np.asarray(icosahedron_sym_mesh_Nv12.grid_points, float)
     eta = float(ed.eta)
-    ri = np.asarray(ed.real_image_list, float)
-    gv = np.asarray(ed.g_vectors, float)
-    gf = np.asarray(ed.g_factors, float)
+    ri, gv, gf = _ewald_cartesian_tables(ed)
     cell = np.asarray(sd.cell, float)
     nmax = int(sd._n_max)
     z = np.asarray(cd._effective_charges, float)
@@ -400,24 +397,3 @@ def test_grad_T_pbc_strain_withJ(pattern):
     ref = np.asarray(pbc_stress.stress_eL_kinetic_pbc(ham, ru, rd))
     atol, rtol = get_tolerance_xla_rust_consistency(_ZONES_TWITHJ, level="medium")
     assert _close(ana, ref, atol, rtol)
-
-
-@pytest.mark.light
-def test_grad_T_pbc_strain_withJ_composite_j3():
-    """PBC kinetic STRESS dT/deps for a J3 orbital that is an MO-wrapped pgto(+)PW
-    COMPOSITE (``_J3_KIND['composite'] == 'mo'``): the J3-force/stress-on-composite
-    case. pGTO child -> value+lap+gou field-strain via the cart J3 leaf; PW
-    child -> value STRAIN-INVARIANT + lap (``2 kappa_c kappa_d val``) + gou field via the
-    reciprocal-metric response, mirroring the determinant composite stress. Oracle:
-    ``pbc_stress.stress_eL_kinetic_pbc`` (the productionized analytic ground truth)."""
-    from tests.test_jqmc_kernel._generated_matrix_base import _build_ham_for_cell, _J3_KIND
-
-    ham = _build_ham_for_cell("QE:Li_gamma_pgto+pw", True, {"j3": _J3_KIND["composite"]}, "SD")
-    gd = ham.wavefunction_data.geminal_data
-    jd = ham.wavefunction_data.jastrow_data
-    atol, rtol = get_tolerance_xla_rust_consistency(_ZONES_TWITHJ, level="medium")
-    for seed in range(2):
-        ru, rd = _cfg(ham, seed=seed)
-        ana = np.asarray(jqmc_rs.grad_T_pbc_wrt_strain(gd, jd, ru, rd))
-        ref = np.asarray(pbc_stress.stress_eL_kinetic_pbc(ham, ru, rd))
-        assert _close(ana, ref, atol, rtol), (seed, np.abs(ana - ref).max())

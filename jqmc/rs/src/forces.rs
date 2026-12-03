@@ -220,20 +220,35 @@ impl KinShared {
         );
         let (gd_up, gd_dn) = crate::param_grad_el::det_grad_field_from_fwd(&f);
         let _t_j3 = crate::prof::on().then(std::time::Instant::now);
-        let j3 = j3_orb.map(|orb| KinSharedJ3 {
-            a_up: crate::atomic_orbital::compute_aos(&orb.aos, r_up),
-            a_dn: crate::atomic_orbital::compute_aos(&orb.aos, r_dn),
-            bundle_up: bundle(&orb.aos, r_up, screen.j3),
-            bundle_dn: bundle(&orb.aos, r_dn, screen.j3),
+        let j3 = j3_orb.map(|orb| {
+            let aos = orb.sole_gto().expect("GTO force path");
+            KinSharedJ3 {
+                a_up: crate::atomic_orbital::compute_aos(aos, r_up),
+                a_dn: crate::atomic_orbital::compute_aos(aos, r_dn),
+                bundle_up: bundle(aos, r_up, screen.j3),
+                bundle_dn: bundle(aos, r_dn, screen.j3),
+            }
         });
         if let Some(t) = _t_j3 {
             crate::prof::add("ks.j3_bundle", t.elapsed().as_nanos());
         }
         let Some(fz) = fuse else {
-            let bundle_up =
-                crate::timed!("ks.ao_bundle", bundle(&gem.orb_up.aos, r_up, screen.det));
-            let bundle_dn =
-                crate::timed!("ks.ao_bundle", bundle(&gem.orb_dn.aos, r_dn, screen.det));
+            let bundle_up = crate::timed!(
+                "ks.ao_bundle",
+                bundle(
+                    gem.orb_up.sole_gto().expect("GTO force path"),
+                    r_up,
+                    screen.det
+                )
+            );
+            let bundle_dn = crate::timed!(
+                "ks.ao_bundle",
+                bundle(
+                    gem.orb_dn.sole_gto().expect("GTO force path"),
+                    r_dn,
+                    screen.det
+                )
+            );
             return KinShared {
                 gj_up,
                 gj_dn,
@@ -274,11 +289,21 @@ impl KinShared {
             let (s, e, bundle_out, grad_out) = if kin_sweep_ok(orb) {
                 let (g, s, e) = crate::timed!(
                     "ks.kin_sweep",
-                    kin_force_sweep(&orb.aos, r, &ca, &cw, &gj.view(), screen.det)
+                    kin_force_sweep(
+                        orb.sole_gto().expect("GTO force path"),
+                        r,
+                        &ca,
+                        &cw,
+                        &gj.view(),
+                        screen.det,
+                    )
                 );
                 (s, e, None, Some(g))
             } else {
-                let bnd = crate::timed!("ks.ao_bundle", bundle(&orb.aos, r, screen.det));
+                let bnd = crate::timed!(
+                    "ks.ao_bundle",
+                    bundle(orb.sole_gto().expect("GTO force path"), r, screen.det)
+                );
                 let (s, e) = kin_contract_bundle(&bnd, &ca, &cw, &gj.view());
                 (s, e, Some(bnd), None)
             };
@@ -414,10 +439,10 @@ pub(crate) fn kin_contract_bundle(
 /// finalized shell table (the [`crate::ao_cart_deriv::ao_deriv_bundle_fast_cut`]
 /// domain).
 pub(crate) fn kin_sweep_ok(orb: &OrbData) -> bool {
-    let a = &orb.aos;
-    orb.pw.is_none()
-        && orb.bspline.is_none()
-        && a.kind == crate::atomic_orbital::AoKind::Cart
+    let Some(a) = orb.sole_gto() else {
+        return false;
+    };
+    a.kind == crate::atomic_orbital::AoKind::Cart
         && a.n_image == 1
         && a.num_ao_kernel == a.num_ao
         && !a.shells.is_empty()
@@ -694,7 +719,7 @@ fn orbital_side(
     out: &mut Array2<f64>,
     precomp: Option<&AoDerivBundle>,
 ) {
-    let aos = &orb.aos;
+    let aos = orb.sole_gto().expect("GTO force path");
     let cm_orb = pull_to_ao(orb, bar_orb);
     let num_ao = cm_orb.nrows();
     let n = cm_orb.ncols();
@@ -977,7 +1002,7 @@ pub fn grad_j3_wrt_r(
     };
     let mut out = Array2::<f64>::zeros((n_atom, 3));
     let mut do_side = |coeff: &Array2<f64>, r: &ArrayView2<f64>| {
-        let ga = ao_grad(&j3_orb.aos, r); // [3] (orb, N)
+        let ga = ao_grad(j3_orb.sole_gto().expect("GTO J3 force path"), r); // [3] (orb, N)
         let n = coeff.ncols();
         let mut s = Array2::<f64>::zeros((3, orb_n));
         for d in 0..3 {
@@ -1392,7 +1417,7 @@ pub(crate) fn j3_side(
     out: &mut Array2<f64>,
     precomp: Option<&KinSharedJ3>,
 ) {
-    let aos = &j3_orb.aos;
+    let aos = j3_orb.sole_gto().expect("GTO J3 force path");
     // value + fused (grad + lap + hessian + gradlap) of the J3 cart basis, shared
     // with the dr J3 kernel when `precomp` is threaded.
     let owned: Option<(Array2<f64>, Array2<f64>, AoDerivBundle, AoDerivBundle)> =

@@ -97,7 +97,7 @@ pytestmark = pytest.mark.with_chdir
 import jax.numpy as jnp
 from jax import random
 
-from jqmc._precision import get_tolerance_min, get_tolerance_xla_rust_consistency, precision_policy_snapshot
+from jqmc._precision import get_tolerance_min, get_tolerance_xla_rust_consistency
 from jqmc._setting import ATOL_BIT_EXACT, ATOL_REDUCTION_ORDER, RTOL_BIT_EXACT, RTOL_REDUCTION_ORDER
 from jqmc.coulomb_potential import compute_ecp_non_local_parts_all_pairs, icosahedron_sym_mesh_Nv12
 from jqmc.determinant import (
@@ -377,9 +377,7 @@ def _native_sweep_seed(ham, r_up, r_dn):
     The native sweep advances its carried G by rank-1 deltas against its own
     cached orbital columns, so the seed must come from those caches
     (``NativeObsCtx.sweep_seed_geminal_batch``, the call ``MCMC.run`` makes on the real
-    native routes); a JAX-built seed differs from them at the ao_eval rounding level under
-    the mixed fp32 zone and that difference stays in G as a fixed offset. The context is
-    built with the active precision policy, as the driver builds it.
+    native routes); a seed from a different evaluation would stay in G as a fixed offset.
     """
     wf = ham.wavefunction_data
     ctx = jqmc_rs.build_obs_ctx(
@@ -390,7 +388,6 @@ def _native_sweep_seed(ham, r_up, r_dn):
         False,  # open boundary
         False,  # want_stress
         want_force=False,
-        precision_policy=precision_policy_snapshot(),
     )
     seed = ctx.sweep_seed_geminal_batch(np.ascontiguousarray(r_up[None]), np.ascontiguousarray(r_dn[None]))
     G = np.ascontiguousarray(np.asarray(seed, dtype=np.float64)[0])
@@ -440,10 +437,8 @@ def test_only_up_multi_electron_native_sweep_matches_rebuilt_slater(num_up, kind
 
     No reference uses a rank-1 update or a streaming cache. The inverse-weighted checks use the
     fresh native geminal because it is the same-policy evaluation of the sweep's own orbital
-    columns: under the mixed fp32 ``ao_eval`` zone two different AO implementations differ at
-    the ~6e-8 level, and ``G_ref @ G^-1`` multiplies that by the condition number (rank 4: 2.5e-6
-    > 1e-6), which would measure AO rounding instead of the rank-1 update. Every up electron
-    must be moved by an accepted proposal during the chain.
+    columns, so ``G_ref @ G^-1`` measures the rank-1 update and not a difference between
+    two AO implementations. Every up electron must be moved by an accepted proposal during the chain.
     """
     ham, sd, gem, r_up = _multi_up_system(num_up, kind)
     atol, rtol = get_tolerance_min(_ZONES_MULTI_UP, "strict")
@@ -477,12 +472,12 @@ def test_only_up_multi_electron_native_sweep_matches_rebuilt_slater(num_up, kind
 @pytest.mark.light
 @pytest.mark.parametrize("num_up, kind", _MULTI_UP_CASES, ids=[f"{k}_nup{n}" for n, k in _MULTI_UP_CASES])
 def test_only_up_native_sweep_carried_geminal_has_no_seed_offset(num_up, kind):
-    """The multi-up native chain carries no seed-versus-cache offset in G (both precision modes).
+    """The multi-up native chain carries no seed-versus-cache offset in G.
 
-    The native sweep advances G by rank-1 deltas against its own orbital caches. Under the
-    mixed fp32 ``ao_eval`` zone a JAX-built seed differs from those caches (3.4e-8 here) and the
-    difference stays in the carried G for the whole chain, so a carried-state test seeded from
-    JAX would mix two evaluations. This pins the seed the carried-state test uses (``_native_sweep_seed``,
+    The native sweep advances G by rank-1 deltas against its own orbital caches, so a
+    seed from a different evaluation would stay in the carried G for the whole chain.
+    The Rust route computes in fp64 only, so this runs in full precision. This pins the
+    seed the carried-state test uses (``_native_sweep_seed``,
     the production driver's ``sweep_seed_geminal_batch``) to the sweep's own evaluation:
 
     * at the start positions the seed equals the fresh native geminal

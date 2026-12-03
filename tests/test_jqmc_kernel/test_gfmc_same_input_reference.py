@@ -153,10 +153,6 @@ def _toy_projection(monkeypatch):
 @pytest.mark.gdd_electron_configuration(
     mode="not-required", reason="Synthetic toy hop records exercise the audit adapter only."
 )
-@pytest.mark.gdd_physics_object(
-    mode="not-required",
-    reason="Synthetic control: ham is an empty SimpleNamespace; _batch_leaves is a monkeypatched toy table.",
-)
 def test_gfmc_projection_reference_rejects_incomplete_or_corrupt_records(monkeypatch, mutation):
     """Every prescribed hop is required and corrupt numerical leaves or exact transitions fail.
 
@@ -305,10 +301,6 @@ def _toy_population():
 )
 @pytest.mark.gdd_electron_configuration(
     mode="not-required", reason="Synthetic measurement records exercise the audit adapter only."
-)
-@pytest.mark.gdd_physics_object(
-    mode="not-required",
-    reason="Synthetic control: ham is an empty SimpleNamespace; _batch_leaves/_force_leaves are toy tables.",
 )
 def test_gfmc_measurement_reference_rejects_wrong_inputs_and_leaves(monkeypatch, mutation):
     """Stored-moment agreement cannot compensate for corrupted measurement inputs or derivative leaves.

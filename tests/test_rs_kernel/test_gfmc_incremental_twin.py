@@ -1,26 +1,27 @@
-"""Incremental-vs-full-recompute twin for the GFMC projection interval (Rust).
+"""Incremental interval potential of the native GFMC drivers versus the debug drivers.
 
-IMPL-GFMC-INCREMENTAL-TWIN-001. The production interval carries the diagonal potential
-across hops -- the Ewald ee structure-factor state plus per-electron ei /
-local-ECP rows, each advanced by a one-electron delta after the categorical
-hop. The ``debug_full_recompute=True`` route disables the carried state and
-recomputes every diagonal piece per sub-step (the debug oracle).
+IMPL-GFMC-INCREMENTAL-TWIN-001. The native projection interval carries the
+diagonal potential across hops -- the Ewald ee structure-factor state plus
+per-electron ei / local-ECP rows on periodic cells, the one-electron
+bare-Coulomb deltas on molecules -- each advanced by a one-electron delta after
+the categorical hop. The oracle is the debug driver of the same algorithm
+(``_GFMC_t_debug`` / ``_GFMC_n_debug``), which recomputes every diagonal
+potential at every sub-step with the XLA kernels and has no carried state.
 
-The twin contract has three legs, all on the SAME backend and the SAME pinned
-threefry key:
+The production ``GFMC_t`` / ``GFMC_n`` run on the native CPU backend (asserted
+by the route spy) and the debug driver run with the same Hamiltonian, seed,
+walkers, start and number of steps. Under the GFMC Rust-vs-XLA parity policy
+(``get_tolerance_xla_rust_consistency(zones, "medium")`` with the zones of
+``test_gfmc_projection.py``; ``e_L2`` with the squared-observable widening):
 
-1. **Route-invariant walk** (exact): ``b_L`` and the hop cdf never touch the
-   carried potential, so the sub-step count, the final walker, and the final
-   key are BYTE-identical between the two routes.
-2. **Tight-absolute diagonal agreement**: the interval ``e_L`` / ``w_L`` /
-   ``V_diag`` agree within ``ATOL_GFMC_INCREMENTAL_TWIN`` (the two routes are
-   exact modulo fp reordering of the ee real-space sum and the local-ECP
-   channel/electron-major fold).
-3. **Liveness (anti-vacuity)**: the production route reports
-   ``n_pot_updates == (number of applied hops)`` (> 0 on multi-sub-step
-   intervals) while the twin reports 0 -- a test cannot pass by silently
-   falling back to full recompute. This covers both PBC Ewald rows and the
-   molecular one-electron bare-Coulomb delta route.
+1. **Walk.** PRNG keys are byte-identical; walkers agree within
+   ``ATOL_PYTHON_FP64_LOOSE`` / ``RTOL_PYTHON_FP64_ZERO``.
+2. **Stored observables.** The stored per-step ``w_L`` / ``e_L`` / ``e_L2``
+   agree, real and imaginary parts separately.
+3. **Liveness (anti-vacuity).** The native interval ran, and the driver reports
+   positive per-walker applied-update counts ``_latest_gfmc_pot_updates``
+   (exactly ``num_mcmc_per_measurement`` for GFMC_n, which hops unconditionally),
+   so the carried route actually ran.
 """
 
 # Copyright (C) 2024- Kosuke Nakano
@@ -58,112 +59,121 @@ threefry key:
 import numpy as np
 import pytest
 
-jax = pytest.importorskip("jax")
-
-from jqmc._setting import (
-    ATOL_GFMC_INCREMENTAL_TWIN,
-    RTOL_GFMC_INCREMENTAL_TWIN,
-)
-
-from tests.test_rs_kernel.test_gfmc_projection import _MESH_GP, _MESH_W, _cell_state, _ctx
+from jqmc._precision import get_tolerance_squared_observable, get_tolerance_xla_rust_consistency
+from jqmc._setting import ATOL_PYTHON_FP64_LOOSE, RTOL_PYTHON_FP64_ZERO
+from jqmc.jqmc_gfmc import GFMC_n, GFMC_t, _GFMC_n_debug, _GFMC_t_debug
+from tests.test_jqmc_kernel.test_gfmc_incremental_twin_xla import _driver
+from tests.test_rs_kernel._route_spy import assert_native_ran, install_ctx_spy
+from tests.test_rs_kernel.test_gfmc_projection import _EL_ZONES_J, _EL_ZONES_PBC, _cell_state
 
 pytestmark = [pytest.mark.with_chdir]
 
-# PBC and molecular rows both exercise the carried state (liveness REQUIRED).
-# ``h4_skew_ae`` is the periodic all-electron H4 cell on
-# the strongly skewed triclinic basis of tests/_gfmc_twin_fixtures.py: the
-# carried ee state goes through the general (non-orthogonal) nearest-image
-# search and the discretized ei rows are carried. Its start is unwrapped
-# (``far_start``: each electron translated by its own lattice vector).
 _TWIN_CELLS = ["pbc_gamma", "pbc_gamma_far", "mol_ecp_tmove", "h4_skew_ae"]
+# Zones of the Rust-vs-XLA pair per cell (``_CELL_ZONES`` of test_gfmc_projection.py; skewed H4 is periodic).
+_TWIN_ZONES = {
+    "pbc_gamma": _EL_ZONES_PBC,
+    "pbc_gamma_far": _EL_ZONES_PBC,
+    "mol_ecp_tmove": _EL_ZONES_J,
+    "h4_skew_ae": _EL_ZONES_PBC,
+}
+_STEPS = 3
+_NUM_MCMC_PER_MEASUREMENT = 6  # GFMC_n setting of ``_driver``
 
 
 def _twin_cell(cellname):
-    """``(ham, r_up, r_dn, non_local_move)`` for a twin cell."""
+    """``(ham, (r_up, r_dn), non_local_move)`` for a twin cell."""
     if cellname == "h4_skew_ae":
         from tests._gfmc_twin_fixtures import far_start, skewed_h4_ham
 
         ham = skewed_h4_ham(twist=False)
-        r_up, r_dn = far_start(ham)
-        return ham, r_up, r_dn, "tmove"
+        return ham, far_start(ham), "tmove"
     ham, r_up, r_dn, nlm = _cell_state(cellname)
-    return ham, r_up, r_dn, nlm
+    return ham, (r_up, r_dn), nlm
 
 
-def _twin_pair_t(cellname, tau):
-    ham, r_up, r_dn, nlm = _twin_cell(cellname)
-    ctx = _ctx(ham)
-    key = jax.random.PRNGKey(7)
-    kw = dict(random_mesh=False, dltmove=(nlm == "dltmove"), nn=1)
-    prod = ctx.run_gfmc_projection_t(r_up, r_dn, 0.30, tau, int(key[0]), int(key[1]), _MESH_W, _MESH_GP, **kw)
-    twin = ctx.run_gfmc_projection_t(
-        r_up,
-        r_dn,
-        0.30,
-        tau,
-        int(key[0]),
-        int(key[1]),
-        _MESH_W,
-        _MESH_GP,
-        debug_full_recompute=True,
-        **kw,
-    )
-    return prod, twin
+def _native_pair(driver, ham, start, monkeypatch, non_local_move="tmove", random_mesh=True):
+    """Debug driver, then the production driver on the native backend (route asserted)."""
+    production_cls, debug_cls = (GFMC_t, _GFMC_t_debug) if driver == "t" else (GFMC_n, _GFMC_n_debug)
+    debug = _driver(debug_cls, driver, ham, start, non_local_move, random_mesh)
+    debug.run(num_mcmc_steps=_STEPS)
+    production = _driver(production_cls, driver, ham, start, non_local_move, random_mesh)
+    complex_ = np.iscomplexobj(np.asarray(debug._stored_e_L))
+    with monkeypatch.context() as patch:
+        patch.delenv("JQMC_FLAG_RUST_ON_CPU", raising=False)
+        spy = install_ctx_spy(patch)
+        production.run(num_mcmc_steps=_STEPS)
+    assert_native_ran(spy, f"run_gfmc_projection_{driver}{'_complex' if complex_ else ''}_batch", at_least=_STEPS)
+    updates = np.asarray(production._latest_gfmc_pot_updates)
+    assert updates.size and np.all(updates > 0), updates
+    if driver == "n":
+        np.testing.assert_array_equal(updates, np.full(updates.shape, float(_NUM_MCMC_PER_MEASUREMENT)))
+    return production, debug
 
 
-def _twin_pair_n(cellname, nsub):
-    ham, r_up, r_dn, nlm = _twin_cell(cellname)
-    ctx = _ctx(ham)
-    key = jax.random.PRNGKey(7)
-    kw = dict(random_mesh=False, dltmove=(nlm == "dltmove"), nn=1)
-    args = (r_up, r_dn, 0.30, -1.0, nsub, int(key[0]), int(key[1]), np.zeros((0, 3, 3)), _MESH_W, _MESH_GP)
-    prod = ctx.run_gfmc_projection_n(*args, **kw)
-    twin = ctx.run_gfmc_projection_n(*args, debug_full_recompute=True, **kw)
-    return prod, twin
+def _stored(production, debug, name):
+    actual = np.asarray(getattr(production, name))
+    reference = np.asarray(getattr(debug, name))
+    assert actual.shape == reference.shape and actual.size > 0, name
+    assert np.all(np.isfinite(actual)) and np.all(np.isfinite(reference)), name
+    return actual, reference
 
 
-def _assert_walk_identical(prod, twin):
-    """Leg 1: the walk is route-invariant, byte for byte."""
-    assert int(prod["n_substeps"]) == int(twin["n_substeps"])
-    np.testing.assert_array_equal(np.asarray(prod["r_up"]), np.asarray(twin["r_up"]))
-    np.testing.assert_array_equal(np.asarray(prod["r_dn"]), np.asarray(twin["r_dn"]))
-    assert list(np.asarray(prod["final_key"], dtype=np.uint32)) == list(np.asarray(twin["final_key"], dtype=np.uint32))
+def _assert_native_debug_parity(production, debug, atol, rtol, label):
+    """Stored diagonal observables (real and imaginary parts), then the walk, native production vs debug driver.
 
-
-def _assert_diag_close(prod, twin, keys):
-    """Leg 2: diagonal interval outputs within the tight absolute twin pin."""
-    for k in keys:
+    ``(atol, rtol)`` is the Rust-vs-XLA medium pair of the case's zones; ``e_L2``
+    takes its squared-observable widening.
+    """
+    for name in ("_stored_w_L", "_stored_e_L"):
+        actual, reference = _stored(production, debug, name)
+        for part, take in (("Re", np.real), ("Im", np.imag)):
+            np.testing.assert_allclose(
+                take(actual),
+                take(reference),
+                atol=atol,
+                rtol=rtol,
+                equal_nan=False,
+                err_msg=f"{part}({name}): native production vs debug driver ({label})",
+            )
+    actual, reference = _stored(production, debug, "_stored_e_L2")
+    square_atol, square_rtol = get_tolerance_squared_observable(atol, rtol)
+    for part, take in (("Re", np.real), ("Im", np.imag)):
         np.testing.assert_allclose(
-            float(np.real(prod[k])),
-            float(np.real(twin[k])),
-            atol=ATOL_GFMC_INCREMENTAL_TWIN,
-            rtol=RTOL_GFMC_INCREMENTAL_TWIN,
-            err_msg=f"incremental vs full-recompute twin: {k}",
+            take(actual),
+            take(reference),
+            atol=square_atol,
+            rtol=square_rtol,
+            equal_nan=False,
+            err_msg=f"{part}(_stored_e_L2): native production vs debug driver ({label})",
         )
+    for name in ("_latest_r_up_carts", "_latest_r_dn_carts"):
+        np.testing.assert_allclose(
+            np.asarray(getattr(production, name)),
+            np.asarray(getattr(debug, name)),
+            atol=ATOL_PYTHON_FP64_LOOSE,
+            rtol=RTOL_PYTHON_FP64_ZERO,
+            err_msg=f"{name} ({label})",
+        )
+    np.testing.assert_array_equal(
+        np.asarray(production._jax_PRNG_key_list), np.asarray(debug._jax_PRNG_key_list), err_msg=f"PRNG keys ({label})"
+    )
 
 
 @pytest.mark.light
 @pytest.mark.parametrize("cell", _TWIN_CELLS)
-def test_gfmc_t_incremental_twin(cell):
-    """GFMC_t escape-time interval: incremental == full-recompute twin + liveness."""
-    prod, twin = _twin_pair_t(cell, tau=0.20)
-    _assert_walk_identical(prod, twin)
-    _assert_diag_close(prod, twin, ("e_L", "w_L"))
-    nsub = int(prod["n_substeps"])
-    # Applied hops = every sub-step but the tau-exhausted last one.
-    assert int(prod["n_pot_updates"]) == nsub - 1
-    assert nsub - 1 > 0, "vacuous interval: raise tau so the twin exercises hops"
-    assert int(twin["n_pot_updates"]) == 0
+def test_gfmc_t_incremental_twin(cell, monkeypatch):
+    """Native GFMC_t (carried potential) == ``_GFMC_t_debug`` + liveness."""
+    ham, start, nlm = _twin_cell(cell)
+    production, debug = _native_pair("t", ham, start, monkeypatch, nlm)
+    atol, rtol = get_tolerance_xla_rust_consistency(_TWIN_ZONES[cell], "medium")
+    _assert_native_debug_parity(production, debug, atol, rtol, cell)
 
 
 @pytest.mark.light
 @pytest.mark.parametrize("cell", _TWIN_CELLS)
-def test_gfmc_n_incremental_twin(cell):
-    """GFMC_n fixed-count interval: incremental == full-recompute twin + liveness."""
-    nsub = 3
-    prod, twin = _twin_pair_n(cell, nsub)
-    _assert_walk_identical(prod, twin)
-    _assert_diag_close(prod, twin, ("e_L", "w_L", "V_diag"))
-    # GFMC_n hops unconditionally: one applied update per sub-step.
-    assert int(prod["n_pot_updates"]) == nsub
-    assert int(twin["n_pot_updates"]) == 0
+def test_gfmc_n_incremental_twin(cell, monkeypatch):
+    """Native GFMC_n (carried potential) == ``_GFMC_n_debug`` + liveness."""
+    ham, start, nlm = _twin_cell(cell)
+    production, debug = _native_pair("n", ham, start, monkeypatch, nlm)
+    atol, rtol = get_tolerance_xla_rust_consistency(_TWIN_ZONES[cell], "medium")
+    _assert_native_debug_parity(production, debug, atol, rtol, cell)

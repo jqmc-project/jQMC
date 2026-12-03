@@ -1,0 +1,42 @@
+id: IMPL-GFMC-SINGULAR-GEMINAL-GUARDED-INVERSE-001
+kind: implementation
+name: The GFMC interval seed and per-hop refresh take the guarded seed inverse at an exactly singular geminal
+plain_language: >-
+  Every GFMC path that forms a geminal inverse from scratch inside a projection interval takes the guarded seed
+  inverse (the LU inverse of the power-of-two-equilibrated geminal, kept when it is finite and its scale-free probe
+  residual is at most GEMINAL_LU_GUARD_RESIDUAL_THRESHOLD, otherwise the equilibrated SVD pseudo-inverse): the XLA
+  per-hop refresh of the carried inverse (jqmc_gfmc._interval_inverse_screen) and the native interval seed, which
+  the native in-interval refresh re-runs. An exactly singular geminal therefore gives a finite inverse instead of
+  the inf/NaN of a plain LU or Gauss-Jordan inverse. The inputs are the committed all-electron UHF N geminal (SD and
+  AGP) at the deterministic well-conditioned start, made exactly singular in two ways: the second up electron moved
+  onto the first (two identical rows of G) and the first up electron moved 1000 bohr out (its orbitals underflow,
+  an exactly zero row); the tests assert that G has that structure. XLA: with a zero carried inverse (forced
+  refresh) the refreshed inverse is finite and equals the guarded seed inverse of the same geminal
+  (jqmc_mcmc._geminal_pinv_batched) up to fp64 round-off, both in the single-walker form and in the production
+  walker-vmap form, where a regular walker carrying the exact inverse of its own geminal is not refreshed and is
+  returned bit for bit. The refresh and the reference are two XLA programs, and XLA:CPU may pick a different dot
+  kernel (summation order) for each, so their agreement is round-off, not bit equality; the inverse is compared in
+  the scale-free form of pole order 1 (X s with s = 1/X[p], p the largest |X| of the reference, normwise within
+  ATOL_REDUCTION_ORDER + RTOL_REDUCTION_ORDER, and s absolutely within ATOL_REDUCTION_ORDER). Native: the carried determinant gradients and Laplacians of the interval seed (probe chain at hop 0)
+  are finite and equal the same contraction formed with the native guarded inverse of the native geminal at the
+  same positions (XLA-Rust strict pair of ao_eval/ao_grad_lap/det_grad_lap), in full precision (the Rust route computes in fp64 only). The pseudo-inverse of an exactly singular geminal keeps a round-off direction, so these values are
+  not exact derivatives and are not compared across backends. The complex native seed takes the complex guarded
+  inverse but is not claimed here: its seed geminal is not reproduced bit for bit by an exposed native function.
+verdict_methods: [VM-IMPL-ROUTE-PARITY-001]
+required_evidence:
+- verdict_method: VM-IMPL-ROUTE-PARITY-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_gfmc_interval_refresh_singular_geminal.py::test_interval_refresh_at_singular_geminal_equals_guarded_seed_inverse
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {case: sd_real_mol_open, kind: coincident}
+    - {case: sd_real_mol_open, kind: far}
+    - {case: agp_real_mol_open, kind: coincident}
+    - {case: agp_real_mol_open, kind: far}
+  - pytest_node: tests/test_jqmc_kernel/test_gfmc_seed_singular_geminal_native.py::test_native_gfmc_seed_at_singular_geminal_takes_guarded_inverse
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {case: sd_real_mol_open, kind: coincident}
+    - {case: sd_real_mol_open, kind: far}
+    - {case: agp_real_mol_open, kind: coincident}
+    - {case: agp_real_mol_open, kind: far}

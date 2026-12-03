@@ -15,6 +15,7 @@ required_evidence:
 - verdict_method: VM-MATH-REFERENCE-001
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_estimator_reduction_mpi.py::test_mcmc_mpi_energy_matches_exact_rational_reference_and_serial
+    required_execution_profiles: [{name: mpi, world_size: 2}]
     executable_checks:
       energy-quartet-comparison-1:
         site: tests/test_jqmc_kernel/test_estimator_reduction_mpi.py::_assert_energy_quartet#comparison-1
@@ -42,3 +43,4 @@ required_evidence:
           - variance-mean
           - variance-error
   - pytest_node: tests/test_jqmc_kernel/test_estimator_reduction_mpi.py::test_mcmc_mpi_energy_oracle_rejects_local_jackknife_deletion
+    required_execution_profiles: [{name: mpi, world_size: 2}]

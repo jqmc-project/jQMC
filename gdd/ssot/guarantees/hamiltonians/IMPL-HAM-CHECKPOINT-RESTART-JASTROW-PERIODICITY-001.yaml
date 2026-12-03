@@ -20,7 +20,7 @@ required_evidence:
     - {case: j2_pade_default_structure}
     - {case: j1_molecular_structure}
   - pytest_node: tests/test_rs_kernel/test_jastrow_structure_consistency_rust.py::test_rust_mcmc_checkpoint_restart_keeps_periodic_jastrow_or_rejects
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {case: j2_pade_periodic}
     - {case: j2_pade_default_structure}

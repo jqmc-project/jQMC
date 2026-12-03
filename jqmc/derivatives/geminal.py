@@ -71,7 +71,7 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 
-from jqmc._setting import get_eps
+from .fast import geminal_pinv
 
 
 def build_geminal(orb_up: jax.Array, orb_dn: jax.Array, lambda_diag: jax.Array, lambda_unpaired: jax.Array) -> jax.Array:
@@ -98,19 +98,6 @@ def build_geminal(orb_up: jax.Array, orb_dn: jax.Array, lambda_diag: jax.Array, 
     return jnp.hstack([g_paired, g_unpaired])
 
 
-def _geminal_pinv(G: jax.Array) -> jax.Array:
-    """Thresholded SVD pseudoinverse matching determinant.py (_ln_det_bwd).
-
-    Singular values below ``rcond_svd * s_max`` are zeroed (avoids 1/~0 NaN on
-    near-singular G). Hermitian-consistent for complex G.
-    """
-    real_dtype = jnp.zeros((), dtype=G.dtype).real.dtype
-    eps_rcond = get_eps("rcond_svd", real_dtype)
-    U, s, Vt = jnp.linalg.svd(G, full_matrices=False)
-    s_inv = jnp.where(s > eps_rcond * s[0], jnp.asarray(1.0, dtype=G.dtype) / s, jnp.asarray(0.0, dtype=G.dtype))
-    return (jnp.conj(Vt).T * s_inv[jnp.newaxis, :]) @ jnp.conj(U).T
-
-
 def dln_det_dlambda_bare(
     orb_up: jax.Array,
     orb_dn: jax.Array,
@@ -128,7 +115,8 @@ def dln_det_dlambda_bare(
         lambda_diag: paired occupation diagonal, shape ``(n,)`` (real).
         lambda_unpaired: open-shell block, shape ``(n, n_unpaired)``.
         geminal_inv: optional pre-computed ``G^{-1}`` for the fast path. When
-            None, computed via the thresholded SVD pseudoinverse.
+            None, computed with :func:`jqmc.derivatives.fast.geminal_pinv`, the
+            equilibrated pseudoinverse of ``determinant._ln_det_bwd``.
         preserve_complex_diag: retain the complex paired log derivative for
             weighted ECP/source contractions. The final real-parameter
             projection belongs after that contraction, not before it.
@@ -141,7 +129,7 @@ def dln_det_dlambda_bare(
     n_dn = orb_dn.shape[1]
     if geminal_inv is None:
         G = build_geminal(orb_up, orb_dn, lambda_diag, lambda_unpaired)
-        geminal_inv = _geminal_pinv(G)
+        geminal_inv = geminal_pinv(G)
     M = geminal_inv.T  # d ln|det G| / dG
     M_p = M[:, :n_dn]
     # d/d lambda_diag[k] = Re( sum_{a,b} orb_up[k,a] M_p[a,b] orb_dn[k,b] )  (lambda_diag real)

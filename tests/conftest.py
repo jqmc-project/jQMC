@@ -230,6 +230,13 @@ def pytest_addoption(parser):
         help="Fail the session when any selected test is skipped or xfailed (CI lanes): a test that did not run "
         "is red. A skip_mixed_precision test is deselected in mixed precision instead of skipped.",
     )
+    parser.addoption(
+        "--ledger-measure",
+        default=None,
+        metavar="DIR",
+        help="Measuring mode of the ledger comparator: append the normwise difference of every measured "
+        "comparison to DIR/measure-<pid>.jsonl (merge with scripts/structure/measure.py).",
+    )
 
 
 #: Node ids of tests that were skipped or xfailed in this session (``--fail-on-skip``).
@@ -712,6 +719,10 @@ def pytest_configure(config):
     # Issue 789: every case's emitted derivative receipts must equal its registered keys.
     derivative_registry.register(config)
     config.pluginmanager.register(_TestShardPlugin(), "jqmc-test-shard")
+    # The ledger comparator and its in-run check (scripts/structure/ledger_plugin.py).
+    from scripts.structure import ledger_plugin
+
+    ledger_plugin.register_from_options(config)
     config.addinivalue_line("markers", "activate_if_disable_jit: activate test if --disable-jit is set")
     config.addinivalue_line("markers", "heavy: skip test if --skip-heavy is set")
     config.addinivalue_line(

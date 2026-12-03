@@ -10,7 +10,7 @@ required_evidence:
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_coulomb_potential.py::test_spherical_quadrature_weights_sum_to_one
     executable_checks:
-      d8-n-122:
+      pair-n-122:
         site: tests/test_jqmc_kernel/test_coulomb_potential.py::test_spherical_quadrature_weights_sum_to_one#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -22,10 +22,10 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-TIGHT-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-TIGHT-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-TIGHT-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-PYTHON-FP64-TIGHT-R-PYTHON-FP64-ZERO-001
   - pytest_node: tests/test_jqmc_kernel/test_coulomb_potential.py::TestEwaldEdgeCase::test_compute_ewald_potential_ee_zero_electrons_is_zero
     executable_checks:
       comparison-1:

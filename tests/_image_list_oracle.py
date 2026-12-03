@@ -108,11 +108,3 @@ def image_indices(cell, exponent, angular_l, tolerance, fractional_atom=None):
     else:
         lower, upper = -integers - atom, 1.0 - integers - atom
     return integers[box_distances(cell, lower, upper) <= radius]
-
-
-def sorted_indices(values):
-    """Canonicalize row ordering without discarding duplicates or changing dtype."""
-    values = np.asarray(values)
-    if values.ndim != 2 or values.shape[1] != 3:
-        raise AssertionError("image indices must have shape (N, 3)")
-    return values[np.lexsort((values[:, 2], values[:, 1], values[:, 0]))]

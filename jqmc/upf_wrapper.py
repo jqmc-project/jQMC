@@ -476,7 +476,6 @@ def parse_gaussinfo(upf_path: str) -> ECPData:
     if not channels:
         raise ValueError(f"{upf_path!r}: [Gaussinfo] declares zero channels.")
 
-    local_terms = channels[-1]
     nonlocal_channels = channels[:-1]  # ordered l = 0, 1, ..., l_max
     if not nonlocal_channels:
         raise ValueError(
@@ -502,16 +501,13 @@ def parse_gaussinfo(upf_path: str) -> ECPData:
     coefficients: list[float] = []
     powers: list[int] = []
 
-    def _emit(tag: int, terms: list[tuple[int, float, float]]) -> None:
-        for n_pow, alpha, coef in terms:
+    # Channel indices are their angular tags; visit the final (local) channel first.
+    for tag in (l_max + 1, *range(l_max + 1)):
+        for n_pow, alpha, coef in channels[tag]:
             ang_moms.append(tag)
             powers.append(int(n_pow))
             exponents.append(float(alpha))
             coefficients.append(float(coef))
-
-    _emit(l_max + 1, local_terms)
-    for l, ch in enumerate(nonlocal_channels):
-        _emit(l, ch)
 
     # Every declared non-local channel must actually carry terms, and the local
     # tag must be exactly one above the highest of them. Violating either is

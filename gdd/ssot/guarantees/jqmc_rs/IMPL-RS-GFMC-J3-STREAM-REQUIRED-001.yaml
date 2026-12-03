@@ -1,0 +1,17 @@
+id: IMPL-RS-GFMC-J3-STREAM-REQUIRED-001
+kind: implementation
+name: The native GFMC mesh always streams a present J3 and refuses a J3 it cannot stream
+plain_language: >-
+  The native GFMC projection mesh (gfmc::mesh_fast_state and its complex counterpart) builds the rank-1 J3
+  ratio state whenever a three-body Jastrow is present; there is no full-value J3 route. The J3 j_matrix is
+  made C-contiguous when it is read, and a molecular GTO J3 streams without a cell while a periodic pGTO J3
+  streams on the home-cell wrap of the Hamiltonian's Ewald cell. A periodic pGTO J3 combined with a
+  non-periodic Coulomb potential is a contradictory input: the native GFMC entry points raise ValueError naming
+  the missing periodic cell instead of evaluating it. Full and mixed are judged separately.
+verdict_methods: [VM-ERROR-DISPOSITION-001]
+required_evidence:
+- verdict_method: VM-ERROR-DISPOSITION-001
+  nodes:
+  - pytest_node: tests/test_rs_kernel/test_gfmc_j3_stream_required.py::test_gfmc_mesh_refuses_periodic_j3_without_ewald_cell
+    required_precision_modes: [full]
+    required_parameter_cases: [{}]

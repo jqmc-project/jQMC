@@ -50,6 +50,7 @@ node registers and consumes.
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 from pathlib import Path
@@ -89,11 +90,74 @@ def _policies(root: Path) -> set[str]:
     return {row["id"] for row in document.get("comparison_policies", ())}
 
 
+#: The exact seeded generator call a canonical consumer must make with the manifest seed.
+SEEDED_GENERATOR = "numpy.random.default_rng"
+
+
+def _import_names(tree: ast.Module) -> dict[str, str]:
+    """Module-level import bindings: local name -> fully qualified name."""
+    names = {}
+    for statement in tree.body:
+        if isinstance(statement, ast.Import):
+            for alias in statement.names:
+                names[alias.asname or alias.name.split(".", 1)[0]] = alias.name if alias.asname else alias.name.split(".", 1)[0]
+        elif isinstance(statement, ast.ImportFrom) and statement.module and not statement.level:
+            for alias in statement.names:
+                names[alias.asname or alias.name] = f"{statement.module}.{alias.name}"
+    return names
+
+
+def _qualified(node: ast.AST, imports: dict[str, str]) -> str | None:
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name) or node.id not in imports:
+        return None
+    return ".".join([imports[node.id], *reversed(parts)])
+
+
+def seeded_generator_errors(pytest_node: str, seed: Any, root: Path = ROOT) -> list[str]:
+    """The governed test calls ``numpy.random.default_rng(<seed>)`` with the manifest seed literal.
+
+    The call must be in the test function, or in a module-level function of the
+    same file that the test function calls by name.
+    """
+    path, *parts = pytest_node.split("::")
+    tree = ast.parse((root / path).read_text(encoding="utf-8"))
+    body: list[ast.stmt] = tree.body
+    for name in parts[:-1]:
+        body = next(node.body for node in body if isinstance(node, ast.ClassDef) and node.name == name)
+    test = next(node for node in body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == parts[-1])
+    functions = {node.name: node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    places = [test] + [
+        functions[call.func.id]
+        for call in ast.walk(test)
+        if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id in functions
+    ]
+    imports = _import_names(tree)
+    found = any(
+        isinstance(call, ast.Call)
+        and _qualified(call.func, imports) == SEEDED_GENERATOR
+        and not call.keywords
+        and len(call.args) == 1
+        and isinstance(call.args[0], ast.Constant)
+        and type(call.args[0].value) is int
+        and call.args[0].value == seed
+        for place in places
+        for call in ast.walk(place)
+    )
+    if found:
+        return []
+    return [f"{pytest_node}: the test does not call {SEEDED_GENERATOR}({seed!r}) with the manifest seed"]
+
+
 def node_consumer_rows(
     guarantee_id: str,
     node: dict[str, Any],
     suite: dict[str, Any],
     policies: set[str],
+    root: Path = ROOT,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Ten-field rows for one subscribing node and its drift errors."""
     requirement = node["canonical_fixture"]
@@ -139,22 +203,10 @@ def node_consumer_rows(
             f"{CANONICAL_INPUT_BINDING_KIND!r}"
         )
     electron = requirement.get("electron_configuration") or {}
-    realized_electron = binding.get("electron_configuration") or {}
-    if realized_electron.get("position_source") != "seeded-random" or electron.get("seed") not in (
-        realized_electron.get("seeds") or ()
-    ):
-        errors.append(
-            f"{name}: realized electron configuration (source={realized_electron.get('position_source')!r}, "
-            f"seeds={realized_electron.get('seeds')}) does not consume the manifest seed {electron.get('seed')!r}"
-        )
+    errors.extend(seeded_generator_errors(name, electron.get("seed"), root))
     checks = node.get("executable_checks") or {}
     check_names = list(canonical_comparisons(requirement).values())
     observed_sites = {
-        observation.get("tolerance_provenance", {}).get("comparisons", [{}])[0].get("site")
-        for observation in (binding.get("comparison") or {}).get("typed_observations", ())
-        if observation.get("kind") == "tolerance-comparison"
-    }
-    observed_sites |= {
         comparison.get("site")
         for observation in (binding.get("comparison") or {}).get("typed_observations", ())
         for comparison in (observation.get("tolerance_provenance") or {}).get("comparisons", ())
@@ -210,7 +262,7 @@ def consumer_map(
             if node.get("canonical_fixture") is None:
                 continue
             subscriptions.append(node)
-            node_rows, node_errors = node_consumer_rows(guarantee["id"], node, suite, policies)
+            node_rows, node_errors = node_consumer_rows(guarantee["id"], node, suite, policies, root)
             errors.extend(node_errors)
             for row in node_rows:
                 if list(row) != fields:

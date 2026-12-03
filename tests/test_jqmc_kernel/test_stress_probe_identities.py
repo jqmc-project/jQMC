@@ -13,8 +13,10 @@ with a production mutation that must turn it red:
   ``e_L``) and equals the ``_auto`` strain derivative; the Pulay stress is zero
   on both routes (a plane-wave value is affine-strain invariant).
 * Composite pGTO + plane-wave joint scaling.  Geometry ``F = s I``,
-  electrons ``r -> s r``, pGTO exponents ``Z -> Z / s^2`` and contraction
-  coefficients ``c -> s^{3/2} c`` leave ``Psi`` pointwise invariant, hence
+  electrons ``r -> s r``, pGTO exponents ``Z -> Z / s^2`` and the MO
+  coefficients on the pGTO AOs ``C -> s^{3/2} C`` leave ``Psi`` pointwise
+  invariant (every AO has unit norm, so a scaled pGTO AO is ``s^{-3/2}`` times
+  the unscaled one and the contraction scale is no parameter), hence
   ``d ln|Psi|/ds = 0``, ``dT/ds = -2 T`` and ``dV/ds = -V``.  Checked at finite
   ``s`` (stage A), by AD through the joint path (stage B) and reassembled from
   the production analytic strain and basis-parameter blocks (stage C).
@@ -118,7 +120,7 @@ _QE_FRAC = np.array(
     ]
 )
 _JOINT_SCALES = (1.02, 0.97)
-_BASIS_MASK = {"opt_lambda_basis_exp": True, "opt_lambda_basis_coeff": True}
+_BASIS_MASK = {"opt_lambda_basis_exp": True, "opt_geminal": True}
 #: Covariance identity: exponential J2 parameter, 3 steps x 2 walkers of fixed configurations and their weights.
 _J2_PARAM = 1.1
 _ESTIMATOR_SEED = 1123
@@ -445,30 +447,31 @@ def _composite_hamiltonian():
     return ham, r_all[:n_up], r_all[n_up:]
 
 
-def _scale_radial(aos, exponent_factor, coefficient_factor):
-    children = []
-    for child in aos.children:
-        if hasattr(child, "radial"):
-            radial = child.radial.replace(
-                exponents=jnp.asarray(child.radial.exponents) * exponent_factor,
-                coefficients=jnp.asarray(child.radial.coefficients) * coefficient_factor,
-            )
-            child = child.replace(radial=radial)
-        children.append(child)
-    return aos.replace(children=tuple(children))
+def _pgto_column_count(aos):
+    """Number of leading pGTO AOs of the composite leaf (pGTO child first, plane waves after)."""
+    assert hasattr(aos.children[0], "radial") and not any(hasattr(child, "radial") for child in aos.children[1:])
+    return int(aos.children[0].num_ao)
+
+
+def _scale_pgto(orb, s_basis):
+    """The geminal orbital set with pGTO exponents ``Z / s^2`` and the MO coefficients on the pGTO AOs ``s^{3/2} C``."""
+    aos = orb.aos_data
+    pgto = aos.children[0]
+    pgto = pgto.replace(radial=pgto.radial.replace(exponents=jnp.asarray(pgto.radial.exponents) * s_basis**-2))
+    n_pgto = _pgto_column_count(aos)
+    column_scale = jnp.concatenate([jnp.full(n_pgto, s_basis**1.5), jnp.ones(int(aos.num_ao) - n_pgto)])
+    return orb.replace(
+        aos_data=aos.replace(children=(pgto, *aos.children[1:])),
+        mo_coefficients=jnp.asarray(orb.mo_coefficients) * column_scale[None, :],
+    )
 
 
 def _joint_observables(ham, r_up, r_dn, s_geometry, s_basis):
-    """(ln|Psi|, T, V) with geometry/electrons scaled by ``s_geometry`` and the pGTO radial set by ``s_basis``."""
+    """(ln|Psi|, T, V) with geometry/electrons scaled by ``s_geometry`` and the pGTO exponents / MO columns by ``s_basis``."""
     strained = ham._apply_strain(jnp.eye(3) * s_geometry)
     geminal = strained.wavefunction_data.geminal_data
     geminal = geminal.replace(
-        **{
-            side: getattr(geminal, side).replace(
-                aos_data=_scale_radial(getattr(geminal, side).aos_data, s_basis**-2, s_basis**1.5)
-            )
-            for side in ("orb_data_up_spin", "orb_data_dn_spin")
-        }
+        **{side: _scale_pgto(getattr(geminal, side), s_basis) for side in ("orb_data_up_spin", "orb_data_dn_spin")}
     )
     wavefunction = strained.wavefunction_data.replace(geminal_data=geminal)
     up, dn = r_up * s_geometry, r_dn * s_geometry
@@ -483,15 +486,16 @@ def _joint_observables(ham, r_up, r_dn, s_geometry, s_basis):
 
 
 def _basis_chain(ham, grad_wavefunction):
-    """``-2 sum(Z dX/dZ) + 1.5 sum(c dX/dc)`` over both spin channels' pGTO radial leaves."""
+    """``-2 sum(Z dX/dZ) + 1.5 sum_{pGTO AOs} (C dX/dC)`` over both spin channels."""
     total = 0.0
     for side in ("orb_data_up_spin", "orb_data_dn_spin"):
-        grads = getattr(grad_wavefunction.geminal_data, side).aos_data.children
-        values = getattr(ham.wavefunction_data.geminal_data, side).aos_data.children
-        for grad, value in zip(grads, values):
-            if hasattr(value, "radial"):
-                total += -2.0 * np.sum(np.asarray(value.radial.exponents) * np.real(np.asarray(grad.radial.exponents)))
-                total += 1.5 * np.sum(np.asarray(value.radial.coefficients) * np.real(np.asarray(grad.radial.coefficients)))
+        grad = getattr(grad_wavefunction.geminal_data, side)
+        value = getattr(ham.wavefunction_data.geminal_data, side)
+        pgto, pgto_grad = value.aos_data.children[0], grad.aos_data.children[0]
+        total += -2.0 * np.sum(np.asarray(pgto.radial.exponents) * np.real(np.asarray(pgto_grad.radial.exponents)))
+        n_pgto = _pgto_column_count(value.aos_data)
+        coefficients = np.asarray(value.mo_coefficients)[:, :n_pgto]
+        total += 1.5 * np.sum(np.real(coefficients * np.asarray(grad.mo_coefficients)[:, :n_pgto]))
     return total
 
 
@@ -561,13 +565,14 @@ def test_composite_pgto_plane_wave_joint_scaling():
     16 AOs) plus the plane waves below a quarter of the wavefunction cutoff,
     no Jastrow, one fixed asymmetric configuration.  The joint path (geometry
     ``F = s I`` through ``_apply_strain``, electrons ``s r``, pGTO exponents
-    ``Z / s^2``, coefficients ``s^{3/2} c``; MO and PW data fixed) leaves Psi
+    ``Z / s^2``, MO coefficients on the pGTO AOs ``s^{3/2} C`` (every AO has
+    unit norm); PW data fixed) leaves Psi
     invariant.  Stage A: at s in {1.02, 0.97} ln|Psi|, s^2 T and s V equal
     their s = 1 values.  Stage B: jax.jacrev through the joint path (geometry
     and basis partials separately) sums to 0, -2 T and -V.  Stage C: the
     production analytic strain trace plus the production analytic basis
-    chain ``-2 sum(Z dX/dZ) + 1.5 sum(c dX/dc)`` (``opt_lambda_basis_exp`` /
-    ``opt_lambda_basis_coeff``) equals -2 T - V for e_L and 0 for ln|Psi|.
+    chain ``-2 sum(Z dX/dZ) + 1.5 sum_{pGTO AOs}(C dX/dC)`` (``opt_lambda_basis_exp``
+    / ``opt_geminal``) equals -2 T - V for e_L and 0 for ln|Psi|.
     Stages B and C are cancellations, so their tolerance is rebased onto the
     largest cancelling term (``get_tolerance_cancelling_mean``).  Strict zone
     policy; full and mixed are each judged in their own mode.

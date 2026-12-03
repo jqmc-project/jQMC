@@ -98,6 +98,7 @@ __all__ = [
     "reject_twist_checkpoints_beyond",
     "invalidate_twist_checkpoints",
     "save_twist_checkpoint",
+    "record_twist_summary",
     "load_twist_checkpoint_summary",
     "load_twist_checkpoint_manifest",
     "save_shared_state",
@@ -444,6 +445,70 @@ def invalidate_twist_checkpoints(checkpoint_dir: str) -> list[str]:
     return names
 
 
+def _write_twist_summary(
+    meta,
+    *,
+    num_mcmc_warmup_steps=None,
+    num_mcmc_bin_blocks=None,
+    E_k=None,
+    sigma_k=None,
+    dE_mpc_k=None,
+    sigma_dE_mpc_k=None,
+    E_mpc_k=None,
+    sigma_E_mpc_k=None,
+    mpc_cutoff=None,
+    F_k=None,
+    sigma_F_k=None,
+    T_k=None,
+    sigma_T_k=None,
+    P_hydro_k=None,
+    sigma_P_hydro_k=None,
+) -> None:
+    """Write the given statistics of a stored chain, and the settings of their analysis, under ``_meta``."""
+    if num_mcmc_warmup_steps is not None:
+        meta.attrs["num_mcmc_warmup_steps"] = int(num_mcmc_warmup_steps)
+    if num_mcmc_bin_blocks is not None:
+        meta.attrs["num_mcmc_bin_blocks"] = int(num_mcmc_bin_blocks)
+    if E_k is not None:
+        meta.attrs["E_k"] = float(E_k)
+    if sigma_k is not None:
+        meta.attrs["sigma_k"] = float(sigma_k)
+    if dE_mpc_k is not None:
+        meta.attrs["dE_mpc_k"] = float(dE_mpc_k)
+    if sigma_dE_mpc_k is not None:
+        meta.attrs["sigma_dE_mpc_k"] = float(sigma_dE_mpc_k)
+    if E_mpc_k is not None:
+        meta.attrs["E_mpc_k"] = float(E_mpc_k)
+    if sigma_E_mpc_k is not None:
+        meta.attrs["sigma_E_mpc_k"] = float(sigma_E_mpc_k)
+    if mpc_cutoff is not None:
+        meta.attrs["mpc_cutoff"] = float(mpc_cutoff)
+    if F_k is not None:
+        if "F_k" in meta:
+            del meta["F_k"]
+        meta.create_dataset("F_k", data=np.asarray(F_k, dtype=np.float64))
+    if sigma_F_k is not None:
+        if "sigma_F_k" in meta:
+            del meta["sigma_F_k"]
+        meta.create_dataset("sigma_F_k", data=np.asarray(sigma_F_k, dtype=np.float64))
+    if T_k is not None:
+        if "T_k" in meta:
+            del meta["T_k"]
+        meta.create_dataset("T_k", data=np.asarray(T_k, dtype=np.float64))
+    if sigma_T_k is not None:
+        if "sigma_T_k" in meta:
+            del meta["sigma_T_k"]
+        meta.create_dataset("sigma_T_k", data=np.asarray(sigma_T_k, dtype=np.float64))
+    if P_hydro_k is not None:
+        if "P_hydro_k" in meta:
+            del meta["P_hydro_k"]
+        meta.create_dataset("P_hydro_k", data=float(P_hydro_k))
+    if sigma_P_hydro_k is not None:
+        if "sigma_P_hydro_k" in meta:
+            del meta["sigma_P_hydro_k"]
+        meta.create_dataset("sigma_P_hydro_k", data=float(sigma_P_hydro_k))
+
+
 def save_twist_checkpoint(
     checkpoint_dir: str,
     twist_idx: int,
@@ -583,52 +648,83 @@ def save_twist_checkpoint(
                 meta.attrs["normalized_twist_weight"] = float(normalized_twist_weight)
             if num_twists is not None:
                 meta.attrs["num_twists"] = int(num_twists)
-            if num_mcmc_warmup_steps is not None:
-                meta.attrs["num_mcmc_warmup_steps"] = int(num_mcmc_warmup_steps)
-            if num_mcmc_bin_blocks is not None:
-                meta.attrs["num_mcmc_bin_blocks"] = int(num_mcmc_bin_blocks)
-            if E_k is not None:
-                meta.attrs["E_k"] = float(E_k)
-            if sigma_k is not None:
-                meta.attrs["sigma_k"] = float(sigma_k)
-            if dE_mpc_k is not None:
-                meta.attrs["dE_mpc_k"] = float(dE_mpc_k)
-            if sigma_dE_mpc_k is not None:
-                meta.attrs["sigma_dE_mpc_k"] = float(sigma_dE_mpc_k)
-            if E_mpc_k is not None:
-                meta.attrs["E_mpc_k"] = float(E_mpc_k)
-            if sigma_E_mpc_k is not None:
-                meta.attrs["sigma_E_mpc_k"] = float(sigma_E_mpc_k)
-            if mpc_cutoff is not None:
-                meta.attrs["mpc_cutoff"] = float(mpc_cutoff)
-            if F_k is not None:
-                if "F_k" in meta:
-                    del meta["F_k"]
-                meta.create_dataset("F_k", data=np.asarray(F_k, dtype=np.float64))
-            if sigma_F_k is not None:
-                if "sigma_F_k" in meta:
-                    del meta["sigma_F_k"]
-                meta.create_dataset("sigma_F_k", data=np.asarray(sigma_F_k, dtype=np.float64))
-            if T_k is not None:
-                if "T_k" in meta:
-                    del meta["T_k"]
-                meta.create_dataset("T_k", data=np.asarray(T_k, dtype=np.float64))
-            if sigma_T_k is not None:
-                if "sigma_T_k" in meta:
-                    del meta["sigma_T_k"]
-                meta.create_dataset("sigma_T_k", data=np.asarray(sigma_T_k, dtype=np.float64))
-            if P_hydro_k is not None:
-                if "P_hydro_k" in meta:
-                    del meta["P_hydro_k"]
-                meta.create_dataset("P_hydro_k", data=float(P_hydro_k))
-            if sigma_P_hydro_k is not None:
-                if "sigma_P_hydro_k" in meta:
-                    del meta["sigma_P_hydro_k"]
-                meta.create_dataset("sigma_P_hydro_k", data=float(sigma_P_hydro_k))
+            _write_twist_summary(
+                meta,
+                num_mcmc_warmup_steps=num_mcmc_warmup_steps,
+                num_mcmc_bin_blocks=num_mcmc_bin_blocks,
+                E_k=E_k,
+                sigma_k=sigma_k,
+                dE_mpc_k=dE_mpc_k,
+                sigma_dE_mpc_k=sigma_dE_mpc_k,
+                E_mpc_k=E_mpc_k,
+                sigma_E_mpc_k=sigma_E_mpc_k,
+                mpc_cutoff=mpc_cutoff,
+                F_k=F_k,
+                sigma_F_k=sigma_F_k,
+                T_k=T_k,
+                sigma_T_k=sigma_T_k,
+                P_hydro_k=P_hydro_k,
+                sigma_P_hydro_k=sigma_P_hydro_k,
+            )
 
     if inter_comm is not None and inter_comm.Get_rank() == 0:
         save_shared_state(checkpoint_dir, mcmc_or_gfmc.hamiltonian_data)
 
+    intra_comm.Barrier()
+
+
+def record_twist_summary(
+    checkpoint_dir: str,
+    twist_idx: int,
+    *,
+    intra_comm: MPI.Comm,
+    converged: bool,
+    E_k: float | None = None,
+    sigma_k: float | None = None,
+    dE_mpc_k: float | None = None,
+    sigma_dE_mpc_k: float | None = None,
+    E_mpc_k: float | None = None,
+    sigma_E_mpc_k: float | None = None,
+    F_k: np.ndarray | None = None,
+    sigma_F_k: np.ndarray | None = None,
+    T_k: np.ndarray | None = None,
+    sigma_T_k: np.ndarray | None = None,
+    P_hydro_k: float | None = None,
+    sigma_P_hydro_k: float | None = None,
+    num_mcmc_warmup_steps: int | None = None,
+    num_mcmc_bin_blocks: int | None = None,
+) -> None:
+    """Add the statistics of the stored chain to ``twist_{idx}.h5`` and set its ``converged`` attribute.
+
+    The sampling drivers write the chain with :func:`save_twist_checkpoint`
+    (``converged=False``) as soon as sampling ends, then form the statistics,
+    then call this routine. An estimator that refuses, or a run that ends in
+    between, therefore leaves a checkpoint that holds the chain and is not
+    certified: a resume samples that twist again. ``converged`` is written
+    last. All ranks of the twist call this routine; the twist's intra rank 0
+    writes. The arguments are those of :func:`save_twist_checkpoint`.
+    """
+    if intra_comm.Get_rank() == 0:
+        with h5py.File(twist_checkpoint_path(checkpoint_dir, twist_idx), "a") as f:
+            meta = f["_meta"]
+            _write_twist_summary(
+                meta,
+                num_mcmc_warmup_steps=num_mcmc_warmup_steps,
+                num_mcmc_bin_blocks=num_mcmc_bin_blocks,
+                E_k=E_k,
+                sigma_k=sigma_k,
+                dE_mpc_k=dE_mpc_k,
+                sigma_dE_mpc_k=sigma_dE_mpc_k,
+                E_mpc_k=E_mpc_k,
+                sigma_E_mpc_k=sigma_E_mpc_k,
+                F_k=F_k,
+                sigma_F_k=sigma_F_k,
+                T_k=T_k,
+                sigma_T_k=sigma_T_k,
+                P_hydro_k=P_hydro_k,
+                sigma_P_hydro_k=sigma_P_hydro_k,
+            )
+            meta.attrs["converged"] = bool(converged)
     intra_comm.Barrier()
 
 
@@ -778,7 +874,7 @@ def write_twist_optimized_hamiltonian(
     leaves, including composite children, so copying these persisted groups
     retains optimized radial parameters without duplicating periodic images.
     """
-    from .hamiltonians import _require_twist_average_layout
+    from .hamiltonians import _require_twist_average_layout, _twist_group_name
 
     with h5py.File(source_hamiltonian, "r") as source:
         n_twist = _require_twist_average_layout(source)
@@ -835,7 +931,7 @@ def write_twist_optimized_hamiltonian(
                             "Per-twist optimized geminal representations differ: "
                             f"the shared template is {template_geminal_type}, twist {twist_index} is {geminal_type}."
                         )
-                    destination = output[f"twists/twist_{twist_index:03d}"]
+                    destination = output["twists"][_twist_group_name(twist_index)]
                     tiled = _class_name(checkpoint_geminal["orb_data_up_spin"]) == "TiledOrbitalSet_data"
                     if tiled != template_tiled:
                         raise RuntimeError("Per-twist checkpoints cannot change the tiled orbital representation.")

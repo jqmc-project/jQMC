@@ -1,0 +1,27 @@
+id: IMPL-DET-MO-GEMINAL-BASIS-STEP-001
+kind: implementation
+name: SD basis optimization is applied after the MO blocks and through run_optimize
+plain_language: >-
+  The MO blocks of an SD_data geminal precede its lambda_basis blocks in the published order, so a joint MO and basis step
+  retracts the MO coefficients in the overlap the derivatives were taken at and then re-orthonormalizes them, ending
+  orthonormal in the new overlap. run_optimize with opt_geminal and both basis flags moves the basis of an SD, keeps a
+  time-reversal basis shared by both spins, and leaves the rows orthonormal in the updated overlap. On a composite AO leaf
+  (Gaussian + plane wave, Gaussian + B-spline) only the Gaussian child moves, and the rows are orthonormal in the full
+  overlap of compute_overlap_matrix, cross blocks included.
+verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001]
+required_evidence:
+- verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_mo_geminal_basis_step.py::test_joint_mo_and_basis_step_ends_orthonormal_in_the_new_overlap
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {}
+  - pytest_node: tests/test_jqmc_kernel/test_mo_geminal_basis_step.py::test_run_optimize_optimizes_the_basis_of_an_sd_geminal
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {}
+  - pytest_node: tests/test_jqmc_kernel/test_mo_geminal_basis_step.py::test_composite_sd_basis_step_moves_only_the_gaussian_child_and_reorthonormalizes
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {kind: pgto+pw}
+    - {kind: pgto+bspline}

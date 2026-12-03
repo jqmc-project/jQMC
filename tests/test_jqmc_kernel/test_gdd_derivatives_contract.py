@@ -341,6 +341,28 @@ def test_gdd_mixed_correctness_oracle_is_shared_and_same_precision():
     assert molecular_stress["tolerance-scale"] == "elementwise-reference-component"
 
 
+def test_parity_allowlists_must_be_one_empty_literal_dictionary(tmp_path, monkeypatch):
+    """Each Rust parity-gap allowlist is accepted only as exactly one empty literal dictionary definition."""
+    from scripts import check_gdd_derivatives_contract as checker
+
+    folder = tmp_path / "tests/test_rs_kernel"
+    folder.mkdir(parents=True)
+    empty = "_DIVERGENCE_ALLOWLIST: dict = {}\n_XLA_ORACLE_GAP_ALLOWLIST = {}\n"
+    for name in ("test_rs_analytic_matrix.py", "test_rs_analytic_matrix_rRe.py"):
+        write_ssot_text(folder / name, empty, encoding="utf-8")
+    monkeypatch.setattr(checker, "ROOT", tmp_path)
+    errors: list[str] = []
+    checker._check_rust_empty_allowlists(errors)
+    assert errors == []
+    write_ssot_text(
+        folder / "test_rs_analytic_matrix.py", empty.replace("= {}", '= {("a", "b", "c"): "gap"}', 1), encoding="utf-8"
+    )
+    checker._check_rust_empty_allowlists(errors)
+    assert errors == [
+        "test_rs_analytic_matrix.py: _DIVERGENCE_ALLOWLIST must have exactly one empty literal dictionary definition"
+    ]
+
+
 def test_gdd_production_entry_discovery_observes_new_boundary_and_direct_ad(tmp_path):
     derivative_dir = tmp_path / "jqmc/derivatives"
     derivative_dir.mkdir(parents=True)
@@ -445,7 +467,7 @@ def _completion_payload(**fields) -> dict:
             jastrow_components=components,
             j1_form="exp" if "J1" in components else "off",
             j2_form="pade" if "J2" in components else "off",
-            j3_representation="MO" if "J3" in components else "off",
+            j3_representation="AO" if "J3" in components else "off",
             j3_orbital_signature=signature if "J3" in components else "not-applicable",
             dtn_channels=("u", "chi", "f") if "DTN" in components else (),
             periodic=boundary != "mol",
@@ -799,10 +821,12 @@ def test_gdd_route_capture_and_screening_order_are_mechanically_enforced():
 
     comparison_binding = ComparisonBinding(
         binding_id="UNIT::comparison",
-        policy_id="CMP-DERIV-AUTODIFF-ANALYTICAL-FULL-001",
+        policy_id="CMP-ZONE-ALLCLOSE-STRICT-001",
         precision_mode="full",
         actual_role="xla-analytical",
         reference_role="xla-autodiff",
+        zones=("det_eval",),
+        level="strict",
     )
     comparison = observe_allclose(
         comparison_binding, [(value, value)], atol=ATOL_BIT_EXACT, rtol=RTOL_BIT_EXACT, electron_receipt=electron_receipt

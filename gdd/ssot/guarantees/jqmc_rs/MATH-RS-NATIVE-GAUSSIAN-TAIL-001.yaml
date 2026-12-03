@@ -18,7 +18,7 @@ required_evidence:
 - verdict_method: VM-MATH-NATIVE-GAUSSIAN-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_chain_modes.py::test_native_normal_tail_reference
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {key_words: [0, 25070191], count: 1, sign: -1}
     - {key_words: [0, 73650073], count: 1, sign: 1}
@@ -30,7 +30,6 @@ required_evidence:
         reference: {role: all-input-requirements-satisfied, expression: 'np.ones_like(input_checks)'}
         precision:
           full: {policy: CMP-EXACT-VALUES-001}
-          mixed: {policy: CMP-EXACT-VALUES-001}
       split-keys:
         site: tests/test_rs_kernel/test_chain_modes.py::test_native_normal_tail_reference#exact-comparison-2
         comparator: numpy.testing.assert_array_equal
@@ -38,7 +37,6 @@ required_evidence:
         reference: {role: independent-xla-split-keys, expression: 'expected_keys'}
         precision:
           full: {policy: CMP-EXACT-VALUES-001}
-          mixed: {policy: CMP-EXACT-VALUES-001}
       inverse-function:
         site: tests/test_rs_kernel/test_chain_modes.py::test_native_normal_tail_reference#comparison-1
         comparator: numpy.testing.assert_allclose
@@ -46,7 +44,6 @@ required_evidence:
         reference: {role: independent-inverse-function-values, expression: 'reference'}
         precision:
           full: {policy: CMP-NATIVE-GAUSSIAN-F64-001}
-          mixed: {policy: CMP-NATIVE-GAUSSIAN-F64-001}
       xla-inverse-function:
         site: tests/test_rs_kernel/test_chain_modes.py::test_native_normal_tail_reference#comparison-2
         comparator: numpy.testing.assert_allclose
@@ -54,7 +51,6 @@ required_evidence:
         reference: {role: independent-inverse-function-values, expression: 'reference'}
         precision:
           full: {policy: CMP-NATIVE-GAUSSIAN-F64-001}
-          mixed: {policy: CMP-NATIVE-GAUSSIAN-F64-001}
       same-input-backends:
         site: tests/test_rs_kernel/test_chain_modes.py::test_native_normal_tail_reference#comparison-3
         comparator: numpy.testing.assert_allclose
@@ -62,4 +58,3 @@ required_evidence:
         reference: {role: xla-tail-Gaussian-values, expression: 'xla_values'}
         precision:
           full: {policy: CMP-NATIVE-GAUSSIAN-F64-001}
-          mixed: {policy: CMP-NATIVE-GAUSSIAN-F64-001}

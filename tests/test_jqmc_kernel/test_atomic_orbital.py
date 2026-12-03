@@ -382,12 +382,8 @@ class TestSphericalHarmonics:
             accepted_draws += 1
             r_norm = LA.norm(np.array(R_cart) - np.array(r_cart))
             r_cart_rel = np.array(r_cart) - np.array(R_cart)
-            test_S_lm = _compute_S_l_m_debug(
-                atomic_center_cart=R_cart,
-                angular_momentum=l,
-                magnetic_quantum_number=m,
-                r_cart=r_cart,
-            )
+            displacement = np.asarray(np.asarray(r_cart) - np.asarray(R_cart), dtype=get_dtype_np("ao_eval"))
+            test_S_lm = _compute_S_l_m_debug(displacement[None, None, :], n_lm=(l + 1) ** 2)[1][l**2 + m + l, 0, 0]
             ref_S_lm = np.sqrt((4 * np.pi) / (2 * l + 1)) * r_norm**l * Y_l_m_ref(l=l, m=m, r_cart_rel=r_cart_rel)
             assert not np.any(np.isnan(np.asarray(test_S_lm))), "NaN detected in first argument"
             assert not np.any(np.isnan(np.asarray(ref_S_lm))), "NaN detected in second argument"
@@ -417,21 +413,9 @@ class TestSphericalHarmonics:
 
         ml_list = list(itertools.chain.from_iterable([[(l, m) for m in range(-l, l + 1)] for l in range(7)]))
 
-        # S_l_m debug
-        S_l_m_debug = np.array(
-            [
-                [
-                    [
-                        _compute_S_l_m_debug(
-                            angular_momentum=l, magnetic_quantum_number=m, atomic_center_cart=R_cart, r_cart=r_cart
-                        )
-                        for r_cart in r_carts
-                    ]
-                    for R_cart in R_carts
-                ]
-                for l, m in ml_list
-            ]
-        )
+        # S_l_m debug, on the production's input
+        n_lm_debug, S_l_m_debug = _compute_S_l_m_debug(r_R_diffs_uq)
+        assert n_lm_debug == len(ml_list)
 
         # S_l_m jax
         _, S_l_m_jax = _compute_S_l_m(r_R_diffs_uq)
@@ -2201,8 +2185,9 @@ class TestOverlapMatrix:
         difference or numerical-quadrature reference is used here; matrix rank
         is not asserted.
 
-        A molecular (open-boundary) GTO composite has no cell to integrate over,
-        so it raises ``NotImplementedError``.
+        A molecular (open-boundary) GTO composite uses the analytic all-space
+        overlap of its merged basis: two copies of one leaf give the leaf's own
+        overlap in every block.
         """
         from jqmc.atomic_orbital import _compute_overlap_matrix_plane_wave
 
@@ -2238,8 +2223,13 @@ class TestOverlapMatrix:
         gto_b = _make_aos_data(structure_mol, "sphe", l_max=0, uniform=True)
         mol_composite = gto_a + gto_b
         mol_composite.sanity_check()
-        with pytest.raises(NotImplementedError):
-            compute_overlap_matrix(aos_data=mol_composite)
+        # A molecular GTO composite has the analytic all-space overlap of its merged
+        # basis: two copies of one leaf give four copies of the leaf's own overlap.
+        mol_overlap = np.asarray(compute_overlap_matrix(aos_data=mol_composite))
+        leaf_overlap = np.asarray(compute_overlap_matrix(aos_data=gto_a))
+        n_a = gto_a.num_ao
+        for block in (mol_overlap[:n_a, :n_a], mol_overlap[:n_a, n_a:], mol_overlap[n_a:, :n_a], mol_overlap[n_a:, n_a:]):
+            np.testing.assert_allclose(block, leaf_overlap, atol=atol_s, rtol=rtol_s)
 
         jax.clear_caches()
 
@@ -3815,7 +3805,7 @@ def _cartesian_trexio_scale_reference(leaf, points):
     centers = np.asarray(leaf.structure_data.positions)[np.asarray(leaf.nucleus_index)]
     for ao, radial in zip(leaf.orbital_indices, leaf.ao_prim_to_shell_prim, strict=True):
         a = float(leaf.radial.exponents[radial])
-        c = float(leaf.radial.coefficients[radial]) * leaf.ao_coefficient_scales[ao]
+        c = float(leaf.radial.coefficients[radial] * leaf.radial.normalization_factors()[radial])
         n = powers[ao]
         ratio = math.prod(math.factorial(power) / math.factorial(2 * power) for power in n)
         normalization = math.sqrt((2 * a / math.pi) ** 1.5 * (8 * a) ** sum(n) * ratio)
@@ -3840,7 +3830,7 @@ def test_cartesian_trexio_component_scales_match_closed_form(fixture):
         trexio_file=str(Path(__file__).resolve().parents[1] / "trexio_example_files" / fixture), store_tuple=True
     )
     assert isinstance(leaf, AOs_cart_gto_data)
-    assert any(scale != 1.0 for scale in leaf.ao_coefficient_scales)
+    assert max(leaf.angular_momentums) >= 2  # Cartesian d (and higher) components with different monomial norms
     points = np.array([[0.27, 0.41, 0.63], [0.91, -0.38, 1.29], [-0.43, 0.67, -0.91]])
     expected_value, expected_grad, expected_lap = _cartesian_trexio_scale_reference(leaf, points)
     actual_value = np.asarray(compute_AOs(leaf, points))

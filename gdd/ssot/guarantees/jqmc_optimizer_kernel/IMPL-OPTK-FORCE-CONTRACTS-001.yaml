@@ -3,6 +3,7 @@ kind: implementation
 name: Generalized-force API contracts
 plain_language: get_gF returns the complex generalized force and respects the MO gauge while carrying the imaginary part,
   as the reviewed API contract requires.
+  The untied Gamma and twist ground-truth fixtures carry perturbed MO rows prepared orthonormal in their own AO overlaps.
 verdict_methods:
 - VM-IMPL-REVIEWED-CONTRACT-001
 required_evidence:

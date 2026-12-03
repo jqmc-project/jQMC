@@ -14,7 +14,7 @@ required_evidence:
 - verdict_method: VM-IMPL-BACKEND-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_optimizer_host_linalg_parity.py::test_wide_sr_preconditioned_matrix_rust_equals_numpy
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {kind: real, order: C}
     - {kind: real, order: F}

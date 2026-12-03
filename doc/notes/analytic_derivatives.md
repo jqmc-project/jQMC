@@ -22,9 +22,8 @@ In full precision, the analytic derivatives are checked against a separately
 implemented automatic-differentiation reference; in mixed precision, against
 tolerances matched to the reduced-precision parts of the calculation. The
 comparison is made at fixed configurations first, because native and XLA
-random streams need not produce identical trajectories. The test routes and
-error criteria are not described here; see {doc}`mixed_precision` for the zone
-policy and the tolerance helpers.
+random streams need not produce identical trajectories. See
+{doc}`mixed_precision` for the zone policy.
 
 ## Interpreting performance
 

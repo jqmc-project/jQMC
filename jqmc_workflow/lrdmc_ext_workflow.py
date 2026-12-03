@@ -43,18 +43,15 @@ and finally performs the extrapolation.
 
 import asyncio
 import os
-import re
 import subprocess
 from logging import getLogger
 
+from jqmc._setting import gfmc_analysis_input_problem
+
 from .state import WorkflowStatus, read_state
-from .lrdmc_workflow import (
-    GFMC_MIN_BIN_BLOCKS,
-    GFMC_MIN_COLLECT_STEPS,
-    GFMC_MIN_WARMUP_STEPS,
-    LRDMC_Workflow,
-)
-from .workflow import Container, ValueFrom, Workflow
+from .lrdmc_workflow import LRDMC_Workflow
+from .output_parser import new_tool_record, tool_record_count
+from .workflow import Container, ValueFrom, Workflow, reject_per_rank_verbosity
 
 logger = getLogger("jqmc-workflow").getChild(__name__)
 
@@ -148,7 +145,10 @@ class LRDMC_Ext_Workflow(Workflow):
         mcmc_seed (int, optional):
             Random seed for MCMC.  Default from ``jqmc_miscs``.
         verbosity (str, optional):
-            Verbosity level.  Default from ``jqmc_miscs``.
+            Verbosity level.  Default from ``jqmc_miscs``.  The per-rank
+            verbosities ``mpi-low``, ``mpi-high`` and ``mpi-devel`` raise
+            ``ValueError``: they print only per-rank log files, which the
+            workflows do not fetch.
         poll_interval (int):
             Seconds between job-status polls, and between
             submission attempts while the queue's ``max_job_submit`` is reached.
@@ -167,9 +167,9 @@ class LRDMC_Ext_Workflow(Workflow):
             Maximum number of production runs per sub-LRDMC.
         cleanup_patterns (list[str], optional):
             Glob patterns for files to delete after successful completion
-            (e.g. ``["restart.h5", "hamiltonian_opt*.h5"]``).  Local files
-            are always removed; remote files are removed only when the
-            workflow targets a remote machine.  Passed through to each
+            (e.g. ``["restart.h5", "hamiltonian_data_opt_step_*.h5"]``).
+            Local files are always removed; remote files are removed only
+            when the workflow targets a remote machine.  Passed through to each
             child :class:`LRDMC_Workflow`.  Default *None* (no cleanup).
         precision_mode (str):
             Precision mode written to the ``[precision]`` section
@@ -297,16 +297,13 @@ class LRDMC_Ext_Workflow(Workflow):
         if request_error is not None:
             raise ValueError(request_error)
         # Validate GFMC post-processing parameters
-        if num_gfmc_warmup_steps < GFMC_MIN_WARMUP_STEPS:
-            raise ValueError(
-                f"num_gfmc_warmup_steps ({num_gfmc_warmup_steps}) must be "
-                f">= {GFMC_MIN_WARMUP_STEPS}. E_scf is unreliable before "
-                f"step {GFMC_MIN_WARMUP_STEPS}."
-            )
-        if num_gfmc_bin_blocks < GFMC_MIN_BIN_BLOCKS:
-            raise ValueError(f"num_gfmc_bin_blocks ({num_gfmc_bin_blocks}) must be >= {GFMC_MIN_BIN_BLOCKS}.")
-        if num_gfmc_collect_steps < GFMC_MIN_COLLECT_STEPS:
-            raise ValueError(f"num_gfmc_collect_steps ({num_gfmc_collect_steps}) must be >= {GFMC_MIN_COLLECT_STEPS}.")
+        problem = gfmc_analysis_input_problem(
+            num_gfmc_warmup_steps=num_gfmc_warmup_steps,
+            num_gfmc_bin_blocks=num_gfmc_bin_blocks,
+            num_gfmc_collect_steps=num_gfmc_collect_steps,
+        )
+        if problem is not None:
+            raise ValueError(problem)
         self.num_gfmc_bin_blocks = num_gfmc_bin_blocks
         self.num_gfmc_warmup_steps = num_gfmc_warmup_steps
         self.num_gfmc_collect_steps = num_gfmc_collect_steps
@@ -347,6 +344,7 @@ class LRDMC_Ext_Workflow(Workflow):
         # [control] section
         self.mcmc_seed = mcmc_seed
         self.verbosity = verbosity
+        reject_per_rank_verbosity(verbosity)
         # workflow
         self.poll_interval = poll_interval
         self.target_error = target_error
@@ -470,7 +468,7 @@ class LRDMC_Ext_Workflow(Workflow):
           (e.g. the user extended ``alat_list`` after the prior run, so
           this alat has never been executed); or
         * an alat's recorded ``energy_error`` exceeds
-          ``target_error * 1.20``.
+          ``target_error * LRDMC_Workflow.TARGET_ERROR_TOLERANCE`` (1.20).
 
         Returns False in fixed-step mode (no target_error) or when
         every alat already has an acceptable recorded ``energy_error``.
@@ -493,7 +491,7 @@ class LRDMC_Ext_Workflow(Workflow):
                 # No result for this alat yet -- definitely need to run it
                 # (e.g. user just added this value to alat_list).
                 return True
-            if err > self.target_error * 1.20:
+            if err > self.target_error * LRDMC_Workflow.TARGET_ERROR_TOLERANCE:
                 return True
         return False
 
@@ -672,8 +670,10 @@ class LRDMC_Ext_Workflow(Workflow):
 
         Raises:
             RuntimeError:
-                If ``jqmc-tool`` is not found, exits with an error, or its
-                output has no ``For a -> 0 bohr: E = ...`` line.
+                If ``jqmc-tool`` is not found, exits with an error, does
+                not append exactly one ``lrdmc extrapolate-energy`` result
+                record to ``jqmc_tool_output.jsonl`` in the project
+                directory, or the record has no extrapolated energy.
         """
         cmd = [
             "jqmc-tool",
@@ -690,8 +690,9 @@ class LRDMC_Ext_Workflow(Workflow):
             str(self.num_gfmc_collect_steps),
         ]
         logger.info(f"  Running: {' '.join(cmd)}")
+        count = tool_record_count(self.project_dir)
         try:
-            result = subprocess.run(
+            subprocess.run(
                 cmd,
                 shell=False,
                 capture_output=True,
@@ -709,21 +710,10 @@ class LRDMC_Ext_Workflow(Workflow):
             lines = [line.strip() for line in (e.stderr or "").splitlines() if line.strip()]
             reason = lines[-1] if lines else "no stderr"
             raise RuntimeError(f"{' '.join(cmd[:3])} failed (exit {e.returncode}): {reason}") from e
-        energy, error = self._parse_extrapolation_output(result.stdout)
+        record = new_tool_record(self.project_dir, count, "lrdmc extrapolate-energy")
+        energy, error = record["extrapolated_energy"], record["extrapolated_energy_error"]
         if energy is None:
-            msg = f"{' '.join(cmd[:3])}: no 'For a -> 0 bohr: E = ... +- ... Ha' line in its output."
-            logger.error(f"{msg}\n{result.stdout}")
+            msg = f"{' '.join(cmd[:3])}: its record in jqmc_tool_output.jsonl has no extrapolated energy."
+            logger.error(msg)
             raise RuntimeError(msg)
         return energy, error
-
-    @staticmethod
-    def _parse_extrapolation_output(text: str):
-        """Parse ``For a -> 0 bohr: E = <val> +- <err> Ha.`` from output."""
-        pattern = re.compile(
-            r"For a -> 0 bohr:\s*E\s*=\s*([+-]?\d+\.?\d*(?:[eE][+-]?\d+)?)"
-            r"\s*\+\-\s*(\d+\.?\d*(?:[eE][+-]?\d+)?)"
-        )
-        match = pattern.search(text)
-        if match:
-            return float(match.group(1)), float(match.group(2))
-        return None, None

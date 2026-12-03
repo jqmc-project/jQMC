@@ -113,7 +113,6 @@ jax.config.update("jax_enable_x64", True)
 import jax.numpy as jnp
 
 import jqmc_rs
-from jqmc._precision import precision_policy_snapshot
 
 from jqmc import derivatives
 from jqmc.derivatives import bridge
@@ -162,8 +161,8 @@ def _active_blocks(cell) -> list[str]:
         blocks += ["J1", "J2"]
     if jas == "J3poly":
         blocks.append("J3")
-        # P09/P10 (simple GTO/pGTO J3) and P14/P15 (the GTO child of a
-        # composite J3) are first-class analytical parameter leaves on main.
+        # P09/P10 (GTO/pGTO J3 radial) are first-class analytical parameter
+        # leaves on main.
         # Keep them as a separate owner: ``J3`` covers only ``j3_matrix`` and
         # cannot be counted as evidence for the radial exponent/coeff leaves.
         if ao in _RADIAL_AO:
@@ -248,7 +247,7 @@ def _jas_kin_twist_okay(ao: str, gk: str) -> bool:
 
 
 # (No J3 support set: the Rust j_matrix c-axis kernels serve EVERY ``_J3_KIND`` --
-# single-leaf GTO/pGTO and MO-wrapped composite / plane-wave / B-spline, real and complex.
+# single-leaf GTO/pGTO, real and complex.
 # The J3 block below therefore has no leaf gate; see its comment for why it is basis-free.)
 
 
@@ -805,7 +804,7 @@ def test_rs_analytic_matrix(cell, block, quantity):
             # ``grad_T_mo_complex`` or, with a Jastrow, ``grad_T_mo_withJ_complex`` (whose
             # drift ``gj`` uses the Re-projected COMPLEX J3 leaf -- ``twist_gj`` +
             # ``from_py_without_three_body`` -- never an eager real ``OrbData``, which would
-            # panic on a complex composite/PW/B-spline J3 leaf). Both ride
+            # panic on a complex J3 leaf). Both ride
             # ``ComplexOrb::value_grad_lap`` -> ``compute_aos_vgl_tuple``, which owns the full
             # complex leaf taxonomy (native pGTO, pure plane_wave_complex, pure
             # bspline_complex, and the pgto(+){pw,bspline} composite). For an ECP twist the
@@ -947,20 +946,27 @@ def test_rs_analytic_matrix(cell, block, quantity):
     # ============================ J3 orbital radial exp/coeff ============================
     if block == "J3Basis":
         # This goes through the same production block assembler the MCMC driver
-        # uses, rather than comparing an isolated Rust helper.  That is required
-        # for composite J3: main publishes child-qualified names
-        # (``j3_child{i}_basis_{exp,coeff}``) and a numerically correct kernel is
-        # still unusable if the production route drops or misnames those blocks.
+        # uses, rather than comparing an isolated Rust helper: a numerically correct
+        # kernel is still unusable if the production route drops or misnames the blocks.
         from jqmc.derivatives.bridge import _reduce_c_param_grads
         from jqmc.jqmc_mcmc import _RsComplexPdCtx, _rs_native_c_param_grads
 
         flags = _BLOCK_FLAGS[block]
-        expected_all = _reduce_c_param_grads(
-            ham.wavefunction_data,
-            jax.tree_util.tree_map(lambda value: jnp.expand_dims(value, 0), xla()),
-            1,
-            flags,
-        )
+        if cx and quantity == "e_L":
+            # The complex-twist adapter returns the e_L c-source (the complete complex
+            # derivative of the real J3 radial leaf): compare with the XLA source,
+            # flattened to the production block names without the real-leaf projection.
+            source = derivatives.compute_grad_e_L(ham, r_up, r_dn, jnp.eye(3), flags, analytic=True, source_mode=True)["c"]
+            wf = ham.wavefunction_data
+            batched = jax.tree_util.tree_map(lambda value: jnp.expand_dims(value, 0), source.jastrow_data)
+            expected_all = wf.flatten_param_grads(wf.jastrow_data.collect_param_grads(batched), 1)
+        else:
+            expected_all = _reduce_c_param_grads(
+                ham.wavefunction_data,
+                jax.tree_util.tree_map(lambda value: jnp.expand_dims(value, 0), xla()),
+                1,
+                flags,
+            )
         expected = {name: value for name, value in expected_all.items() if name.startswith("j3_") and "basis_" in name}
         declared = {
             parameter.name
@@ -970,7 +976,7 @@ def test_rs_analytic_matrix(cell, block, quantity):
             )
             if parameter.name.startswith("j3_") and "basis_" in parameter.name
         }
-        assert declared, f"{_CURRENT['cell_id']}: J3Basis row has no declared upstream P09/P10/P14/P15 block"
+        assert declared, f"{_CURRENT['cell_id']}: J3Basis row has no declared upstream P09/P10 block"
         assert set(expected) == declared, (
             f"{_CURRENT['cell_id']}: XLA reduction did not publish every declared J3 radial block: "
             f"declared={sorted(declared)}, reduced={sorted(expected)}"
@@ -989,7 +995,6 @@ def test_rs_analytic_matrix(cell, block, quantity):
                 False,
                 False,
                 True,
-                precision_policy=precision_policy_snapshot(),
             )
         weights, grid_points = _one_move_mesh()
         got = _rs_native_c_param_grads(
@@ -1084,8 +1089,7 @@ def test_rs_analytic_matrix(cell, block, quantity):
     # ============================ J3 (three-body j_matrix) ============================
     if block == "J3":
         # EVERY J3 leaf the matrix builds is served: the
-        # single-leaf GTO/pGTO leaves AND the MO-wrapped composite / plane-wave / B-spline
-        # ones, real-Gamma and complex-twist alike. ``J3 = Sum_{i<j} A M A + j1col . A``
+        # single-leaf GTO/pGTO leaves, real-Gamma and complex-twist alike. ``J3 = Sum_{i<j} A M A + j1col . A``
         # depends on the basis ONLY through the ORBITAL values ``A``, so the c-axis reduction
         # is basis-free once the leaf's own value/grad/laplacian evaluator supplies them
         # (Rust ``param_grad::j3_jmatrix_from_orb_values``, fed by ``OrbData::compute`` /

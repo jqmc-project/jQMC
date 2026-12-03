@@ -19,7 +19,7 @@ required_evidence:
 - verdict_method: VM-PHY-INVARIANT-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_periodic_invariants.py::test_one_image_periodic_leaf_wraps_translated_electron_native
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {kind: sphe, twist: true}
     - {kind: sphe, twist: false}

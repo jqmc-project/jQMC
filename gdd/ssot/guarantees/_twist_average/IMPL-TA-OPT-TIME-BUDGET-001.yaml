@@ -34,6 +34,7 @@ required_evidence:
 - verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_stop_coordination_mpi.py::test_twist_budget_stop_is_decided_once_for_all_ranks_and_chunks
+    required_execution_profiles: [{name: mpi, world_size: 2}]
     required_precision_modes: [full, mixed]
     required_parameter_cases:
     - {clock: optimizer, late_rank: 0}
@@ -41,5 +42,6 @@ required_evidence:
     - {clock: driver, late_rank: 0}
     - {clock: driver, late_rank: 1}
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_stop_coordination_mpi.py::test_twist_stop_request_ends_every_rank_after_the_same_step
+    required_execution_profiles: [{name: mpi, world_size: 2}]
     required_precision_modes: [full, mixed]
     required_parameter_cases: [{}]

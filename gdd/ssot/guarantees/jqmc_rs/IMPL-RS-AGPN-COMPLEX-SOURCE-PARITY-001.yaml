@@ -21,7 +21,7 @@ required_evidence:
 - verdict_method: VM-IMPL-BACKEND-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_agpn_complex_derivative_sources.py::test_native_agpn_complex_lambda_sources_match_xla
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {case: closed-real, fixture_path: tests/trexio_example_files/H4_pbc_ae_k025_cart.h5, quantity: ln_Psi}
     - {case: open-real, fixture_path: tests/qe_example_files/O-lsda_k025/out/o_k025.save, quantity: ln_Psi}
@@ -41,11 +41,6 @@ required_evidence:
             case_zones:
             - {selector: {quantity: ln_Psi}, zones: [ao_eval, det_eval]}
             - {selector: {quantity: e_L}, zones: [ao_eval, mo_eval, mo_grad, mo_lap, det_grad_lap, wf_kinetic, jastrow_grad_lap]}
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            case_zones:
-            - {selector: {quantity: ln_Psi}, zones: [ao_eval, det_eval]}
-            - {selector: {quantity: e_L}, zones: [ao_eval, mo_eval, mo_grad, mo_lap, det_grad_lap, wf_kinetic, jastrow_grad_lap]}
       diagnostic-compatibility:
         site: tests/test_rs_kernel/test_agpn_complex_derivative_sources.py::test_native_agpn_complex_lambda_sources_match_xla#comparison-2
         comparator: numpy.testing.assert_allclose
@@ -53,11 +48,6 @@ required_evidence:
         reference: {role: xla-source-projected-only-for-real-parameter-diagnostics, expression: diagnostic_reference}
         precision:
           full:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            case_zones:
-            - {selector: {quantity: ln_Psi}, zones: [ao_eval, det_eval]}
-            - {selector: {quantity: e_L}, zones: [ao_eval, mo_eval, mo_grad, mo_lap, det_grad_lap, wf_kinetic, jastrow_grad_lap]}
-          mixed:
             policy: CMP-XLA-RUST-MEDIUM-001
             case_zones:
             - {selector: {quantity: ln_Psi}, zones: [ao_eval, det_eval]}

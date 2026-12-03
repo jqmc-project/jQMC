@@ -212,8 +212,8 @@ cd ..
 `vmc.toml` optimizes J2 and J3 only (the determinant is frozen at the RHF
 solution) for 150 steps. Each step uses 300 measurements per rank (1 walker per
 rank; statistics come from the MPI ranks), discards the first 30 and uses 10
-bins (the minimums the code accepts without a warning are 30 warmup
-measurements and 10 bins). A dump is written
+bins (the recommended minimums are 30 warmup measurements and 10 bins; they
+are not enforced and produce no warning). A dump is written
 every step (`wf_dump_freq = 1`), so that the hand-off below can average the last 20 steps. The reference run behind the quoted numbers wrote a dump every 10 steps; the dump frequency does not change the optimization.
 
 The optimizer is plain stochastic reconfiguration (`use_lm = false`) with a
@@ -265,11 +265,12 @@ mpirun -np 128 jqmc vmc.toml > out_vmc 2> out_vmc.e     # MPI CPU
 mpiexec -n 4 -map-by ppr:4:node jqmc vmc.toml > out_vmc 2> out_vmc.e  # MPI GPU
 ```
 
-Inspect the convergence (abridged):
+Inspect the convergence from the optimization steps recorded in
+`jqmc_output.jsonl` (abridged):
 
 ```bash
-jqmc-tool vmc analyze-output out_vmc
-jqmc-tool vmc analyze-output out_vmc -s vmc.jpg   # also save a plot
+jqmc-tool vmc analyze-output jqmc_output.jsonl
+jqmc-tool vmc analyze-output jqmc_output.jsonl -s vmc.jpg   # also save a plot
 ```
 
 ```text
@@ -305,8 +306,9 @@ force is mostly noise. Per optimization step the run spent about 27 s on
 sampling and about 13 s computing the generalized forces and solving the SR
 equations.
 
-If you need more steps, set `restart = true` and rerun; analyze both outputs
-together with `jqmc-tool vmc analyze-output out_vmc out_vmc_cont`.
+If you need more steps, set `restart = true` and rerun; the restart appends its
+run to `jqmc_output.jsonl`, so `jqmc-tool vmc analyze-output jqmc_output.jsonl`
+analyzes both runs together.
 
 The optimized wave functions are saved as `hamiltonian_data_opt_step_N.h5`
 (N = 1, 2, ..., 150, one per step with `wf_dump_freq = 1`). The original `hamiltonian_data.h5` is not overwritten.

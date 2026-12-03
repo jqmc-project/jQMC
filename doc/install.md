@@ -13,6 +13,7 @@
 | C compiler | required to build `mpi4py`, `h5py` and `trexio` when no binary wheel fits |
 | HDF5 library | required to build `h5py` and `trexio` from source |
 | Rust | current stable toolchain, required only for a source build |
+| CPU (Linux x86_64 wheel) | x86-64-v3: AVX2, FMA, BMI1/BMI2 and the rest of that level (Intel Haswell, AMD Excavator and Zen, and later) |
 
 jQMC contains a compiled Rust extension (`jqmc_rs`). A release wheel, where one
 exists for your platform (see below), already contains it. Otherwise, and from a
@@ -32,13 +33,13 @@ install the prerequisites **before** running `pip`:
 
 **Release version (PyPI):**
 
-This manual describes the pre-release v0.3.0a1. `pip install jqmc` without
+This manual describes the pre-release v0.3.0a2. `pip install jqmc` without
 a version installs the latest *stable* release instead, which lacks many
 features described here (pip skips pre-releases unless asked). Install the
 matching version explicitly:
 
 ```bash
-pip install "jqmc==0.3.0a1"
+pip install "jqmc==0.3.0a2"
 ```
 
 (`pip install --pre jqmc` installs the newest pre-release, which may be newer
@@ -46,7 +47,8 @@ than this manual.)
 
 Release workflows build wheels for Linux x86_64 and aarch64 (manylinux2014) and
 macOS arm64 (11 or later), containing the compiled
-`jqmc_rs` extension together with jQMC's Python packages. When a compatible
+`jqmc_rs` extension together with jQMC's Python packages. The Linux x86_64
+wheel requires an x86-64-v3 CPU (see below). When a compatible
 wheel is available for the selected release, installation does not require a
 Rust compiler. The extension uses CPython's stable ABI; the package still
 requires Python >=3.11. MPI and JAX retain their own runtime requirements.
@@ -63,7 +65,7 @@ pip install .
 
 To get the source tree that matches this manual (including the `examples/`
 directory), check out the release tag instead:
-`git clone --branch v0.3.0a1 https://github.com/jqmc-project/jQMC`.
+`git clone --branch v0.3.0a2 https://github.com/jqmc-project/jQMC`.
 
 Building from a git checkout compiles `jqmc_rs` with
 `target-cpu=native` (set in the repository's `.cargo/config.toml`). This lets
@@ -76,14 +78,27 @@ to an older or otherwise incompatible CPU; rebuild it there instead.
 To build this documentation locally, install the documentation extra from a
 checkout: `pip install ".[docs]"` (see `doc/README.md`).
 
-Published wheels use baseline code generation for each platform (`x86-64`,
-`generic` on aarch64, `apple-m1`) instead of `target-cpu=native` so they can run
-on different CPU models. For a CPU-tuned
-build on a compute node, use the source-build procedure above.
+Published wheels are built for a fixed CPU level of each platform instead of
+`target-cpu=native`, so they run on different CPU models: `x86-64-v3` on Linux
+x86_64, `generic` on aarch64 and `apple-m1` on macOS. `x86-64-v3` is the
+x86_64 level with AVX, AVX2, BMI1, BMI2, F16C, FMA, LZCNT, MOVBE and XSAVE
+(Intel Haswell, AMD Excavator and Zen, and later); the native kernels need
+hardware FMA, which the plain `x86-64` level lacks. The Linux x86_64 wheel is
+not supported on older x86_64 CPUs, where it typically stops with an
+illegal-instruction error; on such a machine build from source (see above),
+for example with `pip install --no-binary jqmc "jqmc==0.3.0a2"`. On Linux,
+`grep -o -w -E 'avx|avx2|bmi1|bmi2|f16c|fma|abm|movbe|xsave' /proc/cpuinfo | sort -u | wc -l`
+prints 9 on an x86-64-v3 CPU (`abm` is the LZCNT flag). For a CPU-tuned build
+on a compute node, use the source-build procedure above.
 
 ## Selecting the right JAX backend
 
-Installing jQMC pulls in the **CPU build** of JAX by default. To run on GPU you must install the matching JAX wheel **first** (or as part of the same `pip install` invocation), so that the GPU-aware `jaxlib` is the one selected for jQMC's `jax >= 0.7.0, <= 0.10.2` constraint.
+Installing jQMC enables CPU execution with JAX by default. GPU execution also
+requires the appropriate JAX accelerator plugins, installed through the GPU
+extras below. Choose a JAX version that satisfies jQMC's
+`jax >= 0.7.0, <= 0.10.2` constraint. These extras install the accelerator
+plugins alongside `jaxlib`; GPU support does not require a separate
+GPU-specific `jaxlib` wheel.
 
 ```{important}
 Always pin the JAX version explicitly when targeting a GPU. The default
@@ -95,11 +110,11 @@ a concrete version in the range declared by the installed jQMC release.
 ### NVIDIA GPU (CUDA 12)
 
 ```bash
-# Step 1 -- install the CUDA-aware JAX wheel (Linux x86_64 + CUDA 12)
+# Step 1 -- install JAX and its CUDA plugin (Linux x86_64 + CUDA 12)
 pip install --upgrade "jax[cuda12]==0.X.Y"
 
-# Step 2 -- install jQMC (it will reuse the JAX wheel from step 1)
-pip install "jqmc==0.3.0a1"
+# Step 2 -- install jQMC with the compatible JAX version from step 1
+pip install "jqmc==0.3.0a2"
 ```
 
 After step 1, verify the backend is GPU:
@@ -116,7 +131,7 @@ python -c "import jax; print(jax.devices())"
 pip install --upgrade "jax[rocm7-local]==0.X.Y"
 
 # Step 2 -- install jQMC
-pip install "jqmc==0.3.0a1"
+pip install "jqmc==0.3.0a2"
 ```
 
 After step 1, verify the backend is GPU:

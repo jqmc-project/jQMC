@@ -63,7 +63,6 @@ jax.config.update("jax_enable_x64", True)
 
 import jqmc_rs  # noqa: E402
 
-from jqmc._precision import precision_policy_snapshot  # noqa: E402
 from jqmc.jqmc_mcmc import _NV_BASE_MESH, Nv_default, _geminal_inv_batched  # noqa: E402
 from tests.test_rs_kernel._rs_fixtures import rs_ham  # noqa: E402
 
@@ -150,7 +149,6 @@ def _run_chunk(ham, native_rng):
         False,
         bool(ham.structure_data.pbc_flag),
         False,
-        precision_policy=precision_policy_snapshot(),
     )
     positions, charges, r_up, r_dn, g, gi, keys, cell, n_max = _chunk_inputs(ham)
     if native_rng:
@@ -349,7 +347,6 @@ def _run_complex_chunk(ham):
         True,
         True,
         False,
-        precision_policy=precision_policy_snapshot(),
     )
     positions, charges, r_up, r_dn, _, _, keys, cell, n_max = _chunk_inputs_positions(ham)
     placeholder = np.zeros((_NW, 1, 1))

@@ -172,7 +172,7 @@ def test_mixed_xla_gfmc_t_debug_equals_production_in_well_conditioned_domain():
     assert get_dtype_jnp("ao_eval") is jnp.float32
     assert os.environ.get("JQMC_FLAG_RUST_ON_CPU") == "0", "this oracle is specifically the XLA route"
 
-    structure_data, _, mos_data, _, geminal_data, coulomb_potential_data = read_trexio_file(
+    structure_data, aos_data, _, _, geminal_data, coulomb_potential_data = read_trexio_file(
         trexio_file=os.path.join(
             os.path.dirname(os.path.dirname(__file__)),
             "trexio_example_files",
@@ -193,7 +193,7 @@ def test_mixed_xla_gfmc_t_debug_equals_production_in_well_conditioned_domain():
             structure_data=structure_data,
         ),
         jastrow_three_body_data=Jastrow_three_body_data.init_jastrow_three_body_data(
-            orb_data=mos_data,
+            orb_data=aos_data,
             random_init=True,
             random_scale=1.0e-3,
             seed=123,
@@ -310,6 +310,95 @@ def test_mixed_xla_gfmc_t_debug_equals_production_in_well_conditioned_domain():
     assert np.all((counters > 0) & (counters < 1.0e3)), f"projection count escaped robustness envelope: {counters}"
 
 
+def _check_reference_inverse_keeps_fresh_inverse_values(delta):
+    """Shared body of the reference-inverse checks at fixed Li all-electron positions.
+
+    ``_GFMC_t_debug``, ``_GFMC_n_debug`` and ``_MCMC_debug`` pass
+    ``determinant.fresh_geminal_inverse_program`` (one inverse per walker,
+    computed by its own program) to their force, stress and ln|Psi|
+    derivatives.  Those reference values must be the ones the derivative
+    kernels give with their own fresh inverse, i.e. called without an inverse,
+    within the strict zone tolerance.  No Jastrow, identity rotation,
+    ``alat=0.3``, tmove; the second up electron sits ``delta`` from the mirror
+    image of the first.
+    """
+    from jqmc import derivatives
+    from jqmc.derivatives import gfmc as gfmc_derivatives
+    from jqmc.determinant import fresh_geminal_inverse_program
+
+    (structure_data, _, _, _, geminal_mo_data, coulomb_potential_data) = read_trexio_file(
+        trexio_file=os.path.join(os.path.dirname(os.path.dirname(__file__)), "trexio_example_files", "Li_ae_ccpvdz_cart.h5"),
+        store_tuple=True,
+    )
+    jastrow_data = Jastrow_data(jastrow_one_body_data=None, jastrow_two_body_data=None, jastrow_three_body_data=None)
+    hamiltonian_data = Hamiltonian_data(
+        structure_data=structure_data,
+        coulomb_potential_data=coulomb_potential_data,
+        wavefunction_data=Wavefunction_data(jastrow_data=jastrow_data, geminal_data=geminal_mo_data),
+    )
+    r_up = jnp.array([[0.52, 0.31, -0.23], [-0.52 + delta, 0.31, -0.23]], dtype=jnp.float64)
+    r_dn = jnp.array([[0.3, 0.2, -0.27]], dtype=jnp.float64)
+    rotation = jnp.eye(3, dtype=jnp.float64)
+    alat = 0.3
+    reference_inverse = fresh_geminal_inverse_program(geminal_mo_data, r_up, r_dn)
+
+    atol, rtol = get_tolerance_min(("ao_eval", "ao_grad_lap", "det_eval", "wf_kinetic", "coulomb"), "strict")
+    for kernel in (gfmc_derivatives.grad_e_L_t_wrt_positions, gfmc_derivatives.grad_e_L_n_wrt_positions):
+        reference = kernel(hamiltonian_data, r_up, r_dn, rotation, alat, non_local_move="tmove")
+        actual = kernel(hamiltonian_data, r_up, r_dn, rotation, alat, non_local_move="tmove", geminal_inv=reference_inverse)
+        for actual_leaf, reference_leaf in zip(actual, reference, strict=True):
+            np.testing.assert_allclose(np.asarray(actual_leaf), np.asarray(reference_leaf), atol=atol, rtol=rtol)
+    flags = {"opt_r": True, "opt_R": True}
+    reference_score = derivatives.compute_grad_ln_Psi(hamiltonian_data, r_up, r_dn, flags, analytic=True)
+    actual_score = derivatives.compute_grad_ln_Psi(
+        hamiltonian_data, r_up, r_dn, flags, analytic=True, geminal_inv=reference_inverse
+    )
+    np.testing.assert_allclose(np.asarray(actual_score["R"]), np.asarray(reference_score["R"]), atol=atol, rtol=rtol)
+    for actual_leaf, reference_leaf in zip(actual_score["r"], reference_score["r"], strict=True):
+        np.testing.assert_allclose(np.asarray(actual_leaf), np.asarray(reference_leaf), atol=atol, rtol=rtol)
+
+
+@pytest.mark.light
+def test_reference_inverse_keeps_fresh_inverse_derivatives_well_conditioned():
+    """The debug drivers' reference inverse reproduces the kernels' fresh-inverse values.
+
+    Well-conditioned control (``delta=3e-2``) of
+    :func:`_check_reference_inverse_keeps_fresh_inverse_values`, in full and
+    mixed precision: the GFMC_t and GFMC_n measurement forces and the ln|Psi|
+    r/R leaves computed with ``determinant.fresh_geminal_inverse_program`` equal
+    those computed without an inverse.
+    """
+    _check_reference_inverse_keeps_fresh_inverse_values(3.0e-2)
+
+
+@pytest.mark.light
+@pytest.mark.skip_mixed_precision(
+    reason=(
+        "near a determinant node (cond(G) about 1e5 to 6e8) the mixed-precision kernel contracts the "
+        "float32 value table with the inverse of the fused table; float32 AO rounding amplified by "
+        "cond(G) leaves no reproducible mixed reference to compare at the strict tolerance"
+    ),
+    alternative_guarantee_ref="IMPL-GFMC-DEBUG-PRODUCTION-001",
+)
+# Stopgap (issue #1436): the deltas were 1e-6 and 1e-8 (cond(G) 5.6e6 and
+# 5.6e8). There the bare force moves by 4e-5 and 0.12 relative under a one-ulp
+# change of G, so its value differs between hosts, and the scale-free form of
+# pole order 2 does not help (the force's pole cancels; the scale s moves by
+# only 4e-11 and 4e-9). At 1e-4 (cond(G) 5.6e4) the one-ulp change is 3e-9,
+# about 300x below the unchanged strict rtol. The near-node coverage returns
+# with the redesigned comparison form of GDD rebuild box W10.21.
+@pytest.mark.parametrize("delta", [1.0e-4], ids=["near-node-1e-4"])
+def test_reference_inverse_keeps_fresh_inverse_derivatives_near_node(delta):
+    """The debug drivers' reference inverse keeps the fresh-inverse force near a node.
+
+    :func:`_check_reference_inverse_keeps_fresh_inverse_values` at
+    ``delta=1e-4``, where the 2x2 geminal approaches a node (condition number
+    about 5.6e4).  The reference inverse must reproduce the kernels' own
+    fresh-inverse values within the full-precision strict tolerance.
+    """
+    _check_reference_inverse_keeps_fresh_inverse_values(delta)
+
+
 param_grid_n = [
     # (trexio_file, with_1b, with_2b, with_3b, non_local_move)
     # -- ECP cases (molecular) --
@@ -370,8 +459,9 @@ def _build_qe_sentinel_hamiltonian(stem: str, with_jastrow: bool, with_3b_jastro
     """
     from tests.test_jqmc_kernel._generated_matrix_base import _build_ham_for_cell
 
-    spec = {"j3": "mo"} if with_3b_jastrow else None
-    return _build_ham_for_cell(stem, with_jastrow, spec)
+    # A B-spline / pGTO+PW determinant basis carries no J3 (the J3 basis is a GTO/pGTO basis).
+    assert not with_3b_jastrow, stem
+    return _build_ham_for_cell(stem, with_jastrow, None)
 
 
 class TestGFMCBra:
@@ -431,8 +521,8 @@ class TestGFMCBra:
         else:
             (
                 structure_data,
+                aos_data,
                 _,
-                mos_data,
                 _,
                 geminal_mo_data,
                 coulomb_potential_data,
@@ -459,7 +549,7 @@ class TestGFMCBra:
             jastrow_threebody_data = None
             if with_3b_jastrow:
                 jastrow_threebody_data = Jastrow_three_body_data.init_jastrow_three_body_data(
-                    orb_data=mos_data, random_init=True, random_scale=1.0e-3, seed=123
+                    orb_data=aos_data, random_init=True, random_scale=1.0e-3, seed=123
                 )
 
             jastrow_data = Jastrow_data(
@@ -793,8 +883,8 @@ class TestGFMCTau:
         else:
             (
                 structure_data,
+                aos_data,
                 _,
-                mos_data,
                 _,
                 geminal_mo_data,
                 coulomb_potential_data,
@@ -821,7 +911,7 @@ class TestGFMCTau:
             jastrow_threebody_data = None
             if with_3b_jastrow:
                 jastrow_threebody_data = Jastrow_three_body_data.init_jastrow_three_body_data(
-                    orb_data=mos_data, random_init=True, random_scale=1.0e-3, seed=123
+                    orb_data=aos_data, random_init=True, random_scale=1.0e-3, seed=123
                 )
 
             jastrow_data = Jastrow_data(
@@ -964,8 +1054,8 @@ class TestGFMCTau:
         assert not np.any(np.isnan(np.asarray(Var_err_jax))), "NaN detected in second argument"
         np.testing.assert_allclose(Var_err_debug, Var_err_jax, atol=atol, rtol=rtol)
 
-        # aF -- BOTH the production driver and the _GFMC_*_debug oracle use the single
-        # ``_ANALYTIC_GRAD_ENABLED`` backend flag, so the HF force/stress parity compares
+        # aF -- BOTH the production driver and the _GFMC_*_debug oracle use the analytic
+        # derivative backend, so the HF force/stress parity compares
         # analytic-vs-analytic (fp64 ao_grad_lap on both sides even in mixed) and holds at medium in
         # BOTH precision modes. ``dltmove + Jastrow`` is analytic on both sides for MOLECULAR AND
         # PERIODIC (the closed-form ``delta`` correction ``gfmc.grad_e_L_t_wrt_*(non_local_move="dltmove")``
@@ -1006,8 +1096,8 @@ class TestGFMCStressParity:
         trexio_file = os.path.join(os.path.dirname(os.path.dirname(__file__)), "trexio_example_files", "lithium.h5")
         (
             structure_data,
+            aos_data,
             _,
-            mos_data,
             _,
             geminal_mo_data,
             coulomb_potential_data,
@@ -1024,7 +1114,7 @@ class TestGFMCStressParity:
                 jastrow_2b_param=1.0, jastrow_2b_type="pade", structure_data=structure_data
             ),
             jastrow_three_body_data=Jastrow_three_body_data.init_jastrow_three_body_data(
-                orb_data=mos_data, random_init=True, random_scale=1.0e-3, seed=123
+                orb_data=aos_data, random_init=True, random_scale=1.0e-3, seed=123
             ),
         )
         wavefunction_data = Wavefunction_data(jastrow_data=jastrow_data, geminal_data=geminal_mo_data)
@@ -1106,8 +1196,8 @@ class TestGFMCStressParity:
         trexio_file = os.path.join(os.path.dirname(os.path.dirname(__file__)), "trexio_example_files", "lithium.h5")
         (
             structure_data,
+            aos_data,
             _,
-            mos_data,
             _,
             geminal_mo_data,
             coulomb_potential_data,
@@ -1124,7 +1214,7 @@ class TestGFMCStressParity:
                 jastrow_2b_param=1.0, jastrow_2b_type="pade", structure_data=structure_data
             ),
             jastrow_three_body_data=Jastrow_three_body_data.init_jastrow_three_body_data(
-                orb_data=mos_data, random_init=True, random_scale=1.0e-3, seed=123
+                orb_data=aos_data, random_init=True, random_scale=1.0e-3, seed=123
             ),
         )
         wavefunction_data = Wavefunction_data(jastrow_data=jastrow_data, geminal_data=geminal_mo_data)

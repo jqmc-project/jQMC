@@ -1,0 +1,38 @@
+id: IMPL-QE-MO-ORTHONORMALIZATION-WIRING-001
+kind: implementation
+name: QE MO orthonormalization is applied per spin after the plain projection packaging, through the twist writer, with no option to disable it
+plain_language: >-
+  LSDA pGTO conversions evaluate compute_overlap_matrix in the converter once per k for the identical up and dn
+  pGTO leaves (the singular-block check), and each stored spin block equals the independent Loewdin transform of its
+  own selected block (the up transform applied to dn is rejected). Before orthonormalization the full band block of
+  pw, bspline, pgto+pw and pgto+bspline is the plain packaging of the projection (PW coefficients, identity spline
+  block, pGTO coefficients divided by an independent normalization) and the selected rows are its occupied rows. The
+  combined twist writer stores orthonormal occupied rows for pgto, pw, pgto+pw and bspline (O LSDA k = 1/4 twist 0
+  reloaded with load_twist, max|M - I| within mo_orthonormality_atol()). jqmc-tool qe refuses --orthonormalize and
+  --no-orthonormalize, and run_qe2jqmc refuses an orthonormalize key. Full and mixed are judged separately.
+verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001]
+required_evidence:
+- verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_qe_mo_orthonormalization.py::test_lsda_spins_share_one_overlap_and_are_orthonormalized_independently
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {fixture: o-lsda-gamma}
+    - {fixture: o-lsda-k025}
+  - pytest_node: tests/test_jqmc_kernel/test_qe_mo_orthonormalization.py::test_selected_rows_are_the_plain_projection_packaging
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {kind: pw}
+    - {kind: bspline}
+    - {kind: pgto+pw}
+    - {kind: pgto+bspline}
+  - pytest_node: tests/test_jqmc_kernel/test_qe_mo_orthonormalization.py::test_twist_average_writer_orthonormalizes_each_twist
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {kind: pgto}
+    - {kind: pw}
+    - {kind: pgto+pw}
+    - {kind: bspline}
+  - pytest_node: tests/test_jqmc_kernel/test_qe_mo_orthonormalization.py::test_orthonormalize_option_and_key_are_refused
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]

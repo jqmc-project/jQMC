@@ -127,6 +127,9 @@ class _WorldComm:
         del op
         return value
 
+    def allgather(self, value):
+        return [value]
+
     def Barrier(self):
         self.barriers += 1
 
@@ -239,6 +242,13 @@ class TestTwistAverageOptimize:
                 self.aggregated = None
                 instances.append(self)
 
+            def _restart_size_terms(self, *, for_optimization=False):
+                del for_optimization
+                return (0, 0, 0)
+
+            def _set_job_restart_size_terms(self, terms):
+                self.job_restart_size_terms = tuple(terms)
+
             def run_optimize(self, *, num_opt_steps, energy_aggregator, **kwargs):
                 del kwargs
                 self.aggregated = energy_aggregator(local)
@@ -287,6 +297,13 @@ class TestTwistAverageOptimize:
                 self.hamiltonian_data = hamiltonian_data
                 self.i_opt = 0
 
+            def _restart_size_terms(self, *, for_optimization=False):
+                del for_optimization
+                return (0, 0, 0)
+
+            def _set_job_restart_size_terms(self, terms):
+                self.job_restart_size_terms = tuple(terms)
+
             def run_optimize(self, **kwargs):
                 calls.append(dict(kwargs))
                 self.i_opt += int(kwargs["num_opt_steps"])
@@ -328,6 +345,13 @@ class TestTwistAverageOptimize:
                 del kwargs
                 self.hamiltonian_data = hamiltonian_data
                 self.i_opt = 0
+
+            def _restart_size_terms(self, *, for_optimization=False):
+                del for_optimization
+                return (0, 0, 0)
+
+            def _set_job_restart_size_terms(self, terms):
+                self.job_restart_size_terms = tuple(terms)
 
             def run_optimize(self, **kwargs):
                 self.i_opt += int(kwargs["num_opt_steps"])
@@ -698,14 +722,24 @@ class TestTwistAverageOptimize:
             mo_coefficients_dn_per_twist=[mo_dn] * n_twist,
         )
 
-        # Per-twist "optimized" states: distinct MO scaling per twist so a
-        # wrong slot (or a rank-0-twist-only dump) is impossible to miss.
+        # Per-twist "optimized" states: distinct MOs per twist so a wrong slot
+        # (or a rank-0-twist-only dump) is impossible to miss. Each twist's rows
+        # are the source rows mixed with a fixed shifted copy of themselves (a
+        # distinct amount per twist), constructed orthonormal in the AO overlap
+        # (NumPy Loewdin).
+        from tests._orthonormal_fixture_mos import loewdin_rows
+        from tests._pairing_matrix_norm import orbital_gram
+
         optimized = {}
         expected_up = {}
         for twist_index in range(n_twist):
             ham = load_twist(str(source), twist_index)
             gem = ham.wavefunction_data.geminal_data
-            up = np.asarray(gem.orb_data_up_spin.mo_coefficients) * (1.0 + 0.1 * (twist_index + 1))
+            source_up = np.asarray(gem.orb_data_up_spin.mo_coefficients)
+            up = loewdin_rows(
+                source_up + 0.1 * (twist_index + 1) * np.roll(source_up, 1, axis=1),
+                orbital_gram(gem.orb_data_up_spin.aos_data),
+            )
             dn = np.conj(up[: gem.num_electron_dn]) if gem.time_reversal else np.asarray(gem.orb_data_dn_spin.mo_coefficients)
             gem = gem.replace(
                 orb_data_up_spin=gem.orb_data_up_spin.replace(mo_coefficients=up),
@@ -737,6 +771,13 @@ class TestTwistAverageOptimize:
                 del kwargs
                 self.hamiltonian_data = hamiltonian_data
                 self.i_opt = 0
+
+            def _restart_size_terms(self, *, for_optimization=False):
+                del for_optimization
+                return (0, 0, 0)
+
+            def _set_job_restart_size_terms(self, terms):
+                self.job_restart_size_terms = tuple(terms)
 
             def run_optimize(self, **kwargs):
                 calls.append(dict(kwargs))
@@ -838,6 +879,13 @@ class TestTwistAverageOptimize:
                 del kwargs
                 self.hamiltonian_data = hamiltonian_data
                 self.i_opt = 0
+
+            def _restart_size_terms(self, *, for_optimization=False):
+                del for_optimization
+                return (0, 0, 0)
+
+            def _set_job_restart_size_terms(self, terms):
+                self.job_restart_size_terms = tuple(terms)
 
             def run_optimize(self, **kwargs):
                 calls.append(dict(kwargs))

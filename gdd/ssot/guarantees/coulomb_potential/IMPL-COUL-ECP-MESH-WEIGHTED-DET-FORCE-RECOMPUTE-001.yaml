@@ -1,0 +1,23 @@
+id: IMPL-COUL-ECP-MESH-WEIGHTED-DET-FORCE-RECOMPUTE-001
+kind: implementation
+name: The rank-one ECP mesh determinant ratio and weighted det-only and full Pulay forces equal a whole per-configuration recompute
+plain_language: >-
+  derivatives.one_move_mesh.mesh_ratio_state carries the determinant ratio det G(config) / det G(base) of every
+  one-electron-moved ECP mesh configuration, and mesh_force_weighted contracts the configuration weights into the
+  rank-one Pulay factors, for the full force d ln Psi / dR and, with det_only, for the determinant force
+  d ln det / dR. For random weights the rank-one determinant ratio equals the ratio of whole determinants, and the
+  weighted det-only and full forces equal the weighted sums of grad_lndet_wrt_R and _force_lnPsi evaluated from
+  scratch at every configuration's all-electron positions. All comparisons use the strict zone policy of the AO,
+  determinant and Jastrow zones. The cases are molecular ECP N2 with J1, J2 and J3, periodic Gamma Li with J1, J2
+  and J3, and complex-twist H2 with complex weights. Full and mixed are judged separately.
+verdict_methods:
+- VM-IMPL-ROUTE-PARITY-001
+required_evidence:
+- verdict_method: VM-IMPL-ROUTE-PARITY-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_one_move_mesh_weighted_sums.py::test_weighted_det_only_pulay_force_matches_per_config_recompute
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {stem: N2_ecp_ccpvtz_cart.h5, with_j1: true, with_j3: true, complex_w: false, seed: 2}
+    - {stem: Li_pbc_ae_ccpvdz_cart.h5, with_j1: true, with_j3: true, complex_w: false, seed: 4}
+    - {stem: H2_pbc_ae_k025_cart.h5, with_j1: false, with_j3: false, complex_w: true, seed: 5}

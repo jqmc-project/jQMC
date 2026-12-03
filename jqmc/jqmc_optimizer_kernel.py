@@ -32,7 +32,6 @@ the optimization control flow.
 # ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
-import os
 from collections.abc import Callable, Sequence
 from functools import partial
 from logging import getLogger
@@ -46,7 +45,8 @@ import scipy.linalg
 from jax import numpy as jnp
 from jax import typing as jnpt
 
-from . import _setting
+from . import _output_json as jsonl
+from ._driver_helpers import rust_route_active
 from ._setting import (
     OPTIMIZER_LM_REAL_ROOT_IMAG_RTOL,
     EPS_zero_division,
@@ -101,25 +101,18 @@ DeviceCGState: TypeAlias = tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax
 # factored operator ``Y (Y^T v) + epsilon v`` (never the squared matrix).
 _SR_DIRECT_REFINEMENT_STEPS = 2
 
-_RUST_FLAG_FALSE_VALUES = ("0", "false", "no", "off", "")
-
 
 def _host_rust_kernel(symbol: str) -> Callable[..., Any] | None:
     """Return ``jqmc_rs.<symbol>`` when the production CPU dispatch selects Rust.
 
     The rule is the one the production drivers resolve at their run head
-    (``jqmc_mcmc.MCMC.run``): the ``JQMC_FLAG_RUST_ON_CPU`` environment
-    override if set, else ``_setting.flag_rust_on_CPU``, and the JAX ``cpu``
-    backend. ``None`` keeps the NumPy/SciPy implementation unchanged. When Rust
-    is selected but the extension or the kernel is unavailable this raises; it
+    (``_driver_helpers.rust_route_active``): the ``JQMC_FLAG_RUST_ON_CPU``
+    environment override if set, else ``_setting.flag_rust_on_CPU``, and the JAX
+    ``cpu`` backend. ``None`` keeps the NumPy/SciPy implementation unchanged. When
+    Rust is selected but the extension or the kernel is unavailable this raises; it
     never falls back silently.
     """
-    env_rust = os.environ.get("JQMC_FLAG_RUST_ON_CPU")
-    if env_rust is None:
-        rust_requested = _setting.flag_rust_on_CPU
-    else:
-        rust_requested = env_rust.strip().lower() not in _RUST_FLAG_FALSE_VALUES
-    if not rust_requested or jax.default_backend() != "cpu":
+    if not rust_route_active():
         return None
     try:
         import jqmc_rs
@@ -401,11 +394,12 @@ def solve_lm_real_pencil(
     conditioning_metric = 0.5 * (conditioning_metric + conditioning_metric.T)
     diagonal = np.diag(conditioning_metric)
     logger.debug(
-        "  LM conditioning input: coordinates=%d, cutoff=%.6e, diag[min=%.6e, max=%.6e].",
-        coordinate_size,
-        condition_cutoff,
-        float(np.min(diagonal, initial=np.inf)),
-        float(np.max(diagonal, initial=-np.inf)),
+        jsonl.LM_CONDITIONING_INPUT(
+            coordinates=coordinate_size,
+            cutoff=condition_cutoff,
+            diag_min=float(np.min(diagonal, initial=np.inf)),
+            diag_max=float(np.max(diagonal, initial=-np.inf)),
+        )
     )
     scale = max(float(np.max(np.abs(diagonal), initial=0.0)), 1.0)
     diagonal_tolerance = get_optimizer_roundoff_tolerance("lm_active_diagonal", S.dtype, scale=scale)
@@ -414,14 +408,14 @@ def solve_lm_real_pencil(
         conditioning_metric, diagonal_survivors, condition_cutoff
     )
     logger.info(
-        "  LM conditioning: active=%d/%d, tiny-diagonal removed=%d, correlation removed=%d, "
-        "min correlation eigenvalue of the active set=%.6e (cutoff=%.3e).",
-        active.size,
-        coordinate_size,
-        coordinate_size - diagonal_survivors.size,
-        diagonal_survivors.size - active.size,
-        final_min_correlation_eigenvalue,
-        condition_cutoff,
+        jsonl.LM_CONDITIONING(
+            active=active.size,
+            coordinates=coordinate_size,
+            tiny_diagonal_removed=coordinate_size - diagonal_survivors.size,
+            correlation_removed=diagonal_survivors.size - active.size,
+            min_correlation_eigenvalue=final_min_correlation_eigenvalue,
+            cutoff=condition_cutoff,
+        )
     )
     if active.size == 0:
         logger.debug("  LM solve: no active tangent coordinate; returning the zero update.")
@@ -466,10 +460,11 @@ def solve_lm_real_pencil(
     if not np.all(np.isfinite(q)):
         raise FloatingPointError("LM decoded a non-finite real-coordinate update.")
     logger.debug(
-        "  LM selected state: reference weight=%.8f, ||q||=%.6e, max|q|=%.6e.",
-        float(reference_weights[best]),
-        float(np.linalg.norm(q)),
-        float(np.max(np.abs(q), initial=0.0)),
+        jsonl.LM_SELECTED_STATE(
+            reference_weight=float(reference_weights[best]),
+            q_norm=float(np.linalg.norm(q)),
+            max_abs_q=float(np.max(np.abs(q), initial=0.0)),
+        )
     )
     logger.log(5, "  LM active coordinate indices = %s", active)
     logger.log(5, "  LM decoded q = %s", q)
@@ -489,37 +484,35 @@ def _select_asr_reference_branch(
     B = H_2 - H_0 * S_2
     discriminant = B**2 + 4.0 * H_1**2 * S_2
     if discriminant < 0.0:
-        logger.warning("aSR: discriminant is negative (%.3e); setting it to zero.", discriminant)
+        logger.warning(jsonl.ASR_CLIPPED_DISCRIMINANT(clipped_discriminant=discriminant))
         discriminant = 0.0
     denom = -2.0 * H_1 * S_2
     if abs(denom) < EPS_zero_division:
-        logger.warning(
-            "aSR: denom = -2*H_1*S_2 ~ 0 (H_1=%.3e, S_2=%.3e); no meaningful optimization direction. Returning gamma = 0.",
-            H_1,
-            S_2,
-        )
-        logger.info("aSR: final gamma = 0.000000.")
+        logger.warning(jsonl.ASR_FALLBACK_DEGENERATE(H_1=H_1, S_2=S_2))
+        logger.info(jsonl.ASR_FINAL_GAMMA(final_gamma=0.0))
         return 0.0, True
 
     sqrt_discriminant = np.sqrt(discriminant)
     gamma_plus = (-B + sqrt_discriminant) / denom
     gamma_minus = (-B - sqrt_discriminant) / denom
-    logger.info("aSR: gamma+ = %.6f, gamma- = %.6f.", gamma_plus, gamma_minus)
+    logger.info(jsonl.ASR_GAMMAS(gamma_plus=gamma_plus, gamma_minus=gamma_minus))
 
     # The two roots are the two projective eigenstates on the SR line.  The
     # smaller-|gamma| root has the larger overlap with the current/reference
     # state.  Selecting the lower model energy instead can choose the nearly
     # orthogonal tangent state and generate an arbitrarily large update.
     if abs(gamma_plus) <= abs(gamma_minus):
-        selected_label = "gamma+"
+        selected_root = "+"
         selected_gamma = float(gamma_plus)
     else:
-        selected_label = "gamma-"
+        selected_root = "-"
         selected_gamma = float(gamma_minus)
     logger.info(
-        "aSR: selected %s = %.6f (smaller-|gamma|, reference-connected root).",
-        selected_label,
-        selected_gamma,
+        jsonl.ASR_SELECTED(
+            selected_root=selected_root,
+            selected_gamma=selected_gamma,
+            selection_rule="smaller-|gamma|, reference-connected root",
+        )
     )
 
     used_fallback = False
@@ -533,33 +526,20 @@ def _select_asr_reference_branch(
     # fallback inherits the model's SIGN (a forced +fallback would re-create
     # the uphill walk the non-symmetric pencil just diagnosed).
     if not np.isfinite(selected_gamma) or selected_gamma == 0.0:
-        logger.warning(
-            "aSR: selected root is not finite/nonzero (gamma=%.6f); falling back to plain SR (gamma=%.6f).",
-            selected_gamma,
-            fallback_gamma,
-        )
+        logger.warning(jsonl.ASR_FALLBACK_ROOT(root_gamma=selected_gamma, gamma=fallback_gamma))
         selected_gamma = fallback_gamma
         used_fallback = True
     elif gamma_max is not None and abs(selected_gamma) > gamma_max:
         capped = float(np.copysign(fallback_gamma, selected_gamma))
-        logger.warning(
-            "aSR: selected reference-connected root gamma=%.6f exceeds |gamma_max|=%.6f; "
-            "falling back to plain SR with the model's sign (gamma=%.6f).",
-            selected_gamma,
-            gamma_max,
-            capped,
-        )
+        logger.warning(jsonl.ASR_FALLBACK_GAMMA_MAX(root_gamma=selected_gamma, gamma_max=gamma_max, gamma=capped))
         selected_gamma = capped
         used_fallback = True
     elif selected_gamma > 0.0:
-        logger.info("aSR: selected root is in the steepest-descent direction.")
+        logger.info(jsonl.ASR_NOTE_DESCENT())
     else:
-        logger.info(
-            "aSR: selected root is NEGATIVE (anti-SR direction): the non-symmetric "
-            "model detects the covariance direction to be uphill; stepping backward."
-        )
+        logger.info(jsonl.ASR_NOTE_NEGATIVE())
 
-    logger.info("aSR: final gamma = %.6f.", selected_gamma)
+    logger.info(jsonl.ASR_FINAL_GAMMA(final_gamma=selected_gamma))
     return selected_gamma, used_fallback
 
 
@@ -588,14 +568,10 @@ def select_asr_gamma_bounded(
         return float(value) if np.isfinite(value) else None
 
     if S_2 < -tolerance:
-        logger.warning(
-            "aSR: centered metric contraction S_2=%.6e is negative; falling back to plain SR (gamma=%.6f).",
-            S_2,
-            fallback,
-        )
+        logger.warning(jsonl.ASR_FALLBACK_NEGATIVE_METRIC(S_2=S_2, gamma=fallback))
         gamma = fallback
         used_fallback = True
-        logger.info("aSR: final gamma = %.6f.", gamma)
+        logger.info(jsonl.ASR_FINAL_GAMMA(final_gamma=gamma))
     else:
         gamma, used_fallback = _select_asr_reference_branch(
             H_0,
@@ -611,8 +587,8 @@ def select_asr_gamma_bounded(
         gamma = 0.0
         predicted_energy = float(H_0)
         used_fallback = True
-        logger.warning("aSR: selected gamma produced an invalid model denominator; using gamma = 0.")
-        logger.info("aSR: final gamma = 0.000000.")
+        logger.warning(jsonl.ASR_FALLBACK_INVALID_DENOMINATOR())
+        logger.info(jsonl.ASR_FINAL_GAMMA(final_gamma=0.0))
     return gamma, predicted_energy, used_fallback
 
 

@@ -19,5 +19,6 @@ required_evidence:
 - verdict_method: VM-ERROR-DISPOSITION-001
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_twist_partial_resume_mpi.py::test_resume_refuses_a_cached_twist_analysed_with_other_settings
+    required_execution_profiles: [{name: mpi, world_size: 2}]
     required_precision_modes: [full, mixed]
     required_parameter_cases: [{route: mcmc}, {route: gfmc_tau}]

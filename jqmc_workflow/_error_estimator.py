@@ -3,9 +3,9 @@
 Given a short pilot run and a desired target statistical error, estimates
 the number of measurement steps required for a production run.
 
-The central-limit-theorem scaling sigma prop 1/sqrtN is used:
-
-    N_required = ceil( N_pilot x (sigma_pilot / sigma_target)^2 )
+The central-limit-theorem scaling sigma prop 1/sqrtN is used. Required-step
+estimates truncate the scaled count to an integer; accumulated-data estimates
+round the total up before subtracting the steps already collected.
 """
 
 # Copyright (C) 2024- Kosuke Nakano
@@ -42,7 +42,6 @@ The central-limit-theorem scaling sigma prop 1/sqrtN is used:
 
 import math
 import os
-import re
 from logging import getLogger
 
 logger = getLogger("jqmc-workflow").getChild(__name__)
@@ -70,25 +69,37 @@ def estimate_required_steps(
             \\times (\\sigma_{\\text{pilot}} / \\sigma_{\\text{target}})^2
             \\times W_{\\text{pilot}} / W_{\\text{prod}}
 
+    Step counts exclude discarded warmup and are not summed over walkers.
+    Callers add any required warmup to the returned measurement count.
+
     Args:
         pilot_steps (int):
-            Number of measurement steps used in the pilot run.
+            Number of measurement steps underlying *pilot_error*.
         pilot_error (float):
             Statistical error (standard error) obtained from the pilot run.
+            Use the same units as *target_error*; workflow callers and log
+            labels use Hartree (Ha).
         target_error (float):
-            Desired statistical error for the production run.
+            Desired positive statistical error for the production run,
+            in the same units as *pilot_error*.
         walker_ratio (float):
             Ratio of effective walker counts: ``pilot_walkers / prod_walkers``.
             When walkers-per-MPI is constant this equals
             ``pilot_num_mpi / prod_num_mpi``.
             Default 1.0 (same queue for pilot and production).
         min_steps (int):
-            Minimum number of steps to return (e.g. warmup + bin_blocks).
+            Minimum measurement count to return (e.g. the bin-block count).
             Default 0 (no minimum).
 
     Returns:
         int:
-            Estimated number of steps for the production run.
+            Total measurement steps for the production run. The scaled count
+            is truncated toward zero with ``int`` and bounded below by
+            *min_steps*. If *pilot_error* is non-positive, logs a warning and
+            returns ``max(pilot_steps, min_steps)`` without scaling.
+
+    Raises:
+        ValueError: If *target_error* is non-positive.
     """
     if target_error <= 0:
         raise ValueError(f"target_error must be positive, got {target_error}")
@@ -123,7 +134,9 @@ def estimate_additional_steps(
     After *accumulated_steps* have already been collected (with the
     checkpoint holding all statistics), compute how many more steps
     are needed to bring the error from *current_error* down to
-    *target_error*.
+    *target_error*. The estimate assumes the effective walker count stays
+    unchanged. Counts exclude discarded warmup; callers add any warmup
+    needed for the next run separately.
 
     Uses sigma prop 1/sqrtN:
 
@@ -132,17 +145,27 @@ def estimate_additional_steps(
 
     Args:
         accumulated_steps (int):
-            Total measurement steps already in the checkpoint.
+            Measurement steps already in the checkpoint that underlie
+            *current_error*, not a sum over walkers.
         current_error (float):
-            Statistical error after *accumulated_steps*.
+            Statistical error (standard error) after *accumulated_steps*.
+            Use the same units as *target_error*; workflow callers and log
+            labels use Hartree (Ha).
         target_error (float):
-            Desired statistical error.
+            Desired positive statistical error, in the same units as
+            *current_error*.
         min_additional (int):
-            Floor on additional steps to avoid trivially short runs.
+            Minimum additional measurement count when *current_error*
+            exceeds *target_error*. Default 100.
 
     Returns:
         int:
-            Number of *additional* steps to run.
+            Zero if *current_error* is at or below *target_error*, regardless
+            of *min_additional*. Otherwise, the rounded-up total minus
+            *accumulated_steps*, bounded below by *min_additional*.
+
+    Raises:
+        ValueError: If *target_error* is non-positive.
     """
     if target_error <= 0:
         raise ValueError(f"target_error must be positive, got {target_error}")
@@ -292,54 +315,3 @@ def _format_duration(seconds: float) -> str:
     h = int(hours - days * 24)
     m = int(minutes - days * 1440 - h * 60)
     return f"{days}d {h}h {m}m"
-
-
-# -- Patterns for "Net" times in jQMC output ------------------
-
-# LRDMC: "Net GFMC time without pre-compilations =  2832.326 sec."
-_RE_NET_GFMC = re.compile(
-    r"Net GFMC time without pre-compilations\s*=\s*"
-    r"([\d.]+(?:[eE][+-]?\d+)?)\s*sec",
-)
-# MCMC / VMC: "Net total time for MCMC = 6.22 sec."
-_RE_NET_MCMC = re.compile(
-    r"Net total time for MCMC\s*=\s*"
-    r"([\d.]+(?:[eE][+-]?\d+)?)\s*sec",
-)
-
-
-def parse_net_time(output_file: str) -> float | None:
-    """Parse the net computation time from a jQMC output file.
-
-    Searches for::
-
-        Net GFMC time without pre-compilations = <value> sec.   (LRDMC)
-        Net total time for MCMC = <value> sec.                  (MCMC/VMC)
-
-    Args:
-        output_file (str):
-            Path to the jQMC stdout/stderr output file.
-
-    Returns:
-        float or None:
-            Net time in seconds, or *None* if the pattern is not found.
-    """
-    if not os.path.isfile(output_file):
-        logger.debug(f"parse_net_time: file not found: {output_file}")
-        return None
-
-    try:
-        with open(output_file, errors="replace") as fh:
-            text = fh.read()
-    except OSError as exc:
-        logger.debug(f"parse_net_time: cannot read {output_file}: {exc}")
-        return None
-
-    # Try LRDMC pattern first, then MCMC/VMC.
-    # Use findall + sum so that VMC outputs (which print the line
-    # once per optimization step) return the *total* net time.
-    for pat in (_RE_NET_GFMC, _RE_NET_MCMC):
-        matches = pat.findall(text)
-        if matches:
-            return sum(float(v) for v in matches)
-    return None

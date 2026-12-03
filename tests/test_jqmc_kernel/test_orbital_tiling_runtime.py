@@ -53,6 +53,7 @@ pytestmark = [pytest.mark.with_chdir, pytest.mark.heavy]
         ("MCMC", "pgto_sphe"),
         ("MCMC", "composite_cart"),
         ("MCMC", "composite_sphe"),
+        ("MCMC", "composite_bspline"),
         ("GFMC_n", "pw"),
         ("GFMC_t", "pw"),
     ],

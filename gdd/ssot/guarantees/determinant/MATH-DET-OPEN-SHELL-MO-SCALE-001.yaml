@@ -6,8 +6,8 @@ plain_language: >-
   (four up/two down, no Jastrow, PCG64(13) Gaussian(scale=0.6) electron starts,
   constant exp(i*row) MO phases on the genuine complex twist only),
   multiplying both occupied MO coefficient arrays by c=1e-85 or c=1e85 changes
-  the wavefunction by the configuration-independent amplitude c^6. Both unscaled/scaled Hamiltonians pass public sanity_check validation and
-  remain nonsingular with a finite NumPy inverse and slogdet. Its XLA
+  the wavefunction by the configuration-independent amplitude c^6. The unscaled Hamiltonian passes public sanity_check
+  validation and the scaled one is refused by it (its MOs are not orthonormal); both remain nonsingular with a finite NumPy inverse and slogdet. Its XLA
   local energy is finite and equals the unscaled local energy at unchanged
   positions under the strict det_ratio budget, in each precision separately.
   Paired geminal columns scale by c^2 and unpaired columns by c, so raw singular

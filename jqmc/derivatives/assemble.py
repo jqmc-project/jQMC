@@ -393,13 +393,9 @@ def _require_geminal_basis_opt(gd: GeminalData, mask: Mapping[str, bool] | None)
 def _j3_has_opt_basis(jd: Jastrow_data) -> bool:
     """True iff the three-body Jastrow orbital carries an analytic-optimizable GTO radial basis.
 
-    Wired for a SINGLE-leaf real cart/sphe GTO, a real pgto leaf, a complex-twist sphe-pgto leaf, an
-    MO-backed J3 orbital wrapping any of those AO leaves (O_k via basis.grad_J3_wrt_basis, kinetic
-    via basis.grad_T_wrt_J3_basis -- both contract through the MO coefficients for the MO case; the
-    complex-twist kinetic cotangent is Re-projected), AND a real-Gamma composite (pgto(+)PW) J3
-    orbital, bare or MO-backed (the shared general contraction kernels iterate the children exactly
-    as the geminal lambda-basis path; PW / B-spline children carry no radial params). Delegated
-    to the single _capability gate to avoid drift, so its basis blocks are left zero here."""
+    Wired for a real cart/sphe GTO, a real pgto leaf and a complex-storage pgto leaf (O_k via
+    basis.grad_J3_wrt_basis, kinetic via basis.grad_T_wrt_J3_basis; the complex kinetic cotangent
+    is Re-projected). Delegated to the single _capability gate to avoid drift."""
     j3 = jd.jastrow_three_body_data
     if j3 is None:
         return False
@@ -424,14 +420,8 @@ def _require_j3_basis_opt(jd: Jastrow_data, mask: Mapping[str, bool] | None) -> 
     j3 = jd.jastrow_three_body_data
     if j3 is None or _j3_has_opt_basis(jd):
         return
-    # A leaf that STRUCTURALLY carries no radial basis params (plane-wave / B-spline, or a
-    # composite whose children are all such paramless leaves) has a legitimately empty/zero
-    # J3-basis grad, so skip-to-zero. The guard still RAISES only for a leaf that DOES carry
-    # GTO/pGTO radial params of an unsupported variant (the genuine silent-wrong case) -- of which
-    # there are currently NONE (all cart/sphe gto/pgto incl. complex-twist are registered), so this
-    # raise is currently unreachable; kept as a guard for future radial bases.
-    if _capability._orb_no_radial_basis(j3.orb_data):
-        return
+    # Every J3 basis is a GTO/pGTO leaf and all of them are registered, so this raise is
+    # currently unreachable; kept as a guard for future radial bases.
     leaf = type(j3.orb_data).__name__
     raise NotImplementedError(
         "analytic J3 basis-opt gradient (opt_J3_basis_exp / opt_J3_basis_coeff) is not implemented "
@@ -448,34 +438,13 @@ def _set_j3_basis_grad(
     gc: jax.Array,
 ) -> Jastrow_data:
     """Write the analytic d/d radial.{exponents,coefficients} grad onto the J3 grad pytree's
-    orbital leaf. collect_param_grads reads j3_basis_exp/coeff from
-    ``grad.jastrow_three_body_data.ao_exponents/ao_coefficients`` (which resolve
-    ``orb_data.radial`` for a GTO/pGTO leaf or ``orb_data.aos_data.radial`` for an MO leaf). Gated by
-    _j3_has_opt_basis (single-leaf cart/sphe GTO, real / complex-twist pgto, MO-backed, or a
-    composite). Composite: the flat ``(gZ, gc)`` are the per-child GTO shell grads concatenated in
-    child order (``basis._basis_contract_*_general`` appends ``zeros(0)`` for PW / B-spline) --
-    split back onto each GTO child's radial exactly as the geminal ``_set_basis_grad`` does. (The
-    flat reducer publishes these as per-child ``j3_child<i>_basis_*`` blocks.)"""
+    GTO/pGTO leaf. collect_param_grads reads j3_basis_exp/coeff from
+    ``grad.jastrow_three_body_data.ao_exponents/ao_coefficients`` (``orb_data.radial``). Gated by
+    _j3_has_opt_basis."""
     g_j3 = g_jd.jastrow_three_body_data
-    g_orb = g_j3.orb_data
-    is_mo = type(g_orb).__name__ == "MOs_data"
-    g_aos = g_orb.aos_data if is_mo else g_orb  # MO-backed J3: write onto the underlying AO leaf's radial.
-    if type(g_aos).__name__ == "AOs_composite_data":
-        new_children = []
-        off = 0
-        for c in g_aos.children:
-            if "gto" in type(c).__name__:
-                n = c.radial.exponents.shape[0]
-                rad = c.radial.replace(exponents=gZ[off : off + n], coefficients=gc[off : off + n])
-                new_children.append(c.replace(radial=rad))
-                off += n
-            else:
-                new_children.append(c)
-        new_aos = g_aos.replace(children=tuple(new_children))
-    else:
-        new_aos = g_aos.replace(radial=g_aos.radial.replace(exponents=gZ, coefficients=gc))
-    new_orb = g_orb.replace(aos_data=new_aos) if is_mo else new_aos
-    return g_jd.replace(jastrow_three_body_data=g_j3.replace(orb_data=new_orb))
+    g_aos = g_j3.orb_data
+    new_aos = g_aos.replace(radial=g_aos.radial.replace(exponents=gZ, coefficients=gc))
+    return g_jd.replace(jastrow_three_body_data=g_j3.replace(orb_data=new_aos))
 
 
 def _set_basis_grad(
@@ -596,10 +565,12 @@ def _O_k(
     if _geminal_has_opt_basis(gd):  # (p)gto / composite radial basis-opt block (O_k)
         from . import basis
 
-        # holomorphic_basis=True ONLY from the ECP dV_nl/dc path (complex-Bloch twist keeps Im(O_k));
-        # the default (direct ln_Psi/c) Re-projects to the real d ln|det|/d radial.
+        # The optimizer source (source_mode) and the ECP dV_nl/dc path (holomorphic_basis) keep the
+        # complete complex d ln(det)/d radial of a complex-Bloch (twist) leaf; only the projected
+        # diagnostic derivative (neither flag) Re-projects to the real d ln|det|/d radial.
         g_gd = _set_basis_grad(
-            g_gd, *basis.grad_ln_det_wrt_basis(gd, r_up, r_dn, holomorphic=holomorphic_basis, geminal_inv=geminal_inv)
+            g_gd,
+            *basis.grad_ln_det_wrt_basis(gd, r_up, r_dn, holomorphic=holomorphic_basis or source_mode, geminal_inv=geminal_inv),
         )
 
     # --- Jastrow blocks (channels actually present) ---
@@ -632,12 +603,6 @@ def _O_k(
 
 # Nuclear derivative of ln|Psi|. AO translation derivatives are scattered to
 # their home atoms; periodic image AOs are folded before that scatter.
-def _orb_pieces(orb_data: OrbitalData) -> tuple[AOs_base_data, jax.Array]:
-    if type(orb_data).__name__ == "MOs_data":
-        return orb_data.aos_data, jnp.asarray(orb_data._mo_coefficients_jnp)
-    return orb_data, jnp.eye(orb_data.num_ao)
-
-
 def _ao_grad_stack(aos_data: AOs_base_data, r_carts: jax.Array) -> jax.Array:
     gx, gy, gz = compute_AOs_grad(aos_data, r_carts)
     return jnp.stack([gx, gy, gz], axis=0)  # (3, num_ao, N)
@@ -747,47 +712,10 @@ def grad_J1_wrt_R(
     return jnp.asarray(jnp.einsum("ea,ead->ad", dterm_dr, grad_dR))
 
 
-def _j3_mo_to_bare_ao(j3_data: Jastrow_three_body_data) -> Jastrow_three_body_data:
-    """Return an EQUIVALENT bare-AO three-body Jastrow when the orbital leaf is MO-backed.
-
-    A polynomial J3 is bilinear in the orbital values with a symmetric coupling block ``M`` plus a
-    linear final column ``j1col`` (see ``Jastrow_three_body_data``). If the orbital is MO-backed
-    (``orbital = C @ AO``), the SAME J3 value/derivatives are reproduced by a bare-AO J3 on the
-    underlying AO leaf with the coupling folded through the MO coefficients::
-
-        square' = C.T @ square @ C,   j1col' = C.T @ j1col
-
-    -- exactly the identity ``Jastrow_three_body_data.to_cartesian`` uses for sphe->cart (with the
-    c2s matrix in place of ``C``). This lets the R/eps Pulay/stress machinery -- written for a bare
-    AO leaf (its home-atom scatter / sphe->cart / AO-derivative kernels are AO-rank) -- serve an
-    MO-backed J3 orbital without a dedicated MO kernel. No-op for a bare AO leaf (bit-identical)."""
-    orb = j3_data.orb_data
-    if type(orb).__name__ != "MOs_data":
-        return j3_data
-    C = jnp.asarray(orb._mo_coefficients_jnp)  # (num_mo, num_ao); traced-safe (jit bridge)
-    # A complex MO J3 is Re(C @ AO) at orbital rank.  Folding its real
-    # j_matrix through complex C would produce a complex AO-space matrix and
-    # does not preserve the per-orbital Re operation.
-    if jnp.issubdtype(C.dtype, jnp.complexfloating):
-        return j3_data
-    Jm = jnp.asarray(j3_data._j_matrix_jnp)  # (num_mo, num_mo + 1)
-    square_ao = C.T @ Jm[:, :-1] @ C  # (num_ao, num_ao) symmetric
-    j1_ao = C.T @ Jm[:, -1]  # (num_ao,)
-    j_ao = jnp.concatenate([square_ao, j1_ao[:, None]], axis=1)  # (num_ao, num_ao + 1)
-    return j3_data.replace(orb_data=orb.aos_data, j_matrix=j_ao)
-
-
-def _j3_orb_value(orb_data: OrbitalData, r: jax.Array) -> jax.Array:
-    """Re-projected J3 orbital values ``(num_orb, N)`` for ANY J3 leaf: MO-backed, bare cart/sphe
-    GTO / pgto, OR a bare composite (pgto(+)PW). ``Jastrow_three_body_data.compute_orb_api`` only
-    dispatches cart/sphe-GTO / MO leaves, so the bare-composite leaf produced by
-    ``_j3_mo_to_bare_ao`` (an MO-backed composite J3 folded to AO rank) needs this leaf-agnostic
-    forward (``compute_AOs`` handles every AO container, including composites)."""
+def _j3_orb_value(orb_data: AOs_base_data, r: jax.Array) -> jax.Array:
+    """Re-projected J3 AO values ``(num_ao, N)`` of the GTO/pGTO J3 leaf."""
     from jqmc.atomic_orbital import compute_AOs
-    from jqmc.molecular_orbital import compute_MOs
 
-    if type(orb_data).__name__ == "MOs_data":
-        return jnp.real(compute_MOs(orb_data, r))
     return jnp.real(compute_AOs(orb_data, r))
 
 
@@ -798,7 +726,6 @@ def grad_J3_wrt_R(
 ) -> jax.Array:
     from . import pgto_deriv
 
-    j3_data = _j3_mo_to_bare_ao(j3_data)  # MO-backed J3 -> equivalent bare-AO J3 (bit-identical value)
     A_up = _j3_orb_value(j3_data.orb_data, r_up)
     A_dn = _j3_orb_value(j3_data.orb_data, r_dn)
     n_up, n_dn = A_up.shape[1], A_dn.shape[1]
@@ -814,25 +741,14 @@ def grad_J3_wrt_R(
     aos = j3_data.orb_data
     leaves = pgto_deriv.orbital_leaves(aos)
     n_atom = jnp.asarray(leaves[0][0].structure_data.positions).shape[0]
-    mo_rank = type(aos).__name__ == "MOs_data"
     out = jnp.zeros((n_atom, 3))
-    # Per-AO-leaf translation identity (a composite descends to its children, exactly as the det
-    # force grad_lndet_wrt_R does): atom-centred GTO/pGTO children scatter -grad_r onto their home
-    # atoms; plane-wave / B-spline children carry NO nuclear dependence (dAO/dR = 0) -> skipped.
-    # A single bare leaf is one "child" with identity coupling -- bit-identical to the legacy path.
+    # Translation identity of the atom-centred GTO/pGTO J3 leaf: scatter -grad_r onto the home atoms.
     for coeff, r in ((gA_up, r_up), (gA_dn, r_dn)):
         off = 0
-        for leaf, C, kind in leaves:
+        for leaf, _C, _kind in leaves:
             n = int(leaf.num_ao)
-            if kind in ("pw", "bspline"):
-                off += n
-                continue
             dA = _ao_grad_stack(leaf, r)
-            if mo_rank:
-                coeff_leaf = jnp.asarray(C).T @ coeff
-                s = -jnp.real(jnp.einsum("ck,dck->dc", coeff_leaf, dA))
-            else:
-                s = -jnp.einsum("ck,dck->dc", jnp.real(coeff[off : off + n]), jnp.real(dA))
+            s = -jnp.einsum("ck,dck->dc", jnp.real(coeff[off : off + n]), jnp.real(dA))
             out = out + _scatter_atoms(s, _pgto_home_atom(leaf), n_atom)  # pgto folds to molecular rank
             off += n
     return out
@@ -948,9 +864,9 @@ def compute_grad_ln_Psi(
     if wrt == "c":
         # O_k is holomorphic and is not conjugated, so it is correct for a
         # complex-Bloch twist too. The basis
-        # block is Re-projected inside grad_ln_det_wrt_basis (default holomorphic=False -> real
-        # d ln|det|/d radial, matching the real d ln|Psi|/d radial oracle); only the ECP dV_nl/dc
-        # opts into the un-projected holomorphic basis O_k (via _O_k(holomorphic_basis=True)).
+        # block is Re-projected inside grad_ln_det_wrt_basis unless source_mode (the optimizer
+        # source keeps the complex d ln(det)/d radial) or the ECP dV_nl/dc
+        # (_O_k(holomorphic_basis=True)) asks for the un-projected holomorphic basis O_k.
         # Reuse the running Sherman-Morrison inverse so the optimization graph
         # does not lower a fresh SVD.
         return _O_k(hamiltonian_data, r_up, r_dn, geminal_inv=geminal_inv, mask=mask, source_mode=source_mode)
@@ -1044,7 +960,11 @@ def _dE_L_dc(
     if _j3_has_opt_basis(jd):  # J3-orbital radial basis-opt block (kinetic dT/dc; dV_bare/dc=0)
         from . import basis
 
-        g_jd = _set_j3_basis_grad(g_jd, jd, *basis.grad_T_wrt_J3_basis(gd, jd, r_up, r_dn, geminal_inv=geminal_inv))
+        g_jd = _set_j3_basis_grad(
+            g_jd,
+            jd,
+            *basis.grad_T_wrt_J3_basis(gd, jd, r_up, r_dn, geminal_inv=geminal_inv, source_mode=source_mode),
+        )
     if jd.jastrow_dtn_data is not None:  # DTN dT/dc (u/chi/f channels; eager)
         from . import dtn
 
@@ -1356,8 +1276,7 @@ _capability.SUPPORTED_AO_TYPES_JIT.update(
     }
 )
 # J3 radial basis gradients support real/complex Cartesian and spherical
-# GTO/pGTO leaves. MO wrappers and composites are handled by the capability
-# predicate without adding wrapper class names to this leaf set.
+# GTO/pGTO leaves (every J3 basis the J3 class accepts).
 _capability.SUPPORTED_J3_BASIS_OPT_AO.update(
     {
         "AOs_cart_gto_data",

@@ -2,8 +2,8 @@
 
 This is not a Rust parser. It masks comments and string/char literals (so a
 token inside a doc comment or a format string is never matched), then finds
-``fn`` items and their brace spans, ``#[test]`` units, PyO3 exports and
-route-selecting predicate shapes. Every finder returns source line numbers against
+``fn`` items and their brace spans, ``#[test]`` units, PyO3 exports and the
+definition of a reviewed predicate. Every finder returns source line numbers against
 the ORIGINAL text so diagnostics point at real lines. The counter readers return
 the symbols of the append-only route-counter arrays in ``gfmc.rs`` in index order.
 """
@@ -287,45 +287,24 @@ def python_exports(root: Path) -> list[tuple[str, str, int]]:
     return sorted(rows)
 
 
-_PREDICATE_FN = re.compile(r"\bfn\s+([a-z_][a-z0-9_]*)\s*(?:<[^>{]*>)?\s*\([^{;]*?\)\s*->\s*(bool|CandidateBasisClass)\b")
-_PREDICATE_FN_NAME = re.compile(r"(_ok|_ok_cell)$|^fast_")
-_PREDICATE_LET = re.compile(r"\blet\s+(?:mut\s+)?([a-z_][a-z0-9_]*(?:_ok|_fast))\s*(?::\s*bool\s*)?=")
-_BOOLEAN_SHAPE = re.compile(r"&&|\|\||is_some_and|map_or|!=|==|(?<![A-Za-z0-9_])!\s*[A-Za-z_(]|is_none\(\)|is_some\(\)")
+def predicate_defined(root: Path, relative: str, owner: str, name: str) -> bool:
+    """A reviewed predicate ``(relative, owner, name)`` is defined at its file and owner.
 
-
-def masked_route_predicates(relative: str, masked: str) -> list[tuple[str, str, str, int]]:
-    """Route-selecting predicate shapes in one masked Rust source.
-
-    The Rust analogue of the Python capability-gate shape
-    (tests/test_rs_kernel/test_no_capability_gates.py): (a) a ``fn`` returning
-    ``bool`` whose name ends in ``_ok`` / ``_ok_cell`` or starts with ``fast_``,
-    or any ``fn`` returning the ``CandidateBasisClass`` capability class;
-    (b) a ``let`` binding named ``*_ok`` / ``*_fast`` whose initializer is a
-    boolean expression (``&&``, ``||``, ``!``, comparisons, ``is_some_and``,
-    ``map_or``, ``is_none()``/``is_some()``). Rows are
-    ``(path, owner, name, line)``; ``owner`` is ``"fn"`` for (a) and the
-    enclosing function for (b).
+    With owner ``"fn"`` the file defines a function item ``name``; with any
+    other owner the function ``owner`` of the file holds a ``let`` binding of
+    ``name``.
     """
-    rows = []
-    fns = functions(masked)
-    for match in _PREDICATE_FN.finditer(masked):
-        name, returns = match.group(1), match.group(2)
-        if returns == "CandidateBasisClass" or _PREDICATE_FN_NAME.search(name):
-            rows.append((relative, "fn", name, _line(masked, match.start())))
-    for match in _PREDICATE_LET.finditer(masked):
-        end = masked.find(";", match.end())
-        initializer = masked[match.end() : end if end >= 0 else len(masked)]
-        if _BOOLEAN_SHAPE.search(initializer):
-            owner = enclosing_function(fns, match.start())
-            rows.append((relative, owner, match.group(1), _line(masked, match.start())))
-    return rows
-
-
-def route_predicates(root: Path) -> list[tuple[str, str, str, int]]:
-    rows = []
-    for relative, _text, masked in rust_files(root):
-        rows.extend(masked_route_predicates(relative, masked))
-    return rows
+    for path, _text, masked in rust_files(root):
+        if path != relative:
+            continue
+        fns = functions(masked)
+        if owner == "fn":
+            return any(fn.name == name for fn in fns)
+        return any(
+            enclosing_function(fns, match.start()) == owner
+            for match in re.finditer(rf"\blet\s+(?:mut\s+)?{re.escape(name)}\b", masked)
+        )
+    return False
 
 
 def _rust_counter_array_symbols(root: Path, function: str, prefix: str) -> list[str]:

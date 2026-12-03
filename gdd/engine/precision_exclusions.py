@@ -173,10 +173,6 @@ def exclusion_errors(rows: Any, catalog: dict, mixed_guarantees: set[str]) -> tu
             errors.append(f"{label}: precision N/A has no reason")
         if row.get("disposition") != "not-applicable":
             errors.append(f"{label}: precision exclusion is not typed not-applicable")
-        if row.get("kind") == "precision-independent-contract":
-            if row.get("mode") != "precision" or row.get("alternative_guarantee_refs"):
-                errors.append(f"{label}: malformed precision-independent N/A")
-            continue
         if row.get("kind") == EXTERNAL_FP64_FULL_ONLY_KIND:
             if (
                 row.get("guarantee_id") != EXTERNAL_FP64_FULL_ONLY_GUARANTEE

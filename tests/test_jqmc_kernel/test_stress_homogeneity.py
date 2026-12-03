@@ -124,6 +124,18 @@ def _basis():
 _BASIS_MILLERS, _BASIS_IS_SIN = _basis()
 
 
+def _orthonormal_mo(coefficients, cell):
+    """``coefficients`` normalized in the analytic overlap of the cos/sin basis over ``cell``.
+
+    The constant has norm^2 V over the cell and every cos or sin wave V/2, so a
+    one-MO set is orthonormal by construction after dividing by
+    ``sqrt(V sum_a w_a c_a^2)``.
+    """
+    weights = np.where(np.all(_BASIS_MILLERS == 0, axis=1), 1.0, 0.5)
+    volume = abs(float(np.linalg.det(cell)))
+    return coefficients / np.sqrt(volume * np.sum(weights * coefficients**2))
+
+
 def _structure_kwargs():
     return dict(pbc_flag=True, atomic_numbers=(1, 1), element_symbols=("H", "H"), atomic_labels=("H0", "H1"))
 
@@ -138,8 +150,8 @@ def build_hamiltonian(scale=1.0):
     determinant = SD_data.build(
         num_electron_up=1,
         num_electron_dn=1,
-        mos_up=MOs_data.build(aos_data=leaf, mo_coefficients=_C_UP),
-        mos_dn=MOs_data.build(aos_data=leaf, mo_coefficients=_C_DN),
+        mos_up=MOs_data.build(aos_data=leaf, mo_coefficients=_orthonormal_mo(_C_UP, cell)),
+        mos_dn=MOs_data.build(aos_data=leaf, mo_coefficients=_orthonormal_mo(_C_DN, cell)),
         time_reversal=False,
     )
     wavefunction = Wavefunction_data(
@@ -181,8 +193,8 @@ def _constructed_hamiltonian(base, F):
     determinant = SD_data(
         num_electron_up=1,
         num_electron_dn=1,
-        orb_data_up_spin=MOs_data(num_mo=1, mo_coefficients=_C_UP, aos_data=leaf),
-        orb_data_dn_spin=MOs_data(num_mo=1, mo_coefficients=_C_DN, aos_data=leaf),
+        orb_data_up_spin=MOs_data(num_mo=1, mo_coefficients=base_gem.orb_data_up_spin.mo_coefficients, aos_data=leaf),
+        orb_data_dn_spin=MOs_data(num_mo=1, mo_coefficients=base_gem.orb_data_dn_spin.mo_coefficients, aos_data=leaf),
         time_reversal=base_gem.time_reversal,
     )
     wavefunction = Wavefunction_data(geminal_data=determinant, jastrow_data=base.wavefunction_data.jastrow_data)

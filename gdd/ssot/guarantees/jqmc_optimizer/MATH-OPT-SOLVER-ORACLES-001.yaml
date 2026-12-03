@@ -12,7 +12,7 @@ required_evidence:
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_lm_real.py::test_full_lm_pencil_matches_independent_centered_real_oracle
     executable_checks:
-      d8-n-236:
+      pair-n-236:
         site: tests/test_jqmc_kernel/test_optimizer_lm_real.py::test_full_lm_pencil_matches_independent_centered_real_oracle#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -24,11 +24,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
-      d8-n-237:
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+      pair-n-237:
         site: tests/test_jqmc_kernel/test_optimizer_lm_real.py::test_full_lm_pencil_matches_independent_centered_real_oracle#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -40,13 +40,13 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_lm_real.py::test_coordinate_force_jackknife_matches_raw_delete_one_bin_oracle
     executable_checks:
-      d8-n-238:
+      pair-n-238:
         site: tests/test_jqmc_kernel/test_optimizer_lm_real.py::test_coordinate_force_jackknife_matches_raw_delete_one_bin_oracle#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -58,11 +58,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
-      d8-n-239:
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+      pair-n-239:
         site: tests/test_jqmc_kernel/test_optimizer_lm_real.py::test_coordinate_force_jackknife_matches_raw_delete_one_bin_oracle#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -74,13 +74,13 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_lm_real.py::test_real_lm_solver_matches_direct_generalized_eigenproblem
     executable_checks:
-      d8-n-240:
+      pair-n-240:
         site: tests/test_jqmc_kernel/test_optimizer_lm_real.py::test_real_lm_solver_matches_direct_generalized_eigenproblem#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -96,7 +96,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-LM-EIGENVECTOR-S-METRIC-UNITS-ZERO-001
-      d8-n-241:
+      pair-n-241:
         site: tests/test_jqmc_kernel/test_optimizer_lm_real.py::test_real_lm_solver_matches_direct_generalized_eigenproblem#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -108,11 +108,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
-      d8-n-242:
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+      pair-n-242:
         site: tests/test_jqmc_kernel/test_optimizer_lm_real.py::test_real_lm_solver_matches_direct_generalized_eigenproblem#comparison-3
         comparator: numpy.testing.assert_allclose
         actual:
@@ -124,13 +124,13 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_lm_real.py::test_reduced_precontracted_pencil_matches_explicit_full_congruence
     executable_checks:
-      d8-n-243:
+      pair-n-243:
         site: tests/test_jqmc_kernel/test_optimizer_lm_real.py::test_reduced_precontracted_pencil_matches_explicit_full_congruence#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -142,11 +142,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
-      d8-n-244:
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+      pair-n-244:
         site: tests/test_jqmc_kernel/test_optimizer_lm_real.py::test_reduced_precontracted_pencil_matches_explicit_full_congruence#comparison-3
         comparator: numpy.testing.assert_allclose
         actual:
@@ -158,11 +158,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
-      d8-n-245:
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+      pair-n-245:
         site: tests/test_jqmc_kernel/test_optimizer_lm_real.py::test_reduced_precontracted_pencil_matches_explicit_full_congruence#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -174,13 +174,13 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_lm_real.py::test_planb_sr_is_exact_world_sampler_block_diagonal_real_system
     executable_checks:
-      d8-n-246:
+      pair-n-246:
         site: tests/test_jqmc_kernel/test_optimizer_lm_real.py::test_planb_sr_is_exact_world_sampler_block_diagonal_real_system#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -192,13 +192,13 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_lm_real.py::test_sharded_chunk_cg_kernels_match_local_oracles_on_one_rank
     executable_checks:
-      d8-n-247:
+      pair-n-247:
         site: tests/test_jqmc_kernel/test_optimizer_lm_real.py::test_sharded_chunk_cg_kernels_match_local_oracles_on_one_rank#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -214,7 +214,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-      d8-n-248:
+      pair-n-248:
         site: tests/test_jqmc_kernel/test_optimizer_lm_real.py::test_sharded_chunk_cg_kernels_match_local_oracles_on_one_rank#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -232,7 +232,7 @@ required_evidence:
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_sr_wide_real.py::test_gamma_all_real_matches_frozen_pre_c9_normalized_reference
     executable_checks:
-      d8-n-249:
+      pair-n-249:
         site: tests/test_jqmc_kernel/test_optimizer_sr_wide_real.py::test_gamma_all_real_matches_frozen_pre_c9_normalized_reference#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -244,10 +244,10 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-C9-GAMMA-SR-UPDATE-R-C9-GAMMA-SR-UPDATE-001
+            pair: TOL-PAIR-GAMMA-SR-UPDATE-R-GAMMA-SR-UPDATE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-C9-GAMMA-SR-UPDATE-R-C9-GAMMA-SR-UPDATE-001
+            pair: TOL-PAIR-GAMMA-SR-UPDATE-R-GAMMA-SR-UPDATE-001
         iterations:
           variable: comparison_iteration
           required_values:
@@ -256,8 +256,9 @@ required_evidence:
           - '2'
           - '3'
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_sr_wide_real.py::test_wide_real_cpu_mpi_matches_redundant_dense_global_oracle
+    required_execution_profiles: [{name: mpi, world_size: 2}]
     executable_checks:
-      d8-n-250:
+      pair-n-250:
         site: tests/test_jqmc_kernel/test_optimizer_sr_wide_real.py::test_wide_real_cpu_mpi_matches_redundant_dense_global_oracle#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -269,10 +270,10 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-C9-GAMMA-SR-UPDATE-R-C9-GAMMA-SR-UPDATE-001
+            pair: TOL-PAIR-GAMMA-SR-UPDATE-R-GAMMA-SR-UPDATE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-C9-GAMMA-SR-UPDATE-R-C9-GAMMA-SR-UPDATE-001
+            pair: TOL-PAIR-GAMMA-SR-UPDATE-R-GAMMA-SR-UPDATE-001
         iterations:
           variable: comparison_iteration
           required_values:
@@ -281,8 +282,9 @@ required_evidence:
           - '2'
           - '3'
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_sr_tall_real_mpi.py::test_two_rank_sharded_tall_chunk_cg_matches_global_dense_oracle
+    required_execution_profiles: [{name: mpi, world_size: 2}]
     executable_checks:
-      d8-n-251:
+      pair-n-251:
         site: tests/test_jqmc_kernel/test_optimizer_sr_tall_real_mpi.py::test_two_rank_sharded_tall_chunk_cg_matches_global_dense_oracle#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -294,13 +296,14 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-LOOSE-R-C9-GAMMA-SR-UPDATE-001
+            pair: TOL-PAIR-PYTHON-FP64-LOOSE-R-GAMMA-SR-UPDATE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-LOOSE-R-C9-GAMMA-SR-UPDATE-001
+            pair: TOL-PAIR-PYTHON-FP64-LOOSE-R-GAMMA-SR-UPDATE-001
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_sr_tall_real_mpi.py::test_unequal_count_two_rank_cpu_and_device_match_valid_dense_oracle
+    required_execution_profiles: [{name: mpi, world_size: 2}]
     executable_checks:
-      d8-n-252:
+      pair-n-252:
         site: tests/test_jqmc_kernel/test_optimizer_sr_tall_real_mpi.py::test_unequal_count_two_rank_cpu_and_device_match_valid_dense_oracle#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -312,10 +315,10 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-C9-GAMMA-SR-UPDATE-R-C9-GAMMA-SR-UPDATE-001
+            pair: TOL-PAIR-GAMMA-SR-UPDATE-R-GAMMA-SR-UPDATE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-C9-GAMMA-SR-UPDATE-R-C9-GAMMA-SR-UPDATE-001
+            pair: TOL-PAIR-GAMMA-SR-UPDATE-R-GAMMA-SR-UPDATE-001
         iterations:
           variable: comparison_iteration
           required_values:
@@ -331,7 +334,7 @@ required_evidence:
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_lm_real.py::test_centered_lm_builder_and_update_are_invariant_to_reference_shift
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_lm_real.py::test_complete_plain_sr_target_encodes_one_real_coordinate_update
     executable_checks:
-      d8-n-253:
+      pair-n-253:
         site: tests/test_jqmc_kernel/test_optimizer_lm_real.py::test_complete_plain_sr_target_encodes_one_real_coordinate_update#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -343,13 +346,13 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_lm_real.py::test_complete_asr_target_scales_depreconditioned_sr_direction
     executable_checks:
-      d8-n-254:
+      pair-n-254:
         site: tests/test_jqmc_kernel/test_optimizer_lm_real.py::test_complete_asr_target_scales_depreconditioned_sr_direction#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -361,9 +364,9 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-LOOSE-001
   - pytest_node: tests/test_jqmc_kernel/test_jqmc_mcmc.py::TestSolveLinearMethod::test_epsilon_cutoff
   - pytest_node: tests/test_jqmc_kernel/test_jqmc_mcmc.py::TestSolveLinearMethod::test_all_diag_S_zero

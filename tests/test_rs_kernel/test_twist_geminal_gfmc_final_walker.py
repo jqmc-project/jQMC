@@ -100,7 +100,7 @@ def _run(driver, hamiltonian, rust, counts):
 
 
 @pytest.mark.light
-@pytest.mark.parametrize("backend", ["xla", "rust"])
+@pytest.mark.parametrize("backend", ["rust"])
 @pytest.mark.parametrize("driver", ["n", "t"])
 @pytest.mark.parametrize("case", _CASES)
 def test_twist_geminal_gfmc_final_walker_matches_independent_recompute(case, driver, backend):

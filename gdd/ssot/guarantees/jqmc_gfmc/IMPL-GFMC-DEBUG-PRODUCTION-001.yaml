@@ -20,7 +20,7 @@ required_evidence:
   - pytest_node: tests/test_jqmc_kernel/test_jqmc_gfmc.py::TestGFMCTau::test_jqmc_gfmc_t
   - pytest_node: tests/test_jqmc_kernel/test_jqmc_gfmc.py::test_mixed_xla_gfmc_t_debug_equals_production_in_well_conditioned_domain
     executable_checks:
-      d8-n-181:
+      pair-n-181:
         site: tests/test_jqmc_kernel/test_jqmc_gfmc.py::test_mixed_xla_gfmc_t_debug_equals_production_in_well_conditioned_domain#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -33,7 +33,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-MEDIUM-ZERO-001
-      d8-n-182:
+      pair-n-182:
         site: tests/test_jqmc_kernel/test_jqmc_gfmc.py::test_mixed_xla_gfmc_t_debug_equals_production_in_well_conditioned_domain#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -258,6 +258,17 @@ required_evidence:
             - det_eval
             - coulomb
             - wf_kinetic
+  - pytest_node: tests/test_jqmc_kernel/test_jqmc_gfmc.py::test_reference_inverse_keeps_fresh_inverse_derivatives_well_conditioned
+    required_precision_modes:
+    - full
+    - mixed
+    required_parameter_cases:
+    - {}
+  - pytest_node: tests/test_jqmc_kernel/test_jqmc_gfmc.py::test_reference_inverse_keeps_fresh_inverse_derivatives_near_node
+    required_precision_modes:
+    - full
+    required_parameter_cases:
+    - delta: 0.0001
 - verdict_method: VM-IMPL-GFMC-SAME-INPUT-001
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_jqmc_gfmc.py::TestGFMCBra::test_jqmc_gfmc_n

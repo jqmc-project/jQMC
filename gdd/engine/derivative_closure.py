@@ -58,7 +58,7 @@ MIXED_GUARANTEE_ID = "NUM-DERIV-MIXED-001"
 XLA_GUARANTEE_PREFIX = "MATH-DERIV-"
 # Evidence lane -> precision of its XLA/Rust universe.
 XLA_LANES = {"xla-full": "full", "mixed": "mixed"}
-RUST_LANES = {"rust-full": "full", "rust-mixed": "mixed"}
+RUST_LANES = {"rust-full": "full"}
 DERIVATIVE_LANES = (*XLA_LANES, *RUST_LANES)
 
 
@@ -146,10 +146,9 @@ def mixed_route_ids() -> set[str]:
 # Issue 789: the exact per-lane derivative universes are pinned. A contract edit
 # that changes a universe must update this pin in the same reviewed change.
 PINNED_UNIVERSE_SHA256 = {
-    "xla-full": "eb8f7e989fc3447d54ef6388921d1874721453296d2e113f0934f87100fda3d1",
-    "mixed": "e5190a58a18c0b7c31056fe3358ee565a996d08ffa27570677cec90e247b4b44",
-    "rust-full": "0bdcd6d14b8d02bf3fbd071fd4ad8d2e9414429860bf7e5689f08fc1026317b5",
-    "rust-mixed": "0bdcd6d14b8d02bf3fbd071fd4ad8d2e9414429860bf7e5689f08fc1026317b5",
+    "xla-full": "2f13ce69e86a7962c02567cb6ff66745671435bf4ce3ef47721e5e5e733f5aed",
+    "mixed": "72bdf6eb6d845cd01fe6445b62edd30e0a3f7d1d858699b9d510afd3c307481d",
+    "rust-full": "720f797f39064bede3311a9eee2e6586ca6d4269894b46405222844f39e9c22d",
 }
 
 
@@ -260,7 +259,7 @@ def classify(record: dict) -> tuple[str, str] | None:
 
     XLA: lane xla-full or mixed and a MATH-DERIV-* guarantee (any record kind);
     FD: lane xla-full and the FD guarantee; MIXED: lane mixed and the MIXED
-    guarantee; Rust: lane rust-full or rust-mixed and a rust-fragment record,
+    guarantee; Rust: lane rust-full and a rust-fragment record,
     keyed ``upstream::component``. Any other receipt is validated but closes
     nothing, exactly as in the aggregator.
     """

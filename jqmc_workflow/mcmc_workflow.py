@@ -39,9 +39,8 @@ with ``jqmc-tool mcmc compute-energy`` to extract the VMC energy +/- error.
 
 import glob
 import os
-import re
 import shutil
-import subprocess
+import subprocess  # noqa: F401 (tests patch subprocess.run via this module; jqmc-tool runs in _EstimatorWorkflow)
 import time
 from logging import getLogger
 
@@ -49,28 +48,25 @@ from ._error_estimator import (
     _format_duration,
     estimate_additional_steps,
     estimate_required_steps,
-    parse_net_time,
     read_accumulated_measurement_steps,
 )
 from ._input_generator import generate_input_toml, resolve_with_defaults
 from ._job import get_num_mpi, load_queue_data
-from .forces_parser import parse_force_table, parse_pressure_table, parse_stress_table
+from .output_parser import finished_runs, job_run, net_time_sec
 from .state import (
     CompletionStatus,
     WorkflowStatus,
-    get_estimation,
     get_job_by_step,
     read_state,
     reconcile_fetched_jobs_recursive,
-    set_estimation,
     validate_completion,
 )
-from .workflow import Workflow
+from .workflow import _EstimatorWorkflow, reject_per_rank_verbosity
 
 logger = getLogger("jqmc-workflow").getChild(__name__)
 
 
-class MCMC_Workflow(Workflow):
+class MCMC_Workflow(_EstimatorWorkflow):
     """MCMC (VMC production-run / sampling) workflow.
 
     Generates a ``job_type=mcmc`` input TOML, submits ``jqmc`` on a
@@ -90,7 +86,8 @@ class MCMC_Workflow(Workflow):
        with the estimated step count.  After each run, the checkpoint
        is post-processed; if the error is at or below ``target_error``
        the loop terminates.  At most ``max_continuation`` production
-       runs are attempted.
+       runs are attempted.  The target counts as met when the error is
+       within 5 % of ``target_error`` (``error <= 1.05 * target_error``).
 
     **Fixed-step mode** (``num_mcmc_steps`` is set):
 
@@ -126,8 +123,8 @@ class MCMC_Workflow(Workflow):
         compute_stress (bool, optional):
             Compute the symmetric stress tensor (Ha/bohr^3) and the
             diagonal pressure; periodic systems only.  When true, the
-            ``stress`` / ``pressure`` tables are parsed from the ``jqmc``
-            output into ``output_values``.  Default from ``jqmc_miscs``.
+            ``stress`` / ``pressure`` tables are read from the ``jqmc``
+            run in ``jqmc_output.jsonl`` into ``output_values``.  Default from ``jqmc_miscs``.
         use_swct (bool, optional):
             Apply Space Warp Coordinate Transformation (SWCT) to atomic forces.
             Default is True for MCMC.
@@ -136,7 +133,10 @@ class MCMC_Workflow(Workflow):
         mcmc_seed (int, optional):
             Random seed for MCMC.  Default from ``jqmc_miscs``.
         verbosity (str, optional):
-            Verbosity level.  Default from ``jqmc_miscs``.
+            Verbosity level.  Default from ``jqmc_miscs``.  The per-rank
+            verbosities ``mpi-low``, ``mpi-high`` and ``mpi-devel`` raise
+            ``ValueError``: they print only per-rank log files, which the
+            workflows do not fetch.
         poll_interval (int):
             Seconds between job-status polls, and between
             submission attempts while the queue's ``max_job_submit`` is reached.
@@ -162,9 +162,9 @@ class MCMC_Workflow(Workflow):
             Maximum number of production runs after the pilot.
         cleanup_patterns (list[str], optional):
             Glob patterns for files to delete after successful completion
-            (e.g. ``["restart.h5", "hamiltonian_opt*.h5"]``).  Local files
-            are always removed; remote files are removed only when the
-            workflow targets a remote machine.  Default *None* (no cleanup).
+            (e.g. ``["restart.h5", "hamiltonian_data_opt_step_*.h5"]``).
+            Local files are always removed; remote files are removed only
+            when the workflow targets a remote machine.  Default *None* (no cleanup).
         precision_mode (str):
             Precision mode written to the ``[precision]`` section
             (``mode``) of the generated TOML: ``"full"`` (all float64) or
@@ -233,8 +233,9 @@ class MCMC_Workflow(Workflow):
             Estimated total measurement steps (automatic mode).
 
     Notes:
-        * The pilot run is skipped on re-entrance if an estimation already
-          exists in ``workflow_state.toml``.
+        * The pilot estimate is recomputed on every launch, including a
+          re-entrance; it is not stored in ``workflow_state.toml``.  A pilot
+          job already fetched in ``_pilot/`` is not submitted again.
         * Continuation runs restart from the most recent ``.h5``
           checkpoint file.
 
@@ -242,6 +243,19 @@ class MCMC_Workflow(Workflow):
         VMC_Workflow : Wavefunction optimisation (job_type=vmc).
         LRDMC_Workflow : Diffusion Monte Carlo (job_type=lrdmc-bra / lrdmc-tau).
     """
+
+    #: The target counts as met when ``energy_error <= TARGET_ERROR_TOLERANCE * target_error``.
+    TARGET_ERROR_TOLERANCE = 1.05
+
+    _tool_subcommand = "mcmc"
+    _restart_chk_patterns = ("restart.h5", "mcmc.h5", "*.h5")
+
+    def _estimator_options(self) -> tuple[tuple[str, int], ...]:
+        """``jqmc-tool mcmc`` binning options (see :meth:`_EstimatorWorkflow._estimator_options`)."""
+        return (
+            ("-b", self.num_mcmc_bin_blocks),
+            ("-w", self.num_mcmc_warmup_steps),
+        )
 
     def __init__(
         self,
@@ -318,6 +332,7 @@ class MCMC_Workflow(Workflow):
         # [control] section
         self.mcmc_seed = mcmc_seed
         self.verbosity = verbosity
+        reject_per_rank_verbosity(verbosity)
         # workflow
         self.poll_interval = poll_interval
         self.target_error = target_error
@@ -326,6 +341,8 @@ class MCMC_Workflow(Workflow):
         self.num_mcmc_steps = num_mcmc_steps
         self.pilot_steps = pilot_steps
         self.pilot_queue_label = pilot_queue_label or queue_label
+        # The pilot of the current launch (set by the pilot estimate).
+        self._pilot_run = None
         self.max_continuation = max_continuation
         # [precision] section
         self.precision_mode = precision_mode
@@ -451,7 +468,7 @@ class MCMC_Workflow(Workflow):
         :meth:`_launch_auto` after exhausting ``max_continuation`` without
         meeting ``target_error``.  When the user raises ``max_continuation``
         (or tightens ``target_error``) and relaunches, the recorded
-        ``[result].energy_error`` will still exceed ``target_error*1.05``
+        ``[result].energy_error`` will still exceed ``target_error * TARGET_ERROR_TOLERANCE``
         and this method returns True so ``Container`` bypasses its
         short-circuit and re-enters the production loop.
 
@@ -464,7 +481,7 @@ class MCMC_Workflow(Workflow):
         err = result.get("energy_error")
         if err is None:
             return False
-        return err > self.target_error * 1.05
+        return err > self.target_error * self.TARGET_ERROR_TOLERANCE
 
     async def run(self) -> tuple:
         """Run the MCMC workflow.
@@ -477,8 +494,8 @@ class MCMC_Workflow(Workflow):
         **Automatic mode** (``num_mcmc_steps`` is *None*, default):
 
         1. Pilot run in ``_pilot/`` subdirectory estimates required steps
-           (skipped on continuation).  May use a different queue from
-           production (``pilot_queue_label``).
+           (the estimate is recomputed on every launch).  May use a
+           different queue from production (``pilot_queue_label``).
         2. Production runs (``_1``, ``_2``, ...) start from scratch and
            accumulate statistics until ``target_error`` is achieved or
            ``max_continuation`` is reached.
@@ -487,7 +504,7 @@ class MCMC_Workflow(Workflow):
         _wd = self.project_dir
 
         # Reconcile any orphaned "submitted"/"completed" job records whose
-        # output file already landed locally with a "Program ends" marker
+        # jqmc_output.jsonl run already landed locally with an end record
         # (e.g. workflow killed between job completion and fetch-finalize).
         # Walks the pilot subdirectory (``_pilot/``) too, since it carries
         # its own state file.  Without this, Phase A would break out at
@@ -617,29 +634,11 @@ class MCMC_Workflow(Workflow):
                     self._record_mpc_correction(dE_mpc, dE_mpc_error)
                     if dE_mpc is not None:
                         logger.info(f"  MPC correction: dE_MPC = {dE_mpc} +- {dE_mpc_error} Ha")
-                    if self.atomic_force:
-                        forces = self._compute_force(restart_chk, work_dir=_wd, output_file=output_i)
-                        if forces is not None:
-                            self.output_values["forces"] = forces
-                    if self.compute_stress:
-                        stress, pressure = self._compute_stress(work_dir=_wd, output_file=output_i)
-                        if stress is not None:
-                            self.output_values["stress"] = stress
-                        if pressure is not None:
-                            self.output_values["pressure"] = pressure
-                    set_estimation(
-                        _wd,
-                        last_energy=energy,
-                        last_energy_error=error,
-                        last_dE_mpc=dE_mpc,
-                        last_dE_mpc_error=dE_mpc_error,
-                        last_num_mcmc_bin_blocks=self.num_mcmc_bin_blocks,
-                        last_num_mcmc_warmup_steps=self.num_mcmc_warmup_steps,
-                    )
+                    self._update_force_and_stress(restart_chk, work_dir=_wd, input_file=input_i)
 
             # -- Abnormal-termination guard (single source of truth) --
             # Fixed-step mode has no convergence criterion, so only the
-            # Program-ends / non-finite-energy / missing-energy checks are
+            # run-ended / non-finite-energy / missing-energy checks are
             # active here.
             vstatus, vmsg = validate_completion(_wd, self.output_values, require_energy=True)
             if vstatus == CompletionStatus.FAILED:
@@ -649,7 +648,7 @@ class MCMC_Workflow(Workflow):
                 break
 
         # -- Final energy computation -----------------------------
-        last_output = step_files[last_run][1] if last_run in step_files else None
+        last_input = step_files[last_run][0] if last_run in step_files else None
         restart_chk = self._find_restart_chk(_wd)
         if restart_chk:
             energy, error, dE_mpc, dE_mpc_error = self._compute_energy(restart_chk, work_dir=_wd, with_mpc=True)
@@ -658,25 +657,7 @@ class MCMC_Workflow(Workflow):
                 self.output_values["energy_error"] = error
                 self.output_values["restart_chk"] = restart_chk
                 self._record_mpc_correction(dE_mpc, dE_mpc_error)
-                if self.atomic_force:
-                    forces = self._compute_force(restart_chk, work_dir=_wd, output_file=last_output)
-                    if forces is not None:
-                        self.output_values["forces"] = forces
-                if self.compute_stress:
-                    stress, pressure = self._compute_stress(work_dir=_wd, output_file=last_output)
-                    if stress is not None:
-                        self.output_values["stress"] = stress
-                    if pressure is not None:
-                        self.output_values["pressure"] = pressure
-                set_estimation(
-                    _wd,
-                    last_energy=energy,
-                    last_energy_error=error,
-                    last_dE_mpc=dE_mpc,
-                    last_dE_mpc_error=dE_mpc_error,
-                    last_num_mcmc_bin_blocks=self.num_mcmc_bin_blocks,
-                    last_num_mcmc_warmup_steps=self.num_mcmc_warmup_steps,
-                )
+                self._update_force_and_stress(restart_chk, work_dir=_wd, input_file=last_input)
 
         # -- Collect outputs ---------------------------------------
         chk_files = sorted(os.path.basename(f) for f in glob.glob(os.path.join(_wd, "*.h5")))
@@ -688,179 +669,104 @@ class MCMC_Workflow(Workflow):
             self.status = WorkflowStatus.COMPLETED
         return self.status, self.output_files, self.output_values
 
+    async def _estimate_steps_from_pilot(self, _wd) -> int:
+        """Run the pilot in ``_pilot/`` and return the estimated production steps.
+
+        Called on every launch: the estimate is computed with the current
+        ``target_error``, warm-up, bin blocks, production queue and walkers, and is
+        not stored for a later launch.  A pilot job an earlier launch submitted is
+        not submitted again; its checkpoint is evaluated again, and its own walkers
+        per process and MPI process count are used, not the current ``pilot_steps``
+        or ``pilot_queue_label`` (:meth:`Workflow._run_pilot`).  The pilot
+        measurement steps are those of its checkpoint (step counter minus warm-up,
+        :meth:`_checkpoint_measurement_steps`), also when it stopped at
+        ``max_time`` before its planned steps.
+        """
+        # -- Run pilot in a subdirectory -----------------------
+        pilot_dir = os.path.join(_wd, "_pilot")
+        os.makedirs(pilot_dir, exist_ok=True)
+
+        # Symlink hamiltonian file into pilot dir
+        h5_src = os.path.join(_wd, self.hamiltonian_file)
+        h5_dst = os.path.join(pilot_dir, self.hamiltonian_file)
+        if os.path.isfile(h5_src) and not os.path.exists(h5_dst):
+            try:
+                os.symlink(h5_src, h5_dst)
+            except OSError:
+                # Filesystems without symlink support (EOPNOTSUPP): copy.
+                shutil.copy(h5_src, h5_dst)
+
+        logger.info("")
+        logger.info("-- MCMC pilot estimation " + "-" * 26)
+        pilot = await self._run_pilot(
+            pilot_dir,
+            "mcmc",
+            lambda path: self._generate_input(self.pilot_steps, path),
+            lambda _parameters: self._checkpoint_measurement_steps(pilot_dir),
+        )
+        self._pilot_run = pilot
+
+        restart_chk = self._find_restart_chk(pilot_dir)
+        if not restart_chk:
+            raise RuntimeError("No checkpoint found after pilot run. Cannot estimate required steps.")
+
+        _, pilot_error = self._compute_energy(restart_chk, work_dir=pilot_dir)
+        if pilot_error is None:
+            raise RuntimeError("Could not parse energy error from pilot run.")
+
+        # Walker ratio: the pilot's own walker population over the production one
+        prod_mpi = get_num_mpi(load_queue_data(self.server_machine_name, self.queue_label))
+        prod_walkers = resolve_with_defaults("control", {"number_of_walkers": self.number_of_walkers})["number_of_walkers"]
+        walker_ratio = (pilot.num_mpi * pilot.num_walkers) / (prod_mpi * prod_walkers)
+
+        estimated_steps = estimate_required_steps(
+            pilot.measurement_steps,
+            pilot_error,
+            self.target_error,
+            walker_ratio=walker_ratio,
+            min_steps=self.num_mcmc_bin_blocks,
+        )
+        # Add warmup back: production also discards warmup steps
+        estimated_steps += self.num_mcmc_warmup_steps
+
+        # Time estimate: only Net time scales with step count
+        pilot_wall_sec = pilot.wall_sec
+        # Steps the pilot completed (its checkpoint counter), which its net time covers
+        pilot_completed_steps = pilot.measurement_steps + self.num_mcmc_warmup_steps
+        step_ratio = estimated_steps / pilot_completed_steps
+        net_pilot_sec = net_time_sec(job_run(pilot_dir, pilot.input_file))
+        if net_pilot_sec is not None and net_pilot_sec > 0:
+            overhead_sec = pilot_wall_sec - net_pilot_sec
+            est_prod_sec = overhead_sec + net_pilot_sec * step_ratio
+        else:
+            est_prod_sec = pilot_wall_sec * step_ratio
+        logger.info("")
+        logger.info("-- MCMC Step Estimation Summary " + "-" * 18)
+        logger.info(
+            f"  pilot input       = {pilot.input_file}\n"
+            f"  pilot steps       = {pilot.num_steps}\n"
+            f"  completed steps   = {pilot_completed_steps}\n"
+            f"  measurement steps = {pilot.measurement_steps}\n"
+            f"  warmup steps      = {self.num_mcmc_warmup_steps}\n"
+            f"  pilot error       = {pilot_error:.6g} Ha\n"
+            f"  target error      = {self.target_error:.6g} Ha\n"
+            f"  pilot walkers     = {pilot.num_walkers} x {pilot.num_mpi} MPI procs\n"
+            f"  prod. walkers     = {prod_walkers} x {prod_mpi} MPI procs\n"
+            f"  walker ratio      = {walker_ratio:.4g}\n"
+            f"  estimated steps   = {estimated_steps}\n"
+            f"  pilot wall time   = {_format_duration(pilot_wall_sec)}\n"
+            f"  pilot net time    = "
+            f"{_format_duration(net_pilot_sec) if net_pilot_sec else 'N/A'}\n"
+            f"  est. prod. time   = {_format_duration(est_prod_sec)}"
+        )
+        logger.info("-" * 50)
+
+        return estimated_steps
+
     async def _launch_auto(self, _wd):
         """Automatic mode: pilot + target_error convergence."""
-        # -- Pilot estimation (skip on continuation) ---------------
-        estimation = get_estimation(_wd)
-
-        if estimation.get("estimated_steps") is not None:
-            estimated_steps = int(estimation["estimated_steps"])
-            logger.info(f"Estimation already done (continuation): estimated_steps={estimated_steps}. Skipping pilot.")
-        else:
-            # -- Run pilot in a subdirectory -----------------------
-            pilot_dir = os.path.join(_wd, "_pilot")
-            os.makedirs(pilot_dir, exist_ok=True)
-
-            # Symlink hamiltonian file into pilot dir
-            h5_src = os.path.join(_wd, self.hamiltonian_file)
-            h5_dst = os.path.join(pilot_dir, self.hamiltonian_file)
-            if os.path.isfile(h5_src) and not os.path.exists(h5_dst):
-                try:
-                    os.symlink(h5_src, h5_dst)
-                except OSError:
-                    # Filesystems without symlink support (EOPNOTSUPP): copy.
-                    shutil.copy(h5_src, h5_dst)
-
-            recorded_0 = get_job_by_step(pilot_dir, 0)
-            status_0 = recorded_0.get("status")
-            if status_0 in ("fetched", "submitted", "completed"):
-                input_0 = recorded_0["input_file"]
-                output_0 = recorded_0["output_file"]
-                run_id_0 = recorded_0.get("run_id", "")
-                if status_0 == "fetched":
-                    logger.info(f"  {input_0}: already fetched. Skipping pilot.")
-                else:
-                    logger.info(f"  {input_0}: already {status_0}. Resuming...")
-            else:
-                run_id_0 = self._new_run_id()
-                input_0 = self._input_filename(0, run_id_0)
-                output_0 = self._output_filename(0, run_id_0)
-                self._generate_input(self.pilot_steps, os.path.join(pilot_dir, input_0))
-            logger.info("")
-            logger.info("-- MCMC pilot estimation " + "-" * 26)
-            logger.info(f"  {input_0}: {self.pilot_steps} steps (queue: {self.pilot_queue_label})")
-
-            pilot_t0 = time.monotonic()
-            await self._submit_and_wait(
-                input_0, output_0, work_dir=pilot_dir, queue_label=self.pilot_queue_label, step=0, run_id=run_id_0
-            )
-            pilot_wall_sec = time.monotonic() - pilot_t0
-
-            restart_chk = self._find_restart_chk(pilot_dir)
-            if not restart_chk:
-                raise RuntimeError("No checkpoint found after pilot run. Cannot estimate required steps.")
-
-            _, pilot_error = self._compute_energy(restart_chk, work_dir=pilot_dir)
-            if pilot_error is None:
-                raise RuntimeError("Could not parse energy error from pilot run.")
-
-            # Walker ratio: pilot queue may have different MPI count
-            pilot_qd = load_queue_data(self.server_machine_name, self.pilot_queue_label)
-            prod_qd = load_queue_data(self.server_machine_name, self.queue_label)
-            pilot_mpi = get_num_mpi(pilot_qd)
-            prod_mpi = get_num_mpi(prod_qd)
-            walker_ratio = pilot_mpi / prod_mpi
-
-            estimated_steps = estimate_required_steps(
-                self.pilot_steps - self.num_mcmc_warmup_steps,
-                pilot_error,
-                self.target_error,
-                walker_ratio=walker_ratio,
-                min_steps=self.num_mcmc_bin_blocks,
-            )
-            # Add warmup back: production also discards warmup steps
-            estimated_steps += self.num_mcmc_warmup_steps
-
-            # Time estimate: only Net time scales with step count
-            step_ratio = estimated_steps / self.pilot_steps if self.pilot_steps > 0 else 0
-            pilot_output_path = os.path.join(pilot_dir, output_0)
-            net_pilot_sec = parse_net_time(pilot_output_path)
-            if net_pilot_sec is not None and net_pilot_sec > 0:
-                overhead_sec = pilot_wall_sec - net_pilot_sec
-                est_prod_sec = overhead_sec + net_pilot_sec * step_ratio
-            else:
-                est_prod_sec = pilot_wall_sec * step_ratio
-            logger.info("")
-            logger.info("-- MCMC Step Estimation Summary " + "-" * 18)
-            logger.info(
-                f"  pilot steps       = {self.pilot_steps}\n"
-                f"  warmup steps      = {self.num_mcmc_warmup_steps}\n"
-                f"  pilot error       = {pilot_error:.6g} Ha\n"
-                f"  target error      = {self.target_error:.6g} Ha\n"
-                f"  pilot MPI procs   = {pilot_mpi}\n"
-                f"  prod. MPI procs   = {prod_mpi}\n"
-                f"  walker ratio      = {walker_ratio:.4g}\n"
-                f"  estimated steps   = {estimated_steps}\n"
-                f"  pilot wall time   = {_format_duration(pilot_wall_sec)}\n"
-                f"  pilot net time    = "
-                f"{_format_duration(net_pilot_sec) if net_pilot_sec else 'N/A'}\n"
-                f"  est. prod. time   = {_format_duration(est_prod_sec)}"
-            )
-            logger.info("-" * 50)
-
-            # Save estimation to main working directory
-            set_estimation(
-                _wd,
-                pilot_steps=self.pilot_steps,
-                pilot_error=pilot_error,
-                target_error=self.target_error,
-                estimated_steps=estimated_steps,
-                pilot_queue_label=self.pilot_queue_label,
-                walker_ratio=walker_ratio,
-                pilot_wall_sec=pilot_wall_sec,
-                net_pilot_sec=net_pilot_sec or 0,
-            )
-
-        # -- Re-compute energy if post-processing parameters changed --
-        _postproc_changed = (
-            estimation.get("last_num_mcmc_bin_blocks") != self.num_mcmc_bin_blocks
-            or estimation.get("last_num_mcmc_warmup_steps") != self.num_mcmc_warmup_steps
-        )
-        if _postproc_changed and estimation.get("last_energy") is not None:
-            logger.info(
-                "  Post-processing parameters changed "
-                f"(bin_blocks: {estimation.get('last_num_mcmc_bin_blocks')}"
-                f" -> {self.num_mcmc_bin_blocks}, "
-                f"warmup: {estimation.get('last_num_mcmc_warmup_steps')}"
-                f" -> {self.num_mcmc_warmup_steps}); "
-                "re-computing energy."
-            )
-            restart_chk = self._find_restart_chk(_wd)
-            if restart_chk:
-                energy, error, dE_mpc, dE_mpc_error = self._compute_energy(restart_chk, work_dir=_wd, with_mpc=True)
-                if energy is not None:
-                    set_estimation(
-                        _wd,
-                        last_energy=energy,
-                        last_energy_error=error,
-                        last_dE_mpc=dE_mpc,
-                        last_dE_mpc_error=dE_mpc_error,
-                        last_num_mcmc_bin_blocks=self.num_mcmc_bin_blocks,
-                        last_num_mcmc_warmup_steps=self.num_mcmc_warmup_steps,
-                    )
-                    estimation = get_estimation(_wd)
-
-        # -- Early exit if target already met ----------------------
-        cached_energy = estimation.get("last_energy")
-        cached_error = estimation.get("last_energy_error")
-        if cached_energy is not None and cached_error is not None:
-            if cached_error <= self.target_error * 1.05:
-                restart_chk = self._find_restart_chk(_wd)
-                logger.info(
-                    f"  Target already achieved (cached): {cached_error:.6g} <= {self.target_error * 1.05:.6g} Ha (target*1.05)"
-                )
-                self.output_values.update(
-                    energy=cached_energy,
-                    energy_error=cached_error,
-                    restart_chk=restart_chk or "",
-                    estimated_steps=estimated_steps,
-                )
-                # Cached correction, written by the same set_estimation
-                # call as cached_energy (absent for a non-MPC run).
-                self._record_mpc_correction(estimation.get("last_dE_mpc"), estimation.get("last_dE_mpc_error"))
-                if self.atomic_force and restart_chk:
-                    forces = self._compute_force(restart_chk, work_dir=_wd)
-                    if forces is not None:
-                        self.output_values["forces"] = forces
-                if self.compute_stress and restart_chk:
-                    stress, pressure = self._compute_stress(work_dir=_wd)
-                    if stress is not None:
-                        self.output_values["stress"] = stress
-                    if pressure is not None:
-                        self.output_values["pressure"] = pressure
-                self.output_files = sorted(os.path.basename(f) for f in glob.glob(os.path.join(_wd, "*.h5")))
-                self.status = WorkflowStatus.COMPLETED
-                return self.status, self.output_files, self.output_values
+        # -- Pilot estimation (on every launch) --------------------
+        estimated_steps = await self._estimate_steps_from_pilot(_wd)
 
         # -- Production runs ---------------------------------------
         # Three phases:
@@ -870,8 +776,8 @@ class MCMC_Workflow(Workflow):
         #
         # Checkpoint preserves all accumulated statistics across
         # production restarts.  accumulated_measurement tracks
-        # total measurement steps (excluding warmup) and is
-        # persisted in estimation state for correct resume.
+        # total measurement steps (excluding warmup); it is read
+        # from the checkpoint's mcmc_counter on every resume.
 
         warmup = self.num_mcmc_warmup_steps
         step_files = {}  # {step: (input, output, run_id)}
@@ -909,15 +815,15 @@ class MCMC_Workflow(Workflow):
                 raise RuntimeError(f"Re-estimating from earlier runs: cannot read mcmc_counter from {_re_chk} in {_wd}.")
             accumulated_measurement = actual
 
-            _re_energy, _re_error, _re_dE_mpc, _re_dE_mpc_error = self._compute_energy_cached(
-                _re_chk, work_dir=_wd, accumulated=actual, with_mpc=True
-            )
+            _re_energy, _re_error, _re_dE_mpc, _re_dE_mpc_error = self._compute_energy(_re_chk, work_dir=_wd, with_mpc=True)
             if _re_energy is None or _re_error is None:
                 raise RuntimeError(
                     f"Re-estimating from earlier runs: compute-energy failed for {_re_chk} in {_wd}. Cannot decide whether to resume or stop."
                 )
-            if _re_error <= self.target_error * 1.05:
-                logger.info(f"  Target already met after prior runs: {_re_error:.6g} <= {self.target_error * 1.05:.6g} Ha")
+            if _re_error <= self.target_error * self.TARGET_ERROR_TOLERANCE:
+                logger.info(
+                    f"  Target already met after prior runs: {_re_error:.6g} <= {self.target_error * self.TARGET_ERROR_TOLERANCE:.6g} Ha"
+                )
                 self.output_values.update(
                     energy=_re_energy,
                     energy_error=_re_error,
@@ -994,17 +900,17 @@ class MCMC_Workflow(Workflow):
             for _j in range(i - 1, 0, -1):
                 if _j not in step_files:
                     continue
-                _ref_net = parse_net_time(os.path.join(_wd, step_files[_j][1]))
+                _ref_net = net_time_sec(job_run(_wd, step_files[_j][0]))
                 if _ref_net and _ref_net > 0:
                     _ref_steps = _prev_run_steps if _prev_run_steps else estimated_steps
                     _est_sec = _ref_net * (estimated_steps / _ref_steps) if _ref_steps > 0 else _ref_net
                     logger.info(f"  est. Net run time (w/o JAX compilation) = {_format_duration(_est_sec)}")
                     break
             else:
-                _pilot_outs = sorted(glob.glob(os.path.join(_wd, "_pilot", "*.out")))
-                _ref_net = parse_net_time(_pilot_outs[-1]) if _pilot_outs else None
+                _pilot = self._pilot_run
+                _ref_net = net_time_sec(job_run(os.path.join(_wd, "_pilot"), _pilot.input_file)) if _pilot else None
                 if _ref_net and _ref_net > 0:
-                    _p_steps = estimation.get("pilot_steps") or self.pilot_steps
+                    _p_steps = _pilot.measurement_steps + self.num_mcmc_warmup_steps
                     if _p_steps > 0:
                         logger.info(
                             f"  est. Net run time (w/o JAX compilation) = {_format_duration(_ref_net * estimated_steps / _p_steps)}"
@@ -1036,9 +942,7 @@ class MCMC_Workflow(Workflow):
             if actual is None:
                 raise RuntimeError(f"Production loop: cannot read mcmc_counter from {restart_chk} in {_wd}.")
             accumulated_measurement = actual
-            energy, error, dE_mpc, dE_mpc_error = self._compute_energy_cached(
-                restart_chk, work_dir=_wd, accumulated=actual, with_mpc=True
-            )
+            energy, error, dE_mpc, dE_mpc_error = self._compute_energy(restart_chk, work_dir=_wd, with_mpc=True)
             if energy is not None:
                 self.output_values["energy"] = energy
                 self.output_values["energy_error"] = error
@@ -1047,34 +951,14 @@ class MCMC_Workflow(Workflow):
                 self._record_mpc_correction(dE_mpc, dE_mpc_error)
                 if dE_mpc is not None:
                     logger.info(f"  MPC correction: dE_MPC = {dE_mpc} +- {dE_mpc_error} Ha")
-                if self.atomic_force:
-                    forces = self._compute_force(restart_chk, work_dir=_wd, output_file=output_i)
-                    if forces is not None:
-                        self.output_values["forces"] = forces
-                if self.compute_stress:
-                    stress, pressure = self._compute_stress(work_dir=_wd, output_file=output_i)
-                    if stress is not None:
-                        self.output_values["stress"] = stress
-                    if pressure is not None:
-                        self.output_values["pressure"] = pressure
-
-                set_estimation(
-                    _wd,
-                    last_energy=energy,
-                    last_energy_error=error,
-                    last_dE_mpc=dE_mpc,
-                    last_dE_mpc_error=dE_mpc_error,
-                    accumulated_measurement_steps=accumulated_measurement,
-                    last_num_mcmc_bin_blocks=self.num_mcmc_bin_blocks,
-                    last_num_mcmc_warmup_steps=self.num_mcmc_warmup_steps,
-                )
+                self._update_force_and_stress(restart_chk, work_dir=_wd, input_file=input_i)
 
             # -- Termination decision -- single source of truth --
             vstatus, vmsg = validate_completion(
                 _wd,
                 self.output_values,
                 target_error=self.target_error,
-                target_tol=1.05,
+                target_tol=self.TARGET_ERROR_TOLERANCE,
             )
             if vstatus == CompletionStatus.FAILED:
                 logger.error(vmsg)
@@ -1107,35 +991,16 @@ class MCMC_Workflow(Workflow):
                     )
 
         # -- Final energy computation (safety net) -----------------
-        last_output = step_files[last_run][1] if last_run in step_files else None
+        last_input = step_files[last_run][0] if last_run in step_files else None
         restart_chk = self._find_restart_chk(_wd)
         if restart_chk:
-            energy, error, dE_mpc, dE_mpc_error = self._compute_energy_cached(restart_chk, work_dir=_wd, with_mpc=True)
+            energy, error, dE_mpc, dE_mpc_error = self._compute_energy(restart_chk, work_dir=_wd, with_mpc=True)
             if energy is not None:
                 self.output_values["energy"] = energy
                 self.output_values["energy_error"] = error
                 self.output_values["restart_chk"] = restart_chk
                 self._record_mpc_correction(dE_mpc, dE_mpc_error)
-                if self.atomic_force:
-                    forces = self._compute_force(restart_chk, work_dir=_wd, output_file=last_output)
-                    if forces is not None:
-                        self.output_values["forces"] = forces
-                if self.compute_stress:
-                    stress, pressure = self._compute_stress(work_dir=_wd, output_file=last_output)
-                    if stress is not None:
-                        self.output_values["stress"] = stress
-                    if pressure is not None:
-                        self.output_values["pressure"] = pressure
-                set_estimation(
-                    _wd,
-                    last_energy=energy,
-                    last_energy_error=error,
-                    last_dE_mpc=dE_mpc,
-                    last_dE_mpc_error=dE_mpc_error,
-                    accumulated_measurement_steps=accumulated_measurement,
-                    last_num_mcmc_bin_blocks=self.num_mcmc_bin_blocks,
-                    last_num_mcmc_warmup_steps=self.num_mcmc_warmup_steps,
-                )
+                self._update_force_and_stress(restart_chk, work_dir=_wd, input_file=last_input)
 
         # -- Collect outputs ---------------------------------------
         chk_files = sorted(os.path.basename(f) for f in glob.glob(os.path.join(_wd, "*.h5")))
@@ -1146,346 +1011,3 @@ class MCMC_Workflow(Workflow):
         if self.status != WorkflowStatus.FAILED:
             self.status = WorkflowStatus.COMPLETED
         return self.status, self.output_files, self.output_values
-
-    # -- Utility methods -------------------------------------------
-
-    def _find_restart_chk(self, work_dir: str) -> str | None:
-        """Locate the MCMC restart checkpoint file in *work_dir*."""
-        for pattern in ["restart.h5", "mcmc.h5", "*.h5"]:
-            matches = sorted(glob.glob(os.path.join(work_dir, pattern)))
-            if matches:
-                return os.path.basename(matches[-1])
-        return None
-
-    def _record_mpc_correction(self, dE_mpc: float | None, dE_mpc_error: float | None):
-        """Publish the MPC correction into ``output_values`` when present.
-
-        MPC is a passive, energy-only finite-size correction: ``energy``
-        stays the pure-Ewald value and the consumer forms
-        ``energy + dE_mpc`` itself, so the two error bars stay
-        separable.  The keys are left absent for a run without MPC.
-
-        Args:
-            dE_mpc (float or None):
-                ``dE_MPC`` from ``jqmc-tool mcmc compute-energy``.
-            dE_mpc_error (float or None):
-                Statistical error on the above.
-        """
-        if dE_mpc is None:
-            return
-        self.output_values["dE_mpc"] = dE_mpc
-        self.output_values["dE_mpc_error"] = dE_mpc_error
-
-    def _compute_energy_cached(
-        self,
-        restart_chk: str,
-        work_dir: str,
-        accumulated: int | None = None,
-        with_mpc: bool = False,
-    ):
-        """Return (energy, error) using ``[estimation]`` cache when fresh.
-
-        The cache (``last_energy`` / ``last_energy_error`` in
-        ``workflow_state.toml``) is considered fresh when the recorded
-        ``accumulated_measurement_steps`` matches the current
-        ``restart.h5`` ``mcmc_counter`` *and* the post-processing
-        parameters (``-b``, ``-w``) match the workflow's current
-        settings.  On a hit, no subprocess is launched.
-
-        On a miss, :meth:`_compute_energy` is invoked and the cache is
-        refreshed via :func:`set_estimation` so that subsequent
-        invocations within the same or later workflow runs short-circuit.
-
-        The MPC correction (``last_dE_mpc`` / ``last_dE_mpc_error``) is
-        always computed and always written in the *same*
-        :func:`set_estimation` call as the energy it belongs to, so a
-        cache hit can never pair an energy from one run with a
-        correction from another.  Writing *None* removes the keys (TOML
-        has no null), which is exactly what a run without MPC needs.
-
-        Args:
-            restart_chk (str):
-                Checkpoint filename (basename).
-            work_dir (str):
-                Directory in which to run the command.
-            accumulated (int, optional):
-                Pre-read ``mcmc_counter`` from ``restart.h5``.  Pass when
-                the caller has already computed it (Phase B / Phase C) to
-                avoid a redundant HDF5 read.
-            with_mpc (bool, optional):
-                Also return the MPC finite-size correction.  Default
-                *False* keeps the ``(energy, error)`` shape.
-        """
-        if accumulated is None:
-            accumulated = read_accumulated_measurement_steps(
-                os.path.join(work_dir, restart_chk),
-                warmup=self.num_mcmc_warmup_steps,
-            )
-        est = get_estimation(work_dir)
-        if (
-            accumulated is not None
-            and est.get("last_energy") is not None
-            and est.get("last_energy_error") is not None
-            and est.get("accumulated_measurement_steps") == accumulated
-            and est.get("last_num_mcmc_bin_blocks") == self.num_mcmc_bin_blocks
-            and est.get("last_num_mcmc_warmup_steps") == self.num_mcmc_warmup_steps
-        ):
-            e, err = est["last_energy"], est["last_energy_error"]
-            logger.info(
-                f"  Energy cached: E = {e} +- {err} Ha "
-                f"(acc={accumulated}, b={self.num_mcmc_bin_blocks}, "
-                f"w={self.num_mcmc_warmup_steps})"
-            )
-            if not with_mpc:
-                return e, err
-            return e, err, est.get("last_dE_mpc"), est.get("last_dE_mpc_error")
-        # Always parse the correction so the cache entry is complete
-        # regardless of what this particular caller asked for.
-        energy, error, dE_mpc, dE_mpc_error = self._compute_energy(restart_chk, work_dir=work_dir, with_mpc=True)
-        if energy is not None and accumulated is not None:
-            set_estimation(
-                work_dir,
-                last_energy=energy,
-                last_energy_error=error,
-                last_dE_mpc=dE_mpc,
-                last_dE_mpc_error=dE_mpc_error,
-                accumulated_measurement_steps=accumulated,
-                last_num_mcmc_bin_blocks=self.num_mcmc_bin_blocks,
-                last_num_mcmc_warmup_steps=self.num_mcmc_warmup_steps,
-            )
-        if not with_mpc:
-            return energy, error
-        return energy, error, dE_mpc, dE_mpc_error
-
-    def _compute_energy(self, restart_chk: str, work_dir: str, with_mpc: bool = False):
-        """Run ``jqmc-tool mcmc compute-energy`` against *restart_chk*.
-
-        Always invokes ``jqmc-tool`` so that the returned (energy, error)
-        carry full numerical precision.  Parsing jqmc's printed
-        ``Total Energy: E = ... +- ... Ha.`` line is lossy (``%.5f``
-        formatting), which is unsuitable for values persisted to
-        ``workflow_state.toml`` or compared against ``target_error``.
-
-        Args:
-            restart_chk (str):
-                Checkpoint filename (basename).
-            work_dir (str):
-                Directory in which to run the command.
-            with_mpc (bool, optional):
-                Also return the MPC finite-size correction (*None* when
-                the run had ``mpc = false``).  Default *False* keeps the
-                ``(energy, error)`` return shape.
-
-        Returns:
-            tuple:
-                ``(energy, error)``, or ``(energy, error, dE_mpc,
-                dE_mpc_error)`` when *with_mpc*.  All-*None* on failure.
-        """
-        cmd = [
-            "jqmc-tool",
-            "mcmc",
-            "compute-energy",
-            restart_chk,
-            "-b",
-            str(self.num_mcmc_bin_blocks),
-            "-w",
-            str(self.num_mcmc_warmup_steps),
-        ]
-        logger.info(f"  Running: {' '.join(cmd)}")
-        try:
-            result = subprocess.run(
-                cmd,
-                shell=False,
-                capture_output=True,
-                text=True,
-                errors="replace",
-                check=True,
-                cwd=work_dir,
-            )
-            return self._parse_energy_output(result.stdout, with_mpc=with_mpc)
-        except FileNotFoundError as e:
-            logger.error(f"compute-energy: '{cmd[0]}' not found on PATH ({e})")
-            return (None, None, None, None) if with_mpc else (None, None)
-        except subprocess.CalledProcessError as e:
-            logger.error(f"compute-energy failed: {e.stderr}")
-            return (None, None, None, None) if with_mpc else (None, None)
-
-    @staticmethod
-    def _parse_energy_output(text: str, with_mpc: bool = False):
-        """Parse ``E = <value> +- <error> Ha.`` from jqmc-tool output.
-
-        When the run had ``mpc = true``, jqmc-tool prints two extra lines
-        *after* the plain energy line::
-
-            MPC correction: dE_MPC = <value> +- <error> Ha.
-            Total Energy (MPC-corrected): E_MPC = <value> +- <error> Ha.
-
-        Neither confuses the plain-energy pattern: in ``dE_MPC =`` and
-        ``E_MPC =`` the ``E`` is followed by ``_``, not by whitespace or
-        ``=``, so ``search()`` still locks onto the first (pure-Ewald)
-        ``E = ...`` line.  MPC is a passive, energy-only finite-size
-        correction, so ``energy`` stays the pure-Ewald value and the
-        consumer forms ``energy + dE_mpc`` itself -- keeping the two
-        error bars separable.
-
-        Args:
-            text (str):
-                jqmc-tool stdout.
-            with_mpc (bool, optional):
-                Also return the MPC correction.  Default *False* keeps
-                the ``(energy, error)`` return shape.
-
-        Returns:
-            tuple:
-                ``(energy, error)``, or ``(energy, error, dE_mpc,
-                dE_mpc_error)`` when *with_mpc*.  Values are *None* when
-                the corresponding line is absent -- in particular the
-                correction is *None* for a run without MPC.
-        """
-        pattern = re.compile(r"E\s*=\s*([+-]?\d+\.?\d*(?:[eE][+-]?\d+)?)\s*\+\-\s*(\d+\.?\d*(?:[eE][+-]?\d+)?)")
-        match = pattern.search(text)
-        energy, error = (float(match.group(1)), float(match.group(2))) if match else (None, None)
-        if not with_mpc:
-            return energy, error
-        mpc_pattern = re.compile(r"dE_MPC\s*=\s*([+-]?\d+\.?\d*(?:[eE][+-]?\d+)?)\s*\+\-\s*(\d+\.?\d*(?:[eE][+-]?\d+)?)")
-        mpc_match = mpc_pattern.search(text)
-        dE_mpc, dE_mpc_error = (float(mpc_match.group(1)), float(mpc_match.group(2))) if mpc_match else (None, None)
-        return energy, error, dE_mpc, dE_mpc_error
-
-    def _compute_force(self, restart_chk: str, work_dir: str, output_file: str | None = None):
-        """Parse forces from *output_file* or run ``jqmc-tool mcmc compute-force``.
-
-        When *output_file* is given, forces are read directly from
-        the ``jqmc`` stdout (``Atomic Forces:`` table).  Falls back
-        to ``jqmc-tool`` when *output_file* is *None* or parsing fails.
-
-        Args:
-            restart_chk (str):
-                Checkpoint filename (basename).
-            work_dir (str):
-                Directory in which to run the command.
-            output_file (str, optional):
-                Stdout filename (basename) of the ``jqmc`` run.
-
-        Returns:
-            list of dict or None:
-                Each dict has keys ``label``, ``Fx``, ``Fx_err``,
-                ``Fy``, ``Fy_err``, ``Fz``, ``Fz_err``.
-                Returns *None* on failure.
-        """
-        # Fast path: parse from jqmc stdout
-        if output_file is not None:
-            out_path = os.path.join(work_dir, output_file)
-            if os.path.isfile(out_path):
-                try:
-                    with open(out_path) as fh:
-                        text = fh.read()
-                    forces = parse_force_table(text)
-                    if forces:
-                        logger.info(f"  Forces from {output_file} (jqmc-tool skipped):")
-                        for f in forces:
-                            logger.info(
-                                f"  {f['label']:8s}"
-                                f" Fx={f['Fx']:+.6f}+-{f['Fx_err']:.6f}"
-                                f" Fy={f['Fy']:+.6f}+-{f['Fy_err']:.6f}"
-                                f" Fz={f['Fz']:+.6f}+-{f['Fz_err']:.6f}"
-                                f" Ha/bohr"
-                            )
-                        return forces
-                except OSError:
-                    pass
-
-        # Fallback: jqmc-tool
-        cmd = [
-            "jqmc-tool",
-            "mcmc",
-            "compute-force",
-            restart_chk,
-            "-b",
-            str(self.num_mcmc_bin_blocks),
-            "-w",
-            str(self.num_mcmc_warmup_steps),
-        ]
-        logger.info(f"  Running: {' '.join(cmd)}")
-        try:
-            result = subprocess.run(
-                cmd,
-                shell=False,
-                capture_output=True,
-                text=True,
-                errors="replace",
-                check=True,
-                cwd=work_dir,
-            )
-            forces = parse_force_table(result.stdout)
-            if forces:
-                for f in forces:
-                    logger.info(
-                        f"  {f['label']:8s}"
-                        f" Fx={f['Fx']:+.6f}+-{f['Fx_err']:.6f}"
-                        f" Fy={f['Fy']:+.6f}+-{f['Fy_err']:.6f}"
-                        f" Fz={f['Fz']:+.6f}+-{f['Fz_err']:.6f}"
-                        f" Ha/bohr"
-                    )
-            return forces
-        except FileNotFoundError as e:
-            logger.error(f"compute-force: '{cmd[0]}' not found on PATH ({e})")
-            return None
-        except subprocess.CalledProcessError as e:
-            logger.error(f"compute-force failed: {e.stderr}")
-            return None
-
-    def _compute_stress(self, work_dir: str, output_file: str | None = None):
-        """Parse ``Stress Tensor`` + ``Pressure`` tables from *output_file*.
-
-        Mirror of :meth:`_compute_force` but stress-only and fast-path-only.
-        ``jqmc-tool`` has no ``compute-stress`` subcommand yet, so we fall
-        back to ``(None, None)`` rather than spawning a tool process. When
-        the run was launched with ``compute_stress=True``, the ``jqmc`` CLI
-        emits both tables to its stdout via ``_log_stress_section`` and
-        these are picked up here.
-
-        Args:
-            work_dir: Directory containing *output_file*.
-            output_file: Basename of the ``jqmc`` stdout file. If *None*,
-                the most recently modified ``*.out`` in *work_dir* is
-                used (covers re-estimation paths that don't track the
-                per-step filename). Returns ``(None, None)`` if no
-                output file is found.
-
-        Returns:
-            ``(stress_dict, pressure_dict)`` -- either entry may be
-            *None* if the corresponding table is absent.
-        """
-        if output_file is None:
-            candidates = sorted(
-                glob.glob(os.path.join(work_dir, "*.out")),
-                key=os.path.getmtime,
-            )
-            if not candidates:
-                return None, None
-            out_path = candidates[-1]
-            output_file = os.path.basename(out_path)
-        else:
-            out_path = os.path.join(work_dir, output_file)
-        if not os.path.isfile(out_path):
-            return None, None
-        try:
-            with open(out_path) as fh:
-                text = fh.read()
-        except OSError:
-            return None, None
-        stress = parse_stress_table(text)
-        pressure = parse_pressure_table(text)
-        if stress is not None:
-            logger.info(
-                f"  Stress from {output_file}: "
-                f"sigma_xx={stress['sigma_xx']:+.6f}+-{stress['sigma_xx_err']:.6f} Ha/bohr^3, "
-                f"sigma_yy={stress['sigma_yy']:+.6f}+-{stress['sigma_yy_err']:.6f} Ha/bohr^3, "
-                f"sigma_zz={stress['sigma_zz']:+.6f}+-{stress['sigma_zz_err']:.6f} Ha/bohr^3"
-            )
-        if pressure is not None:
-            logger.info(
-                f"  Pressure from {output_file}: P_hydro={pressure['P_hydro']:+.6f}+-{pressure['P_hydro_err']:.6f} Ha/bohr^3"
-            )
-        return stress, pressure

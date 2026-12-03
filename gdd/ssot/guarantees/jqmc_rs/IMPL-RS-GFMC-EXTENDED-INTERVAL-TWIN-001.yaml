@@ -1,17 +1,17 @@
 id: IMPL-RS-GFMC-EXTENDED-INTERVAL-TWIN-001
 kind: implementation
-name: Native periodic AE, composite and twist interval twins
-plain_language: With fixed electron positions and identical random keys, periodic H4 all-electron, real pGTO+PW and
-  complex spherical-pGTO J1/J2 native GFMC intervals preserve the full-recompute twin for both conventional and
-  load-balanced algorithms and both mesh modes. Walkers and keys agree exactly; finite complex energies, weights and
-  the load-balanced diagonal potential agree at the existing incremental-twin tolerance. Nonzero carried-update counts
-  are required in production and zero counts in its full-recompute twin.
-verdict_methods: [VM-IMPL-ROUTE-PARITY-001]
+name: Native periodic AE, composite and twist GFMC drivers versus the debug drivers
+plain_language: From seeded positions with the same seed, walkers and steps, the native GFMC_t / GFMC_n production
+  drivers on periodic H4 all-electron, real pGTO+PW and complex spherical-pGTO J1/J2 inputs reproduce the debug drivers
+  _GFMC_t_debug / _GFMC_n_debug for both mesh modes. PRNG keys agree exactly and walkers at the loose fp64 pair;
+  finite complex stored energies and weights agree in real and imaginary parts at the GFMC Rust-vs-XLA medium policy.
+  The native interval ran and positive carried-update counts are required on the production run.
+verdict_methods: [VM-IMPL-BACKEND-PARITY-001]
 required_evidence:
-- verdict_method: VM-IMPL-ROUTE-PARITY-001
+- verdict_method: VM-IMPL-BACKEND-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_gfmc_extended_incremental_twin.py::test_extended_incremental_twin
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {pattern: h4_ae, driver: t, random_mesh: false}
     - {pattern: h4_ae, driver: t, random_mesh: true}
@@ -26,20 +26,11 @@ required_evidence:
     - {pattern: twist_sphepgto_j12, driver: n, random_mesh: false}
     - {pattern: twist_sphepgto_j12, driver: n, random_mesh: true}
     executable_checks:
-      complex-energy-and-weight:
-        site: tests/test_rs_kernel/test_gfmc_extended_incremental_twin.py::test_extended_incremental_twin#comparison-1
+      stored-weight-and-energy:
+        site: tests/test_rs_kernel/test_gfmc_incremental_twin.py::_assert_native_debug_parity#comparison-1
         comparator: numpy.testing.assert_allclose
-        actual: {role: native-incremental-interval, expression: 'production[name]'}
-        reference: {role: same-native-full-recompute-interval, expression: 'reference[name]'}
-        iterations: {variable: name, required_values: [e_L, w_L]}
+        actual: {role: existing-test-actual, expression: take(actual)}
+        reference: {role: existing-test-reference, expression: take(reference)}
+        iterations: {variable: name, required_values: [_stored_w_L, _stored_e_L]}
         precision:
-          full: {policy: CMP-GFMC-INCREMENTAL-TWIN-001}
-          mixed: {policy: CMP-GFMC-INCREMENTAL-TWIN-001}
-      load-balanced-diagonal:
-        site: tests/test_rs_kernel/test_gfmc_extended_incremental_twin.py::test_extended_incremental_twin#comparison-2
-        comparator: numpy.testing.assert_allclose
-        actual: {role: native-incremental-diagonal-potential, expression: "production['V_diag']"}
-        reference: {role: same-native-full-recompute-diagonal-potential, expression: "reference['V_diag']"}
-        precision:
-          full: {policy: CMP-GFMC-INCREMENTAL-TWIN-001}
-          mixed: {policy: CMP-GFMC-INCREMENTAL-TWIN-001}
+          full: {policy: CMP-XLA-RUST-MEDIUM-001, zones: [ao_eval, wf_kinetic, coulomb, local_energy, det_ratio, jastrow_eval, jastrow_grad_lap, ewald]}

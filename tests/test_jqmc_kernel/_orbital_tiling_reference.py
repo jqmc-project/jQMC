@@ -82,15 +82,18 @@ def explicit_supercell_pgto(orbitals):
     return MOs_data.build(aos_data=basis, mo_coefficients=np.concatenate(rows))
 
 
-def complete_pgto_source(kind, independent=False):
-    """Complete s/p/d shells for full ordinary-supercell derivative assembly."""
+def complete_pgto_source(kind, independent=False, diagonal=False):
+    """Complete s/p/d shells for full ordinary-supercell derivative assembly.
+
+    ``diagonal`` selects diag(2, 1, 1), which a replicated spline child requires.
+    """
     from tests.test_jqmc_kernel.test_orbital_tiling import _primitive
     from jqmc.atomic_orbital import build_AOs_sphe_pgto_complex_data
     from jqmc.orbital_tiling import TiledOrbitalSet_data, OrbitalKBlock_data
     from jqmc._setting import AO_IMAGE_TRUNCATION_ATOL
 
     primitive = _primitive()
-    matrix = np.array([[2, 1, 0], [0, 1, 0], [0, 0, 1]])
+    matrix = np.array([[2, 0 if diagonal else 1, 0], [0, 1, 0], [0, 0, 1]])
     twist = np.array([0.23, -0.17, 0.31])
     rng = np.random.default_rng(71 if independent else 19)
     blocks = []
@@ -180,25 +183,41 @@ def explicit_supercell_bspline(orbitals):
     return MOs_data.build(aos_data=basis, mo_coefficients=coefficients)
 
 
-def explicit_supercell_composite(orbitals):
-    """Expand both child families independently, then join their dense SC operators."""
-    from jqmc.atomic_orbital import AOs_plane_wave_complex_data
-    from jqmc.molecular_orbital import MOs_data
+def explicit_supercell_composite_parts(orbitals):
+    """Expand the pGTO child family and the PW or B-spline child family independently.
 
-    groups = {"pgto": [], "pw": []}
+    Returns the two dense ordinary-supercell MO sets; their sum is the composite.
+    """
+    from jqmc.atomic_orbital import AOs_bspline_complex_data, AOs_plane_wave_complex_data
+
+    groups = {"pgto": [], "pw": [], "bspline": []}
     for block in orbitals.blocks:
         offset = 0
         for child in block.backend.children:
             stop = offset + child.num_ao
-            kind = "pw" if isinstance(child, AOs_plane_wave_complex_data) else "pgto"
+            if isinstance(child, AOs_plane_wave_complex_data):
+                kind = "pw"
+            elif isinstance(child, AOs_bspline_complex_data):
+                kind = "bspline"
+            else:
+                kind = "pgto"
             assert block.coefficients is not None
             groups[kind].append(block.replace(backend=child, coefficients=block.coefficients[:, offset:stop]))
             offset = stop
+    (extra,) = [kind for kind in ("pw", "bspline") if groups[kind]]
+    builder = explicit_supercell_pw if extra == "pw" else explicit_supercell_bspline
     pgto = explicit_supercell_pgto(orbitals.replace(blocks=tuple(groups["pgto"])))
-    pw = explicit_supercell_pw(orbitals.replace(blocks=tuple(groups["pw"])))
+    return pgto, builder(orbitals.replace(blocks=tuple(groups[extra])))
+
+
+def explicit_supercell_composite(orbitals):
+    """Expand both child families independently, then join their dense SC operators."""
+    from jqmc.molecular_orbital import MOs_data
+
+    pgto, extra = explicit_supercell_composite_parts(orbitals)
     return MOs_data.build(
-        aos_data=pgto.aos_data + pw.aos_data,
-        mo_coefficients=np.concatenate([pgto.mo_coefficients, pw.mo_coefficients], axis=1),
+        aos_data=pgto.aos_data + extra.aos_data,
+        mo_coefficients=np.concatenate([pgto.mo_coefficients, extra.mo_coefficients], axis=1),
     )
 
 
@@ -215,6 +234,29 @@ def add_pw_component(source, *, reverse=False):
         )
         C = np.full((block.num_orbitals, pw.num_ao), 0.17 + 0.23j) / np.sqrt(abs(np.linalg.det(pgto.structure_data.cell)))
         children = (pw, pgto) if reverse else (pgto, pw)
+        coefficients = (C, block.coefficients) if reverse else (block.coefficients, C)
+        blocks.append(block.replace(backend=children[0] + children[1], coefficients=np.concatenate(coefficients, axis=1)))
+    result = source.replace(blocks=tuple(blocks))
+    result.sanity_check()
+    return result
+
+
+def add_bspline_component(source, *, reverse=False):
+    """Nonzero k-local B-spline children beside each pGTO child, preserving source C.
+
+    ``reverse`` puts the spline child first; QE conversion always puts pGTO first.
+    """
+    from jqmc.atomic_orbital import AOs_bspline_complex_data
+
+    rng = np.random.default_rng(29)
+    shape = (6, 6, 6)
+    blocks = []
+    for block in source.blocks:
+        pgto = block.backend
+        table = 0.2 * (rng.normal(size=(2, np.prod(shape))) + 1j * rng.normal(size=(2, np.prod(shape))))
+        spline = AOs_bspline_complex_data.build(pgto.structure_data, table, shape, spline_order=3, k_point=pgto.k_point)
+        C = np.full((block.num_orbitals, spline.num_ao), 0.17 + 0.23j)
+        children = (spline, pgto) if reverse else (pgto, spline)
         coefficients = (C, block.coefficients) if reverse else (block.coefficients, C)
         blocks.append(block.replace(backend=children[0] + children[1], coefficients=np.concatenate(coefficients, axis=1)))
     result = source.replace(blocks=tuple(blocks))

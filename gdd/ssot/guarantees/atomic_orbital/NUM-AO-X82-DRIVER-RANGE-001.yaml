@@ -16,5 +16,10 @@ required_evidence:
 - verdict_method: VM-MATH-REFERENCE-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_ao_zero_radial_tails.py::test_original_x82_driver_is_correct_in_full_or_rejected_in_mixed
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {backend: Rust}
+  - pytest_node: tests/test_jqmc_kernel/test_ao_zero_radial_tails_xla.py::test_original_x82_driver_is_correct_in_full_or_rejected_in_mixed
     required_precision_modes: [full, mixed]
-    required_parameter_cases: [{backend: XLA}, {backend: Rust}]
+    required_parameter_cases:
+    - {backend: XLA}

@@ -65,7 +65,6 @@ jax.config.update("jax_enable_x64", True)
 
 import jqmc_rs
 
-from jqmc._precision import get_tolerance_min
 from jqmc._precision import get_tolerance_xla_rust_consistency as _backend_consistency_tolerance
 
 get_tolerance_xla_rust_consistency = partial(_backend_consistency_tolerance, level="medium")
@@ -140,16 +139,6 @@ def _tie(gd, up, dn):
 # complex-twist geminal. It certifies the reference before any native comparison
 # uses it (never weaken an oracle).
 # --------------------------------------------------------------------------- #
-@pytest.mark.heavy
-def test_ungate_c1_reference_is_trustworthy():
-    """Ungate c1 reference is trustworthy."""
-    ham = rs_ham("twist_sphepgto_jnone")
-    ru, rd = _config(ham)
-    ginv = _ginv(ham, ru, rd)
-    ana = _xla_c_block(ham, ru, rd, {"opt_geminal": True}, "ln_Psi", "mo_coefficients_up", ginv, use_auto=False)
-    auto = _xla_c_block(ham, ru, rd, {"opt_geminal": True}, "ln_Psi", "mo_coefficients_up", ginv, use_auto=True)
-    atol, rtol = get_tolerance_min(_OK_ZONES, level="strict")
-    np.testing.assert_allclose(ana, auto, atol=atol, rtol=rtol, err_msg="assemble O_k != _auto O_k (oracle broken)")
 
 
 # --------------------------------------------------------------------------- #

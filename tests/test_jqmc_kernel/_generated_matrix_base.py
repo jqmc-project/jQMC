@@ -136,7 +136,6 @@ from gdd.engine import (
     observe_electron_configurations,
 )
 from gdd.engine.fixture_observations import validate_matrix_fixture_route
-import jqmc.atomic_orbital as _atomic_orbital
 from jqmc._precision import get_tolerance_min
 from jqmc.derivatives import bridge
 from jqmc.determinant import AGP_data
@@ -160,6 +159,7 @@ from tests.test_jqmc_kernel._gdd_adapters import (
 from tests.test_jqmc_kernel._grad_fidelity_harness import (
     _NW,
     _QE_AVAILABLE,
+    _ONE_PRIMITIVE_GTO_STEMS,
     _QE_STEM,
     _assert_axis_allclose,
     _batched_geminal_inv,
@@ -234,6 +234,11 @@ def _expanded_mo_rows(mos: MOs_data, rank: int, *, seed: int) -> MOs_data:
         # invented virtual rows from being linearly dependent without assuming a particular
         # AO-overlap implementation for every GTO/PW/B-spline/composite leaf.
         expanded = np.linalg.qr(seeds.T, mode="reduced")[0].T
+        # Every MO set used by a geminal is stored orthonormal in its AO overlap:
+        # the fixture's own NumPy Loewdin step keeps the span of the rows.
+        from tests._orthonormal_fixture_mos import ao_overlap, loewdin_rows
+
+        expanded = loewdin_rows(expanded, ao_overlap(mos.aos_data))
     return MOs_data(
         num_mo=rank,
         aos_data=mos.aos_data,
@@ -316,12 +321,16 @@ def _make_dense_mo_agp(sd, ion_positions=None) -> AGP_data:
         for column in range(unpaired_count):
             unpaired_target[num_dn + column, column] = 1.0
         unpaired = (w_up @ unpaired_target).astype(dtype)
+    from tests._pairing_matrix_norm import normalized_pairing, orbital_gram
+
+    # Constructed normalized: <G|G> = N_dn in the fixture's own MO Gram.
+    lambda_matrix = normalized_pairing(np.hstack([paired, unpaired]), rank, num_dn, orbital_gram(mos_up), orbital_gram(mos_dn))
     return AGP_data.build(
         num_electron_up=num_up,
         num_electron_dn=num_dn,
         orb_data_up_spin=mos_up,
         orb_data_dn_spin=mos_dn,
-        lambda_matrix=np.hstack([paired, unpaired]),
+        lambda_matrix=lambda_matrix,
         time_reversal=bool(sd.time_reversal),
     )
 
@@ -458,12 +467,9 @@ def _qe_proj_pieces(stem: str):
 
 
 def _j3_orbital(aos_data, kind: str):
-    """The J3 orbital leaf: the AO leaf itself (``pgto`` / ``complex``) or that leaf wrapped
-    in an identity ``MOs_data`` (``mo``). Mirrors ``_grad_fidelity_harness._j3_orbital``.
+    """The J3 orbital leaf: the GTO/pGTO AO leaf itself (``pgto`` / ``complex``).
+    Mirrors ``_grad_fidelity_harness._j3_orbital``.
     """
-    if kind == "mo":
-        dtype = np.complex128 if _atomic_orbital.is_complex_aos(aos_data) else np.float64
-        return MOs_data.build(aos_data=aos_data, mo_coefficients=np.eye(aos_data.num_ao, dtype=dtype))
     return aos_data
 
 
@@ -478,42 +484,12 @@ def _make_j3(orb_data) -> Jastrow_three_body_data:
     return Jastrow_three_body_data(orb_data=_phase_free_j3_orbitals(orb_data), j_matrix=jm)
 
 
-_BSPLINE_J3_AMPLITUDE_TRANSFORMATION = "derivatives.matrix.restore-bspline-j3-cell-normalized-amplitude.v1"
+_CONTRACTED_J3_BASIS_TRANSFORMATION = "derivatives.matrix.contract-one-primitive-j3-basis.v1"
 
 
-def _restores_bspline_j3_amplitude(stem: str, spec: dict | None) -> bool:
-    """Whether a matrix cell carries an active J3 on a QE-projected B-spline leaf."""
-    return stem.startswith("QEPROJ:bspline:") and bool((spec or {}).get("j3"))
-
-
-def _restore_bspline_j3_amplitude(ham: Hamiltonian_data) -> Hamiltonian_data:
-    """Restore the matrix J3 function on a QE B-spline leaf to its sized amplitude.
-
-    The fixture J3 coupling of ``_make_j3`` is a seed-5 draw of O(0.1) that was
-    sized for the raw QE band amplitude. The B-spline
-    AO leaf carries the unit-cell normalization Omega^(-1/2), so on that leaf the
-    J3 pair block shrank by Omega and the one-body column by Omega^(1/2). In
-    mixed precision the J3 share of the e_L nuclear (R) gradient then fell below
-    the medium comparison tolerance (0.66 and 0.14 of it for the AE Gamma and
-    AE twist cells), so an analytic e_L/R route that drops J3 matched the
-    autodiff twin. Rescaling the pair block by Omega and the one-body
-    column by Omega^(1/2) restores exactly the J3 function of the un-normalized
-    leaf. The plane-wave and pGTO leaves carry no such normalization and are untouched.
-    """
-    from jqmc.atomic_orbital import AOs_bspline_complex_data, AOs_bspline_data
-
-    wf = ham.wavefunction_data
-    j3 = wf.jastrow_data.jastrow_three_body_data
-    leaf = j3.orb_data.aos_data if isinstance(j3.orb_data, MOs_data) else j3.orb_data
-    assert isinstance(leaf, (AOs_bspline_data, AOs_bspline_complex_data)), type(leaf).__name__
-    omega = abs(float(np.linalg.det(np.asarray(ham.structure_data.cell))))
-    jm = np.array(j3.j_matrix)
-    jm[:, :-1] *= omega
-    jm[:, -1] *= np.sqrt(omega)
-    jastrow = wf.jastrow_data.replace(jastrow_three_body_data=j3.replace(j_matrix=jm))
-    ham = ham.replace(wavefunction_data=wf.replace(jastrow_data=jastrow))
-    ham.sanity_check()
-    return ham
+def _contracts_j3_basis(stem: str, spec: dict | None) -> bool:
+    """Whether ``_build_ham`` builds the cell's J3 on a contracted copy of a one-primitive leaf."""
+    return stem in _ONE_PRIMITIVE_GTO_STEMS and bool((spec or {}).get("j3"))
 
 
 def _make_dtn(structure_data, coulomb_potential_data) -> Jastrow_DTN_data:
@@ -657,8 +633,8 @@ def matrix_case_binding(cell, quantity: str, axis: str) -> MatrixCaseBinding:
         transformations.append(f"derivatives.matrix.attach-jastrow-{jas.lower()}.v1")
     if spec:
         transformations.append("derivatives.matrix.apply-reviewed-builder-spec.v1")
-    if _restores_bspline_j3_amplitude(stem, spec):
-        transformations.append(_BSPLINE_J3_AMPLITUDE_TRANSFORMATION)
+    if _contracts_j3_basis(stem, spec):
+        transformations.append(_CONTRACTED_J3_BASIS_TRANSFORMATION)
 
     input_binding = InputBinding(
         binding_id=f"DERIV-MATRIX-INPUT::{_cell_id(cell)}",
@@ -780,8 +756,6 @@ def run_matrix_cell(cell, quantity, axis):
     stem, with_jastrow, spec, gem = build
 
     ham = _build_ham_for_cell(stem, with_jastrow, spec, gem)
-    if _restores_bspline_j3_amplitude(stem, spec):
-        ham = _restore_bspline_j3_amplitude(ham)
     r_up, r_dn = _draw_batch(ham)
     electron_receipt = observe_electron_configurations(binding.electron_configuration, r_up, r_dn)
     ginv = _batched_geminal_inv(ham, r_up, r_dn)

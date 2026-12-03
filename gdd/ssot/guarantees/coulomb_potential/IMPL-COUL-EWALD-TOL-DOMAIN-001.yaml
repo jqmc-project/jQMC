@@ -1,0 +1,41 @@
+id: IMPL-COUL-EWALD-TOL-DOMAIN-001
+kind: implementation
+name: Ewald truncation tolerance must be finite with 0 < ewald_tol <= exp(-1)
+plain_language: >-
+  The automatic Ewald setup pins r_real_cut = sqrt(-ln tol) / eta and g_max = 2 eta sqrt(-ln tol), so a tolerance above
+  exp(-1), any tolerance of 1 or more and an infinite one cannot be honoured, and zero, negative and NaN tolerances have
+  no meaning. build_ewald_data, which every converter route reaches, and jqmc-tool qe --ewald-tol reject 0.5, 1, inf,
+  NaN, 0 and -1 with a ValueError that names ewald_tol, the accepted interval and the rejected value; the CLI writes no
+  Hamiltonian file. An accepted tolerance (1e-10, 1e-3 and the boundary exp(-1)) builds on the 8-ion NaCl cell with
+  r_real_cut * eta = g_max / (2 eta) = sqrt(-ln tol) from the closed form, and at the default 1e-10 the ion-ion energy
+  equals the literature Madelung energy -4 alpha_M. The Ewald setup is fp64 numpy and identical in both precision modes.
+verdict_methods: [VM-ERROR-DISPOSITION-001, VM-IMPL-REVIEWED-CONTRACT-001]
+required_evidence:
+- verdict_method: VM-ERROR-DISPOSITION-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_ewald_tol_validation.py::test_build_ewald_data_rejects_tol_outside_supported_range
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {tol_case: half}
+    - {tol_case: one}
+    - {tol_case: inf}
+    - {tol_case: nan}
+    - {tol_case: zero}
+    - {tol_case: negative}
+  - pytest_node: tests/test_jqmc_kernel/test_ewald_tol_validation.py::test_jqmc_tool_qe_rejects_ewald_tol_outside_supported_range
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {tol_case: half}
+    - {tol_case: one}
+    - {tol_case: inf}
+    - {tol_case: nan}
+    - {tol_case: zero}
+    - {tol_case: negative}
+- verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_ewald_tol_validation.py::test_build_ewald_data_keeps_pinned_cutoffs_for_supported_tol
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {tol_case: default}
+    - {tol_case: loose}
+    - {tol_case: boundary}

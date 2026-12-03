@@ -14,7 +14,7 @@ required_evidence:
 - verdict_method: VM-IMPL-BACKEND-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_ecp_radial_nearest_selection.py::test_native_ecp_j3_radial_matches_nearest_projector_gradient
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases: [{}]
     executable_checks:
       nearest-projector-j3-radial-gradient:
@@ -24,7 +24,6 @@ required_evidence:
         reference: {role: xla-analytical-nearest-projector-gradient, expression: expected}
         precision:
           full: {policy: CMP-XLA-RUST-MEDIUM-001, zones: [coulomb, ao_eval, mo_eval, det_eval, jastrow_eval]}
-          mixed: {policy: CMP-XLA-RUST-MEDIUM-001, zones: [coulomb, ao_eval, mo_eval, det_eval, jastrow_eval]}
         iterations:
           variable: field
           required_values: [exponents, coefficients]

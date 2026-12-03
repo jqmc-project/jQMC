@@ -3,7 +3,8 @@ kind: implementation
 name: Fast-update and dispatch equivalence of the Coulomb layer
 plain_language: The fast and streaming Coulomb routes equal the reference recomputation (nearest-neighbor ECP fast update,
   streaming state vs the reference path, fast vs LU reference, fast vs fast debug), and the dispatcher selects the correct
-  PBC/molecular branch.
+  PBC/molecular branch. The nearest-neighbor ECP comparison runs on a symmetric J3 fixture whose square coupling block
+  has entries of both signs and whose reference non-local V is active (some element nonzero).
 verdict_methods:
 - VM-IMPL-ROUTE-PARITY-001
 required_evidence:
@@ -31,6 +32,12 @@ required_evidence:
             - coulomb
   - pytest_node: tests/test_jqmc_kernel/test_coulomb_potential.py::TestEcpNonLocal::test_compute_ecp_non_local_parts_nearest_neighbors_fast_update_vs_reference
   - pytest_node: tests/test_jqmc_kernel/test_coulomb_potential.py::TestEcpNonLocal::test_compute_ecp_non_local_parts_nearest_neighbors_fast_update_streaming_vs_reference
+  - pytest_node: tests/test_jqmc_kernel/test_coulomb_potential.py::TestEcpNonLocal::test_nearest_neighbors_fast_update_fixture_is_symmetric_mixed_sign_and_active
+    required_precision_modes:
+    - full
+    required_parameter_cases:
+    - trexio_file: water_ccecp_ccpvqz.h5
+    - trexio_file: silicon.h5
   - pytest_node: tests/test_jqmc_kernel/test_coulomb_potential.py::TestEcpCoulombFast::test_compute_ecp_coulomb_potential_fast_vs_reference
     executable_checks:
       comparison-1:

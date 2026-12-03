@@ -20,6 +20,13 @@ required_evidence:
 - verdict_method: VM-MATH-REFERENCE-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_pgto_image_truncation_normalization.py::test_pgto_dropped_images_stay_below_truncation_tolerance_for_tight_normalised_shells
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {case: o_qz_d_sphe}
+    - {case: o_qz_d_cart}
+    - {case: cu_tz_f_sphe}
+    - {case: cu_tz_f_cart}
+  - pytest_node: tests/test_jqmc_kernel/test_pgto_image_truncation_normalization_xla.py::test_pgto_dropped_images_stay_below_truncation_tolerance_for_tight_normalised_shells
     required_precision_modes: [full, mixed]
     required_parameter_cases:
     - {case: o_qz_d_sphe}

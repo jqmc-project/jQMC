@@ -50,7 +50,7 @@ import toml
 
 from ._config import get_config_dir, template_dir
 from .machine import Machine, get_machine
-from ._transfer import Data_transfer
+from ._transfer import Data_transfer, _server_path_under_root
 
 logger = getLogger("jqmc-workflow").getChild(__name__)
 
@@ -370,9 +370,9 @@ class JobSubmission:
             else:
                 local_root = self.data_transfer._local_root
                 server_root = self.server_machine.workspace_root
-                if local_root and local_root not in local_cwd:
+                server_dir = _server_path_under_root(local_cwd, local_root, server_root)
+                if server_dir is None:
                     raise ValueError(f"work_dir ({local_cwd}) not under local workspace_root ({local_root}).")
-                server_dir = local_cwd.replace(local_root, server_root)
                 self.data_transfer.put_objects(from_objects=from_objects, work_dir=local_cwd)
 
             if self.server_machine.queuing:

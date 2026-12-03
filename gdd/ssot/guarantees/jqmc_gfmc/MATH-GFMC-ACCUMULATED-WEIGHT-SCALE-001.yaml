@@ -42,6 +42,7 @@ required_evidence:
     - {driver_kind: load-balanced, implementation: debug, collect: 2}
     - {driver_kind: load-balanced, implementation: debug, collect: 5}
   - pytest_node: tests/test_jqmc_kernel/test_estimator_reduction_mpi.py::test_gfmc_mpi_energy_force_match_log_space_reference_beyond_float64_products
+    required_execution_profiles: [{name: mpi, world_size: 2}]
     required_precision_modes: [full, mixed]
     required_parameter_cases:
     - {driver_kind: conventional, collect: 100}

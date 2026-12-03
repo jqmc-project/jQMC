@@ -24,42 +24,85 @@ required_evidence:
       final-walker-e-l:
         site: tests/test_rs_kernel/test_twist_geminal_gfmc_final_walker.py::test_twist_geminal_gfmc_final_walker_matches_independent_recompute#comparison-1
         comparator: numpy.testing.assert_allclose
-        actual: {role: existing-complex-actual, expression: 'stored_e_l'}
-        reference: {role: independent-complex-reference, expression: 'e_l_ref'}
+        actual: {role: existing-complex-actual, expression: stored_e_l}
+        reference: {role: independent-complex-reference, expression: e_l_ref}
         precision:
-          full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, jastrow_eval, jastrow_grad_lap, det_grad_lap, wf_kinetic, coulomb]}
-          mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, jastrow_eval, jastrow_grad_lap, det_grad_lap, wf_kinetic, coulomb]}
+          full:
+            policy: CMP-ZONE-ALLCLOSE-STRICT-001
+            zones: [ao_eval, ao_grad_lap, jastrow_eval, jastrow_grad_lap, det_grad_lap, wf_kinetic, coulomb]
       final-walker-e-l2:
         site: tests/test_rs_kernel/test_twist_geminal_gfmc_final_walker.py::test_twist_geminal_gfmc_final_walker_matches_independent_recompute#comparison-2
         comparator: numpy.testing.assert_allclose
-        actual: {role: existing-complex-actual, expression: 'stored_e_l2'}
-        reference: {role: independent-complex-reference, expression: 'np.abs(e_l_ref) ** 2'}
+        actual: {role: existing-complex-actual, expression: stored_e_l2}
+        reference: {role: independent-complex-reference, expression: np.abs(e_l_ref) ** 2}
         precision:
-          full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, jastrow_eval, jastrow_grad_lap, det_grad_lap, wf_kinetic, coulomb]}
-          mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, jastrow_eval, jastrow_grad_lap, det_grad_lap, wf_kinetic, coulomb]}
+          full:
+            policy: CMP-ZONE-ALLCLOSE-STRICT-001
+            zones: [ao_eval, ao_grad_lap, jastrow_eval, jastrow_grad_lap, det_grad_lap, wf_kinetic, coulomb]
       final-walker-carried-inverse:
         site: tests/test_rs_kernel/test_twist_geminal_gfmc_final_walker.py::test_twist_geminal_gfmc_final_walker_matches_independent_recompute#comparison-3
         comparator: numpy.testing.assert_allclose
-        actual: {role: existing-complex-actual, expression: 'carried_inverse'}
-        reference: {role: independent-complex-reference, expression: 'reference_inverse'}
+        actual: {role: existing-complex-actual, expression: carried_inverse}
+        reference: {role: independent-complex-reference, expression: reference_inverse}
         precision:
-          full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, det_eval]}
-          mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, det_eval]}
+          full:
+            policy: CMP-ZONE-ALLCLOSE-STRICT-001
+            zones: [ao_eval, det_eval]
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {case: agp, driver: n, backend: rust}
+    - {case: agp, driver: t, backend: rust}
+    - {case: agpn, driver: n, backend: rust}
+    - {case: agpn, driver: t, backend: rust}
+    - {case: agp_open, driver: n, backend: rust}
+    - {case: agp_open, driver: t, backend: rust}
+    - {case: agpn_open, driver: n, backend: rust}
+    - {case: agpn_open, driver: t, backend: rust}
+  - pytest_node: tests/test_jqmc_kernel/test_twist_geminal_gfmc_final_walker_xla.py::test_twist_geminal_gfmc_final_walker_matches_independent_recompute
+    executable_checks:
+      final-walker-e-l:
+        site: tests/test_jqmc_kernel/test_twist_geminal_gfmc_final_walker_xla.py::test_twist_geminal_gfmc_final_walker_matches_independent_recompute#comparison-1
+        comparator: numpy.testing.assert_allclose
+        actual: {role: existing-complex-actual, expression: stored_e_l}
+        reference: {role: independent-complex-reference, expression: e_l_ref}
+        precision:
+          full:
+            policy: CMP-ZONE-ALLCLOSE-STRICT-001
+            zones: [ao_eval, ao_grad_lap, jastrow_eval, jastrow_grad_lap, det_grad_lap, wf_kinetic, coulomb]
+          mixed:
+            policy: CMP-ZONE-ALLCLOSE-STRICT-001
+            zones: [ao_eval, ao_grad_lap, jastrow_eval, jastrow_grad_lap, det_grad_lap, wf_kinetic, coulomb]
+      final-walker-e-l2:
+        site: tests/test_jqmc_kernel/test_twist_geminal_gfmc_final_walker_xla.py::test_twist_geminal_gfmc_final_walker_matches_independent_recompute#comparison-2
+        comparator: numpy.testing.assert_allclose
+        actual: {role: existing-complex-actual, expression: stored_e_l2}
+        reference: {role: independent-complex-reference, expression: np.abs(e_l_ref) ** 2}
+        precision:
+          full:
+            policy: CMP-ZONE-ALLCLOSE-STRICT-001
+            zones: [ao_eval, ao_grad_lap, jastrow_eval, jastrow_grad_lap, det_grad_lap, wf_kinetic, coulomb]
+          mixed:
+            policy: CMP-ZONE-ALLCLOSE-STRICT-001
+            zones: [ao_eval, ao_grad_lap, jastrow_eval, jastrow_grad_lap, det_grad_lap, wf_kinetic, coulomb]
+      final-walker-carried-inverse:
+        site: tests/test_jqmc_kernel/test_twist_geminal_gfmc_final_walker_xla.py::test_twist_geminal_gfmc_final_walker_matches_independent_recompute#comparison-3
+        comparator: numpy.testing.assert_allclose
+        actual: {role: existing-complex-actual, expression: carried_inverse}
+        reference: {role: independent-complex-reference, expression: reference_inverse}
+        precision:
+          full:
+            policy: CMP-ZONE-ALLCLOSE-STRICT-001
+            zones: [ao_eval, det_eval]
+          mixed:
+            policy: CMP-ZONE-ALLCLOSE-STRICT-001
+            zones: [ao_eval, det_eval]
     required_precision_modes: [full, mixed]
     required_parameter_cases:
     - {case: agp, driver: n, backend: xla}
-    - {case: agp, driver: n, backend: rust}
     - {case: agp, driver: t, backend: xla}
-    - {case: agp, driver: t, backend: rust}
     - {case: agpn, driver: n, backend: xla}
-    - {case: agpn, driver: n, backend: rust}
     - {case: agpn, driver: t, backend: xla}
-    - {case: agpn, driver: t, backend: rust}
     - {case: agp_open, driver: n, backend: xla}
-    - {case: agp_open, driver: n, backend: rust}
     - {case: agp_open, driver: t, backend: xla}
-    - {case: agp_open, driver: t, backend: rust}
     - {case: agpn_open, driver: n, backend: xla}
-    - {case: agpn_open, driver: n, backend: rust}
     - {case: agpn_open, driver: t, backend: xla}
-    - {case: agpn_open, driver: t, backend: rust}

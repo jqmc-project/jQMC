@@ -57,7 +57,6 @@ except Exception:
     __version__ = "unknown"
 
 from .machine import list_machines, probe_environment
-from .forces_parser import repair_forces_from_output
 from .output_parser import (
     parse_input_params,
     parse_lrdmc_ext_output,
@@ -132,7 +131,6 @@ __all__ = [
     "parse_lrdmc_output",
     "parse_lrdmc_ext_output",
     "parse_input_params",
-    "repair_forces_from_output",
     # State queries
     "get_all_workflow_statuses",
     "get_workflow_summary",

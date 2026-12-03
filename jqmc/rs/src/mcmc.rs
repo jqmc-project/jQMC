@@ -444,12 +444,7 @@ pub fn single_move(
         (Some(orb), Some(jm)) => {
             let aos_up = orb.compute(&r_up_ao);
             let aos_dn = orb.compute(&r_dn_ao);
-            let st = jastrow_factor::init_j3_ratio_state_with_policy(
-                jm,
-                &aos_up.view(),
-                &aos_dn.view(),
-                jastrow_data.precision_policy.is_f32("jastrow_ratio"),
-            );
+            let st = jastrow_factor::init_j3_ratio_state(jm, &aos_up.view(), &aos_dn.view());
             // J3 matrix is expressed at orbital rank.  For a composite raw-AO
             // orbital this is the full concatenated child rank, not the embedded
             // GTO child's ``aos.num_ao``.
@@ -470,8 +465,7 @@ pub fn single_move(
         None => 1.0,
     };
     let j_ratio = crate::jastrow_factor::multiply_ratio_components(
-        jastrow_data,
-        crate::jastrow_factor::multiply_ratio_components(jastrow_data, j12, j3r),
+        crate::jastrow_factor::multiply_ratio_components(j12, j3r),
         jdtn,
     );
 
@@ -534,59 +528,49 @@ pub struct SweepResult {
     pub final_key: [u32; 2],
 }
 
-/// No-alloc AO eval into `ao` using the vectorized-exp fast path when this is a
-/// sphe molecular basis; falls back otherwise.
+/// No-alloc J3 AO eval into `ao` using the vectorized-exp fast path when this is a
+/// Cartesian molecular basis. The J3 orbital is a raw GTO/pGTO AO leaf: this is exactly
+/// the same scalar AO kernel used by `compute_single`, without allocating a Vec for every
+/// proposed electron move.
 #[inline]
 fn eval_ao_into(orb: &OrbData, pos: [f64; 3], ao: &mut [f64], fast: bool) {
-    // Raw molecular GTO orbital: avoid allocating a Vec for every proposed
-    // electron move; this is exactly the same scalar AO kernel used by
-    // `compute_single`. (The production `-j3 mo` J3 is MO-wrapped, not raw
-    // GTO, and takes the `compute_single` path below.)
-    if orb.pw.is_none() && orb.bspline.is_none() && orb.mo_coefficients.is_none() {
-        if orb.aos.n_image == 1 {
-            if fast && orb.aos.kind == crate::atomic_orbital::AoKind::Cart {
-                crate::atomic_orbital::compute_aos_single_cart_fast_exp_into(&orb.aos, pos, ao);
-            } else {
-                crate::atomic_orbital::compute_aos_single_into(&orb.aos, pos, ao);
-            }
-        } else if orb.aos.kind == crate::atomic_orbital::AoKind::Sphe
-            && !orb.aos.sh_pzmin.is_empty()
-        {
-            // Periodic pGTO stores image-expanded kernel AOs but the streaming
-            // J3 state is home-AO rank.  The molecular single-AO kernel indexes
-            // the expanded axis and therefore overruns this buffer in release
-            // builds.  Fold image contributions directly into the home axis.
-            crate::atomic_orbital::compute_aos_single_fold_into(
-                &orb.aos,
-                pos,
-                &mut ao[..orb.aos.num_ao],
-            );
-        } else {
-            let v = orb.compute_single(pos);
-            ao[..v.len()].copy_from_slice(&v);
-        }
+    let Some(aos) = orb.sole_gto() else {
+        let values = orb.compute_single(pos);
+        ao[..values.len()].copy_from_slice(&values);
         return;
+    };
+    if aos.n_image == 1 {
+        if fast && aos.kind == crate::atomic_orbital::AoKind::Cart {
+            crate::atomic_orbital::compute_aos_single_cart_fast_exp_into(aos, pos, ao);
+        } else {
+            crate::atomic_orbital::compute_aos_single_into(aos, pos, ao);
+        }
+    } else if aos.kind == crate::atomic_orbital::AoKind::Sphe && !aos.sh_pzmin.is_empty() {
+        // Periodic pGTO stores image-expanded kernel AOs but the streaming
+        // J3 state is home-AO rank.  The molecular single-AO kernel indexes
+        // the expanded axis and therefore overruns this buffer in release
+        // builds.  Fold image contributions directly into the home axis.
+        crate::atomic_orbital::compute_aos_single_fold_into(aos, pos, &mut ao[..aos.num_ao]);
+    } else {
+        let v = orb.compute_single(pos);
+        ao[..v.len()].copy_from_slice(&v);
     }
-    // J3 consumes ORBITAL-rank values, not merely the embedded GTO child's AO
-    // block.  ``compute_single`` is the single source for bare GTO, MO-wrapped,
-    // and composite gto(+){pw,bspline} leaves, so the MO/composite projection is
-    // always applied and the buffer holds the full orbital rank, not only
-    // ``aos.num_ao``.
-    let v = orb.compute_single(pos);
-    ao[..v.len()].copy_from_slice(&v);
 }
 
 /// Orbital matrix `(M, N)` at the (home-cell wrapped) electrons `r` through the FAST chunk's
 /// screened single-electron evaluator (`eval_orb_into` with `cutoff = true`), i.e. the orbital
 /// values the FAST e_L's determinant is built from. Test support for the screened-e_L
-/// reference (`_e_L_fast_screened`).
+/// production fast-chunk orbital assembly.
 pub(crate) fn fast_orb_matrix(orb: &OrbData, r: &ArrayView2<f64>) -> Array2<f64> {
     let nmo = orb
         .mo_coefficients
         .as_ref()
         .map(|c| c.nrows())
         .unwrap_or(orb.ao_count());
-    let mut ao = vec![0.0_f64; orb.ao_count().max(orb.aos.num_ao_kernel)];
+    let buffer_size = orb
+        .sole_gto()
+        .map_or(orb.ao_count(), |aos| orb.ao_count().max(aos.num_ao_kernel));
+    let mut ao = vec![0.0_f64; buffer_size];
     let mut mo = vec![0.0_f64; nmo];
     let mut out = Array2::<f64>::zeros((nmo, r.nrows()));
     for e in 0..r.nrows() {
@@ -618,80 +602,28 @@ fn eval_orb_into(
         .as_ref()
         .map(|c| c.nrows())
         .unwrap_or(orb.ao_count());
-    // Pure B-spline leaf (no gto block): single-position spline value into the AO
-    // buffer, then MO project.
-    if let Some(bs) = &orb.bspline {
-        if orb.aos.num_ao == 0 {
-            orb.compute_single_into(pos, &mut ao[..bs.num_ao], &mut mo[..nmo]);
-            return nmo;
-        }
-    }
-    // Composite (pgto(+)pw or pgto(+)bspline): the gto-only fast paths below would
-    // drop the extra block, so route through compute_single, which concatenates
-    // both children in child order before the MO projection.
-    if orb.pw.is_some() || orb.bspline.is_some() {
+    let Some(aos) = orb.sole_gto() else {
         let v = orb.compute_single(pos);
         mo[..nmo].copy_from_slice(&v);
         return nmo;
-    }
-    // FAST per-move route of an fp32 `ao_eval` zone (molecular and periodic,
-    // Sphe and Cart): the single-position fp32 kernel with the FAST `pz_val`
-    // shell screen (dropped AO values < FAST_SCREEN_ABS_BOUND = 1e-12 absolute,
-    // issue #100); kept shells are bit-identical to the policy-aware value of the
-    // seed/cache rebuild (`compute_single`), so a carried G and its cached
-    // columns stay one AO convention. fp64 MO projection (`mo_eval`).
-    if cutoff && orb.precision_policy.is_f32("ao_eval") && !orb.aos.shells.is_empty() {
-        let na = orb.aos.num_ao;
-        crate::atomic_orbital::compute_aos_single_f32_into(&orb.aos, pos, true, &mut ao[..na]);
-        match (&orb.mo_coefficients, &orb.mo_coefficients_t) {
-            (None, _) => mo[..nmo].copy_from_slice(&ao[..na]),
-            (Some(_), Some(ct))
-                if orb.aos.n_image == 1 && ct.nrows() == na && ct.ncols() == nmo =>
-            {
-                // Sparse AXPY over the kept AOs (screened shells are exact zeros).
-                let ct = ct.as_slice().expect("C_T contiguous");
-                mo[..nmo].fill(0.0);
-                for (a, &v) in ao[..na].iter().enumerate() {
-                    if v != 0.0 {
-                        let row = &ct[a * nmo..(a + 1) * nmo];
-                        for (dst, &cm) in mo[..nmo].iter_mut().zip(row) {
-                            *dst += v * cm;
-                        }
-                    }
-                }
-            }
-            (Some(c), _) => crate::determinant::project_8acc(
-                c.as_slice().expect("C contiguous"),
-                &ao[..na],
-                c.ncols(),
-                c.nrows(),
-                &mut mo[..nmo],
-            ),
-        }
-        return nmo;
-    }
+    };
     // Production-fast molecular Cartesian path: preserve the dense full-AO +
     // faer projection that wins at water sizes, changing only primitive exp.
-    // Both shell fast paths below evaluate in f64. Mixed ao_eval must use the
-    // policy-aware path shared by the seed/cache rebuild: otherwise each fast
-    // energy-chunk boundary combines a carried f64 G with newly seeded f32
-    // orbitals, and the next incremental updates preserve their absolute gap.
     if cutoff
-        && !orb.precision_policy.is_f32("ao_eval")
-        && orb.aos.n_image == 1
-        && orb.aos.kind == crate::atomic_orbital::AoKind::Cart
-        && !orb.aos.shells.is_empty()
+        && aos.n_image == 1
+        && aos.kind == crate::atomic_orbital::AoKind::Cart
+        && !aos.shells.is_empty()
     {
         crate::atomic_orbital::compute_aos_single_cart_fast_exp_into(
-            &orb.aos,
+            aos,
             pos,
-            &mut ao[..orb.aos.num_ao],
+            &mut ao[..aos.num_ao],
         );
         match &orb.mo_coefficients {
-            None => mo[..nmo].copy_from_slice(&ao[..orb.aos.num_ao]),
+            None => mo[..nmo].copy_from_slice(&ao[..aos.num_ao]),
             Some(c) => crate::determinant::project_faer(
                 c.as_slice().expect("C contiguous"),
-                &ao[..orb.aos.num_ao],
+                &ao[..aos.num_ao],
                 c.ncols(),
                 c.nrows(),
                 &mut mo[..nmo],
@@ -704,14 +636,13 @@ fn eval_orb_into(
     // open cluster. Every dropped AO value is < FAST_SCREEN_ABS_BOUND = 1e-12 in absolute
     // AO units (`Shell::pz_val`, issue #100); off by default (bit-exact).
     if cutoff
-        && !orb.precision_policy.is_f32("ao_eval")
-        && orb.aos.n_image == 1
-        && orb.aos.kind == crate::atomic_orbital::AoKind::Sphe
-        && !orb.aos.shells.is_empty()
+        && aos.n_image == 1
+        && aos.kind == crate::atomic_orbital::AoKind::Sphe
+        && !aos.shells.is_empty()
     {
         if let Some(ct) = &orb.mo_coefficients_t {
             crate::atomic_orbital::compute_mo_single_cutoff_into(
-                &orb.aos,
+                aos,
                 ct.as_slice().expect("C_T contiguous"),
                 nmo,
                 pos,
@@ -724,20 +655,16 @@ fn eval_orb_into(
     // absolute `pz_val` shell screen (dropped AO values < FAST_SCREEN_ABS_BOUND =
     // 1e-12, issue #100), then the dense MO projection of the exact periodic path.
     // FAST chunk only (`cutoff`); the exact sweep keeps the unscreened fold.
-    if cutoff
-        && !orb.precision_policy.is_f32("ao_eval")
-        && orb.aos.n_image > 1
-        && !orb.aos.shells.is_empty()
-    {
+    if cutoff && aos.n_image > 1 && !aos.shells.is_empty() {
         if let Some(c) = &orb.mo_coefficients {
             crate::atomic_orbital::compute_aos_single_fold_cutoff_into(
-                &orb.aos,
+                aos,
                 pos,
-                &mut ao[..orb.aos.num_ao],
+                &mut ao[..aos.num_ao],
             );
             crate::determinant::project_8acc(
                 c.as_slice().expect("C contiguous"),
-                &ao[..orb.aos.num_ao],
+                &ao[..aos.num_ao],
                 c.ncols(),
                 c.nrows(),
                 &mut mo[..nmo],
@@ -745,20 +672,16 @@ fn eval_orb_into(
             return nmo;
         }
     }
-    if orb.aos.n_image == 1 {
-        orb.compute_single_into(pos, &mut ao[..orb.aos.num_ao], &mut mo[..nmo]);
-    } else if orb.aos.kind == crate::atomic_orbital::AoKind::Sphe && !orb.aos.shells.is_empty() {
+    if aos.n_image == 1 {
+        orb.compute_single_into(pos, &mut ao[..aos.num_ao], &mut mo[..nmo]);
+    } else if aos.kind == crate::atomic_orbital::AoKind::Sphe && !aos.shells.is_empty() {
         // Periodic sphe: no-alloc adaptive-image fold directly into ao, then project.
-        crate::atomic_orbital::compute_aos_single_fold_into(
-            &orb.aos,
-            pos,
-            &mut ao[..orb.aos.num_ao],
-        );
+        crate::atomic_orbital::compute_aos_single_fold_into(aos, pos, &mut ao[..aos.num_ao]);
         match &orb.mo_coefficients {
-            None => mo[..nmo].copy_from_slice(&ao[..orb.aos.num_ao]),
+            None => mo[..nmo].copy_from_slice(&ao[..aos.num_ao]),
             Some(c) => crate::determinant::project_8acc(
                 c.as_slice().expect("C contiguous"),
-                &ao[..orb.aos.num_ao],
+                &ao[..aos.num_ao],
                 c.ncols(),
                 c.nrows(),
                 &mut mo[..nmo],
@@ -788,11 +711,8 @@ fn seed_det_ratio_state(
 ///
 /// The sweep advances the carried `G` by rank-1 DELTAS against its own cached
 /// orbital columns, so any difference between the caller's seed `G` and these
-/// caches is never corrected: it stays in `G` as a fixed absolute offset. Under a
-/// mixed `ao_eval` (fp32) policy the JAX seed and this native evaluation round
-/// differently (~3e-7 of max|G|); once an electron moves far out and its row
-/// decays below that offset, its Sherman-Morrison ratios stop following
-/// `|Psi|^2`. Seeding the driver's `G` from this function makes the
+/// caches is never corrected: it stays in `G` as a fixed absolute offset.
+/// Seeding the driver's `G` from this function makes the
 /// carried matrix and the streaming caches one consistent evaluation.
 pub fn sweep_seed_geminal(
     geminal_data: &GeminalData,
@@ -914,12 +834,7 @@ pub fn mcmc_sweep(
             let aos_dn = orb.compute(&r_dn0_ao_v);
             Some(crate::timed!(
                 "j3.setup",
-                crate::jastrow_factor::init_j3_ratio_state_with_policy(
-                    jm,
-                    &aos_up.view(),
-                    &aos_dn.view(),
-                    jastrow_data.precision_policy.is_f32("jastrow_ratio"),
-                )
+                crate::jastrow_factor::init_j3_ratio_state(jm, &aos_up.view(), &aos_dn.view(),)
             ))
         }
         _ => None,
@@ -954,8 +869,7 @@ pub fn mcmc_sweep(
     let mut as_line = vec![0.0_f64; n];
     let mut row_n2 = vec![0.0_f64; n];
     let mut col_n2 = vec![0.0_f64; n];
-    // J3 ratio state is at ORBITAL rank.  A composite's output may be much larger
-    // than its GTO child's ``aos.num_ao``; an MO wrapper may change the rank again.
+    // J3 ratio state is at orbital (home-AO) rank.
     let j3_na = j3_orb.map(nmo_of).unwrap_or(0);
     let mut j3_ao = vec![0.0_f64; j3_na];
     let mut j3_aos_p = vec![0.0_f64; j3_na];
@@ -987,7 +901,6 @@ pub fn mcmc_sweep(
         (0u128, 0u128, 0u128, 0u128, 0u128);
     let mut t_rng = 0u128;
     let mut t_accept = 0u128;
-    let (mut t_ao, mut t_mo) = (0u128, 0u128);
     use std::time::Instant;
 
     // FAST chunk only (`ao_cutoff`): periodic J1/J2 ratio through the fastmath
@@ -1044,34 +957,11 @@ pub fn mcmc_sweep(
         } else {
             &geminal_data.orb_dn
         };
-        let nmo;
-        // split AO vs MO for diagnosis (profiling only)
-        let prof_split_c = if prof && !ao_cutoff && orb.bspline.is_none() && orb.aos.n_image == 1 {
-            orb.mo_coefficients.as_ref()
-        } else {
-            None
-        };
-        if let Some(c) = prof_split_c {
-            let na = orb.aos.num_ao;
-            nmo = c.nrows();
-            crate::atomic_orbital::compute_aos_single_into(&orb.aos, ao_pos, &mut det_ao[..na]);
-            if let Some(t) = ts {
-                t_ao += t.elapsed().as_nanos();
-            }
-            let ts2 = Instant::now();
-            crate::determinant::project_faer(
-                c.as_slice().unwrap(),
-                &det_ao[..na],
-                na,
-                nmo,
-                &mut det_mo[..nmo],
-            );
-            t_mo += ts2.elapsed().as_nanos();
-        } else {
-            nmo = eval_orb_into(orb, ao_pos, &mut det_ao, &mut det_mo, ao_cutoff);
-            if let Some(t) = ts {
-                t_orb += t.elapsed().as_nanos();
-            }
+        // One orbital route whether or not profiling is on (#1397): the profiler
+        // only times `eval_orb_into`.
+        let nmo = eval_orb_into(orb, ao_pos, &mut det_ao, &mut det_mo, ao_cutoff);
+        if let Some(t) = ts {
+            t_orb += t.elapsed().as_nanos();
         }
         let det_orb_new = &det_mo[..nmo];
 
@@ -1184,8 +1074,7 @@ pub fn mcmc_sweep(
             _ => 1.0,
         };
         let j_ratio = crate::jastrow_factor::multiply_ratio_components(
-            jastrow_data,
-            crate::jastrow_factor::multiply_ratio_components(jastrow_data, j12, j3r),
+            crate::jastrow_factor::multiply_ratio_components(j12, j3r),
             jdtn,
         );
         if let Some(t) = ts {
@@ -1254,11 +1143,9 @@ pub fn mcmc_sweep(
     if prof {
         let n = num_moves as f64;
         eprintln!(
-            "[PROFILE us/move] rng+prop={:.2} orb_eval={:.2}(AO={:.2} MO={:.2}) det_v/u+sm={:.2} as={:.2} jastrow={:.2} accept={:.2} advance={:.2}",
+            "[PROFILE us/move] rng+prop={:.2} orb_eval={:.2} det_v/u+sm={:.2} as={:.2} jastrow={:.2} accept={:.2} advance={:.2}",
             t_rng as f64 / n / 1000.0,
             t_orb as f64 / n / 1000.0,
-            t_ao as f64 / n / 1000.0,
-            t_mo as f64 / n / 1000.0,
             t_det as f64 / n / 1000.0,
             t_as as f64 / n / 1000.0,
             t_jas as f64 / n / 1000.0,
@@ -1540,11 +1427,10 @@ pub fn mcmc_sweep_complex_carry(
             (Some(orb), Some(jm)) => {
                 let au = re2(&orb.value(r_up0));
                 let ad = re2(&orb.value(r_dn0));
-                Some(crate::jastrow_factor::init_j3_ratio_state_with_policy(
+                Some(crate::jastrow_factor::init_j3_ratio_state(
                     jm,
                     &au.view(),
                     &ad.view(),
-                    jastrow_data.precision_policy.is_f32("jastrow_ratio"),
                 ))
             }
             _ => None,
@@ -1666,8 +1552,7 @@ pub fn mcmc_sweep_complex_carry(
             _ => 1.0,
         };
         let j_ratio = crate::jastrow_factor::multiply_ratio_components(
-            jastrow_data,
-            crate::jastrow_factor::multiply_ratio_components(jastrow_data, j12, j3r),
+            crate::jastrow_factor::multiply_ratio_components(j12, j3r),
             jdtn,
         );
         let wf = Complex64::new(j_ratio * r_as_ratio, 0.0) * det_t;

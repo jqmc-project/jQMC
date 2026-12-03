@@ -69,306 +69,291 @@
     },
     {
       "index": 12,
-      "symbol": "GFMC_J3_SLOW_FALLBACKS",
-      "pytest_node": "tests/test_rs_kernel/test_gfmc_projection.py::test_multistep_projection_n_parity"
-    },
-    {
-      "index": 13,
       "symbol": "GFMC_DET_GRAD_GENERIC_BUILDS",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_projection.py::test_winv_covers_supported_determinant_and_ao_types"
     },
     {
-      "index": 14,
+      "index": 13,
       "symbol": "GFMC_CPLX_STATE_INTERVALS",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_chain_modes.py::test_gfmc_complex_twist_rust_vs_jax_energy"
     },
     {
-      "index": 15,
+      "index": 14,
       "symbol": "GFMC_CPLX_CAND_BUILD_PGTO",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_projection.py::test_winv_covers_supported_determinant_and_ao_types"
     },
     {
-      "index": 16,
+      "index": 15,
       "symbol": "GFMC_CPLX_CAND_REFRESH_PGTO",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_projection.py::test_winv_covers_supported_determinant_and_ao_types"
     },
     {
-      "index": 17,
+      "index": 16,
       "symbol": "GFMC_CPLX_CAND_BUILD_BSPLINE",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_projection.py::test_winv_covers_supported_determinant_and_ao_types"
     },
     {
-      "index": 18,
+      "index": 17,
       "symbol": "GFMC_CPLX_CAND_REFRESH_BSPLINE",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_projection.py::test_winv_covers_supported_determinant_and_ao_types"
     },
     {
-      "index": 19,
+      "index": 18,
       "symbol": "GFMC_CPLX_CAND_BUILD_PGTOPW",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_projection.py::test_winv_covers_supported_determinant_and_ao_types"
     },
     {
-      "index": 20,
+      "index": 19,
       "symbol": "GFMC_CPLX_CAND_REFRESH_PGTOPW",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_projection.py::test_winv_covers_supported_determinant_and_ao_types"
     },
     {
-      "index": 21,
+      "index": 20,
       "symbol": "GFMC_CPLX_CAND_DET_SLOW",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_projection.py::test_winv_covers_supported_determinant_and_ao_types"
     },
     {
-      "index": 22,
-      "symbol": "GFMC_CPLX_J3_SLOW_FALLBACKS",
-      "pytest_node": "tests/test_rs_kernel/test_gfmc_projection.py::test_multistep_projection_complex_twist_parity"
-    },
-    {
-      "index": 23,
-      "symbol": "GFMC_CPLX_STATE_GATE_MISS",
-      "pytest_node": "tests/test_rs_kernel/test_gfmc_chain_modes.py::test_gfmc_complex_twist_rust_vs_jax_energy"
-    },
-    {
-      "index": 24,
+      "index": 21,
       "symbol": "GFMC_CPLX_DERIV_BUILD_PGTO",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_chain_modes.py::test_gfmc_complex_twist_rust_vs_jax_energy"
     },
     {
-      "index": 25,
+      "index": 22,
       "symbol": "GFMC_CPLX_DERIV_REFRESH_PGTO",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_chain_modes.py::test_gfmc_complex_twist_rust_vs_jax_energy"
     },
     {
-      "index": 26,
+      "index": 23,
       "symbol": "GFMC_CPLX_DERIV_BUILD_BSPLINE",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_projection.py::test_winv_covers_supported_determinant_and_ao_types"
     },
     {
-      "index": 27,
+      "index": 24,
       "symbol": "GFMC_CPLX_DERIV_REFRESH_BSPLINE",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_projection.py::test_winv_covers_supported_determinant_and_ao_types"
     },
     {
-      "index": 28,
+      "index": 25,
       "symbol": "GFMC_CPLX_DERIV_BUILD_PGTOPW",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_projection.py::test_winv_covers_supported_determinant_and_ao_types"
     },
     {
-      "index": 29,
+      "index": 26,
       "symbol": "GFMC_CPLX_DERIV_REFRESH_PGTOPW",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_projection.py::test_winv_covers_supported_determinant_and_ao_types"
     },
     {
-      "index": 30,
+      "index": 27,
       "symbol": "GFMC_CPLX_DERIV_DET_SLOW",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_chain_modes.py::test_gfmc_complex_twist_rust_vs_jax_energy"
     },
     {
-      "index": 31,
+      "index": 28,
       "symbol": "GFMC_CPLX_DTN_GRAD_BUILDS",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_chain_modes.py::test_gfmc_complex_twist_rust_vs_jax_energy"
     },
     {
-      "index": 32,
+      "index": 29,
       "symbol": "GFMC_CPLX_DTN_GRAD_REFRESHES",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_chain_modes.py::test_gfmc_complex_twist_rust_vs_jax_energy"
     },
     {
-      "index": 33,
+      "index": 30,
       "symbol": "GFMC_CPLX_DTN_GRAD_SLOW",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_chain_modes.py::test_gfmc_complex_twist_rust_vs_jax_energy"
     },
     {
-      "index": 34,
+      "index": 31,
       "symbol": "GFMC_CPLX_DTN_MESH_HITS",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_chain_modes.py::test_gfmc_complex_twist_rust_vs_jax_energy"
     },
     {
-      "index": 35,
+      "index": 32,
       "symbol": "GFMC_CPLX_J12_GRAD_BUILDS",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_chain_modes.py::test_gfmc_complex_twist_rust_vs_jax_energy"
     },
     {
-      "index": 36,
+      "index": 33,
       "symbol": "GFMC_CPLX_J12_GRAD_REFRESHES",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_chain_modes.py::test_gfmc_complex_twist_rust_vs_jax_energy"
     },
     {
-      "index": 37,
+      "index": 34,
       "symbol": "GFMC_CPLX_J12_GRAD_SLOW",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_chain_modes.py::test_gfmc_complex_twist_rust_vs_jax_energy"
     },
     {
-      "index": 38,
+      "index": 35,
       "symbol": "GFMC_CPLX_J3_GRAD_BUILDS",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_chain_modes.py::test_gfmc_complex_twist_rust_vs_jax_energy"
     },
     {
-      "index": 39,
+      "index": 36,
       "symbol": "GFMC_CPLX_J3_GRAD_REFRESHES",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_chain_modes.py::test_gfmc_complex_twist_rust_vs_jax_energy"
     },
     {
-      "index": 40,
+      "index": 37,
       "symbol": "GFMC_CPLX_J3_GRAD_SLOW",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_chain_modes.py::test_gfmc_complex_twist_rust_vs_jax_energy"
     },
     {
-      "index": 41,
+      "index": 38,
       "symbol": "GFMC_DET_GRAD_SLOW",
       "pytest_node": "tests/test_jqmc_kernel/test_integration_mesh_cache_routes.py::test_rust_real_path_derivative_caches_engage"
     },
     {
-      "index": 42,
+      "index": 39,
       "symbol": "GFMC_J12_GRAD_SLOW",
       "pytest_node": "tests/test_jqmc_kernel/test_integration_mesh_cache_routes.py::test_rust_real_path_derivative_caches_engage"
     },
     {
-      "index": 43,
+      "index": 40,
       "symbol": "GFMC_J3_GRAD_SLOW",
       "pytest_node": "tests/test_jqmc_kernel/test_integration_mesh_cache_routes.py::test_rust_real_path_derivative_caches_engage"
     },
     {
-      "index": 44,
+      "index": 41,
       "symbol": "GFMC_DTN_GRAD_SLOW",
       "pytest_node": "tests/test_jqmc_kernel/test_integration_mesh_cache_routes.py::test_rust_real_path_derivative_caches_engage"
     },
     {
-      "index": 45,
+      "index": 42,
       "symbol": "GFMC_DTN_TABPIP_BUILDS",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_projection.py::test_multistep_projection_complex_twist_parity"
     },
     {
-      "index": 46,
+      "index": 43,
       "symbol": "GFMC_DTN_TABPIP_ADVANCES",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_projection.py::test_multistep_projection_complex_twist_parity"
     },
     {
-      "index": 47,
+      "index": 44,
       "symbol": "GFMC_DTN_TABPIP_HITS",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_projection.py::test_multistep_projection_complex_twist_parity"
     },
     {
-      "index": 48,
+      "index": 45,
       "symbol": "GFMC_J12_TABPIP_KIN_BUILDS",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_projection.py::test_multistep_projection_complex_twist_parity"
     },
     {
-      "index": 49,
+      "index": 46,
       "symbol": "GFMC_J12_TABPIP_KIN_ADVANCES",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_projection.py::test_multistep_projection_complex_twist_parity"
     },
     {
-      "index": 50,
+      "index": 47,
       "symbol": "GFMC_J12_TABPIP_KIN_HITS",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_projection.py::test_multistep_projection_complex_twist_parity"
     },
     {
-      "index": 51,
+      "index": 48,
       "symbol": "GFMC_J12_TABPIP_KIN_FALLBACKS",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_projection.py::test_multistep_projection_complex_twist_parity"
     },
     {
-      "index": 52,
+      "index": 49,
       "symbol": "GFMC_J12_TABPIP_ECP_BUILDS",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_projection.py::test_multistep_projection_complex_twist_parity"
     },
     {
-      "index": 53,
+      "index": 50,
       "symbol": "GFMC_J12_TABPIP_ECP_ADVANCES",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_projection.py::test_multistep_projection_complex_twist_parity"
     },
     {
-      "index": 54,
+      "index": 51,
       "symbol": "GFMC_J12_TABPIP_ECP_HITS",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_projection.py::test_multistep_projection_complex_twist_parity"
     },
     {
-      "index": 55,
+      "index": 52,
       "symbol": "GFMC_J12_TABPIP_ECP_FALLBACKS",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_projection.py::test_multistep_projection_complex_twist_parity"
     },
     {
-      "index": 56,
+      "index": 53,
       "symbol": "GFMC_WINV_BUILDS",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_projection.py::test_multistep_projection_complex_twist_parity"
     },
     {
-      "index": 57,
+      "index": 54,
       "symbol": "GFMC_WINV_ADVANCES",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_projection.py::test_multistep_projection_complex_twist_parity"
     },
     {
-      "index": 58,
+      "index": 55,
       "symbol": "GFMC_WINV_KIN_HITS",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_projection.py::test_multistep_projection_complex_twist_parity"
     },
     {
-      "index": 59,
+      "index": 56,
       "symbol": "GFMC_WINV_ECP_HITS",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_projection.py::test_multistep_projection_complex_twist_parity"
     },
     {
-      "index": 60,
+      "index": 57,
       "symbol": "GFMC_WINV_FALLBACKS",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_projection.py::test_multistep_projection_complex_twist_parity"
     },
     {
-      "index": 61,
+      "index": 58,
       "symbol": "GFMC_DTN_TABPIP_ECP_BUILDS",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_projection.py::test_multistep_projection_complex_twist_parity"
     },
     {
-      "index": 62,
+      "index": 59,
       "symbol": "GFMC_DTN_TABPIP_ECP_ADVANCES",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_projection.py::test_multistep_projection_complex_twist_parity"
     },
     {
-      "index": 63,
+      "index": 60,
       "symbol": "GFMC_DTN_TABPIP_ECP_HITS",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_chain_modes.py::test_gfmc_complex_twist_rust_vs_jax_energy"
     },
     {
-      "index": 64,
+      "index": 61,
       "symbol": "GFMC_FORCE_GINV_HANDOFFS",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_chain_modes.py::test_gfmc_rust_vs_xla_end_to_end_force_stress"
     },
     {
-      "index": 65,
+      "index": 62,
       "symbol": "GFMC_FORCE_GINV_FALLBACKS",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_chain_modes.py::test_gfmc_rust_vs_xla_end_to_end_force_stress"
     },
     {
-      "index": 66,
+      "index": 63,
       "symbol": "GFMC_CAND_MO_TILED",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_projection.py::test_winv_covers_supported_determinant_and_ao_types"
     },
     {
-      "index": 67,
+      "index": 64,
       "symbol": "GFMC_CAND_MO_DENSE",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_projection.py::test_winv_covers_supported_determinant_and_ao_types"
     },
     {
-      "index": 68,
+      "index": 65,
       "symbol": "GFMC_ECP_LIVE_GROUPS",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_ecp_zero_group_skip.py::test_gfmc_ecp_zero_group_skip_is_bitwise"
     },
     {
-      "index": 69,
+      "index": 66,
       "symbol": "GFMC_ECP_ZERO_GROUPS",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_ecp_zero_group_skip.py::test_gfmc_ecp_zero_group_skip_is_bitwise"
     },
     {
-      "index": 70,
+      "index": 67,
       "symbol": "GFMC_ECP_CUT_KEPT_PAIRS",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_fast_ecp_radial_cut.py::test_gfmc_fast_ecp_radial_cut_within_a_posteriori_bound"
     },
     {
-      "index": 71,
+      "index": 68,
       "symbol": "GFMC_ECP_CUT_DROPPED_PAIRS",
       "pytest_node": "tests/test_rs_kernel/test_gfmc_fast_ecp_radial_cut.py::test_gfmc_fast_ecp_radial_cut_within_a_posteriori_bound"
     },
     {
-      "index": 72,
+      "index": 69,
       "symbol": "GFMC_DTN_FAR_ROWS",
       "pytest_node": "tests/test_rs_kernel/test_dtn_tabpip_far_row_skip.py::test_dtn_tabpip_far_row_skip_is_bitwise"
     }
@@ -418,12 +403,12 @@
     {
       "index": 8,
       "symbol": "RS_ECP_PARAM_SM_INCREMENTS",
-      "pytest_node": "tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_mo_sm_vs_rebuild_ab"
+      "pytest_node": "tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_param_node_candidate_is_finite_on_the_sm_route"
     },
     {
       "index": 9,
       "symbol": "RS_ECP_PARAM_SM_DECLINES",
-      "pytest_node": "tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_mo_sm_vs_rebuild_near_coincident"
+      "pytest_node": "tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_param_node_candidate_is_finite_on_the_sm_route"
     },
     {
       "index": 10,
@@ -434,26 +419,6 @@
       "index": 11,
       "symbol": "RS_INTERVAL_GINV_CARRY_DECLINES",
       "pytest_node": "tests/test_rs_kernel/test_lrdmc_mesh_chain_rust.py::test_rust_lrdmc_chain_inverse_winv_and_mesh_match_fresh"
-    },
-    {
-      "index": 12,
-      "symbol": "RS_ECP_PARAM_FAST_MESHES",
-      "pytest_node": "tests/test_rs_kernel/test_param_grad_el.py::test_ecp_param_grad_route_complexity"
-    },
-    {
-      "index": 13,
-      "symbol": "RS_ECP_PARAM_REF_MESH_CANDIDATES",
-      "pytest_node": "tests/test_rs_kernel/test_param_grad_el.py::test_ecp_param_grad_route_complexity"
-    },
-    {
-      "index": 14,
-      "symbol": "RS_ECP_PARAM_OK_INCREMENTAL",
-      "pytest_node": "tests/test_rs_kernel/test_param_grad_el.py::test_ecp_param_grad_route_complexity"
-    },
-    {
-      "index": 15,
-      "symbol": "RS_ECP_PARAM_OK_FULL_EVALS",
-      "pytest_node": "tests/test_rs_kernel/test_param_grad_el.py::test_ecp_param_grad_route_complexity"
     },
     {
       "index": 16,
@@ -521,7 +486,32 @@
       "pytest_node": "tests/test_rs_kernel/test_rust_route_predicate_counters.py::test_mcmc_chunk_complex_carry_route_counters"
     }
   ],
-  "predicate_counter_unread": [],
+  "predicate_counter_unread": [
+    {
+      "index": 12,
+      "symbol": "RS_ECP_PARAM_FAST_MESHES",
+      "status": "unread-by-design",
+      "reason": "Production mesh observability remains append-only; D.2 removed the route-complexity counter verdict."
+    },
+    {
+      "index": 13,
+      "symbol": "RS_ECP_PARAM_REF_MESH_CANDIDATES",
+      "status": "unread-by-design",
+      "reason": "Reserved append-only slot; the Rust ECP parameter reference mesh was removed and this counter stays zero."
+    },
+    {
+      "index": 14,
+      "symbol": "RS_ECP_PARAM_OK_INCREMENTAL",
+      "status": "unread-by-design",
+      "reason": "Production incremental-reduce observability remains append-only; D.2 removed the route-complexity counter verdict."
+    },
+    {
+      "index": 15,
+      "symbol": "RS_ECP_PARAM_OK_FULL_EVALS",
+      "status": "unread-by-design",
+      "reason": "Reserved append-only slot; the full-recompute O_k reference reduce was removed and this counter stays zero."
+    }
+  ],
   "document": {
     "id": "jqmc.inventories.route-counters",
     "version": 1,

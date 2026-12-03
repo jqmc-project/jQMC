@@ -15,9 +15,9 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 # abi3-py310: one wheel covers CPython 3.10+.
-pyo3 = { version = "0.23", features = ["abi3-py310", "extension-module"] }
+pyo3 = { version = "0.30", features = ["abi3-py310", "extension-module"] }
 # rust-numpy: zero-copy PyReadonlyArray views over numpy f64 arrays.
-numpy = "0.23"
+numpy = "0.30"
 # Dense linear algebra: cache-blocked GEMM (large determinant / J3 MO projections,
 # optimizer transforms) and the LU solves and symmetric eigen-decomposition of the
 # optimizer.
@@ -46,7 +46,7 @@ rayon = "1"
 # PyO3 extension modules intentionally do not link libpython. On macOS the resulting
 # cdylib therefore needs `-undefined dynamic_lookup`; setuptools-rust supplies it for
 # wheel builds, while this build script also makes direct cargo builds/tests portable.
-pyo3-build-config = "0.23"
+pyo3-build-config = "0.30"
 
 [profile.release]
 opt-level = 3

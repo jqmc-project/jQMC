@@ -73,7 +73,12 @@ from jqmc.wavefunction import compute_kinetic_energy, evaluate_ln_wavefunction  
 
 import jqmc_rs  # noqa: E402
 
-from tests.test_rs_kernel._rs_fixtures import draw_well_conditioned_cfg, rs_ham
+from tests.test_rs_kernel._rs_fixtures import (
+    draw_near_ecp_centre_cfg,
+    draw_well_conditioned_cfg,
+    rs_ham,
+    with_nonlocal_ecp_power,
+)
 from tests._ecp_core_electrons import core_electrons_of
 
 # Every rs test declares its cost tier (light/heavy, per test) and CWD policy
@@ -265,6 +270,39 @@ def test_grad_el_strain_ecp(pattern):
     ref = jax.grad(fwd)(jnp.zeros((3, 3)))
     atol, rtol = get_tolerance_xla_rust_consistency(_ZONES_ECP, level="medium")
     np.testing.assert_allclose(np.asarray(ana), np.asarray(ref), atol=atol, rtol=rtol)
+
+
+@pytest.mark.heavy
+@pytest.mark.parametrize("power", [1, 3])
+def test_grad_el_strain_ecp_nonlocal_radial_power(power):
+    """Molecular ECP strain at non-local ECP power n, native == jax.grad of the XLA e_L.
+
+    ``grad_eL_wrt_strain_ecp`` assembles the strain derivative from the native ECP
+    nuclear force (``forces_ecp::grad_ecp_force``) and electron gradient
+    (``forces_ecp::grad_v_ecp_wrt_r``). The non-local radial derivative
+    c [(n-2) r^(n-3) - 2 a r^(n-1)] exp(-a r^2) loses its first term at the committed
+    n = 2, so ``test_grad_el_strain_ecp`` cannot see it. Water ccECP without Jastrow,
+    every non-local power replaced by n (local terms unchanged), electrons near the
+    oxygen ECP centre.
+    """
+    ham = with_nonlocal_ecp_power(rs_ham("mol_ecp_sphe_jnone"), power)
+    gd = ham.wavefunction_data.geminal_data
+    jd = ham.wavefunction_data.jastrow_data
+    cd = ham.coulomb_potential_data
+    w = np.asarray(icosahedron_sym_mesh_Nv12.weights, float)
+    gp = np.asarray(icosahedron_sym_mesh_Nv12.grid_points, float)
+    ru, rd = draw_near_ecp_centre_cfg(ham, seed=1)
+    RT = jnp.eye(3)
+    ana = jqmc_rs.grad_eL_wrt_strain_ecp(gd, jd, cd, ru, rd, w, gp)
+
+    def fwd(eps):
+        F = jnp.eye(3) + eps
+        return _eL_ecp(ham._apply_strain(F), ru @ F.T, rd @ F.T, RT)
+
+    ref = np.asarray(jax.grad(fwd)(jnp.zeros((3, 3))))
+    assert np.all(np.isfinite(ref)) and np.max(np.abs(ref)) > 0.0
+    atol, rtol = get_tolerance_xla_rust_consistency(_ZONES_ECP, level="strict")
+    np.testing.assert_allclose(np.asarray(ana), ref, atol=atol, rtol=rtol, err_msg=f"n={power}")
 
 
 # --------------------------------------------------------------------------- #

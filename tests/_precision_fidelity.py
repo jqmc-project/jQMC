@@ -40,7 +40,7 @@ from typing import TypeVar
 import jax
 import numpy as np
 
-from jqmc._precision import configure, is_mixed_precision_enabled, precision_policy_snapshot
+from jqmc._precision import configure, is_mixed_precision_enabled
 
 CaseT = TypeVar("CaseT")
 ResultT = TypeVar("ResultT")
@@ -90,49 +90,25 @@ def out_of_budget_mixed_block(
     return mutated
 
 
-def _configure_all_backends(
-    mode: str,
-    configure_native: Callable[[dict[str, str]], None] | None,
-) -> None:
-    """Configure JAX and, when supplied, the native extension."""
-    configure(mode)
-    if configure_native is not None:
-        configure_native(precision_policy_snapshot())
-
-
 def mixed_vs_full(
     case_factory: Callable[[], CaseT],
     evaluate: Callable[[CaseT], ResultT],
-    *,
-    configure_native: Callable[[dict[str, str]], None] | None = None,
-    native_policy_snapshot: Callable[[], dict[str, str]] | None = None,
 ) -> tuple[ResultT, ResultT]:
     """Evaluate one route on independently rebuilt mixed and full cases.
 
     ``case_factory`` runs after each policy switch.  This is required because
-    model leaves may be downcast while a case is built, and native contexts
-    snapshot their precision policy at construction. A native test must pass
-    its extension's ``configure_native_precision`` and policy getter functions
-    explicitly; pure XLA tests do not import or initialize the native/MPI stack.
-    Python and native entry policies are saved and restored independently
-    because a caller may deliberately enter with different policies. Results
-    are transferred to host arrays before the next switch so no lazy
-    computation can execute under the wrong policy.
+    model leaves may be downcast while a case is built. Results are transferred
+    to host arrays before the next switch so no lazy computation can execute
+    under the wrong policy. The Rust route computes in fp64 only, so only the
+    Python precision policy is switched.
 
     Returns:
-        ``(mixed_result, full_result)`` with each backend's original precision
-        policy restored.
-
-    Raises:
-        ValueError: If only one native policy callback is supplied.
+        ``(mixed_result, full_result)`` with the original precision policy restored.
     """
-    if (configure_native is None) != (native_policy_snapshot is None):
-        raise ValueError("configure_native and native_policy_snapshot must be supplied together")
     original_mode = "mixed" if is_mixed_precision_enabled() else "full"
-    original_native_policy = dict(native_policy_snapshot()) if native_policy_snapshot is not None else None
 
     def run(mode: str) -> ResultT:
-        _configure_all_backends(mode, configure_native)
+        configure(mode)
         result = evaluate(case_factory())
         return jax.tree_util.tree_map(
             lambda value: (
@@ -146,8 +122,4 @@ def mixed_vs_full(
         mixed_result = run("mixed")
         return mixed_result, full_result
     finally:
-        try:
-            configure(original_mode)
-        finally:
-            if configure_native is not None:
-                configure_native(original_native_policy)
+        configure(original_mode)

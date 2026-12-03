@@ -2,17 +2,18 @@ id: MATH-AO-MOLECULAR-OVERLAP-ANALYTIC-REFERENCE-001
 kind: mathematical
 name: Vectorized molecular analytic AO overlap equals an independent Gauss-Hermite quadrature
 plain_language: >-
-  The molecular analytic Cartesian GTO overlap _compute_overlap_matrix_cart_analytic, evaluated over blocks of
-  primitive pairs within a memory budget, equals an independent per-primitive-pair Gauss-Hermite quadrature
-  (exact for the polynomial degrees involved; no binomial expansion or moment formula shared with production,
-  only the AO definition data) in the strict det_eval zone policy, for the Li all-electron cc-pVDZ, N2 and Cl2
-  ccECP cc-pVTZ Cartesian TREXIO leaves, the Cartesian twin of the spherical water ccECP cc-pVQZ leaf (up to g),
-  and the image-expanded diagnostic form (home rows times kernel columns of a multi-bucket periodic leaf). This
-  holds with the default block budget and with a budget that puts one AO in every block; for the molecular
-  leaves the public compute_overlap_matrix returns the same matrix. A wrong angular factor (ket polynomial order
-  lowered by one) and a dropped ket block must each fail the same comparison. Full and mixed are judged
-  separately (the kernel is fp64 det_eval in both). This is the overlap of the AO definition, not a basis-set
-  completeness or periodic lattice-sum claim.
+  The molecular analytic Cartesian GTO overlap _compute_overlap_matrix_cart_analytic, evaluated over chunks of
+  shell pairs within a memory budget (the 1D integrals of every power pair formed once per primitive pair and
+  shared by the Cartesian components), equals an independent per-primitive-pair Gauss-Hermite quadrature (exact
+  for the polynomial degrees involved; no binomial expansion or moment formula shared with production, only the
+  AO definition data) in the strict det_eval zone policy, for the Li all-electron cc-pVDZ, N2 and Cl2 ccECP cc-pVTZ
+  and CuBr ccECP cc-pVTZ (up to g) Cartesian TREXIO leaves, the Cartesian twins of the spherical water ccECP
+  cc-pVQZ (up to g), Ar all-electron cc-pVDZ and H2 cc-pVQZ leaves, and the image-expanded diagnostic form (home
+  rows times kernel columns of a multi-bucket periodic leaf). This holds with the default budget and with a budget
+  that puts one shell pair in every chunk; for the molecular leaves the public compute_overlap_matrix returns the
+  same matrix. A wrong angular factor (ket polynomial order lowered by one) and a kernel AO dropped from the shell
+  grouping must each fail the same comparison. Full and mixed are judged separately (the kernel is fp64 det_eval
+  in both). This is the overlap of the AO definition, not a basis-set completeness or periodic lattice-sum claim.
 verdict_methods: [VM-MATH-REFERENCE-001]
 required_evidence:
 - verdict_method: VM-MATH-REFERENCE-001
@@ -26,8 +27,14 @@ required_evidence:
     - {case: N2_ecp_ccpvtz_cart.h5, block_budget: one-ao-per-block}
     - {case: Cl2_ecp_ccpvtz_cart.h5, block_budget: default}
     - {case: Cl2_ecp_ccpvtz_cart.h5, block_budget: one-ao-per-block}
+    - {case: CuBr_ecp_ccpvtz_cart.h5, block_budget: default}
+    - {case: CuBr_ecp_ccpvtz_cart.h5, block_budget: one-ao-per-block}
     - {case: water_ccecp_ccpvqz.h5, block_budget: default}
     - {case: water_ccecp_ccpvqz.h5, block_budget: one-ao-per-block}
+    - {case: Ar_ae_ccpvdz_sphe.h5, block_budget: default}
+    - {case: Ar_ae_ccpvdz_sphe.h5, block_budget: one-ao-per-block}
+    - {case: H2_ae_ccpvqz.h5, block_budget: default}
+    - {case: H2_ae_ccpvqz.h5, block_budget: one-ao-per-block}
     - {case: image-expanded, block_budget: default}
     - {case: image-expanded, block_budget: one-ao-per-block}
   - pytest_node: tests/test_jqmc_kernel/test_molecular_overlap_analytic.py::test_gauss_hermite_reference_rejects_vectorized_overlap_faults

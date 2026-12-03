@@ -54,7 +54,7 @@ from ._setting import (
     SWCT_OMEGA_BATCH_BUDGET_BYTES,
     measured_stream_batch,
 )
-from .structure import Structure_data, _inv_3x3, _minimum_image_displacement_debug
+from .structure import Structure_data, _minimum_image_displacement_debug, _minimum_image_displacements
 
 # set logger
 logger = getLogger("jqmc").getChild(__name__)
@@ -63,54 +63,8 @@ logger = getLogger("jqmc").getChild(__name__)
 jax.config.update("jax_enable_x64", True)
 
 
-def _swct_minimum_image(structure_data: Structure_data, diff: jax.Array) -> jax.Array:
-    r"""Wigner-Seitz minimum image of electron-nucleus displacements ``r - R``.
-
-    The SWCT weights must be functions on the torus: a nuclear displacement
-    moves every image of the nucleus, and the drivers keep walker positions
-    UNWRAPPED, so ``omega_{a i}`` has to use the nearest image of ``R_a`` seen
-    from ``r_i``. The selected image is the one
-    :py:func:`jqmc.structure._minimum_image_displacement` selects (parallelepiped
-    round, then the shortest candidate in the static ``_n_max`` box, first
-    candidate on exact ties). The candidates are scanned with a running minimum
-    so that the ``(..., n_image, 3)`` candidate block is never materialized for
-    the ``(B, N_e, N_a)`` driver batches.
-
-    Molecules (``pbc_flag=False``, static) return ``diff`` unchanged.
-
-    Args:
-        structure_data: Structure carrying ``pbc_flag``, the cell and ``_n_max``.
-        diff: Displacements ``r - R`` with shape ``(..., 3)`` in caller precision.
-
-    Returns:
-        jax.Array: Minimum-image displacements, same shape and dtype as ``diff``.
-    """
-    if not structure_data.pbc_flag:
-        return diff
-    cell = structure_data._cell_jnp.astype(diff.dtype)
-    inv_cell = _inv_3x3(cell)
-    frac = diff @ inv_cell
-    wrapped = (frac - jnp.round(frac)) @ cell
-    n_max = structure_data._n_max
-    n_range = jnp.arange(-n_max, n_max + 1)
-    na, nb, nc = jnp.meshgrid(n_range, n_range, n_range, indexing="ij")
-    n_grid = jnp.stack([na.reshape(-1), nb.reshape(-1), nc.reshape(-1)], axis=-1).astype(cell.dtype)
-    translations = n_grid @ cell  # (n_image, 3)
-
-    def _step(carry, translation):
-        best, best_d2 = carry
-        candidate = wrapped + translation
-        d2 = jnp.sum(candidate * candidate, axis=-1)
-        better = d2 < best_d2
-        return (jnp.where(better[..., None], candidate, best), jnp.where(better, d2, best_d2)), None
-
-    init = (wrapped, jnp.full(wrapped.shape[:-1], jnp.inf, dtype=wrapped.dtype))
-    (best, _), _ = jax.lax.scan(_step, init, translations)
-    return best
-
-
 def _swct_minimum_image_debug(structure_data: Structure_data, diff: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
-    """NumPy twin of :func:`_swct_minimum_image` for one ``(3,)`` displacement."""
+    """NumPy twin of :func:`jqmc.structure._minimum_image_displacements` for one ``(3,)`` displacement."""
     if not structure_data.pbc_flag:
         return diff
     cell = structure_data.cell
@@ -134,28 +88,21 @@ def evaluate_swct_omega(
     dtype_jnp = get_dtype_jnp("swct")
     R_carts = structure_data._positions_cart_jnp  # fp64 storage accessor
 
-    def compute_omega(R_cart: jax.Array, r_cart: jax.Array) -> jax.Array:
+    def compute_omega(r_cart: jax.Array) -> jax.Array:
         # Reconstruct r - R in caller-supplied precision (fp64 from MCMC walker
         # state) via JAX promotion, then downcast to the swct zone at the use
         # site (Principle 3b -- cast operands to this function's own zone
         # immediately before consuming them as arithmetic operands).
-        # Under PBC the nearest image of each nucleus is used (the weights
-        # must be lattice periodic); molecules keep the raw difference.
-        diff_one = _swct_minimum_image(structure_data, r_cart - R_cart).astype(dtype_jnp)
-        diff_all = _swct_minimum_image(structure_data, r_cart - R_carts).astype(dtype_jnp)
-        kappa = 1.0 / jnp.linalg.norm(diff_one) ** 4
-        kappa_sum = jnp.sum(1.0 / jnp.linalg.norm(diff_all, axis=1) ** 4)
-        return kappa / kappa_sum
+        # Drivers keep walker positions unwrapped, and a nuclear displacement
+        # moves every periodic image. Use the nearest image of each nucleus
+        # so the weights are lattice periodic; molecules keep the raw difference.
+        # Each nearest image is computed once: kappa of atom a is row a of
+        # kappa_all (issue #1384).
+        diff_all = _minimum_image_displacements(structure_data, r_cart - R_carts).astype(dtype_jnp)
+        kappa_all = 1.0 / jnp.linalg.norm(diff_all, axis=1) ** 4
+        return kappa_all / jnp.sum(kappa_all)
 
-    vmap_compute_omega = vmap(
-        vmap(
-            compute_omega,
-            in_axes=(None, 0),
-        ),
-        in_axes=(0, None),
-    )
-
-    omega = vmap_compute_omega(R_carts, r_carts)
+    omega = vmap(compute_omega, out_axes=1)(r_carts)
 
     return omega
 
@@ -187,7 +134,9 @@ def evaluate_swct_omega_dot(
     R_carts = structure_data._positions_cart_jnp  # fp64 storage accessor
     # Same kappa / normalisation as ``evaluate_swct_omega``, written batched so
     # the weights stay a fused intermediate instead of a materialised output.
-    diff = _swct_minimum_image(structure_data, r_carts[:, None, :] - R_carts[None, :, :]).astype(dtype_jnp)  # (N_e, N_a, 3)
+    diff = _minimum_image_displacements(structure_data, r_carts[:, None, :] - R_carts[None, :, :]).astype(
+        dtype_jnp
+    )  # (N_e, N_a, 3)
     d2 = jnp.sum(diff * diff, axis=-1)  # (N_e, N_a)
     kappa = 1.0 / (d2 * d2)  # (N_e, N_a) == 1 / |r - R|^4
     omega_t = kappa / jnp.sum(kappa, axis=1, keepdims=True)  # (N_e, N_a), normalised over atoms
@@ -316,7 +265,9 @@ def evaluate_swct_domega(
     R_carts = structure_data._positions_cart_jnp  # fp64 storage accessor
     # Reconstruct r - R in caller-supplied precision, downcast at the use site
     # (Principle 3b), exactly as ``evaluate_swct_omega`` does.
-    diff = _swct_minimum_image(structure_data, r_carts[:, None, :] - R_carts[None, :, :]).astype(dtype_jnp)  # (N_e, N_a, 3)
+    diff = _minimum_image_displacements(structure_data, r_carts[:, None, :] - R_carts[None, :, :]).astype(
+        dtype_jnp
+    )  # (N_e, N_a, 3)
     d2 = jnp.sum(diff * diff, axis=-1)  # (N_e, N_a)
     kappa = 1.0 / (d2 * d2)  # (N_e, N_a)
     s_sum = jnp.sum(kappa, axis=1)  # (N_e,)
@@ -363,32 +314,14 @@ def _evaluate_swct_domega_debug(
 
     for i, R_cart in enumerate(R_carts):
         for r_cart in r_carts:
-            r_cart_p_dx = r_cart.copy()
-            r_cart_m_dx = r_cart.copy()
-            r_cart_p_dx[0] += diff_h
-            r_cart_m_dx[0] -= diff_h
-            omega_dx = (compute_omega(R_cart, r_cart_p_dx, R_carts) - compute_omega(R_cart, r_cart_m_dx, R_carts)) / (
-                2 * diff_h
-            )
-
-            r_cart_p_dy = r_cart.copy()
-            r_cart_m_dy = r_cart.copy()
-            r_cart_p_dy[1] += diff_h
-            r_cart_m_dy[1] -= diff_h
-            omega_dy = (compute_omega(R_cart, r_cart_p_dy, R_carts) - compute_omega(R_cart, r_cart_m_dy, R_carts)) / (
-                2 * diff_h
-            )
-
-            r_cart_p_dz = r_cart.copy()
-            r_cart_m_dz = r_cart.copy()
-            r_cart_p_dz[2] += diff_h
-            r_cart_m_dz[2] -= diff_h
-            omega_dz = (compute_omega(R_cart, r_cart_p_dz, R_carts) - compute_omega(R_cart, r_cart_m_dz, R_carts)) / (
-                2 * diff_h
-            )
-
-            domega[i, 0] += omega_dx
-            domega[i, 1] += omega_dy
-            domega[i, 2] += omega_dz
+            for axis in range(3):
+                r_cart_p = r_cart.copy()
+                r_cart_m = r_cart.copy()
+                r_cart_p[axis] += diff_h
+                r_cart_m[axis] -= diff_h
+                omega_derivative = (compute_omega(R_cart, r_cart_p, R_carts) - compute_omega(R_cart, r_cart_m, R_carts)) / (
+                    2 * diff_h
+                )
+                domega[i, axis] += omega_derivative
 
     return domega

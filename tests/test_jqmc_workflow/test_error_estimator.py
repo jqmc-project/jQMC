@@ -8,7 +8,6 @@ Test class layout:
     TestReadAccumulatedMeasurementSteps -- error branches (happy path is integration)
     TestSuffixedName                -- filename helper
     TestFormatDuration              -- duration formatter
-    TestParseNetTime                -- jQMC output net-time regex
 """
 
 # Copyright (C) 2024- Kosuke Nakano
@@ -51,7 +50,6 @@ from jqmc_workflow._error_estimator import (
     _format_duration,
     estimate_additional_steps,
     estimate_required_steps,
-    parse_net_time,
     read_accumulated_measurement_steps,
     suffixed_name,
 )
@@ -257,71 +255,6 @@ class TestFormatDuration:
     @pytest.mark.light
     def test_negative_seconds_clamped_to_zero(self):
         assert _format_duration(-100) == "0s"
-
-
-class TestParseNetTime:
-    @pytest.mark.light
-    def test_returns_none_when_file_missing(self, tmp_path):
-        result = parse_net_time(str(tmp_path / "no.o"))
-        assert result is None
-
-    @pytest.mark.light
-    def test_parses_mcmc_net_time(self, tmp_path):
-        out = tmp_path / "mcmc.o"
-        out.write_text("noise\nNet total time for MCMC =   6.22 sec.\nmore noise\n")
-        assert parse_net_time(str(out)) == pytest.approx(6.22)
-
-    @pytest.mark.light
-    def test_parses_lrdmc_net_time(self, tmp_path):
-        out = tmp_path / "lrdmc.o"
-        out.write_text("Net GFMC time without pre-compilations = 2832.326 sec.\n")
-        assert parse_net_time(str(out)) == pytest.approx(2832.326)
-
-    @pytest.mark.light
-    def test_lrdmc_takes_priority_over_mcmc_when_both_present(self, tmp_path):
-        """The implementation tries LRDMC pattern first."""
-        out = tmp_path / "both.o"
-        out.write_text("Net GFMC time without pre-compilations = 100.0 sec.\nNet total time for MCMC = 200.0 sec.\n")
-        assert parse_net_time(str(out)) == pytest.approx(100.0)
-
-    @pytest.mark.light
-    def test_sums_multiple_mcmc_matches(self, tmp_path):
-        """VMC prints the MCMC line once per optimization step -- they should sum."""
-        out = tmp_path / "vmc.o"
-        out.write_text(
-            "Net total time for MCMC = 1.5 sec.\nNet total time for MCMC = 2.5 sec.\nNet total time for MCMC = 3.0 sec.\n"
-        )
-        assert parse_net_time(str(out)) == pytest.approx(7.0)
-
-    @pytest.mark.light
-    def test_returns_none_when_no_pattern_matches(self, tmp_path):
-        out = tmp_path / "empty.o"
-        out.write_text("Some unrelated text.\n")
-        assert parse_net_time(str(out)) is None
-
-    @pytest.mark.light
-    def test_handles_scientific_notation(self, tmp_path):
-        out = tmp_path / "sci.o"
-        out.write_text("Net total time for MCMC = 1.5e3 sec.\n")
-        assert parse_net_time(str(out)) == pytest.approx(1500.0)
-
-    @pytest.mark.light
-    def test_handles_unreadable_file(self, tmp_path, monkeypatch):
-        """File exists but open() raises OSError -- returns None."""
-        bad = tmp_path / "noread.o"
-        bad.write_text("Net total time for MCMC = 1.0 sec.\n")
-
-        real_open = open
-
-        def open_raising(path, *args, **kwargs):
-            if str(path) == str(bad):
-                raise OSError("simulated read failure")
-            return real_open(path, *args, **kwargs)
-
-        import builtins
-
-        monkeypatch.setattr(builtins, "open", open_raising)
-        assert parse_net_time(str(bad)) is None
 
 
 # Sanity: math import is used in estimate_additional_steps (ceil).

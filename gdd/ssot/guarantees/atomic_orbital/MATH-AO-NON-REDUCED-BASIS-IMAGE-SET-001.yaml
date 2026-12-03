@@ -21,5 +21,5 @@ required_evidence:
     required_precision_modes: [full, mixed]
     required_parameter_cases: [{}]
   - pytest_node: tests/test_rs_kernel/test_atomic_orbital_pgto.py::test_pgto_value_in_non_reduced_basis_matches_bruteforce_image_sum
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases: [{}]

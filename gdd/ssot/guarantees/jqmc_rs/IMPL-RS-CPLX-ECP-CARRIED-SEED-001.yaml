@@ -25,7 +25,7 @@ required_evidence:
 - verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_complex_chunk_ecp_carried_seed.py::test_complex_chunk_ecp_carried_seed_matches_fresh
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {pattern: twist_sphepgto_j12}
     - {pattern: twist_sphepgto_j123}

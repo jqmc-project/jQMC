@@ -41,14 +41,16 @@ import pytest
 from jqmc.jqmc_mcmc import MCMC
 from tests.test_jqmc_kernel.test_integration_checkpoint_mcmc import _build_hamiltonian
 
+
+_RUST_FP64_ONLY = pytest.mark.skip_mixed_precision(
+    reason="the Rust route computes in fp64 only; mixed precision on it is refused",
+    alternative_guarantee_ref="IMPL-DRVH-RUST-ROUTE-MIXED-REFUSAL-001",
+)
+
 pytestmark = [pytest.mark.light, pytest.mark.with_chdir, pytest.mark.mpi_only]
 
 
-@pytest.mark.parametrize("rust_enabled", [False, True], ids=["xla", "rust"])
-@pytest.mark.parametrize("invalid_state", ["zero-determinant", "nonfinite-coordinate"])
-def test_checkpoint_save_rejects_rank_local_invalid_fresh_state_collectively(
-    tmp_path, monkeypatch, rust_enabled, invalid_state
-):
+def _checkpoint_save_rejects_rank_local_invalid_fresh_state_collectively(tmp_path, monkeypatch, rust_enabled, invalid_state):
     """Both sampling ranks receive the same failure before creating any rank file."""
     comm = MPI.COMM_WORLD
     assert comm.Get_size() == 2, "launch this MPI-only contract with mpirun -np 2"
@@ -74,3 +76,20 @@ def test_checkpoint_save_rejects_rank_local_invalid_fresh_state_collectively(
     assert len(set(messages)) == 1, messages
     assert all(token in messages[0] for token in ("MCMC", "checkpoint save", "sampling_rank=1", "walker=0")), messages
     assert not any(comm.allgather(target.exists())), "No rank may write before the collective verdict"
+
+
+@pytest.mark.parametrize("invalid_state", ["zero-determinant", "nonfinite-coordinate"])
+def test_checkpoint_save_rejects_rank_local_invalid_fresh_state_collectively(tmp_path, monkeypatch, invalid_state):
+    """XLA route of ``_checkpoint_save_rejects_rank_local_invalid_fresh_state_collectively``."""
+    _checkpoint_save_rejects_rank_local_invalid_fresh_state_collectively(
+        tmp_path=tmp_path, monkeypatch=monkeypatch, rust_enabled=False, invalid_state=invalid_state
+    )
+
+
+@_RUST_FP64_ONLY
+@pytest.mark.parametrize("invalid_state", ["zero-determinant", "nonfinite-coordinate"])
+def test_checkpoint_save_rejects_rank_local_invalid_fresh_state_collectively_rust(tmp_path, monkeypatch, invalid_state):
+    """Rust route of ``_checkpoint_save_rejects_rank_local_invalid_fresh_state_collectively``; the Rust route computes in fp64 only."""
+    _checkpoint_save_rejects_rank_local_invalid_fresh_state_collectively(
+        tmp_path=tmp_path, monkeypatch=monkeypatch, rust_enabled=True, invalid_state=invalid_state
+    )

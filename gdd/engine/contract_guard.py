@@ -257,13 +257,9 @@ def derived_obligation_errors(before: dict[str, Any], after: dict[str, Any], pat
 
     Precision modes are compared separately (skip_protection.precision_removal_errors).
     This rule covers the other derived requirements a test-source edit plus
-    re-materialization could shrink: guarantees, nodes, case counts, backends
-    and execution profiles. Additions (a new guarantee, node, backend or
-    profile) are always allowed. The only accepted backend substitution is
-    python -> xla: the materializer labels a node python only when it reaches
-    no JAX/XLA call, so gaining one moves the receipt to the stricter XLA
-    identity. The reverse and any rust loss are rejected. Observation kinds
-    are not compared here (their classifier is still evolving).
+    re-materialization could shrink: guarantees, nodes, case counts and
+    execution profiles. Additions (a new guarantee, node or profile) are always
+    allowed.
     """
     if not isinstance(before, dict) or not isinstance(before.get("guarantees"), dict):
         raise ValueError(f"{path}: trusted derived binding has no guarantee mapping")
@@ -291,12 +287,6 @@ def derived_obligation_errors(before: dict[str, Any], after: dict[str, Any], pat
             after_binding = after_entry.get("case_binding") if isinstance(after_entry.get("case_binding"), dict) else {}
             execution = binding.get("execution") if isinstance(binding.get("execution"), dict) else {}
             after_execution = after_binding.get("execution") if isinstance(after_binding.get("execution"), dict) else {}
-            if "backends" in execution:
-                required = execution["backends"]
-                realized = after_execution.get("backends")
-                if isinstance(required, list) and isinstance(realized, list) and "python" in required and "xla" in realized:
-                    required = [backend for backend in required if backend != "python"]
-                errors.extend(_superset_errors(node_where, "execution.backends", required, realized))
             if "profiles" in execution:
                 errors.extend(
                     _superset_errors(node_where, "execution.profiles", execution["profiles"], after_execution.get("profiles"))

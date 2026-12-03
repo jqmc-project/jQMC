@@ -1,7 +1,7 @@
 id: IMPL-JAS-DEBUG-PRODUCTION-001
 kind: implementation
 name: Debug/production route parity of Jastrow values
-plain_language: The production J1, J2, and J3 (AO and MO basis) values equal their straightforward debug twins on identical
+plain_language: The production J1, J2, and J3 (GTO/pGTO AO basis) values equal their straightforward debug twins on identical
   input, molecular and periodic, including the DTN family.
 verdict_methods:
 - VM-IMPL-ROUTE-PARITY-001
@@ -112,46 +112,6 @@ required_evidence:
     executable_checks:
       comparison-1:
         site: tests/test_jqmc_kernel/test_jastrow.py::TestJastrowThreeBody.TestAOBasis.test_Jastrow_threebody_part_with_AOs_data_periodic#comparison-1
-        comparator: numpy.testing.assert_allclose
-        actual:
-          role: existing-test-actual
-          expression: J3_debug
-        reference:
-          role: existing-test-reference
-          expression: J3_jax
-        precision:
-          full:
-            policy: CMP-ZONE-ALLCLOSE-STRICT-001
-            zones:
-            - jastrow_eval
-          mixed:
-            policy: CMP-ZONE-ALLCLOSE-STRICT-001
-            zones:
-            - jastrow_eval
-  - pytest_node: tests/test_jqmc_kernel/test_jastrow.py::TestJastrowThreeBody::TestMOBasis::test_Jastrow_threebody_part_with_MOs_data_molecular
-    executable_checks:
-      comparison-1:
-        site: tests/test_jqmc_kernel/test_jastrow.py::TestJastrowThreeBody.TestMOBasis.test_Jastrow_threebody_part_with_MOs_data_molecular#comparison-1
-        comparator: numpy.testing.assert_allclose
-        actual:
-          role: existing-test-actual
-          expression: J3_debug
-        reference:
-          role: existing-test-reference
-          expression: J3_jax
-        precision:
-          full:
-            policy: CMP-ZONE-ALLCLOSE-STRICT-001
-            zones:
-            - jastrow_eval
-          mixed:
-            policy: CMP-ZONE-ALLCLOSE-STRICT-001
-            zones:
-            - jastrow_eval
-  - pytest_node: tests/test_jqmc_kernel/test_jastrow.py::TestJastrowThreeBody::TestMOBasis::test_Jastrow_threebody_part_with_MOs_data_periodic
-    executable_checks:
-      comparison-1:
-        site: tests/test_jqmc_kernel/test_jastrow.py::TestJastrowThreeBody.TestMOBasis.test_Jastrow_threebody_part_with_MOs_data_periodic#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
           role: existing-test-actual

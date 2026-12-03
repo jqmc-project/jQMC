@@ -33,6 +33,7 @@
 # POSSIBILITY OF SUCH DAMAGE.
 
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -50,7 +51,7 @@ import h5py
 jax.config.update("jax_enable_x64", True)
 
 from jqmc._checkpoint import merge_rank_checkpoints
-from jqmc._precision import get_tolerance_min
+from jqmc._precision import get_tolerance_min, is_mixed_precision_enabled
 from jqmc.hamiltonians import Hamiltonian_data
 from jqmc.jastrow_factor import (
     Jastrow_data,
@@ -60,6 +61,12 @@ from jqmc.jastrow_factor import (
 )
 from jqmc.trexio_wrapper import read_trexio_file
 from jqmc.wavefunction import Wavefunction_data
+
+
+_RUST_FP64_ONLY = pytest.mark.skip_mixed_precision(
+    reason="the Rust route computes in fp64 only; mixed precision on it is refused",
+    alternative_guarantee_ref="IMPL-DRVH-RUST-ROUTE-MIXED-REFUSAL-001",
+)
 
 # ---------------------------------------------------------------------------
 # Test parameters
@@ -248,9 +255,7 @@ def test_restart_rejects_rank_local_nonfinite_energy_history(tmp_path):
         MCMC.load_from_hdf5(merged, rank=0)
 
 
-@pytest.mark.light
-@pytest.mark.parametrize("rust_enabled", [False, True], ids=["xla", "rust"])
-def test_restart_rejects_far_walker_when_fresh_determinant_underflows(tmp_path, monkeypatch, rust_enabled):
+def _restart_rejects_far_walker_when_fresh_determinant_underflows(tmp_path, monkeypatch, rust_enabled):
     """A finite-history tail walker cannot enter the first continuation sweep.
 
     The doctored coordinate models the production incident: the old observable
@@ -277,8 +282,21 @@ def test_restart_rejects_far_walker_when_fresh_determinant_underflows(tmp_path, 
 
 
 @pytest.mark.light
-@pytest.mark.parametrize("rust_enabled", [False, True], ids=["xla", "rust"])
-def test_restart_rejects_nonfinite_fresh_local_energy(tmp_path, monkeypatch, rust_enabled):
+def test_restart_rejects_far_walker_when_fresh_determinant_underflows(tmp_path, monkeypatch):
+    """XLA route of ``_restart_rejects_far_walker_when_fresh_determinant_underflows``."""
+    _restart_rejects_far_walker_when_fresh_determinant_underflows(
+        tmp_path=tmp_path, monkeypatch=monkeypatch, rust_enabled=False
+    )
+
+
+@_RUST_FP64_ONLY
+@pytest.mark.light
+def test_restart_rejects_far_walker_when_fresh_determinant_underflows_rust(tmp_path, monkeypatch):
+    """Rust route of ``_restart_rejects_far_walker_when_fresh_determinant_underflows``; the Rust route computes in fp64 only."""
+    _restart_rejects_far_walker_when_fresh_determinant_underflows(tmp_path=tmp_path, monkeypatch=monkeypatch, rust_enabled=True)
+
+
+def _restart_rejects_nonfinite_fresh_local_energy(tmp_path, monkeypatch, rust_enabled):
     """The selected backend's fresh local energy is part of the restart verdict."""
     from jqmc import jqmc_mcmc as mcmc_module
     from jqmc.jqmc_mcmc import MCMC
@@ -321,8 +339,19 @@ def test_restart_rejects_nonfinite_fresh_local_energy(tmp_path, monkeypatch, rus
 
 
 @pytest.mark.light
-@pytest.mark.parametrize("rust_enabled", [False, True], ids=["xla", "rust"])
-def test_production_step_rejects_nonfinite_energy_before_publication(monkeypatch, rust_enabled):
+def test_restart_rejects_nonfinite_fresh_local_energy(tmp_path, monkeypatch):
+    """XLA route of ``_restart_rejects_nonfinite_fresh_local_energy``."""
+    _restart_rejects_nonfinite_fresh_local_energy(tmp_path=tmp_path, monkeypatch=monkeypatch, rust_enabled=False)
+
+
+@_RUST_FP64_ONLY
+@pytest.mark.light
+def test_restart_rejects_nonfinite_fresh_local_energy_rust(tmp_path, monkeypatch):
+    """Rust route of ``_restart_rejects_nonfinite_fresh_local_energy``; the Rust route computes in fp64 only."""
+    _restart_rejects_nonfinite_fresh_local_energy(tmp_path=tmp_path, monkeypatch=monkeypatch, rust_enabled=True)
+
+
+def _production_step_rejects_nonfinite_energy_before_publication(monkeypatch, rust_enabled):
     """The XLA measurement and native chunk both bind to the shared gate."""
     from jqmc import jqmc_mcmc as mcmc_module
 
@@ -345,6 +374,20 @@ def test_production_step_rejects_nonfinite_energy_before_publication(monkeypatch
 
 
 @pytest.mark.light
+def test_production_step_rejects_nonfinite_energy_before_publication(monkeypatch):
+    """XLA route of ``_production_step_rejects_nonfinite_energy_before_publication``."""
+    _production_step_rejects_nonfinite_energy_before_publication(monkeypatch=monkeypatch, rust_enabled=False)
+
+
+@_RUST_FP64_ONLY
+@pytest.mark.light
+def test_production_step_rejects_nonfinite_energy_before_publication_rust(monkeypatch):
+    """Rust route of ``_production_step_rejects_nonfinite_energy_before_publication``; the Rust route computes in fp64 only."""
+    _production_step_rejects_nonfinite_energy_before_publication(monkeypatch=monkeypatch, rust_enabled=True)
+
+
+@pytest.mark.light
+@_RUST_FP64_ONLY
 def test_complex_rust_restart_rebuild_uses_batched_native_seed(tmp_path, monkeypatch):
     """Complex restart validation reuses one parsed native context for all walkers."""
     import jqmc_rs
@@ -381,6 +424,57 @@ def test_complex_rust_restart_rebuild_uses_batched_native_seed(tmp_path, monkeyp
     )
     resumed.run(num_mcmc_steps=1)
     assert seed_calls == [1]
+
+
+_SAVE_BEFORE_RUN_CHILD = """
+import sys
+
+import jqmc_rs
+
+from jqmc._precision import configure
+from tests.test_jqmc_kernel.test_integration_checkpoint_mcmc import TREXIO_FILES, _build_hamiltonian, _make_mcmc
+
+configure(sys.argv[1])
+mcmc = _make_mcmc(_build_hamiltonian(TREXIO_FILES[0], "none"), num_walkers=1)
+mcmc.save_to_hdf5(sys.argv[2])
+mcmc.run(num_mcmc_steps=1)
+print(jqmc_rs.current_num_threads())
+"""
+
+
+@pytest.mark.light
+@_RUST_FP64_ONLY
+def test_checkpoint_save_before_run_uses_requested_native_pool_width(tmp_path):
+    """A checkpoint save that is the first native call builds the pool at JQMC_RS_NUM_THREADS.
+
+    rayon builds its global pool once per process, so the check needs a fresh
+    interpreter. It fixes rayon's own default width at two threads
+    (RAYON_NUM_THREADS) and requests one (JQMC_RS_NUM_THREADS), saves a
+    never-run Rust MCMC on H2 all-electron without Jastrow (the fresh
+    determinant validation of the save is the first native call), runs one
+    step and reports the live pool width. A save that left the pool at the
+    default width makes run() refuse to resize it.
+    """
+    root = Path(__file__).resolve().parents[2]
+    env = dict(
+        os.environ,
+        JQMC_FLAG_RUST_ON_CPU="1",
+        JQMC_RS_NUM_THREADS="1",
+        RAYON_NUM_THREADS="2",
+        PYTHONPATH=os.pathsep.join(filter(None, [str(root), os.environ.get("PYTHONPATH")])),
+    )
+    mode = "mixed" if is_mixed_precision_enabled() else "full"
+    result = subprocess.run(
+        [sys.executable, "-c", _SAVE_BEFORE_RUN_CHILD, mode, str(tmp_path / "._restart_rank0.h5")],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=600,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.split()[-1] == "1", result.stdout
 
 
 # ---------------------------------------------------------------------------

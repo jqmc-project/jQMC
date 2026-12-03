@@ -84,13 +84,13 @@ import pytest
 jax.config.update("jax_enable_x64", True)
 
 import jqmc_rs
-from jqmc._precision import precision_policy_snapshot
 
 from jqmc._precision import get_tolerance_min, get_tolerance_xla_rust_consistency, is_mixed_precision_enabled
 from jqmc._setting import (
     ATOL_BIT_EXACT,
     ATOL_RS_PARITY_VALUE,
     MCMC_MIN_STEPS,
+    NN_default,
     RTOL_BIT_EXACT,
     RTOL_RS_PARITY_VALUE,
 )
@@ -132,9 +132,12 @@ from jqmc.jqmc_mcmc import (
     _rs_native_c_param_grads,
 )
 from jqmc.wavefunction import compute_kinetic_energy, evaluate_ln_wavefunction
+from tests.test_jqmc_kernel._twist_geminal_cases import CASES as TWIST_GEMINAL_CASES
+from tests.test_jqmc_kernel._twist_geminal_cases import build_case, reference_geminal
 from tests._triclinic_li_ecp import TRICLINIC_CELL_MAPS, assert_cell_inverse_not_symmetric, triclinic_li_ecp_ham
 from tests.test_rs_kernel._rs_fixtures import _PATTERNS, energy_with_ecp_dtn_ratio_omitted, rs_energy_ham, rs_ham
 from tests.test_rs_kernel.conftest import assert_native_ran, assert_no_native_ran, native_ctx_spy
+from jqmc.coulomb_potential import _ewald_cartesian_tables
 
 pytestmark = [pytest.mark.with_chdir]
 
@@ -292,9 +295,7 @@ def _ewald_tables(ham):
     return (
         ed,
         float(ed.eta),
-        np.asarray(ed.real_image_list, float),
-        np.asarray(ed.g_vectors, float),
-        np.asarray(ed.g_factors, float),
+        *_ewald_cartesian_tables(ed),
         np.asarray(sd.cell, float),
         int(sd._n_max),
     )
@@ -787,6 +788,20 @@ def test_mcmc_walker_batch_e_L(pattern):
         assert not np.allclose(omitted_parts, reference_parts, atol=atol, rtol=rtol, equal_nan=False)
 
 
+def _with_ecp_enumeration_control_walker(ham, ru_b, rd_b):
+    """Append seed-0 walker 0 with its second up electron between O and H1 (water ccECP).
+
+    There the second-nearest nucleus carries a non-local channel that the NN_default
+    aggregate omits, so an all-pairs closure sum misses e_L by about 1.9e-4 Ha, while
+    cond(G) = 55 stays inside the walker cap. The retained random walkers sit where that
+    contribution is below the closure tolerance (issue 1358).
+    """
+    R = np.asarray(ham.structure_data.positions, float)
+    ru = np.array(ru_b[0], dtype=float)
+    ru[1] = 0.4 * R[0] + 0.6 * R[1] + np.array([0.04, -0.03, 0.02])
+    return np.concatenate([np.asarray(ru_b), ru[None]]), np.concatenate([np.asarray(rd_b), np.asarray(rd_b)[:1]])
+
+
 @pytest.mark.parametrize("pattern", _tiered(_ENERGY_PATTERNS))
 def test_mcmc_e_L_component_closure(pattern):
     """The aggregate must EQUAL the sum of the components that were pinned
@@ -796,12 +811,17 @@ def test_mcmc_e_L_component_closure(pattern):
     The supplemental QE Li B-spline/nonzero-twist/DTN case uses three seed-0
     walkers with finite cond(G) <= 64. This closure checks the real energy;
     the companion per-walker parity test also checks its imaginary part.
+    The water ccECP cells add one placed walker whose second-nearest nucleus
+    has a live non-local channel, so the closure distinguishes the aggregate's
+    NN_default enumeration from all pairs.
     Full and mixed are checked separately with their existing same-mode policy.
     """
     ham = _ham(pattern)
     cp = ham.coulomb_potential_data
     pbc, ecp, cplx = bool(ham.structure_data.pbc_flag), bool(cp.ecp_flag), _is_complex(ham)
     ru_b, rd_b = _walker_batch(ham, seed=0)
+    if pattern.startswith("mol_ecp_sphe_"):
+        ru_b, rd_b = _with_ecp_enumeration_control_walker(ham, ru_b, rd_b)
     atol, rtol = get_tolerance_min(_ZONES_EL, level="strict")
     for w in range(len(ru_b)):
         ru, rd = np.ascontiguousarray(ru_b[w]), np.ascontiguousarray(rd_b[w])
@@ -818,7 +838,15 @@ def test_mcmc_e_L_component_closure(pattern):
         else:
             total += float(rows["V_bare_total"])
         if ecp:
-            total += float(rows["V_ecp_local"]) + float(rows["V_ecp_nonlocal"])
+            # The aggregate evaluates the non-local channel on the NN_default nearest
+            # nuclei; the pinned all-pairs component is a different enumeration
+            # (issue 1358), so the real closure uses the aggregate's own nn.
+            if cplx:
+                v_nl = float(rows["V_ecp_nonlocal"])
+            else:
+                gd, jd = ham.wavefunction_data.geminal_data, ham.wavefunction_data.jastrow_data
+                v_nl = float(jqmc_rs.compute_ecp_nonlocal_parts_all_pairs(gd, jd, cp, ru, rd, _W, _GP, False, NN_default))
+            total += float(rows["V_ecp_local"]) + v_nl
         np.testing.assert_allclose(
             total,
             float(np.real(_native_e_L(ham, ru, rd, ginv))),
@@ -899,9 +927,8 @@ def _xla_force(ham, ru, rd, ginv):
 
 # The position-derivative observables the production driver routes NATIVELY
 # (jqmc_mcmc ``_rs_hf_native`` / ``_rs_pp_native``): every cell whose determinant
-# leaf has a native force core. Cells whose native force is gated (complex
-# MO-wrapped J3) are not covered here; MPC has no force at
-# all (passive energy-only observable).
+# leaf has a native force core. MPC has no force at all (passive energy-only
+# observable).
 _FORCE_PATTERNS = [p for p in _ALL_PATTERNS]
 
 
@@ -1042,7 +1069,6 @@ def test_mcmc_walker_batch_param_deriv(pattern, quantity):
         want_force=False,
         want_gfmc=False,
         want_param_deriv=True,
-        precision_policy=precision_policy_snapshot(),
     )
     rts = np.stack([np.eye(3)] * nw)
     native = _rs_native_c_param_grads(
@@ -1183,7 +1209,6 @@ def test_mcmc_walker_batch_param_deriv_triclinic_ecp(cell, quantity):
         want_force=False,
         want_gfmc=False,
         want_param_deriv=True,
-        precision_policy=precision_policy_snapshot(),
     )
     native = _rs_native_c_param_grads(
         ctx,
@@ -1380,6 +1405,7 @@ def test_mcmc_rust_on_off_handoff(pattern, comput_position_deriv, comput_stress,
     [
         pytest.param("mol_ecp_sphe_j12", 0.1, 60, 3, id="real-default-epsilon"),
         pytest.param("twist_sphepgto_j12", 2.0, 3, 2, id="complex-active-epsilon"),
+        pytest.param("sd_tr", 1.0, 8, 3, id="complex-2x2-active-epsilon"),
     ],
 )
 @pytest.mark.gdd_electron_configuration(mode="required", position_source="production-driver-generated")
@@ -1389,12 +1415,16 @@ def test_native_chunk_stored_as_weights_match_recomputed_walkers(pattern, epsilo
     Water uses the API-default epsilon, with a fixed seed that reaches the
     regularized branch. The complex Li determinant is 1x1, hence R_AS=1;
     epsilon=2 makes its weight 1/4 rather than the vacuous unit weight.
+    The complex H4 twist geminal is 2x2 with R_AS in about 0.8-1, so at
+    epsilon=1 the weight R_AS^2 pins the chunk's R_AS argument (issue #1197);
+    its matrix is rebuilt from the defining formula over the AO values.
     Neither fixture is screened by its backend error. Positions are generated
     by the real native chunk, not an injected trajectory. An independent NumPy
     inverse/norm reference anchors the XLA factor and the closed-form weight.
     """
     monkeypatch.setenv("JQMC_FLAG_RUST_ON_CPU", "1")
-    ham = rs_ham(pattern)
+    twist_geminal = pattern in TWIST_GEMINAL_CASES
+    ham = build_case(pattern) if twist_geminal else rs_ham(pattern)
     geminal = ham.wavefunction_data.geminal_data
     driver = MCMC(
         hamiltonian_data=ham,
@@ -1418,7 +1448,10 @@ def test_native_chunk_stored_as_weights_match_recomputed_walkers(pattern, epsilo
             stored = np.asarray(driver.w_L)[-1]
             assert stored.shape == (walkers,) and np.isfinite(stored).all()
             for walker in range(walkers):
-                matrix = np.asarray(compute_geminal_all_elements(geminal, up[walker], dn[walker]))
+                if twist_geminal:
+                    matrix = np.asarray(reference_geminal(ham.wavefunction_data, up[walker], dn[walker]))
+                else:
+                    matrix = np.asarray(compute_geminal_all_elements(geminal, up[walker], dn[walker]))
                 inverse = np.linalg.inv(matrix)
                 norm = min(np.sum(np.abs(matrix) ** 2, axis=1).min(), np.sum(np.abs(matrix) ** 2, axis=0).min())
                 factor = (norm * np.sum(np.abs(inverse) ** 2)) ** (-3.0 / 8.0)

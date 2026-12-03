@@ -495,7 +495,8 @@ class TestQEToJQMCWavefunction:
         QE ``O_tiling_sectors`` (LSDA, N_up = 4 > N_dn = 2) at the primitive k
         points (0, 0, 0) and (1/2, 0, 0) unfold to the Gamma 2x1x1 supercell.
         The down leaf must be the ``with_negated_k()`` partner of the tiled
-        leaf built from the occupied beta splines at +k: negated primitive k,
+        leaf built from the occupied beta splines at +k (orthonormalized per k, as
+        every stored MO set is): negated primitive k,
         conjugated control points and beta's (not alpha's) payload, so its
         values are the conjugates of the beta values. Constructing the SD runs
         the opposite-twist sanity check.
@@ -518,12 +519,29 @@ class TestQEToJQMCWavefunction:
         assert not sd.time_reversal and (sd.num_electron_up, sd.num_electron_dn) == (8, 4)
         dn_leaf = sd.orb_data_dn_spin.aos_data
 
-        def occupied(projection):
-            return np.asarray(projection.spline_coefficients)[np.asarray(projection.occupations) > 0.5]
+        def occupied(reference, projection):
+            """Occupied tables of one k, orthonormalized over the primitive cell as every stored MO set is."""
+            from jqmc.atomic_orbital import AOs_bspline_complex_data
+            from jqmc.determinant import _lowdin_rows, _mo_metric_overlap
+            from jqmc.qe_to_jqmc import _build_structure_data
+
+            rows = np.asarray(projection.spline_coefficients)[np.asarray(projection.occupations) > 0.5]
+            structure_k, k_point = _build_structure_data(reference)
+            leaf = AOs_bspline_complex_data.build(
+                structure_data=structure_k,
+                k_point=(0.0, 0.0, 0.0) if k_point is None else k_point,
+                spline_coefficients=rows,
+                spline_shape=tuple(int(n) for n in projection.spline_shape),
+                spline_order=int(projection.spline_order),
+            )
+            eye = np.eye(rows.shape[0], dtype=np.complex128)
+            return leaf._with_combined_bands(
+                _lowdin_rows(eye, _mo_metric_overlap(leaf), context="test")
+            )._spline_coefficients_np
 
         beta_plus_k = AOs_bspline_tiled_complex_data.build(
             structure_data=structure,
-            spline_coefficients_by_k=[occupied(p) for p in projections["dw"]],
+            spline_coefficients_by_k=[occupied(r, p) for r, p in zip(spins["dw"], projections["dw"], strict=True)],
             spline_shape=up_leaf.spline_shape,
             tiling_matrix=(2, 1, 1),
             k_points=up_leaf.k_points,
@@ -533,6 +551,37 @@ class TestQEToJQMCWavefunction:
         np.testing.assert_array_equal(np.asarray(dn_leaf.k_points), -np.asarray(beta_plus_k.k_points))
         assert dn_leaf.conjugate_coefficients and not up_leaf.conjugate_coefficients
         np.testing.assert_array_equal(np.asarray(dn_leaf.spline_coefficients), np.asarray(beta_plus_k.spline_coefficients))
+        # Independently of the production Loewdin helpers (NumPy only): per k, the
+        # converter's beta rows are C @ u with u the occupied input rows; C is
+        # orthonormal in the overlap S of u (max|conj(C) S C^T - I| <= atol), and
+        # the beta rows span the space of u (projector difference <= atol).
+        from jqmc.atomic_orbital import AOs_bspline_complex_data, compute_overlap_matrix
+        from jqmc.determinant import mo_orthonormality_atol
+        from jqmc.qe_to_jqmc import _build_structure_data
+
+        atol = mo_orthonormality_atol()
+        stored_beta = np.asarray(dn_leaf.spline_coefficients) * np.sqrt(float(dn_leaf.tiling_determinant))
+        k_of_row = np.asarray(dn_leaf.orbital_k_indices)
+        for k_index, (reference, projection) in enumerate(zip(spins["dw"], projections["dw"], strict=True)):
+            occupied_rows = np.asarray(projection.spline_coefficients)[np.asarray(projection.occupations) > 0.5]
+            u = occupied_rows.reshape(occupied_rows.shape[0], -1).astype(np.complex128)
+            beta = stored_beta[k_of_row == k_index]
+            structure_k, k_point = _build_structure_data(reference)
+            input_leaf = AOs_bspline_complex_data.build(
+                structure_data=structure_k,
+                k_point=(0.0, 0.0, 0.0) if k_point is None else k_point,
+                spline_coefficients=occupied_rows,
+                spline_shape=tuple(int(n) for n in projection.spline_shape),
+                spline_order=int(projection.spline_order),
+            )
+            overlap = np.asarray(compute_overlap_matrix(input_leaf), dtype=np.complex128)
+            c = np.linalg.lstsq(u.T, beta.T, rcond=None)[0].T
+            assert np.max(np.abs(c.conj() @ overlap @ c.T - np.eye(c.shape[0]))) <= atol
+            q_input = np.linalg.qr(u.conj().T)[0]
+            q_beta = np.linalg.qr(beta.conj().T)[0]
+            assert q_beta.shape == q_input.shape
+            # ||P_beta - P_input||_2 = ||(I - P_input) Q_beta||_2 for subspaces of equal dimension.
+            assert np.linalg.norm(q_beta - q_input @ (q_input.conj().T @ q_beta), ord=2) <= atol
         alpha_rows = np.asarray(up_leaf.spline_coefficients)[: dn_leaf.num_ao]
         assert not np.allclose(
             np.abs(alpha_rows),
@@ -1119,7 +1168,9 @@ class TestQENoUPFECPGuard:
         i.e. Z_eff (5, 11) instead of (9, 7), with zero ECP coefficients;
         n_electron = 15 would give a non-neutral all-electron block. Both
         must raise. The neutral all-electron case (n_electron = 28) is still
-        built (ecp_flag False). Public routes on the committed Li_gamma save
+        built (ecp_flag False). Explicit core charges (0, 0) remove no core
+        electron, so they behave exactly as no core charges: the same two
+        rejections and the same all-electron block, with no ECP atom. Public routes on the committed Li_gamma save
         (sum Z = 6, n_electron = 2) without a UPF/ECP source must raise as
         well: ``build_hamiltonian_from_projection`` and
         ``convert_qe_to_twist_average_input(upf_paths=[])``, which must not
@@ -1145,12 +1196,14 @@ class TestQENoUPFECPGuard:
             element_symbols=("Na", "Cl"),
             atomic_labels=("Na", "Cl"),
         )
-        for n_electron in (16, 15):
-            with pytest.raises(ValueError, match="no analytic ECP was resolved for Cl, Na"):
-                _build_qe_coulomb_potential_data(nacl, n_electron, None, None)
-        cp_ae, n_ewald = _build_qe_coulomb_potential_data(nacl, 28, None, None)
-        assert cp_ae.ecp_flag is False
-        assert n_ewald == 28
+        for core_charges in (None, (0.0, 0.0)):
+            for n_electron in (16, 15):
+                with pytest.raises(ValueError, match="no analytic ECP was resolved for Cl, Na"):
+                    _build_qe_coulomb_potential_data(nacl, n_electron, core_charges, None)
+            cp_ae, n_ewald = _build_qe_coulomb_potential_data(nacl, 28, core_charges, None)
+            assert cp_ae.ecp_flag is False
+            assert not np.any(cp_ae.pseudized_per_atom)
+            assert n_ewald == 28
 
         ref = load_qe_reference(str(_SAVE_DIR))
         proj = project_pw_to_pw(ref, g_cut=None)
@@ -1246,9 +1299,7 @@ def _run_qe_cli(save_dir, out, extra):
 
 _PGTO_REJECTED_CASES = {
     "o-lsda-gamma-cond1.5": ("o-lsda-gamma", ("--max-cond-number", "1.5")),
-    "o-lsda-gamma-cond1.5-no-orthonormalize": ("o-lsda-gamma", ("--max-cond-number", "1.5", "--no-orthonormalize")),
     "li-gamma-cond0.5": ("li-gamma", ("--max-cond-number", "0.5")),
-    "li-gamma-cond0.5-no-orthonormalize": ("li-gamma", ("--max-cond-number", "0.5", "--no-orthonormalize")),
     "li-k-twist-average-cond0.5": ("li-k-twist", ("--twist-average", "--max-cond-number", "0.5")),
     "li-tiling-211-cond0.5": (
         "li-tiling",
@@ -1270,8 +1321,7 @@ class TestQEPGTOFitFailureRejected:
         value of the sampled MO matrix 1.3e-10 against 0.24 for the default);
         on Li Gamma (and every twist of Li_k_twist, and every k block of the
         2x1x1 tiled Li_tiling_sectors conversion) ``0.5`` < 1 <= cond(S)
-        drops all modes and every MO coefficient is 0.0. With and without the
-        MO orthonormalization, the public outcome must be a failed command
+        drops all modes and every MO coefficient is 0.0. The public outcome must be a failed command
         (``ValueError`` naming the vanishing determinant) and no output file.
         """
         fixture, extra = _PGTO_REJECTED_CASES[case]
@@ -1291,7 +1341,7 @@ class TestQEPGTOFitFailureRejected:
         spin channel of the saved file the occupied-MO Gram
         ``conj(C) S C^T`` in the analytic periodic AO overlap ``S``
         (``compute_overlap_matrix``, whose phase and normalization equal the
-        independent Fourier Gram of MATH-QE-PGTO-MO-ORTHONORMALIZATION-001)
+        independent Fourier Gram of MATH-QE-MO-ORTHONORMALIZATION-001)
         is the identity within the fp64 projection pair tolerance, so all its
         singular values are 1 and the occupied determinant is non-singular.
         The rejected inputs above fail exactly this property (Gram rank 3 of
@@ -1317,4 +1367,277 @@ class TestQEPGTOFitFailureRejected:
                 atol=ATOL_PW_PROJECTION_FP64,
                 rtol=RTOL_PW_PROJECTION_FP64,
                 err_msg=f"{fixture} {channel}: occupied MO Gram is not the identity",
+            )
+
+
+# ---------------------------------------------------------------------------
+# Occupied bands are the bands at occupation 1 of a checked binary table
+# ---------------------------------------------------------------------------
+def _pgto_reference_and_projection(save_dir, **load_kwargs):
+    """Load one QE ``(k, spin)`` reference and its default UPF-seeded pGTO projection."""
+    from jqmc.pw_pgto_projection import project_pw_to_pgto
+    from jqmc.qe_wrapper import load_qe_reference
+    from jqmc.upf_wrapper import UPFExponentInit
+
+    ref = load_qe_reference(str(save_dir), **load_kwargs)
+    (element,) = set(ref.atom_elements)
+    (upf,) = sorted(Path(save_dir).glob("*.upf"))
+    strat = UPFExponentInit({element.lower(): str(upf)}, g_target=float(np.sqrt(2.0 * ref.ecutwfc)))
+    shells = [strat.shells_for_element(lbl) for lbl in ref.atom_labels]
+    return ref, project_pw_to_pgto(ref, shells)
+
+
+def _fractional_zero_band(projection, occupation):
+    """Give the lowest occupied projected band a fractional occupation and an identically zero MO row."""
+    import dataclasses
+
+    occupations = np.asarray(projection.occupations, dtype=np.float64).copy()
+    band = int(np.flatnonzero(occupations == 1.0)[0])
+    occupations[band] = occupation
+    coefficients = np.asarray(projection.coefficients).copy()
+    coefficients[band] = 0.0
+    return dataclasses.replace(projection, occupations=occupations, coefficients=coefficients), band
+
+
+_FRACTIONAL_PGTO_ROUTES = {
+    "li-gamma": (_SAVE_DIR, {}, {}),
+    "li-k-twist": (_LI_TWIST_SAVE_DIR, {"ik": 2}, {"force_complex_gamma": True}),
+    "o-lsda-gamma-dn": (_O_LSDA_SAVE_DIR, {"spin": "dw"}, {}),
+}
+
+_NONFINITE_OCCUPATIONS = ["nan", "inf", "-inf"]
+
+# route: (save, 1-based ks_energies block, token index in that block, band index in its channel, run_qe2jqmc options)
+_NONFINITE_SAVE_ROUTES = {
+    "li-gamma-pgto": (_SAVE_DIR, 1, 3, 3, {"kind": "pgto"}),
+    "o-lsda-gamma-pgto-dn": (_O_LSDA_SAVE_DIR, 1, 11, 5, {"kind": "pgto"}),
+    "li-k-twist-average-pw": (_LI_TWIST_SAVE_DIR, 2, 3, 3, {"kind": "pw", "twist_average": True}),
+    "li-tiling-supertwist-pw": (
+        _LI_TILING_SAVE_DIR,
+        2,
+        3,
+        3,
+        {"kind": "pw", "tiling": [2, 1, 1], "supertwist": [0.0, 0.0, 0.0]},
+    ),
+}
+
+
+def _save_with_occupation(tmp_path, save_dir, ik, index, token):
+    """Copy a QE save and replace one token of the ``ik``-th ``ks_energies`` occupation list by ``token``."""
+    import re
+    import shutil
+
+    copy = tmp_path / save_dir.name
+    shutil.copytree(save_dir, copy)
+    xml = copy / "data-file-schema.xml"
+    text = xml.read_text()
+    block = list(re.finditer(r'<occupations size="\d+">(.*?)</occupations>', text, flags=re.S))[ik - 1]
+    values = block.group(1).split()
+    values[index] = token
+    xml.write_text(text[: block.start(1)] + "\n  " + "  ".join(values) + "\n" + text[block.end(1) :])
+    return copy
+
+
+class TestQEBinaryOccupationSelection:
+    @pytest.mark.light
+    @pytest.mark.parametrize("route", list(_FRACTIONAL_PGTO_ROUTES))
+    @pytest.mark.parametrize("occupation", [0.7, 0.3])
+    def test_fractional_projection_occupation_is_refused_before_the_occupied_block_is_selected(self, route, occupation):
+        """A fractional projection occupation is refused as such on the pGTO single-k, twist and LSDA routes.
+
+        Occupied bands are defined only for a binary occupation table (every
+        occupation 0 or 1 within ``OCCUPATION_INTEGER_TOL``). The pure pGTO route
+        first uses the projection occupations to pick the occupied rows whose
+        AO-metric Gram must be non-singular. One projected occupied band of
+        the committed Li Gamma save (with and without the band-order
+        orthonormalization), of a non-Gamma Li_k_twist twist (on the complex
+        Bloch leaf the twist-average writer uses) and of the O LSDA Gamma
+        down channel (the up channel valid) is given occupation 0.7 or 0.3
+        and an identically zero MO row. ``build_wavefunction_from_projection``
+        must raise the binary-occupation ``ValueError`` naming that band and
+        its occupation, not treat the band as occupied (0.7: a vanishing
+        occupied determinant) or as empty.
+        """
+        from jqmc.qe_to_jqmc import build_wavefunction_from_projection
+
+        save_dir, load_kwargs, build_kwargs = _FRACTIONAL_PGTO_ROUTES[route]
+        if route == "o-lsda-gamma-dn":
+            ref_up, proj_up = _pgto_reference_and_projection(save_dir, spin="up")
+            ref_dn, proj_dn = _pgto_reference_and_projection(save_dir, **load_kwargs)
+            bad_dn, band = _fractional_zero_band(proj_dn, occupation)
+            call = dict(qe_reference=ref_up, projection_result=proj_up, qe_reference_dn=ref_dn, projection_result_dn=bad_dn)
+        else:
+            ref, proj = _pgto_reference_and_projection(save_dir, **load_kwargs)
+            bad, band = _fractional_zero_band(proj, occupation)
+            call = dict(qe_reference=ref, projection_result=bad)
+        with pytest.raises(ValueError, match=rf"occupation of band {band} is {occupation:.6f}, neither 0 nor 1"):
+            build_wavefunction_from_projection(kind="pgto", **call, **build_kwargs)
+
+    @pytest.mark.light
+    def test_fractional_projection_occupation_is_refused_by_the_tiled_bspline_builder(self):
+        """``build_tiled_bspline_wavefunction`` refuses a fractional projection occupation of any k block."""
+        from jqmc.pw_pgto_projection import ProjectionResult
+        from jqmc.qe_to_jqmc import build_tiled_bspline_wavefunction
+        from jqmc.qe_wrapper import QEBands, QECell, QEReference, QEWavefunction
+
+        cell = QECell(a=2.0 * np.eye(3, dtype=np.float64))
+        shape = (4, 4, 4)
+        rng = np.random.default_rng(1084)
+
+        def reference(k_frac):
+            return QEReference(
+                cell=cell,
+                atom_labels=("He",),
+                atom_positions=np.array([[0.2, 0.3, 0.4]], dtype=np.float64),
+                ecutwfc=10.0,
+                fft_grid=shape,
+                bands=QEBands(
+                    eigenvalues=np.array([-0.5, 0.3]),
+                    occupations=np.array([1.0, 0.0]),
+                    n_electrons=2.0,
+                    fermi_energy=0.0,
+                ),
+                wfc=QEWavefunction(
+                    millers=np.array([[0, 0, 0]], dtype=np.int64),
+                    coeffs=np.ones((2, 1), dtype=np.complex128),
+                    gamma_only=False,
+                    k_point=np.asarray(k_frac, dtype=np.float64) @ cell.b,
+                ),
+                atom_elements=("He",),
+            )
+
+        def projection(occupations):
+            n_band = len(occupations)
+            return ProjectionResult(
+                residuals=np.zeros(n_band),
+                band_indices=np.arange(n_band, dtype=np.int64),
+                occupations=np.asarray(occupations, dtype=np.float64),
+                coefficients=np.empty((n_band, 0), dtype=np.complex128),
+                primitives=(),
+                n_gto=0,
+                n_pw=0,
+                n_dropped=0,
+                s_cond=1.0,
+                s_cond_full=1.0,
+                s_eig_min=1.0,
+                spline_coefficients=rng.normal(size=(n_band, np.prod(shape))) + 1j * rng.normal(size=(n_band, np.prod(shape))),
+                spline_shape=shape,
+                spline_order=3,
+                mesh_factor=1.0,
+            )
+
+        refs = [reference((0.0, 0.0, 0.0)), reference((0.5, 0.0, 0.0))]
+        for occupation in (0.7, 0.3):
+            projections = [projection([1.0, 0.0]), projection([1.0, occupation])]
+            with pytest.raises(ValueError, match=rf"occupation of band 1 is {occupation:.6f}, neither 0 nor 1"):
+                build_tiled_bspline_wavefunction(refs, projections, tiling_matrix=(2, 1, 1))
+
+    @pytest.mark.light
+    @pytest.mark.parametrize("spin", ["restricted", "unrestricted"])
+    def test_near_binary_occupations_select_exactly_the_bands_at_one(self, spin):
+        """Occupations within ``OCCUPATION_INTEGER_TOL`` of 0 or 1 select the hand-listed bands at 1, bit for bit.
+
+        A non-Aufbau table with Methfessel-Paxton-like deviations
+        (``1 - 1e-9``, ``1 + 1e-9``, ``-1e-26``, ``1e-9``) is a valid binary
+        table; the determinant rows must be exactly the MO rows of the bands at
+        occupation 1, listed by hand, in source order. The MO rows are
+        distinct scaled unit vectors, so every selected row is identified
+        exactly.
+        """
+        from jqmc.atomic_orbital import AOs_sphe_gto_data
+        from jqmc.molecular_orbital import MOs_data
+        from jqmc.qe_to_jqmc import _make_geminal_from_mos
+        from jqmc.structure import Structure_data
+
+        nbnd = 6
+        structure = Structure_data(
+            pbc_flag=False,
+            positions=np.zeros((1, 3)),
+            atomic_numbers=(1,),
+            element_symbols=("X",),
+            atomic_labels=("X",),
+        )
+        aos = AOs_sphe_gto_data._from_full_basis(
+            structure_data=structure,
+            nucleus_index=(0,) * nbnd,
+            num_ao=nbnd,
+            num_ao_prim=nbnd,
+            orbital_indices=tuple(range(nbnd)),
+            exponents=np.ones(nbnd),
+            coefficients=np.ones(nbnd),
+            angular_momentums=(0,) * nbnd,
+            magnetic_quantum_numbers=(0,) * nbnd,
+        )
+        rows = np.diag(np.arange(1.0, nbnd + 1.0))
+        mos = MOs_data(num_mo=nbnd, aos_data=aos, mo_coefficients=rows)
+        occupations = np.array([1.0 - 1.0e-9, -1.0e-26, 1.0, 1.0e-9, 1.0 + 1.0e-9, 0.0])
+        expected_up = rows[[0, 2, 4]]
+        if spin == "restricted":
+            sd = _make_geminal_from_mos(mos, occupations, n_electrons_total=6.0)
+            expected_dn = expected_up
+        else:
+            occupations_dn = np.array([1.0e-9, 1.0, -1.0e-26, 1.0 - 1.0e-9, 0.0, 0.0])
+            sd = _make_geminal_from_mos(mos, occupations, 5.0, mos_data_dn=mos, occupations_dn=occupations_dn)
+            expected_dn = rows[[1, 3]]
+        np.testing.assert_array_equal(np.asarray(sd.orb_data_up_spin.mo_coefficients), expected_up)
+        np.testing.assert_array_equal(np.asarray(sd.orb_data_dn_spin.mo_coefficients), np.conj(expected_dn))
+
+    @pytest.mark.light
+    @pytest.mark.parametrize("route", list(_FRACTIONAL_PGTO_ROUTES))
+    @pytest.mark.parametrize("occupation", _NONFINITE_OCCUPATIONS)
+    def test_nonfinite_projection_occupation_is_refused_before_the_occupied_block_is_selected(self, route, occupation):
+        """A NaN or infinite projection occupation is refused as neither 0 nor 1 on the pGTO single-k, twist and LSDA routes.
+
+        NaN fails every comparison, so a distance test of the form
+        ``|occ - round(occ)| > tol`` lets it pass and the band is then not
+        selected as occupied. One projected occupied band of the committed
+        Li Gamma save (with and without the band-order orthonormalization),
+        of a non-Gamma Li_k_twist twist (on the complex Bloch leaf the
+        twist-average writer uses) and of the O LSDA Gamma down channel (the
+        up channel valid) is given occupation NaN, +inf or -inf and an
+        identically zero MO row. ``build_wavefunction_from_projection`` must
+        raise the binary-occupation ``ValueError`` naming that band and its
+        value, not drop the band from the determinant.
+        """
+        from jqmc.qe_to_jqmc import build_wavefunction_from_projection
+
+        save_dir, load_kwargs, build_kwargs = _FRACTIONAL_PGTO_ROUTES[route]
+        if route == "o-lsda-gamma-dn":
+            ref_up, proj_up = _pgto_reference_and_projection(save_dir, spin="up")
+            ref_dn, proj_dn = _pgto_reference_and_projection(save_dir, **load_kwargs)
+            bad_dn, band = _fractional_zero_band(proj_dn, float(occupation))
+            call = dict(qe_reference=ref_up, projection_result=proj_up, qe_reference_dn=ref_dn, projection_result_dn=bad_dn)
+        else:
+            ref, proj = _pgto_reference_and_projection(save_dir, **load_kwargs)
+            bad, band = _fractional_zero_band(proj, float(occupation))
+            call = dict(qe_reference=ref, projection_result=bad)
+        with pytest.raises(ValueError, match=rf"occupation of band {band} is {occupation}, neither 0 nor 1"):
+            build_wavefunction_from_projection(kind="pgto", **call, **build_kwargs)
+
+    @pytest.mark.light
+    @pytest.mark.parametrize("route", list(_NONFINITE_SAVE_ROUTES))
+    @pytest.mark.parametrize("occupation", _NONFINITE_OCCUPATIONS)
+    def test_nonfinite_qe_save_occupation_is_refused_at_the_first_occupation_check(self, tmp_path, route, occupation):
+        """``run_qe2jqmc`` refuses a NaN or infinite band occupation of the QE save as neither 0 nor 1 on every route.
+
+        A copy of a committed QE save has one empty band of one k block
+        replaced by NaN, +inf or -inf in ``data-file-schema.xml``: the Li
+        Gamma save (single-k pGTO), the down channel of the O LSDA Gamma save
+        (single-k pGTO), the second twist of Li_k_twist (PW twist average)
+        and the second source k of the Gamma 2x1x1 sector of
+        Li_tiling_sectors (tiled PW conversion). The conversion must raise the
+        binary-occupation ``ValueError`` naming that band and its value at
+        the first occupation check of the route, instead of selecting the
+        band as unoccupied (single-k and twist) or failing later in the tiled
+        adapter.
+        """
+        from jqmc.jqmc_qe import run_qe2jqmc
+
+        save_dir, ik, index, band, options = _NONFINITE_SAVE_ROUTES[route]
+        bad_save = _save_with_occupation(tmp_path, save_dir, ik, index, occupation)
+        with pytest.raises(ValueError, match=rf"occupation of band {band} is {occupation}, neither 0 nor 1"):
+            run_qe2jqmc(
+                {"qe_save_dir": str(bad_save), **options},
+                {"j1_parameter": None, "j2_parameter": None},
+                str(tmp_path / "hamiltonian.h5"),
             )

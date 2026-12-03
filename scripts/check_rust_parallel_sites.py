@@ -56,7 +56,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = Path("jqmc/rs/src")
-WALKER_BODY = "py.allow_threads(|| (0..nw).into_par_iter().map(f).collect())"
+# PyO3 >= 0.26 names the GIL release ``Python::detach`` (formerly ``allow_threads``).
+# Both spellings are GIL-release tokens; only ``detach`` matches the reviewed bodies.
+GIL_RELEASE_TOKENS = frozenset({"detach", "allow_threads"})
+WALKER_BODY = "py.detach(|| (0..nw).into_par_iter().map(f).collect())"
 # Reviewed global-pool initialization only. Do not derive this from the source
 # being checked: building/returning a local pool would enable new dispatch sites.
 CONFIGURE_BODY = r"""
@@ -100,12 +103,12 @@ EXPECTED = Counter(
     {
         ("walker_batch.rs", "<module>", "rayon::prelude"): 1,
         ("walker_batch.rs", "for_each_walker", "into_par_iter"): 1,
-        ("walker_batch.rs", "for_each_walker", "allow_threads"): 1,
+        ("walker_batch.rs", "for_each_walker", "detach"): 1,
         ("lib.rs", "py_configure_threads", "rayon::ThreadPoolBuilder"): 1,
         ("lib.rs", "py_configure_threads", "rayon::current_num_threads"): 1,
         ("lib.rs", "py_current_num_threads", "rayon::current_num_threads"): 1,
-        ("native_driver.rs", "py_native_vmc", "allow_threads"): 1,
-        ("native_driver.rs", "py_native_vmc_complex", "allow_threads"): 1,
+        ("native_driver.rs", "py_native_vmc", "detach"): 1,
+        ("native_driver.rs", "py_native_vmc_complex", "detach"): 1,
     }
 )
 TOKEN = re.compile(r"r#[A-Za-z_][A-Za-z_0-9]*|[A-Za-z_][A-Za-z_0-9]*|::|[^\s]")
@@ -237,7 +240,7 @@ def validation_errors(root: Path = ROOT) -> list[str]:
                 if tokens[begin + 1 : end] != _tokens(CONFIGURE_BODY)[0]:
                     errors.append("RAYON-CONFIGURE-BODY: lib.rs::py_configure_threads global-pool configuration changed")
         for i, token in enumerate(tokens):
-            if not token.startswith("par_") and token not in {"into_par_iter", "rayon", "rayon_core", "allow_threads"}:
+            if not token.startswith("par_") and token not in {"into_par_iter", "rayon", "rayon_core", *GIL_RELEASE_TOKENS}:
                 continue
             owners = [(name, start) for name, start, end in functions if start < i < end]
             function = max(owners, key=lambda entry: entry[1])[0] if owners else "<module>"
@@ -255,20 +258,20 @@ def validation_errors(root: Path = ROOT) -> list[str]:
                     found[(*location, "rayon::" + tokens[i + 2])] += 1
             elif token == "into_par_iter" and location == ("walker_batch.rs", "for_each_walker"):
                 found[(*location, token)] += 1
-            elif token == "allow_threads":
+            elif token in GIL_RELEASE_TOKENS:
                 if location == ("walker_batch.rs", "for_each_walker"):
                     found[(*location, token)] += 1
                 elif relative == "native_driver.rs" and function in NATIVE_CALLS:
                     # Pin the existing serial release closure, not a whole driver.
                     call = NATIVE_CALLS[function]
                     expected = _tokens(
-                        f"allow_threads(|| {{ {call}(&terms, seed, dt, epsilon, moves_per_block, n_warmup, n_blocks,) }})"
+                        f"detach(|| {{ {call}(&terms, seed, dt, epsilon, moves_per_block, n_warmup, n_blocks,) }})"
                     )[0]
                     if tokens[i : i + len(expected)] != expected:
                         errors.append(f"GIL-RELEASE-BODY: {diagnostic}: expected direct serial {call} closure")
                     found[(*location, token)] += 1
                 else:
-                    errors.append(f"GIL-RELEASE-SITE: {diagnostic}: unreviewed allow_threads site")
+                    errors.append(f"GIL-RELEASE-SITE: {diagnostic}: unreviewed {token} site")
             else:
                 errors.append(f"RAYON-SITE: {diagnostic}: unreviewed parallel entry {token}")
     if found != EXPECTED:

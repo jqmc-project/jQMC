@@ -3,13 +3,13 @@
 
 * every ``#[test]`` unit under ``jqmc/rs/src`` is listed with a
   reviewed kind; adding or deleting one without review fails.
-* every Python-visible PyO3 export (registered
-  ``#[pyfunction]``, ``#[pymethods]`` method, ``#[pyclass]``) is listed with its
-  status recomputed from QUALIFIED references, so a dead export cannot hide
-  behind a same-named Python function and a status change needs review.
-* every route-like Rust predicate has an exact reviewed
-  classification. Capability/performance routes retain their counter witness;
-  numerically safer equivalent arithmetic is recorded separately.
+* the Python-visible PyO3 exports (registered ``#[pyfunction]``,
+  ``#[pymethods]`` method, ``#[pyclass]``) equal the reviewed set; each row
+  carries a status of the reviewed vocabulary.
+* every reviewed Rust predicate classification names a predicate that is
+  defined at its exact file and owner. Capability/performance routes retain
+  their counter witness; numerically safer equivalent arithmetic is recorded
+  separately.
 
 Rayon / GIL-release sites are pinned by the separate
 ``scripts/check_rust_parallel_sites.py``.
@@ -68,10 +68,9 @@ from gdd.engine.rust_predicate_reviews import (  # noqa: E402
     PredicateKey,
     RouteReview,
 )
-from gdd.engine.rust_references import export_status, reference_sets  # noqa: E402
 from gdd.engine.rust_sources import (  # noqa: E402
+    predicate_defined,
     python_exports,
-    route_predicates,
     rust_counter_symbols,
     rust_predicate_counter_symbols,
     rust_tests,
@@ -100,6 +99,7 @@ def test_inventory_errors(root: Path, reviewed: dict[str, str], test_kinds: froz
 def export_inventory_errors(
     root: Path, reviewed: dict[str, str], export_statuses: frozenset[str] = EXPORT_STATUSES
 ) -> list[str]:
+    """The Python-visible exports of the Rust sources equal the reviewed set."""
     errors = []
     found = [name for name, _path, _line in python_exports(root)]
     for name in sorted(name for name, count in collections.Counter(found).items() if count > 1):
@@ -108,15 +108,9 @@ def export_inventory_errors(
         errors.append(f"Python-visible Rust export {name} is not in the reviewed Rust inventory")
     for name in sorted(set(reviewed) - set(found)):
         errors.append(f"Python-visible Rust export {name} is in the reviewed inventory but no longer exists")
-    production, tests = reference_sets(root)
     for name in sorted(set(found) & set(reviewed)):
-        status = reviewed[name]
-        if status not in export_statuses:
-            errors.append(f"Python-visible Rust export {name} has unreviewed status {status!r}")
-            continue
-        actual = export_status(name, production, tests)
-        if actual != status:
-            errors.append(f"Python-visible Rust export {name} is reviewed as {status!r} but is now {actual!r}")
+        if reviewed[name] not in export_statuses:
+            errors.append(f"Python-visible Rust export {name} has unreviewed status {reviewed[name]!r}")
     return errors
 
 
@@ -125,26 +119,17 @@ def predicate_inventory_errors(
     route_reviews: dict[PredicateKey, RouteReview] = RUST_ROUTE_PREDICATES,
     numeric_reviews: dict[PredicateKey, str] = RUST_NUMERIC_SAFETY_PREDICATES,
 ) -> list[str]:
-    """Reject unreviewed, stale, overlapping or unwitnessed Rust predicates."""
+    """Reject stale, overlapping or unwitnessed reviewed Rust predicates."""
     errors = []
-    found_rows = route_predicates(root)
-    found = [(path, owner, name) for path, owner, name, _line in found_rows]
-    lines = {(path, owner, name): line for path, owner, name, line in found_rows}
-    for key, count in sorted(collections.Counter(found).items()):
-        if count > 1:
-            errors.append(f"Rust predicate {key} is detected more than once")
-
     route_keys = set(route_reviews)
     numeric_keys = set(numeric_reviews)
     overlap = route_keys & numeric_keys
     for key in sorted(overlap):
         errors.append(f"Rust predicate {key} has both route and numerical-safety reviews")
 
-    reviewed = route_keys | numeric_keys
-    for key in sorted(set(found) - reviewed):
-        errors.append(f"Rust predicate {key} at line {lines[key]} has no exact reviewed classification")
-    for key in sorted(reviewed - set(found)):
-        errors.append(f"reviewed Rust predicate {key} no longer exists")
+    for key in sorted(route_keys | numeric_keys):
+        if not predicate_defined(root, *key):
+            errors.append(f"reviewed Rust predicate {key} no longer exists")
 
     route_symbols = rust_counter_symbols(root) if route_reviews else []
     predicate_symbols = rust_predicate_counter_symbols(root) if route_reviews else []

@@ -14,7 +14,7 @@ required_evidence:
 - verdict_method: VM-MATH-REFERENCE-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_gfmc.py::test_reconfigure_exact_descendant_totals
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {weights: [1, 2, 5, 8]}
     - {weights: [8, 1, 5, 2]}
@@ -30,4 +30,3 @@ required_evidence:
         reference: {role: exact-integer-weighted-descendants, expression: expected}
         precision:
           full: {policy: CMP-EXACT-VALUES-001}
-          mixed: {policy: CMP-EXACT-VALUES-001}

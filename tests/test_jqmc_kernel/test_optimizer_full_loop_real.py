@@ -253,6 +253,19 @@ def _assert_mo_invariants(geminal):
         )
 
 
+_AGPN_REFUSAL = r"opt_geminal is refused for an (AGPn_data geminal|AGP_data geminal that fix_geminal_rank converts)"
+
+
+def _assert_agpn_geminal_refused(sampler, config):
+    """run_optimize refuses opt_geminal on an AGPn geminal (issue #1425) and leaves the sampler unchanged."""
+    hamiltonian, token = sampler.hamiltonian_data, sampler.wavefunction_state_token
+    with pytest.raises(ValueError, match=_AGPN_REFUSAL):
+        run_optimize(sampler, config)
+    assert sampler.hamiltonian_data is hamiltonian
+    assert sampler.wavefunction_state_token == token
+    assert sampler.optimization_step_index == 0
+
+
 class _BatchLifetimeSampler(_Sampler):
     """Assert the previous production batch dies before the next sampling."""
 
@@ -319,7 +332,12 @@ def _open_shell_ham():
 
 
 def test_gamma_agp_is_converted_and_retracted_as_time_reversal_agpn(monkeypatch):
-    """Gamma agp is converted and retracted as time reversal agpn."""
+    """A Gamma time-reversal AGP that fix_geminal_rank would convert to AGPn is refused before the conversion.
+
+    The optimization of AGPn MO coefficients is refused (see issue #1425 for the
+    analysis); the conversion and retraction assertions of this test would return
+    if it is re-enabled.
+    """
     _disable_side_effects(monkeypatch)
     ham = _build_ham("gamma")
     source = ham.wavefunction_data.geminal_data
@@ -331,21 +349,15 @@ def test_gamma_agp_is_converted_and_retracted_as_time_reversal_agpn(monkeypatch)
     ham = ham.replace(wavefunction_data=ham.wavefunction_data.replace(geminal_data=agp))
     sampler = _Sampler(ham)
 
-    run_optimize(sampler, _config(fix_rank=1))
-
-    geminal = sampler.hamiltonian_data.wavefunction_data.geminal_data
-    assert isinstance(geminal, AGPn_data)
-    assert geminal.time_reversal is True
-    np.testing.assert_array_equal(
-        geminal.orb_data_dn_spin.mo_coefficients,
-        np.conj(geminal.orb_data_up_spin.mo_coefficients),
-    )
-    _assert_mo_invariants(geminal)
-    assert sampler.wavefunction_state_token == ("c12-full-loop", 1)
+    _assert_agpn_geminal_refused(sampler, _config(fix_rank=1))
 
 
 def test_non_gamma_mixed_jastrow_complex_mo_and_real_lambda_full_step(monkeypatch):
-    """Non gamma mixed jastrow complex MO and real lambda full step."""
+    """A non-Gamma time-reversal AGPn publishes complex MO and real lambda blocks; its optimization is refused.
+
+    The optimization of AGPn MO coefficients is refused (see issue #1425 for the
+    analysis); the step assertions of this test would return if it is re-enabled.
+    """
     _disable_side_effects(monkeypatch)
     ham = _build_ham("twist")
     agpn = to_AGPn(ham.wavefunction_data.geminal_data)
@@ -357,23 +369,19 @@ def test_non_gamma_mixed_jastrow_complex_mo_and_real_lambda_full_step(monkeypatc
     before = ham.wavefunction_data.get_variational_blocks(
         state_token=("c12-full-loop", 0), **_config().parameters.variational_block_kwargs()
     )
+    names = [block.name for block in before]
+    assert names == ["j2_param", "mo_coefficients_up", "lambda_diag"]
+    assert np.iscomplexobj(before[names.index("mo_coefficients_up")].values)
+    assert not np.iscomplexobj(before[names.index("lambda_diag")].values)
+    _assert_mo_invariants(agpn)
     sampler = _Sampler(ham)
 
-    run_optimize(sampler, _config())
-
-    after_wf = sampler.hamiltonian_data.wavefunction_data
-    after = after_wf.get_variational_blocks(state_token=("c12-full-loop", 1), **_config().parameters.variational_block_kwargs())
-    names = [block.name for block in after]
-    assert names == ["j2_param", "mo_coefficients_up", "lambda_diag"]
-    assert any(not np.array_equal(np.asarray(a.values), np.asarray(b.values)) for a, b in zip(after, before, strict=True))
-    assert np.iscomplexobj(after[names.index("mo_coefficients_up")].values)
-    assert not np.iscomplexobj(after[names.index("lambda_diag")].values)
-    _assert_mo_invariants(after_wf.geminal_data)
+    _assert_agpn_geminal_refused(sampler, _config())
 
 
 @pytest.mark.parametrize("agp_to_agpn", [True, False], ids=["agp-to-agpn", "sd"])
 def test_non_gamma_rank_manifold_full_step(monkeypatch, agp_to_agpn):
-    """Cover both rank conversion and native SD on the complex twist fixture."""
+    """Native SD steps on the complex twist fixture; rank conversion of an AGP to AGPn is refused (issue #1425)."""
     _disable_side_effects(monkeypatch)
     ham = _build_ham("twist")
     source_sd = ham.wavefunction_data.geminal_data
@@ -384,11 +392,14 @@ def test_non_gamma_rank_manifold_full_step(monkeypatch, agp_to_agpn):
             wavefunction_data=ham.wavefunction_data.replace(geminal_data=to_AGP(ham.wavefunction_data.geminal_data))
         )
     sampler = _Sampler(ham)
+    if agp_to_agpn:
+        _assert_agpn_geminal_refused(sampler, _config(fix_rank=1))
+        return
 
-    run_optimize(sampler, _config(fix_rank=1 if agp_to_agpn else None))
+    run_optimize(sampler, _config())
 
     geminal = sampler.hamiltonian_data.wavefunction_data.geminal_data
-    assert isinstance(geminal, AGPn_data if agp_to_agpn else SD_data)
+    assert isinstance(geminal, SD_data)
     assert geminal.time_reversal is False
     assert np.iscomplexobj(geminal.orb_data_up_spin.mo_coefficients)
     assert np.iscomplexobj(geminal.orb_data_dn_spin.mo_coefficients)
@@ -399,7 +410,7 @@ def test_non_gamma_rank_manifold_full_step(monkeypatch, agp_to_agpn):
 
 @pytest.mark.parametrize("promote_to_agpn", [False, True], ids=["sd", "agpn"])
 def test_open_shell_independent_spin_full_step(monkeypatch, promote_to_agpn):
-    """Open shell independent spin full step."""
+    """Open-shell independent-spin SD step; the open-shell AGPn publishes lambda blocks and is refused (issue #1425)."""
     from .optimizer_metadata_helpers import build_explicit_common_rank_agpn_from_sd
 
     _disable_side_effects(monkeypatch)
@@ -414,17 +425,19 @@ def test_open_shell_independent_spin_full_step(monkeypatch, promote_to_agpn):
     before_up = np.asarray(before_geminal.orb_data_up_spin.mo_coefficients).copy()
     before_dn = np.asarray(before_geminal.orb_data_dn_spin.mo_coefficients).copy()
     sampler = _Sampler(ham)
+    if promote_to_agpn:
+        blocks = sampler.variational_blocks(_config().parameters)
+        assert [block.name for block in blocks][-2:] == ["lambda_diag", "lambda_unpaired"]
+        _assert_agpn_geminal_refused(sampler, _config())
+        return
 
     run_optimize(sampler, _config())
 
     geminal = sampler.hamiltonian_data.wavefunction_data.geminal_data
-    assert isinstance(geminal, AGPn_data if promote_to_agpn else SD_data)
+    assert isinstance(geminal, SD_data)
     assert geminal.time_reversal is False
     assert not np.array_equal(np.asarray(geminal.orb_data_up_spin.mo_coefficients), before_up)
     assert not np.array_equal(np.asarray(geminal.orb_data_dn_spin.mo_coefficients), before_dn)
-    if promote_to_agpn:
-        blocks = sampler.variational_blocks(_config().parameters)
-        assert [block.name for block in blocks][-2:] == ["lambda_diag", "lambda_unpaired"]
     _assert_mo_invariants(geminal)
 
 

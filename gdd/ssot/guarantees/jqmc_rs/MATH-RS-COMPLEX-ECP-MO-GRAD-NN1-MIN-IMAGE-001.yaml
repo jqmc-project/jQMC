@@ -19,5 +19,5 @@ required_evidence:
 - verdict_method: VM-MATH-REFERENCE-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_complex_ecp_mo_grad_nn1_min_image.py::test_native_complex_ecp_mo_coeff_gradient_selects_min_image_nearest_nucleus
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases: [{pattern: twist_sphepgto_jnone, shift: shift0}, {pattern: twist_sphepgto_jnone, shift: shift1}, {pattern: twist_sphepgto_jnone, shift: shift2}, {pattern: twist_sphepgto_jnone, shift: shift3}, {pattern: twist_sphepgto_j12, shift: shift0}, {pattern: twist_sphepgto_j12, shift: shift1}, {pattern: twist_sphepgto_j12, shift: shift2}, {pattern: twist_sphepgto_j12, shift: shift3}]

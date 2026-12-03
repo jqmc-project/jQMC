@@ -1,0 +1,38 @@
+id: MATH-DET-MO-ORTHONORMALIZED-001
+kind: mathematical
+name: orthonormalized() makes the MO rows orthonormal in their AO overlap and keeps the wavefunction
+plain_language: >-
+  SD_data.orthonormalized() and AGPn_data.orthonormalized() return a geminal whose MO rows satisfy conj(C) S C^T = 1
+  with S from compute_overlap_matrix of the AO leaf under them, whatever the AO kind. For an SD with perturbed,
+  non-orthonormal rows (closed shell, independent spins, a time-reversal open shell, a complex twist, and a complex
+  pGTO plus plane-wave composite basis) the rows are orthonormal afterwards, each spin keeps its row space, the ratio of
+  the determinants before and after is the same at every electron configuration, and with time reversal the dn rows are
+  bitwise conj(C_up[:N_dn]). For an AGPn (closed shell, open shell with and without time reversal, a complex twist with
+  and without time reversal) the rows are orthonormal, the occupations are real, and with time reversal the dn rows are
+  bitwise conj(C_up). The AO geminal matrix C_up^T diag(lambda) C_dn and the unpaired block C_up^T U are those of the
+  input brought to the open-shell canonical form of MATH-DET-OPEN-SHELL-CANONICAL-FORM-001 in AO coordinates (for a
+  closed shell, those of the input). A closed-shell AGP assumes no orbital orthonormality and orthonormalized() returns
+  it unchanged.
+verdict_methods: [VM-MATH-REVIEWED-IDENTITY-001]
+required_evidence:
+- verdict_method: VM-MATH-REVIEWED-IDENTITY-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_geminal_orthonormalized.py::test_sd_orthonormalized_is_orthonormal_and_keeps_the_determinant_up_to_a_constant
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {case: h2-closed-shell}
+    - {case: n-independent-spin}
+    - {case: n-time-reversal-open-shell}
+    - {case: h4-twist-complex}
+    - {case: h2-twist-complex-pgto-pw-composite}
+  - pytest_node: tests/test_jqmc_kernel/test_geminal_orthonormalized.py::test_agpn_orthonormalized_is_orthonormal_and_keeps_the_geminal_matrix
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {case: h2-closed-shell}
+    - {case: n-independent-spin-open-shell}
+    - {case: n-time-reversal-open-shell}
+    - {case: h4-twist-complex}
+    - {case: h4-twist-complex-independent-spin}
+  - pytest_node: tests/test_jqmc_kernel/test_geminal_orthonormalized.py::test_agp_orthonormalized_is_the_identity
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]

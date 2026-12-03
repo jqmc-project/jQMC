@@ -11,8 +11,8 @@ verbosity = "high"
 [vmc]
 num_mcmc_steps = 500
 num_mcmc_per_measurement = 40
-num_mcmc_warmup_steps = 30       # Initial measurements discarded per optimization step (code minimum: 30).
-num_mcmc_bin_blocks = 10         # Bins per rank and walker for the error estimate (code minimum: 10).
+num_mcmc_warmup_steps = 30       # Initial measurements discarded per optimization step (recommended minimum, not enforced: 30).
+num_mcmc_bin_blocks = 10         # Bins per rank and walker for the error estimate (recommended minimum, not enforced: 10).
 Dt = 1.5                  # MCMC step size (bohr).
 epsilon_AS = 0.0
 num_opt_steps = 200

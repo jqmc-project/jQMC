@@ -59,11 +59,10 @@ from __future__ import annotations
 # ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 import dataclasses
-import weakref
 from collections.abc import Callable, Sequence
 from functools import cache, partial
 from logging import getLogger
-from math import comb, factorial
+from math import comb, factorial, isqrt
 from operator import itemgetter
 from types import NotImplementedType
 from typing import TYPE_CHECKING, Self
@@ -74,11 +73,13 @@ import jax.scipy as jscipy
 import numpy as np
 import numpy.typing as npt
 import scipy
+import scipy.sparse
 from flax import struct
 from jax import hessian, jacrev, jit, vmap
 from jax import typing as jnpt
 from numpy import linalg as LA
 
+from . import _output_json as jsonl
 from ._precision import (
     cast_to_zone,
     get_complex_dtype_jnp,
@@ -92,6 +93,7 @@ from ._setting import (
     ATOL_TILING_INTEGER_RESIDUE,
     ATOL_TWIST_CHECKPOINT_KPOINT_MATCH,
     COMPOSITE_CROSS_OVERLAP_SPECTRAL_TERM_TOLERANCE,
+    GTO_CONTRACTION_UNIT_NORM_ROUNDOFF,
     atol_consistency,
     get_pgto_lattice_overlap_term_tolerance,
     rtol_consistency,
@@ -100,6 +102,7 @@ from .structure import (
     Structure_data,
     _inv_3x3,
     _primitive_image_list_indices,
+    _primitive_image_list_indices_batch,
     _primitive_image_list_indices_per_atom,
     _strain_structure_data,
     _wrap_into_cell_if_pbc,
@@ -130,7 +133,8 @@ def _cart_to_spherical_matrix(l: int) -> np.ndarray:
 
     The matrix has shape ``((l+1)(l+2)/2, 2l+1)`` and satisfies
     ``A_sph = A_cart @ T`` under the normalization used in the codebase. Values
-    are deterministic and cached to avoid runtime fitting.
+    are deterministic and cached to avoid runtime fitting; the returned array is
+    read-only.
     """
     precomputed: dict[int, np.ndarray] = {
         0: np.array([[1.0]], dtype=np.float64),
@@ -448,7 +452,11 @@ def _cart_to_spherical_matrix(l: int) -> np.ndarray:
     if l not in precomputed:
         raise NotImplementedError("Cartesian conversion is implemented for l up to 6.")
 
-    return precomputed[l]
+    # The cached array is shared by every caller (and by the ``.T`` view of
+    # ``_spherical_to_cart_matrix``), so it is read-only.
+    matrix = precomputed[l]
+    matrix.setflags(write=False)
+    return matrix
 
 
 def _spherical_to_cart_matrix(l: int) -> np.ndarray:
@@ -504,6 +512,69 @@ class AO_radial_shell_data:
         """Number of shell-primitives (length of the radial leaves)."""
         return len(self.exponents)
 
+    def shell_primitive_indices(self, shell: int) -> npt.NDArray[np.int64]:
+        """Shell-primitive indices of ``shell`` (static)."""
+        return np.flatnonzero(np.asarray(self.shell_prim_to_shell, dtype=np.int64) == int(shell))
+
+    def shell_overlap(self, shell: int) -> npt.NDArray[np.float64]:
+        """Overlap of the normalized primitives of ``shell`` (fp64, closed form)."""
+        idx = self.shell_primitive_indices(shell)
+        return _normalized_primitive_overlap(
+            np.asarray(self.exponents, dtype=np.float64)[idx], int(self.angular_momentum[shell])
+        )
+
+    def shell_norms_squared(self) -> npt.NDArray[np.float64]:
+        r"""Squared norm :math:`c_s^T S_l c_s` of every contracted shell (fp64).
+
+        jQMC primitives are normalized per angular component (Cartesian
+        ``x^{n_x} y^{n_y} z^{n_z}`` or real solid harmonic), and their overlap
+        within a shell, :math:`(2\sqrt{\alpha_p\alpha_q}/(\alpha_p+\alpha_q))^{l+3/2}`,
+        does not depend on the component. This is therefore the squared norm of
+        every AO of the shell. Host data only (a check of the canonical form,
+        never part of a trace).
+        """
+        if isinstance(self.exponents, jax.core.Tracer) or isinstance(self.coefficients, jax.core.Tracer):
+            raise TypeError("The canonical form of the contractions is host-side; it cannot be evaluated inside a JAX trace.")
+        coefs = np.asarray(self.coefficients, dtype=np.float64)
+        out = np.empty(self.num_shell, dtype=np.float64)
+        for shell in range(self.num_shell):
+            idx = self.shell_primitive_indices(shell)
+            out[shell] = float(coefs[idx] @ self.shell_overlap(shell) @ coefs[idx])
+        return out
+
+    def normalization_factors(self) -> npt.NDArray[np.float64]:
+        """Per-shell-primitive contraction normalization ``(c_s^T S_l c_s)^{-1/2}`` of its shell (fp64)."""
+        norms_sq = self.shell_norms_squared()
+        if not np.all(np.isfinite(norms_sq)) or np.any(norms_sq <= 0.0):
+            raise ValueError("A GTO shell has a zero or non-finite radial contraction.")
+        return (1.0 / np.sqrt(norms_sq))[np.asarray(self.shell_prim_to_shell, dtype=np.int64)]
+
+    def normalized(self) -> AO_radial_shell_data:
+        """Return the radial leaf with every contraction scaled to unit norm.
+
+        Every AO is normalized by definition, so this leaves every AO unchanged.
+        A contraction already of unit norm to round-off
+        (:data:`jqmc._setting.GTO_CONTRACTION_UNIT_NORM_ROUNDOFF`) keeps its
+        bits, so normalizing twice gives the same leaf; a leaf whose
+        contractions are all of unit norm to round-off is returned itself.
+        """
+        norms_sq = self.shell_norms_squared()
+        canonical = np.abs(norms_sq - 1.0) <= GTO_CONTRACTION_UNIT_NORM_ROUNDOFF
+        if np.all(canonical):
+            return self
+        factors = self.normalization_factors()
+        sh = np.asarray(self.shell_prim_to_shell, dtype=np.int64)
+        factors = np.where(canonical[sh], 1.0, factors)
+        return self.replace(coefficients=np.asarray(self.coefficients, dtype=np.float64) * factors)
+
+    def contracted_shells(self) -> list[tuple[int, npt.NDArray[np.int64]]]:
+        """``(shell, shell-primitive indices)`` of every shell with two or more primitives.
+
+        A one-primitive shell has no free contraction coefficient: its
+        normalized coefficient is fixed (``+-1``).
+        """
+        return list(_contracted_shells_static(tuple(int(x) for x in self.shell_prim_to_shell), int(self.num_shell)))
+
     @classmethod
     def from_aos_data(cls, aos_data: AOs_GTO_base_data) -> tuple[AO_radial_shell_data, npt.NDArray[np.int32]]:
         """Build the radial level from an existing per-AO GTO leaf.
@@ -516,7 +587,7 @@ class AO_radial_shell_data:
         """
         return _build_radial_shell_from_full(
             exponents=aos_data.exponents,
-            coefficients=aos_data.coefficients,
+            coefficients=aos_data._stored_coefficients,
             orbital_indices=aos_data.orbital_indices,
             nucleus_index=aos_data.nucleus_index,
             angular_momentums=aos_data.angular_momentums,
@@ -615,7 +686,88 @@ def expand_radial_to_ao_prims(
     idx = jnp.asarray(
         np.asarray(ao_prim_to_shell_prim) if isinstance(ao_prim_to_shell_prim, (tuple, list)) else ao_prim_to_shell_prim
     )
-    return jnp.asarray(radial.exponents)[idx], jnp.asarray(radial.coefficients)[idx]
+    exponents = jnp.asarray(radial.exponents)
+    coefficients = jnp.asarray(radial.coefficients)
+    return exponents[idx], coefficients[idx]
+
+
+def _normalized_primitive_overlap(exponents: npt.ArrayLike, l: int) -> npt.NDArray[np.float64]:
+    r"""Overlap :math:`(2\sqrt{\alpha_p\alpha_q}/(\alpha_p+\alpha_q))^{l+3/2}` of normalized primitives.
+
+    The same for every Cartesian component and every real solid harmonic of
+    angular momentum ``l`` (one-centre, molecular sense).
+    """
+    a = np.asarray(exponents, dtype=np.float64)
+    return (2.0 * np.sqrt(np.outer(a, a)) / np.add.outer(a, a)) ** (l + 1.5)
+
+
+@cache
+def _contracted_shells_static(
+    shell_prim_to_shell: tuple[int, ...], num_shell: int
+) -> tuple[tuple[int, npt.NDArray[np.int64]], ...]:
+    """``(shell, shell-primitive indices)`` of every shell with two or more primitives (static structure)."""
+    sh = np.asarray(shell_prim_to_shell, dtype=np.int64)
+    out = []
+    for shell in range(num_shell):
+        idx = np.flatnonzero(sh == shell)
+        if idx.size > 1:
+            idx.setflags(write=False)
+            out.append((shell, idx))
+    return tuple(out)
+
+
+@cache
+def _radial_window_plan(
+    shell_prim_to_shell: tuple[int, ...], angular_momentum: tuple[int, ...]
+) -> tuple[int, npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+    """Static banded shell structure: ``(half_width, mask, power)``.
+
+    The shell-primitives of one shell are contiguous, so the partners of
+    primitive ``p`` are ``p + j - half_width`` for ``j < 2 half_width + 1``
+    (``half_width = K_max - 1``). ``mask[p, j]`` is 1 when that partner is in
+    the shell of ``p``; ``power[p] = l + 3/2`` of its shell.
+    """
+    sh = np.asarray(shell_prim_to_shell, dtype=np.int64)
+    if np.any(np.diff(sh) < 0):
+        raise ValueError("The shell-primitives of every Gaussian shell must be stored contiguously, in shell order.")
+    n = sh.size
+    half = int(np.max(np.bincount(sh))) - 1 if n else 0
+    padded = np.concatenate([np.full(half, -1), sh, np.full(half, -1)])
+    partners = padded[np.arange(n)[:, None] + np.arange(2 * half + 1)[None, :]]
+    mask = (partners == sh[:, None]).astype(np.float64)
+    power = np.asarray(angular_momentum, dtype=np.float64)[sh] + 1.5 if n else np.zeros(0)
+    mask.setflags(write=False)
+    power.setflags(write=False)
+    return half, mask, power
+
+
+def _shell_window(values: jax.Array, half: int) -> jax.Array:
+    """``(..., n, 2 half + 1)``: entry ``j`` of primitive ``p`` is ``values[..., p + j - half]`` (zero outside).
+
+    One zero-padded copy, tiled and reshaped so that row ``j`` is the copy
+    shifted by ``j`` (static reshapes and slices, no gather).
+    """
+    n = values.shape[-1]
+    width = 2 * half + 1
+    lead = values.shape[:-1]
+    padded = jnp.pad(values, [(0, 0)] * len(lead) + [(half, half)])
+    m = n + 2 * half
+    # The flat tiling holds padded[k mod m] at index k. Read with row stride
+    # m + 1, row j column i is index j (m + 1) + i, i.e. padded[(i + j) mod m]
+    # = padded[i + j] for i < n (i + j <= m - 1): row j is the copy shifted
+    # by j. A stack of 2 half + 1 static slices gives the same values, but
+    # XLA CPU emits one fusion per slice (AO 85 instead of 35 fusions for
+    # water cc-pVQZ, and a 9-14% slower MCMC step).
+    tiled = jnp.broadcast_to(padded[..., None, :], (*lead, width + 1, m)).reshape(*lead, (width + 1) * m)
+    rows = tiled[..., : width * (m + 1)].reshape(*lead, width, m + 1)[..., :n]
+    return jnp.swapaxes(rows, -1, -2)
+
+
+def _as_input_kind(value: jax.Array, *inputs: object) -> npt.ArrayLike:
+    """Return ``value`` as NumPy when every input is a NumPy (host) array."""
+    if any(isinstance(x, jax.Array) for x in inputs):
+        return value
+    return np.asarray(value)
 
 
 class AOs_base_data:
@@ -768,6 +920,14 @@ class AOs_base_data:
             )
         ]
 
+    def with_canonical_contractions(self) -> AOs_base_data:
+        """Return this leaf with every stored Gaussian contraction scaled to ``c^T S_l c = 1``.
+
+        Every AO is evaluated with unit norm for any stored contraction, so the
+        AOs are unchanged. Leaves without Gaussian contractions return ``self``.
+        """
+        return self
+
     def apply_basis_block_update(self, block: VariationalParameterBlock) -> AOs_base_data:
         """Return a new leaf with ``block`` applied to its basis-level params.
 
@@ -786,6 +946,22 @@ class AOs_base_data:
         left = self.children if isinstance(self, AOs_composite_data) else (self,)
         right = other.children if isinstance(other, AOs_composite_data) else (other,)
         return AOs_composite_data(children=left + right)
+
+
+def _log_image_layout_change(old: AOs_pGTO_base_data, new: AOs_pGTO_base_data, field: str) -> None:
+    """Log one INFO line when a periodic basis update changed the lattice-image layout (issue #1290).
+
+    The image layout is static pytree metadata of the AO leaf, so a changed layout
+    recompiles every sampling kernel that takes the leaf. Recompiles of this kind are
+    expected during periodic basis optimization; the line makes them visible.
+    """
+    if (old._image_indices, old._ragged_kernel_to_home) == (new._image_indices, new._ragged_kernel_to_home):
+        return
+    logger.info(
+        f"Periodic basis update ({field} of {type(old).__name__}) changed the lattice-image layout: "
+        f"kernel AOs {old._num_ao_kernel} -> {new._num_ao_kernel}, image cells {old._n_image} -> {new._n_image}, "
+        f"primitive AOs {old.num_ao_prim} -> {new.num_ao_prim}; the sampling kernels will be recompiled."
+    )
 
 
 @struct.dataclass
@@ -840,10 +1016,6 @@ class AOs_GTO_base_data(AOs_base_data):
     #: ``radial`` (``len == num_ao_prim``). Static; reconstructs the per-AO
     #: layout from the de-duplicated radial leaf.
     ao_prim_to_shell_prim: tuple[int, ...] = struct.field(pytree_node=False, default_factory=tuple)
-    #: When the input provides physical shell identity, each AO has a fixed
-    #: coefficient scale relative to its common radial contraction. The empty
-    #: tuple is the legacy layout, whose gathered coefficients are effective.
-    ao_coefficient_scales: tuple[float, ...] = struct.field(pytree_node=False, default_factory=tuple)
     #: Angular momentum quantum numbers ``l`` per AO (``len == num_ao``).
     angular_momentums: list[int] | tuple[int, ...] = struct.field(pytree_node=False, default_factory=tuple)
     #: Number of lattice images used by the periodic AO image expansion.
@@ -1010,19 +1182,26 @@ class AOs_GTO_base_data(AOs_base_data):
 
     @property
     def coefficients(self) -> npt.NDArray[np.float64]:
-        """Full per-AO-primitive contraction coefficients, expanded from the per-shell radial leaf."""
-        coefs = np.asarray(self.radial.coefficients, dtype=np.float64)
+        """Full per-AO-primitive evaluated coefficients, expanded from the per-shell radial leaf.
+
+        These are the stored contractions times their normalization
+        ``(c^T S_l c)^{-1/2}`` -- every AO has unit norm, for any stored
+        contraction -- i.e. the coefficients the AO kernels evaluate.
+        """
+        radial = self.radial
+        coefs = np.asarray(radial.coefficients, dtype=np.float64) * radial.normalization_factors()
         idx = np.asarray(self.ao_prim_to_shell_prim, dtype=np.int64)
-        if self.ao_coefficient_scales:
-            return coefs[idx] * np.asarray(self.ao_coefficient_scales, dtype=np.float64)[self._orbital_indices_np]
         return coefs[idx]
 
     @property
-    def _coefficient_scales_prim_jnp(self) -> jax.Array | float:
-        """Fixed derivative of effective primitive coefficients with respect to radial coefficients."""
-        if self.ao_coefficient_scales:
-            return jnp.asarray(np.asarray(self.ao_coefficient_scales, dtype=np.float64)[self._orbital_indices_np])
-        return 1.0
+    def _stored_coefficients(self) -> npt.NDArray[np.float64]:
+        """Full per-AO-primitive STORED contractions (no normalization), for structural rebuilds.
+
+        Layout rebuilds (de-tiling, image expansion, conversions) carry the
+        stored radial values unchanged; evaluation reads :attr:`coefficients`.
+        """
+        coefs = np.asarray(self.radial.coefficients, dtype=np.float64)
+        return coefs[np.asarray(self.ao_prim_to_shell_prim, dtype=np.int64)]
 
     @property
     def _exponents_jnp(self) -> jax.Array:
@@ -1034,12 +1213,130 @@ class AOs_GTO_base_data(AOs_base_data):
 
     @property
     def _coefficients_jnp(self) -> jax.Array:
-        """Full per-AO-primitive coefficients (differentiable; grad flows to the per-shell radial leaf)."""
-        _, c = expand_radial_to_ao_prims(self.radial, self.ao_prim_to_shell_prim)
-        c = c.astype(jnp.float64)
-        if self.ao_coefficient_scales:
-            return c * self._coefficient_scales_prim_jnp
-        return c
+        """Full per-AO-primitive unit-norm coefficients ``N_c c`` (differentiable; grad flows to the radial leaf)."""
+        return self._expanded_contraction_jnp(self._unit_norm_contractions_jnp())
+
+    def _expanded_contraction_jnp(self, unit: jax.Array) -> jax.Array:
+        """Per-AO-primitive values of the per-shell-primitive contraction ``unit`` (fp64)."""
+        _, c = expand_radial_to_ao_prims(self.radial.replace(coefficients=unit), self.ao_prim_to_shell_prim)
+        return c.astype(jnp.float64)
+
+    # -- Contraction normalization ------------------------------------------
+    # Every contracted AO has unit norm: the kernels evaluate u = N_c c with
+    # N_c = (c_s^T S_l c_s)^{-1/2}, computed from the stored exponents and
+    # coefficients every time (nothing is held). The shells are contiguous,
+    # so the work is banded over the 2 K_max - 1 partners of a primitive:
+    # O(n_shell_prim K_max), no gather, no scatter.
+
+    def _shell_window_plan(self) -> tuple[int, npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+        """Static ``(half_width, mask, power)`` of the shell partners (see :func:`_radial_window_plan`)."""
+        return _radial_window_plan(
+            tuple(int(x) for x in self.radial.shell_prim_to_shell), tuple(int(x) for x in self.radial.angular_momentum)
+        )
+
+    def _shell_partner_overlap_jnp(self) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, int]:
+        """``(S, a_p, a_q, mask, half)``: overlap of every primitive with its shell partners, ``(n, 2 half + 1)``."""
+        half, mask_np, power_np = self._shell_window_plan()
+        mask = jnp.asarray(mask_np)
+        a = jnp.asarray(self.radial.exponents, dtype=jnp.float64)
+        a_p = a[:, None]
+        # Outside the shell the partner is the primitive itself: finite (no sqrt(0)), masked out.
+        a_q = jnp.where(mask > 0, _shell_window(a, half), a_p)
+        ratio = 2.0 * jnp.sqrt(a_p * a_q) / (a_p + a_q)
+        return mask * ratio ** jnp.asarray(power_np)[:, None], a_p, a_q, mask, half
+
+    def _contraction_normalization_jnp(self) -> jax.Array:
+        """Per-shell-primitive ``N_c = (c_s^T S_l c_s)^{-1/2}`` of its shell, from the stored values (fp64, in-trace).
+
+        Like the primitive normalization, it is evaluated from the exponents
+        and coefficients whenever the AOs are evaluated, so every AO has unit
+        norm for any stored contraction and derivatives taken through it are
+        those of the normalized AO.
+        """
+        overlap, _, _, mask, half = self._shell_partner_overlap_jnp()
+        return self._contraction_normalization_from_overlap_jnp(overlap, mask, half)
+
+    def _contraction_normalization_from_overlap_jnp(self, overlap: jax.Array, mask: jax.Array, half: int) -> jax.Array:
+        """``N_c`` from the banded partner overlap of :meth:`_shell_partner_overlap_jnp`."""
+        c = jnp.asarray(self.radial.coefficients, dtype=jnp.float64)
+        s_c = jnp.sum(overlap * _shell_window(c, half), axis=-1)
+        return jax.lax.rsqrt(jnp.sum(mask * _shell_window(c * s_c, half), axis=-1))
+
+    def _unit_norm_contractions_jnp(self) -> jax.Array:
+        """The evaluated contraction ``u = N_c c`` per shell-primitive (fp64, in-trace)."""
+        return jnp.asarray(self.radial.coefficients, dtype=jnp.float64) * self._contraction_normalization_jnp()
+
+    def _contraction_normalization_chain_jnp(self) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        """``((S u)_p, h_p, N_c, u_p)`` per shell-primitive: the pieces of the normalization chain.
+
+        One evaluation per AO leaf and derivative call: the routines that
+        need the unit-norm coefficients and the chain take them from here.
+
+        ``h_q = u_q sum_r u_r dS_qr / dalpha_q`` with
+        ``dS_pq / dalpha_p = S_pq (l + 3/2) (alpha_q - alpha_p) / (2 alpha_p (alpha_p + alpha_q))``.
+        """
+        overlap, a_p, a_q, mask, half = self._shell_partner_overlap_jnp()
+        power = jnp.asarray(self._shell_window_plan()[2])[:, None]
+        factors = self._contraction_normalization_from_overlap_jnp(overlap, mask, half)
+        unit = jnp.asarray(self.radial.coefficients, dtype=jnp.float64) * factors
+        d_overlap = overlap * power * (a_q - a_p) / (2.0 * a_p * (a_p + a_q))
+        unit_window = _shell_window(unit, half)
+        return jnp.sum(overlap * unit_window, axis=-1), unit * jnp.sum(d_overlap * unit_window, axis=-1), factors, unit
+
+    def _shell_sums_jnp(self, values: jax.Array) -> jax.Array:
+        """``(..., n_shell_prim)``: every primitive gets the sum of ``values`` over its shell (banded)."""
+        half, mask, _ = self._shell_window_plan()
+        return jnp.sum(jnp.asarray(mask) * _shell_window(jnp.asarray(values), half), axis=-1)
+
+    def _normalized_radial_tangent(
+        self,
+        tangent_exponents: npt.ArrayLike,
+        tangent_coefficients: npt.ArrayLike,
+        chain: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+    ) -> tuple[npt.ArrayLike, npt.ArrayLike]:
+        r"""Map a tangent of the stored radial parameters to the tangent of the evaluated coefficients.
+
+        Returns ``(d alpha, d u)`` with
+        :math:`du_p = N\,dc_p - u_p \left[N (S u)^T dc + h^T d\alpha\right]_{s(p)}`,
+        the forward form of :meth:`_normalized_radial_gradient`; ``chain`` is
+        :meth:`_contraction_normalization_chain_jnp` of this leaf.
+        """
+        s_times_u, h, factors, unit = chain
+        d_exp = jnp.asarray(tangent_exponents)
+        d_coef = jnp.asarray(tangent_coefficients)
+        shell_rate = self._shell_sums_jnp(d_coef * (factors * s_times_u) + d_exp * h)
+        d_unit = d_coef * factors - unit * shell_rate
+        return (
+            _as_input_kind(d_exp, tangent_exponents, tangent_coefficients),
+            _as_input_kind(d_unit, tangent_exponents, tangent_coefficients),
+        )
+
+    def _normalized_radial_gradient(
+        self,
+        grad_exponents: npt.ArrayLike,
+        grad_coefficients: npt.ArrayLike,
+        chain: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+    ) -> tuple[npt.ArrayLike, npt.ArrayLike]:
+        r"""Map derivatives with respect to the evaluated contraction to the stored radial parameters.
+
+        ``grad_exponents`` / ``grad_coefficients`` are derivatives taken with
+        the evaluated (unit-norm) contraction :math:`u = N c` held fixed (the
+        analytic kernels). Per shell,
+        :math:`\partial_c F = N[g_u - (S u)(u^T g_u)]` and
+        :math:`\partial_{\alpha_q} F = g_{\alpha_q} - (u^T g_u) h_q`.
+        Leading (sample) axes are kept; NumPy inputs return NumPy arrays.
+        ``chain`` is :meth:`_contraction_normalization_chain_jnp` of this leaf.
+        """
+        s_times_u, h, factors, unit = chain
+        g_exp = jnp.asarray(grad_exponents)
+        g_coef = jnp.asarray(grad_coefficients)
+        shell_weight = self._shell_sums_jnp(g_coef * unit)  # u_s^T g_u of the primitive's shell
+        new_exp = g_exp - shell_weight * h
+        new_coef = factors * (g_coef - shell_weight * s_times_u)
+        return (
+            _as_input_kind(new_exp, grad_exponents, grad_coefficients),
+            _as_input_kind(new_coef, grad_exponents, grad_coefficients),
+        )
 
     @classmethod
     def _from_full_basis(
@@ -1123,10 +1420,6 @@ class AOs_GTO_base_data(AOs_base_data):
         """Number of AOs (angular components) in one shell of angular momentum ``l``."""
         raise NotImplementedError
 
-    def _listing_coefficient_scales(self) -> npt.NDArray[np.float64]:
-        """Per-AO factor that makes the stored coefficients uniform within a shell."""
-        raise NotImplementedError
-
     def _basis_shell_listing_lines(self) -> list[str]:
         """Return the per-atom basis listing: one entry per contracted shell, in AO order.
 
@@ -1135,17 +1428,15 @@ class AOs_GTO_base_data(AOs_base_data):
         AO order rather than in the bucket-major order of the ragged image
         layout. Consecutive AOs of one atom with the same angular momentum and
         the same (exponent, coefficient) primitives form a shell of at most
-        :py:meth:`_shell_component_count` components. Coefficients are the
-        stored ones times :py:meth:`_listing_coefficient_scales`, which
-        removes the per-component Cartesian factor so that, e.g., the six
-        components of a Cartesian d shell print as one shell; for s/p and
-        real-spherical shells the stored coefficient is printed unchanged.
+        :py:meth:`_shell_component_count` components. The stored contraction
+        coefficients are printed; all components of a shell read one
+        contraction (e.g. the six components of a Cartesian d shell print as
+        one shell).
         """
         l_map = {0: "s", 1: "p", 2: "d", 3: "f", 4: "g", 5: "h", 6: "i"}
         src = _detile_ragged_to_molecular(self) if isinstance(self, AOs_pGTO_base_data) else self
         exponents = np.asarray(src.exponents, dtype=np.float64)
-        coefficients = np.asarray(src.coefficients, dtype=np.float64)
-        scales = src._listing_coefficient_scales()
+        coefficients = np.asarray(src._stored_coefficients, dtype=np.float64)
         prim_per_ao: dict[int, list[int]] = {}
         for prim_idx, ao_idx in enumerate(src.orbital_indices):
             prim_per_ao.setdefault(int(ao_idx), []).append(prim_idx)
@@ -1164,7 +1455,7 @@ class AOs_GTO_base_data(AOs_base_data):
                 l = int(src.angular_momentums[ao_idx])
                 prims = prim_per_ao.get(ao_idx, [])
                 exps = exponents[prims]
-                coefs = coefficients[prims] * scales[ao_idx]
+                coefs = coefficients[prims]
                 if shells:
                     last_l, last_exps, last_coefs, count = shells[-1]
                     if (
@@ -1223,7 +1514,8 @@ class AOs_GTO_base_data(AOs_base_data):
         suffix and ``replace``s the corresponding field with the
         block's values. Unknown suffixes return ``self`` (the upper
         layer's prefix-stripping must have produced one of the known
-        suffixes).
+        suffixes). A contraction is stored as given: every AO is evaluated
+        with unit norm for any stored contraction.
         """
         name = block.name
         if name.endswith("basis_exp"):
@@ -1233,6 +1525,17 @@ class AOs_GTO_base_data(AOs_base_data):
         else:
             return self
         return self._with_updated_basis_parameter(field, block.values)
+
+    def with_canonical_contractions(self) -> AOs_GTO_base_data:
+        """Return this leaf with every stored contraction scaled to ``c^T S_l c = 1`` (the AOs are unchanged).
+
+        A leaf whose contractions are already of unit norm is returned itself,
+        so the objects keyed on it (its overlap) stay valid.
+        """
+        radial = self.radial.normalized()
+        if radial is self.radial:
+            return self
+        return self._with_updated_basis_parameter("coefficients", radial.coefficients)
 
     def _with_updated_basis_parameter(self, field: str, values: object) -> AOs_GTO_base_data:
         """Replace one physical radial array, rebuilding a concrete periodic candidate.
@@ -1265,6 +1568,7 @@ class AOs_GTO_base_data(AOs_base_data):
             candidate = _apply_image_expansion_complex(
                 home, candidate.structure_data, candidate.k_point, tol=candidate._image_truncation_tol
             )
+            _log_image_layout_change(self, candidate, field)
         candidate.sanity_check()
         return candidate
 
@@ -1276,11 +1580,9 @@ class AOs_GTO_base_data(AOs_base_data):
             raise ValueError("GTO exponents must be finite and strictly positive.")
         if coefficients.shape != exponents.shape or not np.all(np.isfinite(coefficients)):
             raise ValueError("GTO coefficients must be finite and match the exponent shape.")
-        if self.ao_coefficient_scales:
-            if len(self.ao_coefficient_scales) != self._num_ao_kernel or not np.all(np.isfinite(self.ao_coefficient_scales)):
-                raise ValueError("GTO coefficient scales must contain one finite value per kernel AO.")
-            if not np.all(np.isfinite(self.coefficients)):
-                raise ValueError("Expanded GTO coefficients must be finite.")
+        norms_sq = self.radial.shell_norms_squared()
+        if not np.all(np.isfinite(norms_sq)) or np.any(norms_sq <= 0.0):
+            raise ValueError("Every GTO contraction must have a nonzero, finite norm.")
 
 
 @struct.dataclass
@@ -1657,30 +1959,12 @@ class AOs_cart_gto_data(AOs_GTO_base_data):
         """Number of Cartesian components ``(l + 1)(l + 2) / 2`` of one shell."""
         return (l + 1) * (l + 2) // 2
 
-    def _listing_coefficient_scales(self) -> npt.NDArray[np.float64]:
-        """``sqrt(f(nx, ny, nz) / f(l, 0, 0))`` with ``f = nx! ny! nz! / ((2nx)! (2ny)! (2nz)!)``.
-
-        The stored Cartesian coefficient carries ``1 / sqrt(f(nx, ny, nz))``
-        (the evaluator multiplies it back), so this factor maps every
-        component of a shell onto the coefficient of its ``x^l`` component.
-        """
-        nx = np.asarray(self.polynominal_order_x, dtype=np.int64)
-        ny = np.asarray(self.polynominal_order_y, dtype=np.int64)
-        nz = np.asarray(self.polynominal_order_z, dtype=np.int64)
-        ang = np.asarray(self.angular_momentums, dtype=np.int64)
-        fact = scipy.special.factorial
-
-        def component_factor(a, b, c):
-            return fact(a) * fact(b) * fact(c) / (fact(2 * a) * fact(2 * b) * fact(2 * c))
-
-        return np.sqrt(component_factor(nx, ny, nz) / component_factor(ang, 0 * ang, 0 * ang))
-
     def _get_info(self) -> list[str]:
         """Return a list of strings containing information about the class attributes."""
         info_lines = []
         info_lines.append(f"**{self.__class__.__name__}**")
-        info_lines.append(f"  Number of AOs = {self.num_ao}")
-        info_lines.append(f"  Number of primitive AOs = {self.num_ao_prim}")
+        info_lines.append(jsonl.NUM_AOS(num_aos=self.num_ao))
+        info_lines.append(jsonl.NUM_PRIMITIVE_AOS(num_primitive_aos=self.num_ao_prim))
         info_lines.append("  Angular part is the polynomial (Cartesian) function.")
 
         info_lines.extend(self._basis_shell_listing_lines())
@@ -1769,19 +2053,35 @@ class AOs_cart_gto_data(AOs_GTO_base_data):
         # product (2nx)! (2ny)! (2nz)! wrapped around int64 for components such
         # as (7,6,0) or (5,5,5) whenever no power in the leaf exceeded 10
         # (issue #148).
+        # The ratio depends only on the power triple, so it is evaluated once per
+        # distinct triple and indexed back to the primitives (issue #1273).
         dtype_np = np.float64
-        ratio = np.asarray(
+        nx_p = np.asarray(self._polynominal_order_x_prim_np, dtype=np.int64)
+        ny_p = np.asarray(self._polynominal_order_y_prim_np, dtype=np.int64)
+        nz_p = np.asarray(self._polynominal_order_z_prim_np, dtype=np.int64)
+        base = int(max(nx_p.max(initial=0), ny_p.max(initial=0), nz_p.max(initial=0))) + 1
+        keys, inverse = np.unique((nx_p * base + ny_p) * base + nz_p, return_inverse=True)
+        triples = [(k // (base * base), (k // base) % base, k % base) for k in keys.tolist()]
+        ratio_unique = np.asarray(
             [
                 (factorial(nx) * factorial(ny) * factorial(nz)) / (factorial(2 * nx) * factorial(2 * ny) * factorial(2 * nz))
-                for nx, ny, nz in zip(
-                    self._polynominal_order_x_prim_np.tolist(),
-                    self._polynominal_order_y_prim_np.tolist(),
-                    self._polynominal_order_z_prim_np.tolist(),
-                )
+                for nx, ny, nz in triples
             ],
             dtype=dtype_np,
         )
-        return jnp.array(ratio, dtype=dtype_jnp)
+        # The exact integer quotient rounds to 0 or a subnormal once
+        # prod_i (2 n_i)!/n_i! exceeds 1/DBL_MIN; such a component would be
+        # silently normalized to 0 or NaN. Refuse it (the native kernels raise
+        # the same ValueError).
+        tiny = np.finfo(dtype_np).tiny
+        for (nx, ny, nz), ratio in zip(triples, ratio_unique.tolist()):
+            if not ratio >= tiny:
+                raise ValueError(
+                    "Cartesian GTO normalization factor prod_i n_i!/(2 n_i)! of the powers "
+                    f"(nx, ny, nz) = ({nx}, {ny}, {nz}) is below the smallest normal float64; "
+                    "this component cannot be normalized in float64"
+                )
+        return jnp.array(ratio_unique[inverse.reshape(-1)], dtype=dtype_jnp)
 
     # ---- Per-leaf AO evaluation methods ------------------------------------
     # Thin wrappers around the JIT'd kernels. These molecular (gto) leaves
@@ -1826,21 +2126,24 @@ class AOs_cart_gto_data(AOs_GTO_base_data):
         r_carts = _wrap_into_cell_if_pbc(self.structure_data, r_carts)
         dtype_jnp = get_dtype_jnp(self._value_zone)
         # Reconstruct r-R in caller-supplied precision (fp64 from MCMC walker state)
-        # via JAX promotion when one operand is fp64, then downcast to the ao_eval
-        # zone (Principle 3b -- local cast at point of arithmetic). r_carts is
-        # forwarded as-is (Principle 3a) and R_carts is read from the fp64 storage
-        # accessor on the basis-data dataclass.
+        # via JAX promotion when one operand is fp64. The periodic path downcasts
+        # it to the ao_eval zone (Principle 3b -- local cast at point of
+        # arithmetic); the molecular path forms r^2 from it before any rounding
+        # (see the radial factor below). r_carts is forwarded as-is (Principle 3a)
+        # and R_carts is read from the fp64 storage accessor on the basis-data
+        # dataclass.
         R_carts = self._atomic_center_carts_prim_jnp
-        r_R_diffs = (r_carts[None, :, :] - R_carts[:, None, :]).astype(dtype_jnp)
-        c_jnp = self._coefficients_jnp.astype(dtype_jnp)
-        Z_jnp = self._exponents_jnp.astype(dtype_jnp)
+        r_R_diffs_storage = r_carts[None, :, :] - R_carts[:, None, :]
+        r_R_diffs = r_R_diffs_storage.astype(dtype_jnp)
+        c_storage = self._coefficients_jnp
+        Z_argument = self._exponents_jnp
         l_jnp = self._angular_momentums_prim_jnp
 
         # The primitive normalization N = sqrt((2Z/pi)^(3/2) (8Z)^l prod n_i!/(2n_i)!)
         # does not depend on the electron coordinates. Form it from the fp64
-        # storage values (exponents, factorial ratio) and round it ONCE to the
-        # ao_eval zone, as the fused value/grad/lap kernel and the molecular
-        # spherical prefactor (``_sphe_primitive_prefactors``) do. Assembling it
+        # storage values (exponents, factorial ratio); it enters the ao_eval zone
+        # only through the once-rounded primitive product below, as in the fused
+        # value/grad/lap kernel and the spherical kernels. Assembling it
         # from zone-dtype pieces overflowed (8Z)^l or underflowed the factorial
         # ratio in float32 although N itself and the AO value are representable
         # (issue #111). Full precision is unchanged (the cast is a no-op there).
@@ -1857,8 +2160,8 @@ class AOs_cart_gto_data(AOs_GTO_base_data):
         L_MAX = _cart_max_polynomial_order(self)
         L_NORM = _cart_max_angular_momentum(self)
         N_n_dup_Z_part = (2.0 * Z_storage / jnp.pi) ** (3.0 / 2.0) * _int_pow_unrolled_cart(8.0 * Z_storage, l_jnp, L_NORM)
-        r_squared = jnp.sum(r_R_diffs**2, axis=-1)
         if self.structure_data.pbc_flag:
+            r_squared = jnp.sum(r_R_diffs**2, axis=-1)
             # Periodic leaves keep the whole electron-independent radial factor
             # -- N, the contraction coefficient c and the exponent Z -- at
             # storage precision, as the periodic spherical kernel does (issue
@@ -1870,16 +2173,26 @@ class AOs_cart_gto_data(AOs_GTO_base_data):
             # Z r^2 eps(Z), which grows over the lattice-image range (issue
             # #718). The AO value stays in the ao_eval zone. Full precision is
             # bit-identical (every cast is a no-op and the association
-            # N (c exp(-Z r^2)) is unchanged). The molecular path keeps its
-            # zone-dtype factors below.
+            # N (c exp(-Z r^2)) is unchanged).
             N_n_storage = jnp.sqrt(N_n_dup_Z_part * N_n_dup_fuctorial_part)
             exponent = (-Z_storage[:, None] * r_squared).astype(dtype_jnp)
             R_n_dup = self._coefficients_jnp[:, None] * jnp.exp(exponent)
             NR_dup = (N_n_storage[:, None] * R_n_dup).astype(dtype_jnp)  # (num_ao_prim, n_elec)
         else:
-            N_n_dup = jnp.sqrt(N_n_dup_Z_part * N_n_dup_fuctorial_part).astype(dtype_jnp)
-            R_n_dup = c_jnp[:, None] * jnp.exp(-Z_jnp[:, None] * r_squared)
-            NR_dup = N_n_dup[:, None] * R_n_dup  # (num_ao_prim, n_elec)
+            # Molecular leaves follow the same rule and also form r^2 from the
+            # storage-precision r - R, as the molecular spherical CPU kernel does
+            # (``_compute_AOs_sphe_molecular_guarded``): the exponent argument
+            # -Z r^2 is formed at storage precision and rounded ONCE to ao_eval,
+            # only exp(.) of it is zone arithmetic, and the primitive product
+            # N (c exp(-Z r^2)) is rounded ONCE. An argument assembled from
+            # float32 Z and float32 r^2 carries a relative error of a few eps32
+            # times Z r^2 into the value. Full precision is bit-identical: every
+            # cast is a no-op, the association N (c exp(-Z r^2)) is unchanged,
+            # and the statements keep the order of the earlier zone-dtype form.
+            r_squared = jnp.sum(r_R_diffs_storage**2, axis=-1)
+            N_n_storage = jnp.sqrt(N_n_dup_Z_part * N_n_dup_fuctorial_part)
+            R_n_dup = c_storage[:, None] * jnp.exp((-Z_argument[:, None] * r_squared).astype(dtype_jnp))
+            NR_dup = (N_n_storage[:, None] * R_n_dup).astype(dtype_jnp)  # (num_ao_prim, n_elec)
 
         # Radial part at primitive level -> reduce to AO level (see docstring).
         NR_ao = _reduce_primitives_to_aos(NR_dup, self)  # (num_ao, n_elec)
@@ -1991,16 +2304,22 @@ class AOs_cart_gto_data(AOs_GTO_base_data):
         return AOs
 
     def _compute_AOs_grad(self, r_carts: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
-        """Analytic AO gradients. Each shape ``(num_ao, N_e)``."""
+        """Analytic AO gradients: the gradient slice of the fused kernel. Each shape ``(num_ao, N_e)``.
+
+        The unused value and Laplacian outputs of
+        :py:func:`_compute_AOs_value_grad_lap_cart` are removed by XLA dead-code
+        elimination inside the caller's ``jit``.
+        """
         # Periodicity guarantor: wrap into the home cell (see compute_AOs).
         r_carts = _wrap_into_cell_if_pbc(self.structure_data, r_carts)
-        return _compute_AOs_grad_analytic_cart(self, r_carts)
+        _, gx, gy, gz, _ = _compute_AOs_value_grad_lap_cart(self, r_carts)
+        return gx, gy, gz
 
     def _compute_AOs_laplacian(self, r_carts: jax.Array) -> jax.Array:
-        """Analytic AO Laplacian. Shape ``(num_ao, N_e)``."""
+        """Analytic AO Laplacian: the Laplacian slice of the fused kernel. Shape ``(num_ao, N_e)``."""
         # Periodicity guarantor: wrap into the home cell (see compute_AOs).
         r_carts = _wrap_into_cell_if_pbc(self.structure_data, r_carts)
-        return _compute_AOs_laplacian_analytic_cart(self, r_carts)
+        return _compute_AOs_value_grad_lap_cart(self, r_carts)[4]
 
     def _compute_AOs_value_grad_lap(self, r_carts: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
         """Fused AO value/grad/laplacian. Each shape ``(num_ao, N_e)``."""
@@ -2339,16 +2658,12 @@ class AOs_sphe_gto_data(AOs_GTO_base_data):
         """Number of real-spherical components ``2 l + 1`` of one shell."""
         return 2 * l + 1
 
-    def _listing_coefficient_scales(self) -> npt.NDArray[np.float64]:
-        """Real-spherical coefficients are already uniform within a shell."""
-        return np.ones(len(self.angular_momentums), dtype=np.float64)
-
     def _get_info(self) -> list[str]:
         """Return a list of strings containing information about the class attributes."""
         info_lines = []
         info_lines.extend(["**" + self.__class__.__name__])
-        info_lines.extend([f"  Number of AOs = {self.num_ao}"])
-        info_lines.extend([f"  Number of primitive AOs = {self.num_ao_prim}"])
+        info_lines.extend([jsonl.NUM_AOS(num_aos=self.num_ao)])
+        info_lines.extend([jsonl.NUM_PRIMITIVE_AOS(num_primitive_aos=self.num_ao_prim)])
         info_lines.extend(["  Angular part is the real spherical (solid) Harmonics."])
 
         info_lines.extend(self._basis_shell_listing_lines())
@@ -2502,16 +2817,22 @@ class AOs_sphe_gto_data(AOs_GTO_base_data):
         return AOs
 
     def _compute_AOs_grad(self, r_carts: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
-        """Analytic AO gradients. Each shape ``(num_ao, N_e)``."""
+        """Analytic AO gradients: the gradient slice of the fused kernel. Each shape ``(num_ao, N_e)``.
+
+        The unused value and Laplacian outputs of
+        :py:func:`_compute_AOs_value_grad_lap_sphe` are removed by XLA dead-code
+        elimination inside the caller's ``jit``.
+        """
         # Periodicity guarantor: wrap into the home cell (see compute_AOs).
         r_carts = _wrap_into_cell_if_pbc(self.structure_data, r_carts)
-        return _compute_AOs_grad_analytic_sphe(self, r_carts)
+        _, gx, gy, gz, _ = _compute_AOs_value_grad_lap_sphe(self, r_carts)
+        return gx, gy, gz
 
     def _compute_AOs_laplacian(self, r_carts: jax.Array) -> jax.Array:
-        """Analytic AO Laplacian. Shape ``(num_ao, N_e)``."""
+        """Analytic AO Laplacian: the Laplacian slice of the fused kernel. Shape ``(num_ao, N_e)``."""
         # Periodicity guarantor: wrap into the home cell (see compute_AOs).
         r_carts = _wrap_into_cell_if_pbc(self.structure_data, r_carts)
-        return _compute_AOs_laplacian_analytic_sphe(self, r_carts)
+        return _compute_AOs_value_grad_lap_sphe(self, r_carts)[4]
 
     def _compute_AOs_value_grad_lap(self, r_carts: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
         """Fused AO value/grad/laplacian. Each shape ``(num_ao, N_e)``."""
@@ -2543,15 +2864,15 @@ class AOs_sphe_gto_data(AOs_GTO_base_data):
         if self._n_image > 1:
             M_sphe = self.num_ao
             M_cart = aos_cart_data.num_ao
-            T_mol = transform_matrix[:M_sphe, :M_cart]
+            T_mol = scipy.sparse.csr_array(transform_matrix[:M_sphe, :M_cart])
             S_left = T_mol @ cart_overlap_matrix  # (M_sphe, M_cart_kernel)
             del cart_overlap_matrix
             # Fold the cart kernel-AO column axis to the molecular cart ket via
             # the ragged cart fold, then right-multiply by T_mol.
             S_left_folded = np.asarray(aos_cart_data._fold_image_axis_np(np.asarray(S_left).T)).T  # (M_sphe, M_cart)
-            overlap_matrix = S_left_folded @ T_mol.T  # (M_sphe, M_sphe)
+            overlap_matrix = (T_mol @ S_left_folded.T).T  # (M_sphe, M_sphe)
         else:
-            overlap_matrix = transform_matrix @ cart_overlap_matrix @ transform_matrix.T
+            overlap_matrix = _transform_overlap(transform_matrix, cart_overlap_matrix, transform_matrix)
         return 0.5 * (overlap_matrix + overlap_matrix.T)
 
 
@@ -2747,26 +3068,36 @@ class AOs_pGTO_base_data(AOs_GTO_base_data):
         )
 
     def _compute_AOs_debug(self, r_carts: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
-        """Independent home-cell image sum, with the value zone's arithmetic.
+        """Independent lattice-image sum on the debug's own image set, with the value zone's arithmetic.
 
-        The Bloch mixin restores the removed translation phase after this
-        evaluation. Do not share the production ragged reduction: scatter
-        each image value to its declared home AO instead.
+        The image set is enumerated from this leaf's molecular basis by
+        :py:func:`_with_periodic_image_expansion_debug` at the leaf's stored
+        truncation tolerance; the production image set, its ragged layout and
+        its fold are not read. Each image row is evaluated by the kernel debug
+        at the home-cell position of every electron and the image-major rows are
+        summed, with the Bloch factor ``exp(2 pi i k . n)`` of image ``n`` for a
+        complex leaf. The Bloch mixin restores the removed translation phase
+        after this evaluation.
         """
+        molecular = _detile_ragged_to_molecular(self)
+        expanded = _with_periodic_image_expansion_debug(molecular, self.structure_data, tol=float(self._image_truncation_tol))
+        n_image = int(expanded._n_image)
         cell = np.asarray(self.structure_data.cell, dtype=np.float64)
-        fractional = np.asarray(r_carts) @ np.linalg.inv(cell)
+        inverse_cell = np.linalg.inv(cell)
+        fractional = np.asarray(r_carts) @ inverse_cell
         canonical = (fractional - np.floor(fractional)) @ cell
-        values = np.asarray(super()._compute_AOs_debug(canonical))
-        phase = getattr(self, "_image_phase_factors", None)
-        if phase is not None:
+        kernel_debug = _compute_AOs_cart_debug if isinstance(molecular, AOs_cart_gto_data) else _compute_AOs_sphe_debug
+        values = np.asarray(kernel_debug(expanded, canonical, zone=self._value_zone))
+        values = values.reshape((n_image, int(self.num_ao), *values.shape[1:]))
+        if isinstance(self, _ComplexBlochPGTOMixin):
             dtype = get_complex_dtype_np(self._value_zone)
-            values = values.astype(dtype) * np.asarray(phase, dtype=dtype)[:, None]
-        home = np.asarray(self._ragged_kernel_to_home, dtype=np.int64)
-        if home.shape != (values.shape[0],):
-            raise ValueError("pGTO debug image sum requires one home AO for every image row")
-        result = np.zeros((self.num_ao, *values.shape[1:]), dtype=values.dtype)
-        np.add.at(result, home, values)
-        return result
+            num_atoms = len(self.structure_data.atomic_numbers)
+            positions = np.asarray(expanded.structure_data.positions, dtype=np.float64).reshape(n_image, num_atoms, 3)
+            image_indices = np.rint((positions[:, 0, :] - positions[0, 0, :]) @ inverse_cell)
+            k_frac = np.zeros(3) if self.k_point is None else np.asarray(self.k_point, dtype=np.float64)
+            phase = np.exp(2j * np.pi * (image_indices @ k_frac))
+            values = values.astype(dtype) * np.asarray(phase, dtype=dtype)[:, None, None]
+        return values.sum(axis=0)
 
     def _get_info(self) -> list[str]:
         """Extend the GTO info with periodic-image metadata.
@@ -2779,12 +3110,12 @@ class AOs_pGTO_base_data(AOs_GTO_base_data):
         """
         info_lines = super()._get_info()
         image_lines: list[str] = []
-        image_lines.append(f"  Number of lattice image cells = {int(self._n_image)}")
+        image_lines.append(jsonl.AO_IMAGE_CELLS(num_image_cells=int(self._n_image)))
         if self._image_indices:
             n = np.asarray(self._image_indices, dtype=np.int64).reshape(-1, 3)
             n_abs_max = int(np.max(np.abs(n))) if n.size else 0
-            image_lines.append(f"  max |n_a|, |n_b|, |n_c| over image indices = {n_abs_max}")
-        image_lines.append(f"  image truncation tolerance = {float(self._image_truncation_tol):.3e}")
+            image_lines.append(jsonl.AO_IMAGE_INDEX(max_image_index=n_abs_max))
+        image_lines.append(jsonl.AO_IMAGE_TOLERANCE(truncation_tolerance=float(self._image_truncation_tol)))
         insert_idx = len(info_lines)
         for i, line in enumerate(info_lines):
             if line.startswith("  Angular part"):
@@ -3014,6 +3345,12 @@ class _ComplexBlochPGTOMixin:
         pytree_node=True,
         default_factory=lambda: np.array([], dtype=np.complex128),
     )
+
+    def sanity_check(self) -> None:
+        """Require the periodic structure used by a Bloch pGTO leaf."""
+        super().sanity_check()
+        if not self.structure_data.pbc_flag:
+            raise ValueError("A complex pGTO leaf requires a periodic structure_data (pbc_flag=True).")
 
     # ---- Image-fold override (factor #1: image-sum phase) -----------------
     # Replaces the real-pgto plain sum with the Bloch-weighted sum
@@ -3333,23 +3670,31 @@ def _apply_image_expansion_complex(
 # (``AOs_cart_gto_data._compute_AOs`` / ``AOs_sphe_gto_data._compute_AOs``);
 # these debug oracles stay module-level because they are simple readability
 # references and share no JIT cache with the production path.
-def _compute_AOs_cart_debug(aos_data: AOs_cart_gto_data, r_carts: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+def _compute_AOs_cart_debug(
+    aos_data: AOs_cart_gto_data, r_carts: npt.NDArray[np.float64], *, zone: str | None = None
+) -> npt.NDArray[np.float64]:
     """Compute AO values at the given r_carts.
 
     The method is for computing the value of the given atomic orbital at r_carts
     for debugging purpose. See :py:func:`compute_AOs`. Iterates over kernel-rank AOs
     (``_num_ao_kernel``) so periodic pgto inputs are processed at the tiled rank
-    before the caller's image-axis reduction.
+    before the caller's image-axis reduction. ``zone`` (default: the leaf's value
+    zone) selects the evaluation dtype.
     """
-    dtype = get_dtype_np(aos_data._value_zone)
+    dtype = get_dtype_np(aos_data._value_zone if zone is None else zone)
     aos_values = []
+    # Read the per-AO and per-primitive tables once (host arrays), not per AO.
+    centers_all = np.asarray(aos_data._atomic_center_carts_np)
+    orbital_indices_all = np.asarray(aos_data.orbital_indices)
+    exponents_all = np.asarray(aos_data.exponents)
+    coefficients_all = np.asarray(aos_data.coefficients)
 
     for ao_index in range(aos_data._num_ao_kernel):
-        R_cart = aos_data._atomic_center_carts_np[ao_index]
+        R_cart = centers_all[ao_index]
         l = aos_data.angular_momentums[ao_index]
-        shell_indices = [i for i, v in enumerate(aos_data.orbital_indices) if v == ao_index]
-        exponents = np.asarray([aos_data.exponents[i] for i in shell_indices], dtype=dtype)
-        coefficients = np.asarray([aos_data.coefficients[i] for i in shell_indices], dtype=dtype)
+        shell_indices = np.flatnonzero(orbital_indices_all == ao_index)
+        exponents = np.asarray(exponents_all[shell_indices], dtype=dtype)
+        coefficients = np.asarray(coefficients_all[shell_indices], dtype=dtype)
         nx = aos_data.polynominal_order_x[ao_index]
         ny = aos_data.polynominal_order_y[ao_index]
         nz = aos_data.polynominal_order_z[ao_index]
@@ -3382,26 +3727,48 @@ def _compute_AOs_cart_debug(aos_data: AOs_cart_gto_data, r_carts: npt.NDArray[np
     return np.asarray(aos_values, dtype=dtype)
 
 
-def _compute_AOs_sphe_debug(aos_data: AOs_sphe_gto_data, r_carts: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+def _compute_AOs_sphe_debug(
+    aos_data: AOs_sphe_gto_data, r_carts: npt.NDArray[np.float64], *, zone: str | None = None
+) -> npt.NDArray[np.float64]:
     """Compute AO values at the given r_carts.
 
     The method is for computing the value of the given atomic orbital at r_carts
     for debugging purpose. See :py:func:`compute_AOs`. Iterates over kernel-rank AOs
     (``_num_ao_kernel``) so periodic pgto inputs are processed at the tiled rank
-    before the caller's image-axis reduction.
+    before the caller's image-axis reduction. ``zone`` (default: the leaf's value
+    zone) selects the evaluation dtype.
     """
-    dtype = get_dtype_np(aos_data._value_zone)
+    dtype = get_dtype_np(aos_data._value_zone if zone is None else zone)
     aos_values = []
+    n_lm = (int(max(aos_data.angular_momentums)) + 1) ** 2
+    # Solid harmonics of every (l, m) at every point, once per AO centre.
+    solid_harmonics_by_centre: dict[tuple[float, ...], npt.NDArray] = {}
+
+    # Read the per-AO and per-primitive tables once (host arrays), not per AO.
+    centers_all = np.asarray(aos_data._atomic_center_carts_np)
+    orbital_indices_all = np.asarray(aos_data.orbital_indices)
+    exponents_all = np.asarray(aos_data.exponents)
+    coefficients_all = np.asarray(aos_data.coefficients)
 
     for ao_index in range(aos_data._num_ao_kernel):
-        atomic_center_cart = aos_data._atomic_center_carts_np[ao_index]
-        shell_indices = [i for i, v in enumerate(aos_data.orbital_indices) if v == ao_index]
-        exponents = np.asarray([aos_data.exponents[i] for i in shell_indices], dtype=dtype)
-        coefficients = np.asarray([aos_data.coefficients[i] for i in shell_indices], dtype=dtype)
+        atomic_center_cart = centers_all[ao_index]
+        shell_indices = np.flatnonzero(orbital_indices_all == ao_index)
+        exponents = np.asarray(exponents_all[shell_indices], dtype=dtype)
+        coefficients = np.asarray(coefficients_all[shell_indices], dtype=dtype)
         angular_momentum = aos_data.angular_momentums[ao_index]
         magnetic_quantum_number = aos_data.magnetic_quantum_numbers[ao_index]
+        centre_key = tuple(float(v) for v in atomic_center_cart)
+        if centre_key not in solid_harmonics_by_centre:
+            displacements = np.asarray(
+                [np.asarray(np.asarray(r_cart) - np.asarray(atomic_center_cart), dtype=dtype) for r_cart in r_carts],
+                dtype=dtype,
+            ).reshape(-1, 3)
+            solid_harmonics_by_centre[centre_key] = _compute_S_l_m_debug(displacements, n_lm=n_lm)[1]
+        solid_harmonics = solid_harmonics_by_centre[centre_key][
+            angular_momentum**2 + magnetic_quantum_number + angular_momentum
+        ]
         ao_value = []
-        for r_cart in r_carts:
+        for i_r, r_cart in enumerate(r_carts):
             # radial part
             displacement = np.asarray(np.asarray(r_cart) - np.asarray(atomic_center_cart), dtype=dtype)
             R_n = coefficients * np.exp(-exponents * np.dot(displacement, displacement))
@@ -3413,13 +3780,7 @@ def _compute_AOs_sphe_debug(aos_data: AOs_sphe_gto_data, r_carts: npt.NDArray[np
             )
             N_n_l = np.sqrt(factor * np.power(dtype(2) * exponents, dtype(angular_momentum + 1.5)) / np.sqrt(dtype(np.pi)))
             # angular part
-            S_l_m = _compute_S_l_m_debug(
-                atomic_center_cart=np.zeros(3, dtype=dtype),
-                angular_momentum=angular_momentum,
-                magnetic_quantum_number=magnetic_quantum_number,
-                r_cart=displacement,
-                zone=aos_data._value_zone,
-            )
+            S_l_m = solid_harmonics[i_r]
 
             ao_value.append(
                 np.sum(N_n_l * R_n, dtype=dtype) * np.sqrt(dtype(2 * angular_momentum + 1) / (dtype(4) * dtype(np.pi))) * S_l_m
@@ -3624,19 +3985,15 @@ class AOs_composite_data(AOs_base_data):
         )
 
     def _compute_overlap_matrix(self) -> npt.NDArray[np.float64] | npt.NDArray[np.complex128]:
-        """Numerical cell-domain Hermitian Gram matrix for periodic composites.
+        """Hermitian overlap of the composite: cell domain if periodic, all space if molecular.
 
-        Composites with multiple basis families (e.g. ``pGTO + plane-wave``)
-        require a shared cell to integrate over; a molecular (open-boundary)
-        GTO composite has no such cell and is rejected here.
+        Periodic composites (e.g. ``pGTO + plane-wave``) integrate over the shared
+        cell (:py:func:`_compute_overlap_matrix_composite`); a molecular GTO
+        composite uses the analytic all-space overlap of its merged Cartesian
+        basis (:py:func:`_compute_overlap_matrix_molecular_composite`).
         """
         if not self.structure_data.pbc_flag:
-            raise NotImplementedError(
-                "compute_overlap_matrix supports only periodic AOs_composite_data "
-                "(a shared cell defines the integration domain); a molecular "
-                "(open-boundary) GTO composite has no cell -- compute the overlap "
-                "of each leaf child separately."
-            )
+            return _compute_overlap_matrix_molecular_composite(self)
         return _compute_overlap_matrix_composite(self)
 
     def _overlap_gram(
@@ -3723,6 +4080,13 @@ class AOs_composite_data(AOs_base_data):
                 )
             )
         return payloads
+
+    def with_canonical_contractions(self) -> AOs_composite_data:
+        """Canonicalize the stored contractions of every child (the AOs are unchanged); ``self`` when none changes."""
+        children = tuple(child.with_canonical_contractions() for child in self.children)
+        if all(new is old for new, old in zip(children, self.children, strict=True)):
+            return self
+        return self.replace(children=children)
 
     def apply_basis_block_update(self, block: VariationalParameterBlock) -> AOs_composite_data:
         # Parse the leading "...child<i>_" segment to locate the target.
@@ -3895,8 +4259,13 @@ class AOs_plane_wave_data(AOs_base_data):
         """``phase_is_sin`` as a ``float64`` JAX array, shape ``(num_ao,)``."""
         return jnp.asarray(self.phase_is_sin, dtype=jnp.float64)
 
-    def _theta_in_zone(self, r_carts: jax.Array, zone: str) -> jax.Array:
-        r"""Return the Gamma-PW phase in fractional coordinates.
+    @property
+    def _miller_indices_jnp(self) -> jax.Array:
+        """Integer reciprocal triplets ``m`` as a ``float64`` JAX array, shape ``(num_ao, 3)``."""
+        return jnp.asarray(np.asarray(self._g_indices, dtype=np.float64).reshape(-1, 3), dtype=jnp.float64)
+
+    def _theta_in_dtype(self, r_carts: jax.Array, dtype: type) -> jax.Array:
+        r"""Return the Gamma-PW phase in fractional coordinates, formed in ``dtype``.
 
         For integer reciprocal indices ``m``, the phase is
 
@@ -3916,14 +4285,16 @@ class AOs_plane_wave_data(AOs_base_data):
         The modulo reduction is valid because every row of ``m`` is integer.
         It also preserves the existing home-cell convention for arbitrarily
         translated electron coordinates.  Only the local phase arithmetic is
-        cast to ``zone``; the affine cancellation and floor decision retain
-        the caller/cell precision.
+        cast to ``dtype``; the affine cancellation and floor decision retain
+        the caller/cell precision.  The value of an fp32 zone passes
+        ``float64`` here and rounds the reduced phase once
+        (:py:meth:`_value_in_zone`); the gradient and Laplacian pass their
+        ``ao_grad_lap`` dtype.
         """
-        dtype = get_dtype_jnp(zone)
         cell = self.structure_data._cell_jnp
         frac = jnp.asarray(r_carts) @ _inv_3x3(cell)
         frac = frac - jnp.floor(frac)
-        m = jnp.asarray(self._g_indices, dtype=dtype).reshape(-1, 3)
+        m = self._miller_indices_jnp.astype(dtype)
         two_pi = jnp.asarray(2.0 * jnp.pi, dtype=dtype)
         # The length-3 contraction is an explicit sum, not ``frac @ m.T``: XLA:GPU
         # lowers that dot to a GEMM whose algorithm it autotunes per process, so the
@@ -3949,11 +4320,24 @@ class AOs_plane_wave_data(AOs_base_data):
             raise ValueError(f"phase_is_sin must have shape (num_ao,) = ({self.num_ao},); got {s.shape}.")
 
     def _value_in_zone(self, r_carts: jax.Array, zone: str) -> jax.Array:
-        """Evaluate cos/sin values with all local arithmetic in ``zone``."""
+        """Evaluate cos/sin values ``cos(theta - is_sin pi/2)`` in ``zone``.
+
+        The angle ``theta - is_sin pi/2`` is formed in fp64. An fp32 zone
+        reduces it modulo 2 pi in fp64 and rounds it once before the fp32
+        ``cos`` (the rule of the fp32 Gaussian exponent argument, and the
+        phase of :py:meth:`AOs_plane_wave_complex_data._value_in_zone`): an
+        fp32 phase loses about ``|theta| eps32`` rad, which grows with ``|m|``.
+        An fp64 zone keeps the unreduced angle.
+        """
         dtype = get_dtype_jnp(zone)
-        is_sin = self._phase_is_sin_jnp.astype(dtype)
-        theta = self._theta_in_zone(r_carts, zone)
-        return jnp.cos(theta - (is_sin * (jnp.asarray(jnp.pi, dtype=dtype) / 2.0))[None, :]).T
+        phase_dtype = jnp.float64
+        is_sin = self._phase_is_sin_jnp.astype(phase_dtype)
+        theta = self._theta_in_dtype(r_carts, phase_dtype)
+        phi = theta - (is_sin * (jnp.asarray(jnp.pi, dtype=phase_dtype) / 2.0))[None, :]
+        if dtype != jnp.float64:
+            two_pi = 2.0 * jnp.pi
+            phi = (phi - two_pi * jnp.round(phi / two_pi)).astype(dtype)
+        return jnp.cos(phi).T
 
     @jit
     def _compute_AOs(self, r_carts: jax.Array) -> jax.Array:
@@ -3968,39 +4352,25 @@ class AOs_plane_wave_data(AOs_base_data):
         return self._value_in_zone(r_carts, "ao_eval")
 
     def _compute_AOs_grad(self, r_carts: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
-        r"""Analytic Cartesian gradients of the real plane-wave basis.
+        r"""Analytic Cartesian gradients: the gradient slice of :py:meth:`_compute_AOs_value_grad_lap`.
 
-        ``grad cos(G.r) = -sin(G.r) G`` and ``grad sin(G.r) = cos(G.r) G``.
+        ``grad cos(theta - is_sin pi/2) = -sin(theta - is_sin pi/2) G``.
 
         Returns:
             tuple: ``(gx, gy, gz)``, each in the ``ao_grad_lap`` dtype.
         """
-        dtype = get_dtype_jnp("ao_grad_lap")
-        g = self._g_vectors_jnp.astype(dtype)
-        theta = self._theta_in_zone(r_carts, "ao_grad_lap")
-        is_sin = self._phase_is_sin_jnp.astype(dtype)
-        # d value / d theta : cos basis -> -sin(theta); sin basis -> cos(theta).
-        dval_dtheta = jnp.where(is_sin[None, :] > 0.5, jnp.cos(theta), -jnp.sin(theta))  # (N_e, num_ao)
-        # grad_k = dval_dtheta * G_k  -> (num_ao, N_e) per component.
-        gx = (dval_dtheta * g[:, 0][None, :]).T
-        gy = (dval_dtheta * g[:, 1][None, :]).T
-        gz = (dval_dtheta * g[:, 2][None, :]).T
+        _, gx, gy, gz, _ = self._compute_AOs_value_grad_lap(r_carts)
         return gx, gy, gz
 
     def _compute_AOs_laplacian(self, r_carts: jax.Array) -> jax.Array:
-        r"""Analytic Laplacian of the real plane-wave basis.
+        r"""Analytic Laplacian: the Laplacian slice of :py:meth:`_compute_AOs_value_grad_lap`.
 
-        ``lap cos(G.r) = -|G|^2 cos(G.r)`` and likewise for ``sin``, so the
-        Laplacian is ``-|G|^2`` times the value.
+        ``lap cos(G.r) = -|G|^2 cos(G.r)`` and likewise for ``sin``.
 
         Returns:
             jax.Array: ``(num_ao, N_e)`` in the ``ao_grad_lap`` dtype.
         """
-        dtype = get_dtype_jnp("ao_grad_lap")
-        g = self._g_vectors_jnp.astype(dtype)
-        g2 = jnp.sum(g * g, axis=1)  # (num_ao,)
-        val = self._value_in_zone(r_carts, "ao_grad_lap")
-        return -g2[:, None] * val
+        return self._compute_AOs_value_grad_lap(r_carts)[4]
 
     def _compute_AOs_value_grad_lap(self, r_carts: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
         r"""Fused value, Cartesian gradients, and Laplacian.
@@ -4012,7 +4382,7 @@ class AOs_plane_wave_data(AOs_base_data):
         eval_dtype = get_dtype_jnp("ao_eval")
         g = self._g_vectors_jnp.astype(grad_dtype)
         is_sin = self._phase_is_sin_jnp.astype(grad_dtype)
-        theta = self._theta_in_zone(r_carts, "ao_grad_lap")
+        theta = self._theta_in_dtype(r_carts, grad_dtype)
 
         # Phase-shift form val = cos(theta - is_sin*pi/2), dval = -sin(theta - phase):
         # same cos(phi)+sin(phi) transcendental count as the where form but NO
@@ -4092,13 +4462,13 @@ class AOs_plane_wave_data(AOs_base_data):
         """
         info_lines: list[str] = []
         info_lines.append(f"**{self.__class__.__name__}")
-        info_lines.append(f"  Number of AOs = {self.num_ao}")
+        info_lines.append(jsonl.NUM_AOS(num_aos=self.num_ao))
         is_sin = np.asarray(self.phase_is_sin)
         n_sin = int(np.sum(is_sin > 0.5))
         n_cos = int(self.num_ao - n_sin)
         info_lines.append(f"  cos basis functions = {n_cos}")
         info_lines.append(f"  sin basis functions = {n_sin}")
-        info_lines.append(f"  complex (k != 0) path = {self._complex}")
+        info_lines.append(jsonl.COMPLEX_PATH(complex_path=self._complex))
         if self.num_ao > 0:
             g = self.g_vectors  # (num_ao, 3) in Bohr^-1
             g2 = np.sum(g * g, axis=1)
@@ -4185,18 +4555,21 @@ def _compute_AOs_plane_wave_debug(aos_data: AOs_plane_wave_data, r_carts: npt.ND
     Readable numpy twin of ``AOs_plane_wave_data.compute_AOs``: each basis
     function is ``cos(G.r)`` (``phase_is_sin == 0``) or ``sin(G.r)``
     (``phase_is_sin == 1``). Plane waves over reciprocal vectors are invariant
-    under lattice translations. Reduce in stored geometry precision, then
-    evaluate the phase in the active AO zone, including in mixed mode.
-    Returns ``(num_ao, N_e)``.
+    under lattice translations. Reduce in stored geometry precision and form
+    the phase in fp64; in mixed mode, reduce it modulo 2 pi in fp64 and round
+    it once into the active AO zone before ``sin`` / ``cos``, as the
+    production does. Returns ``(num_ao, N_e)``.
     """
     r = np.asarray(r_carts, dtype=np.float64)  # (N_e, 3)
     dtype = get_dtype_np("ao_eval")
     cell = np.asarray(aos_data.structure_data.cell, dtype=np.float64)
     fractional = r @ np.linalg.inv(cell)
-    fractional = (fractional - np.floor(fractional)).astype(dtype)
-    indices = np.asarray(aos_data._g_indices, dtype=dtype).reshape((-1, 3))
+    fractional = fractional - np.floor(fractional)
+    indices = np.asarray(aos_data._g_indices, dtype=np.float64).reshape((-1, 3))
     is_sin = np.asarray(aos_data.phase_is_sin)
-    theta = (fractional @ indices.T) * dtype(2.0 * np.pi)
+    theta = (fractional @ indices.T) * (2.0 * np.pi)
+    if dtype != np.float64:
+        theta = (theta - 2.0 * np.pi * np.round(theta / (2.0 * np.pi))).astype(dtype)
     val = np.where(is_sin[None, :] > 0.5, np.sin(theta), np.cos(theta))  # (N_e, num_ao)
     return val.T  # (num_ao, N_e)
 
@@ -4363,24 +4736,13 @@ class AOs_plane_wave_complex_data(AOs_base_data):
         return self._value_in_zone(r_carts, "ao_eval")
 
     def _compute_AOs_grad(self, r_carts: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
-        r"""Analytic gradient of ``e^{i (G + k) . r}``: ``i (G + k) e^{...}``."""
-        zone = "ao_grad_lap"
-        real_dtype = get_dtype_jnp(zone)
-        imag_unit = jnp.asarray(1j, dtype=get_complex_dtype_jnp(zone))
-        val = self._value_in_zone(r_carts, zone)
-        gk = self._gk_vectors_jnp.astype(real_dtype)
-        gx = (imag_unit * gk[:, 0])[:, None] * val
-        gy = (imag_unit * gk[:, 1])[:, None] * val
-        gz = (imag_unit * gk[:, 2])[:, None] * val
+        r"""Analytic gradient ``i (G + k) e^{i (G + k) . r}``: the gradient slice of :py:meth:`_compute_AOs_value_grad_lap`."""
+        _, gx, gy, gz, _ = self._compute_AOs_value_grad_lap(r_carts)
         return gx, gy, gz
 
     def _compute_AOs_laplacian(self, r_carts: jax.Array) -> jax.Array:
-        r"""Analytic Laplacian: ``-|G + k|^2 e^{i (G + k) . r}``."""
-        zone = "ao_grad_lap"
-        val = self._value_in_zone(r_carts, zone)
-        gk = self._gk_vectors_jnp.astype(get_dtype_jnp(zone))
-        g2 = jnp.sum(gk * gk, axis=1)  # (num_ao,)
-        return -g2[:, None] * val
+        r"""Analytic Laplacian ``-|G + k|^2 e^{i (G + k) . r}``: the Laplacian slice of :py:meth:`_compute_AOs_value_grad_lap`."""
+        return self._compute_AOs_value_grad_lap(r_carts)[4]
 
     def _compute_AOs_value_grad_lap(self, r_carts: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
         r"""Fused value, Cartesian gradients, and Laplacian (complex)."""
@@ -4450,7 +4812,7 @@ class AOs_plane_wave_complex_data(AOs_base_data):
     def _get_info(self) -> list[str]:
         info_lines: list[str] = []
         info_lines.append(f"**{self.__class__.__name__}")
-        info_lines.append(f"  Number of AOs (complex plane waves) = {self.num_ao}")
+        info_lines.append(jsonl.NUM_COMPLEX_PW_AOS(num_aos=self.num_ao))
         info_lines.append(f"  k_point (fractional) = {self.k_point}")
         if self.num_ao > 0:
             g = self.g_vectors  # (num_ao, 3)
@@ -4536,6 +4898,69 @@ def _bspline_axiswise_contraction(cg: jax.Array, wx: jax.Array, wy: jax.Array, w
 
 
 @struct.dataclass
+class _PlaneWaveRowChunk(AOs_plane_wave_data):
+    """Rows of a real plane-wave leaf, evaluated by the leaf's own methods.
+
+    Transient view for the row-chunked MO contraction
+    (``molecular_orbital._contract_plane_wave_rows``): the per-row data that the
+    evaluators read (Miller triplets, cos/sin selector, Cartesian ``G``) are
+    the given row slices, so ``compute_AOs*`` of the view are those rows of the
+    leaf's ``compute_AOs*``. Never stored or serialized.
+    """
+
+    row_millers: jax.Array | None = struct.field(pytree_node=True, default=None)
+    row_is_sin: jax.Array | None = struct.field(pytree_node=True, default=None)
+    row_g_vectors: jax.Array | None = struct.field(pytree_node=True, default=None)
+
+    @property
+    def _miller_indices_jnp(self) -> jax.Array:
+        return self.row_millers
+
+    @property
+    def _phase_is_sin_jnp(self) -> jax.Array:
+        return self.row_is_sin
+
+    @property
+    def _g_vectors_jnp(self) -> jax.Array:
+        return self.row_g_vectors
+
+
+@struct.dataclass
+class _ComplexPlaneWaveRowChunk(AOs_plane_wave_complex_data):
+    """Rows of a complex plane-wave leaf, evaluated by the leaf's own methods.
+
+    Transient view for the row-chunked MO contraction: the ``G + k`` rows the
+    evaluators read are the given slice. Never stored or serialized.
+    """
+
+    row_gk_vectors: jax.Array | None = struct.field(pytree_node=True, default=None)
+
+    @property
+    def _gk_vectors_jnp(self) -> jax.Array:
+        return self.row_gk_vectors
+
+
+def _plane_wave_rows(leaf: AOs_plane_wave_data | AOs_plane_wave_complex_data) -> tuple[jax.Array, ...]:
+    """Per-basis-function row data of a plane-wave leaf, each with leading axis ``num_ao``."""
+    if isinstance(leaf, AOs_plane_wave_complex_data):
+        return (leaf._gk_vectors_jnp,)
+    return leaf._miller_indices_jnp, leaf._phase_is_sin_jnp, leaf._g_vectors_jnp
+
+
+def _plane_wave_row_chunk(
+    leaf: AOs_plane_wave_data | AOs_plane_wave_complex_data, rows: tuple[jax.Array, ...]
+) -> _PlaneWaveRowChunk | _ComplexPlaneWaveRowChunk:
+    """View of ``leaf`` restricted to ``rows`` (a leading-axis slice of :func:`_plane_wave_rows`)."""
+    fields = {field.name: getattr(leaf, field.name) for field in dataclasses.fields(leaf)}
+    fields["num_ao"] = int(rows[0].shape[0])
+    if isinstance(leaf, AOs_plane_wave_complex_data):
+        (gk,) = rows
+        return _ComplexPlaneWaveRowChunk(**fields, row_gk_vectors=gk)
+    millers, is_sin, g_vectors = rows
+    return _PlaneWaveRowChunk(**fields, row_millers=millers, row_is_sin=is_sin, row_g_vectors=g_vectors)
+
+
+@struct.dataclass
 class AOs_bspline_data(AOs_base_data):
     r"""Per-band B-spline AO leaf (Gamma-point, real).
 
@@ -4600,6 +5025,19 @@ class AOs_bspline_data(AOs_base_data):
     def _coeffs_cube_jnp(self) -> jax.Array:
         """Coefficients reshaped to ``(num_ao, N0, N1, N2)`` as float64 JAX."""
         return jnp.asarray(self.spline_coefficients, dtype=jnp.float64).reshape((self.num_ao, *self.spline_shape))
+
+    def _with_combined_bands(self, transform: npt.ArrayLike) -> Self:
+        """Return the leaf whose band ``i`` is ``sum_a transform[i, a] u_a`` (the spline is linear in its table)."""
+        transform = np.asarray(transform)
+        if np.iscomplexobj(transform):
+            if np.any(np.imag(transform) != 0.0):
+                raise ValueError("a real Gamma B-spline leaf cannot combine its bands with complex weights.")
+            transform = np.real(transform)
+        table = np.asarray(self.spline_coefficients, dtype=np.float64)
+        return self.replace(
+            num_ao=int(transform.shape[0]),
+            spline_coefficients=np.ascontiguousarray(transform.astype(np.float64) @ table),
+        )
 
     def sanity_check(self) -> None:
         if self._complex:
@@ -4941,13 +5379,13 @@ class AOs_bspline_data(AOs_base_data):
         """
         info_lines: list[str] = []
         info_lines.append(f"**{self.__class__.__name__}")
-        info_lines.append(f"  Number of AOs = {self.num_ao}")
-        info_lines.append(f"  spline grid shape (N0, N1, N2) = {tuple(int(n) for n in self.spline_shape)}")
-        info_lines.append(f"  spline order (degree) = {self.spline_order}")
+        info_lines.append(jsonl.NUM_AOS(num_aos=self.num_ao))
+        info_lines.append(jsonl.BSPLINE_GRID(grid=tuple(int(n) for n in self.spline_shape)))
+        info_lines.append(jsonl.BSPLINE_ORDER(order=self.spline_order))
         cp_per_ao = int(np.prod(self.spline_shape)) if self.spline_shape else 0
-        info_lines.append(f"  control points per AO = {cp_per_ao}")
-        info_lines.append(f"  total stored coefficients (num_ao * cp_per_ao) = {int(self.num_ao) * cp_per_ao}")
-        info_lines.append(f"  complex (k != 0) path = {self._complex}")
+        info_lines.append(jsonl.BSPLINE_CONTROL_POINTS(control_points_per_ao=cp_per_ao))
+        info_lines.append(jsonl.BSPLINE_TOTAL_COEFFICIENTS(total_coefficients=int(self.num_ao) * cp_per_ao))
+        info_lines.append(jsonl.COMPLEX_PATH(complex_path=self._complex))
         return info_lines
 
     def _logger_info(self) -> None:
@@ -5107,6 +5545,17 @@ class AOs_bspline_complex_data(AOs_base_data):
         n_pts = int(np.prod(self.spline_shape))
         if c_shape != (self.num_ao, n_pts):
             raise ValueError(f"spline_coefficients shape {c_shape} must be (num_ao={self.num_ao}, prod(spline_shape)={n_pts}).")
+
+    def _with_combined_bands(self, transform: npt.ArrayLike) -> Self:
+        """Return the leaf whose band ``i`` is ``sum_a transform[i, a] psi_a`` (the spline is linear in its table).
+
+        The stored table is conjugated when ``conjugate_coefficients`` is set, so
+        the combination acts on the effective control points and is stored back
+        in the same convention.
+        """
+        combined = np.asarray(transform, dtype=np.complex128) @ self._spline_coefficients_np
+        stored = np.conj(combined) if self.conjugate_coefficients else combined
+        return self.replace(num_ao=int(combined.shape[0]), spline_coefficients=np.ascontiguousarray(stored))
 
     def with_negated_k(self) -> Self:
         r"""Return the BCS / TR-pair sibling of this complex B-spline leaf.
@@ -5411,8 +5860,8 @@ class AOs_bspline_complex_data(AOs_base_data):
         info_lines.append(f"**{self.__class__.__name__}")
         info_lines.append(f"  Number of AOs (bands) = {self.num_ao}")
         info_lines.append(f"  k_point (fractional) = {self.k_point}")
-        info_lines.append(f"  spline grid shape (N0, N1, N2) = {tuple(int(n) for n in self.spline_shape)}")
-        info_lines.append(f"  spline order (degree) = {self.spline_order}")
+        info_lines.append(jsonl.BSPLINE_GRID(grid=tuple(int(n) for n in self.spline_shape)))
+        info_lines.append(jsonl.BSPLINE_ORDER(order=self.spline_order))
         return info_lines
 
     def _logger_info(self) -> None:
@@ -5562,6 +6011,11 @@ class AOs_bspline_tiled_complex_data(AOs_bspline_complex_data):
                 "require S @ k_primitive = k_supercell (mod integer reciprocal vectors)."
             )
 
+    def _with_combined_bands(self, transform: npt.ArrayLike) -> Self:
+        raise NotImplementedError(
+            "a tiled B-spline leaf combines bands per primitive k; orthonormalize each k table before building it."
+        )
+
     def with_negated_k(self) -> Self:
         """Return the time-reversal sibling without expanding the spline grid."""
         return self.replace(
@@ -5612,18 +6066,42 @@ class AOs_bspline_tiled_complex_data(AOs_bspline_complex_data):
         unit normalized in the supercell.
         """
         overlap = np.zeros((self.num_ao, self.num_ao), dtype=np.complex128)
+        for rows, block in zip(self._k_rows(), self._overlap_k_blocks(), strict=True):
+            overlap[np.ix_(rows, rows)] = block
+        return overlap
+
+    def _k_rows(self) -> list[npt.NDArray[np.int64]]:
+        """AO rows of each primitive k point, in ``k_points`` order."""
         indices = np.asarray(self.orbital_k_indices, dtype=np.int64)
+        return [np.flatnonzero(indices == k_index) for k_index in range(len(self.k_points))]
+
+    def _overlap_k_blocks(self) -> list[npt.NDArray[np.complex128]]:
+        """The diagonal blocks of :py:meth:`_compute_overlap_matrix`, one per primitive k (all other entries vanish)."""
         coefficients = self._spline_coefficients_np
-        for k_index in range(len(self.k_points)):
-            rows = np.flatnonzero(indices == k_index)
-            block = _compute_overlap_matrix_bspline_exact(
+        return [
+            float(self.tiling_determinant)
+            * _compute_overlap_matrix_bspline_exact(
                 cell=self.primitive_cell_np,
                 spline_coefficients=coefficients[rows],
                 spline_shape=tuple(int(n) for n in self.spline_shape),
                 spline_order=int(self.spline_order),
             )
-            overlap[np.ix_(rows, rows)] = float(self.tiling_determinant) * block
-        return overlap
+            for rows in self._k_rows()
+        ]
+
+    def _overlap_gram(
+        self,
+        bra: npt.ArrayLike,
+        ket: npt.ArrayLike,
+        dense_overlap: Callable[["AOs_base_data"], npt.ArrayLike],
+    ) -> npt.NDArray[np.complex128]:
+        r"""``conj(bra) S ket^T`` summed over the primitive-k blocks of ``S``; the supercell overlap is never formed."""
+        bra = np.asarray(bra)
+        ket = np.asarray(ket)
+        gram = np.zeros((bra.shape[0], ket.shape[0]), dtype=np.complex128)
+        for rows, block in zip(self._k_rows(), self._overlap_k_blocks(), strict=True):
+            gram = gram + _gram_with_overlap(bra[:, rows], block, ket[:, rows])
+        return gram
 
     def _get_info(self) -> list[str]:
         stored = int(self.num_ao) * int(np.prod(self.spline_shape))
@@ -5635,7 +6113,7 @@ class AOs_bspline_tiled_complex_data(AOs_bspline_complex_data):
             f"  supercell k_point (fractional) = {self.k_point}",
             f"  primitive k_points = {self.k_points}",
             f"  primitive spline grid shape = {tuple(int(n) for n in self.spline_shape)}",
-            f"  spline order (degree) = {self.spline_order}",
+            jsonl.BSPLINE_ORDER(order=self.spline_order),
             f"  stored coefficients = {stored} (about {self.tiling_determinant}x fewer than a same-density explicit supercell table)",
         ]
 
@@ -5804,46 +6282,34 @@ def _aos_sphe_to_cart(
     aos_sphe = aos_data
     shells: list[dict] = []
     shells_by_identity: dict[tuple[int, int, tuple[int, ...]], dict] = {}
-    physical_shells = bool(aos_sphe.ao_coefficient_scales)
-
-    def _match_shell(existing: dict, nucleus: int, l: int, exps: np.ndarray, coefs: np.ndarray) -> bool:
-        return (
-            existing["nucleus"] == nucleus
-            and existing["l"] == l
-            and len(existing["exps"]) == len(exps)
-            and np.allclose(existing["exps"], exps, rtol=rtol, atol=atol)
-            and np.allclose(existing["coefs"], coefs, rtol=rtol, atol=atol)
-        )
 
     # Iterate over the kernel-rank AO count (_num_ao_kernel) so that pgto
     # inputs (whose per-AO arrays are tiled) are processed correctly. For
     # gto inputs _num_ao_kernel == num_ao, so behaviour is unchanged.
     ao_exponents = aos_sphe.exponents
-    ao_coefficients = aos_sphe.coefficients
+    ao_coefficients = aos_sphe._stored_coefficients
+    primitives_of_ao: list[list[int]] = [[] for _ in range(aos_sphe._num_ao_kernel)]
+    for i, v in enumerate(aos_sphe.orbital_indices):
+        if 0 <= v < len(primitives_of_ao):
+            primitives_of_ao[v].append(i)
     for ao_idx in range(aos_sphe._num_ao_kernel):
-        prim_indices = [i for i, v in enumerate(aos_sphe.orbital_indices) if v == ao_idx]
+        prim_indices = primitives_of_ao[ao_idx]
         exps = ao_exponents[prim_indices]
         coefs = ao_coefficients[prim_indices]
         nucleus = aos_sphe.nucleus_index[ao_idx]
         l = aos_sphe.angular_momentums[ao_idx]
 
-        if physical_shells:
-            radial_indices = tuple(aos_sphe.ao_prim_to_shell_prim[i] for i in prim_indices)
-            identity = (nucleus, l, radial_indices)
-            shell = shells_by_identity.get(identity)
-            if shell is None:
-                shell = dict(nucleus=nucleus, l=l, exps=exps, coefs=coefs, ao_indices=[], radial_indices=radial_indices)
-                shells.append(shell)
-                shells_by_identity[identity] = shell
-            shell["ao_indices"].append(ao_idx)
-            continue
-
-        for shell in shells:
-            if _match_shell(shell, nucleus, l, exps, coefs):
-                shell["ao_indices"].append(ao_idx)
-                break
-        else:
-            shells.append({"nucleus": nucleus, "l": l, "exps": exps, "coefs": coefs, "ao_indices": [ao_idx]})
+        # Shell identity is the radial contraction an AO reads: every AO of a
+        # shell shares its shell-primitives (unit-normalized AOs need no
+        # per-component scale).
+        radial_indices = tuple(aos_sphe.ao_prim_to_shell_prim[i] for i in prim_indices)
+        identity = (nucleus, l, radial_indices)
+        shell = shells_by_identity.get(identity)
+        if shell is None:
+            shell = dict(nucleus=nucleus, l=l, exps=exps, coefs=coefs, ao_indices=[], radial_indices=radial_indices)
+            shells.append(shell)
+            shells_by_identity[identity] = shell
+        shell["ao_indices"].append(ao_idx)
 
     total_cart = sum((shell["l"] + 1) * (shell["l"] + 2) // 2 for shell in shells)
     total_sph = aos_sphe._num_ao_kernel
@@ -5881,8 +6347,7 @@ def _aos_sphe_to_cart(
             new_polynominal_order_x.append(nx)
             new_polynominal_order_y.append(ny)
             new_polynominal_order_z.append(nz)
-            if physical_shells:
-                new_radial_indices.extend(shell["radial_indices"])
+            new_radial_indices.extend(shell["radial_indices"])
 
             for exp, coef in zip(shell["exps"], shell["coefs"], strict=True):
                 new_orbital_indices.append(ao_new_idx)
@@ -5903,13 +6368,9 @@ def _aos_sphe_to_cart(
         polynominal_order_x=new_polynominal_order_x,
         polynominal_order_y=new_polynominal_order_y,
         polynominal_order_z=new_polynominal_order_z,
+        radial=aos_sphe.radial,
+        ao_prim_to_shell_prim=new_radial_indices,
     )
-    if physical_shells:
-        common_kwargs.update(
-            radial=aos_sphe.radial,
-            ao_prim_to_shell_prim=new_radial_indices,
-            ao_coefficient_scales=(1.0,) * total_cart,
-        )
 
     if isinstance(aos_sphe, AOs_sphe_pgto_data):
         # Keep the periodic pgto layout in the converted cart leaf. The per-AO
@@ -6230,43 +6691,16 @@ def _aos_cart_to_sphe_with_metric(
         aos_cart = aos_data
     shells: list[dict] = []
     shells_by_identity: dict[tuple[int, int, tuple[int, ...]], dict] = {}
-    physical_shells = bool(aos_cart.ao_coefficient_scales)
-
-    def _component_scale(reference: np.ndarray, candidate: np.ndarray) -> float | None:
-        """Return ``s`` when ``candidate == s * reference`` within I/O tolerance."""
-        reference_norm_sq = float(np.dot(reference, reference))
-        if reference_norm_sq == 0.0:
-            return None
-        scale = float(np.dot(reference, candidate) / reference_norm_sq)
-        if scale == 0.0 or not np.allclose(candidate, scale * reference, rtol=rtol, atol=atol):
-            return None
-        return scale
-
-    def _match_shell(
-        existing: dict,
-        nucleus: int,
-        l: int,
-        exps: np.ndarray,
-        coefs: np.ndarray,
-    ) -> float | None:
-        if (
-            existing["nucleus"] != nucleus
-            or existing["l"] != l
-            or len(existing["exps"]) != len(exps)
-            or not np.allclose(existing["exps"], exps, rtol=rtol, atol=atol)
-        ):
-            return None
-        return _component_scale(existing["coefs"], coefs)
 
     # Iterate over the kernel-rank AO count (_num_ao_kernel) so that pgto
     # inputs are processed correctly; for gto inputs this is equivalent to
-    # iterating over num_ao.
+    # iterating over num_ao. Shell identity is the radial contraction an AO
+    # reads: every Cartesian component of a shell shares its shell-primitives
+    # (unit-normalized AOs need no per-component scale).
     ao_exponents = aos_cart.exponents
-    ao_coefficients = aos_cart.coefficients
     for ao_idx in range(aos_cart._num_ao_kernel):
         prim_indices = [i for i, v in enumerate(aos_cart.orbital_indices) if v == ao_idx]
         exps = ao_exponents[prim_indices]
-        coefs = ao_coefficients[prim_indices]
         nucleus = aos_cart.nucleus_index[ao_idx]
         l = aos_cart.angular_momentums[ao_idx]
         order = (
@@ -6274,51 +6708,23 @@ def _aos_cart_to_sphe_with_metric(
             aos_cart.polynominal_order_y[ao_idx],
             aos_cart.polynominal_order_z[ao_idx],
         )
-
-        if physical_shells:
-            radial_indices = tuple(aos_cart.ao_prim_to_shell_prim[i] for i in prim_indices)
-            identity = (nucleus, l, radial_indices)
-            shell = shells_by_identity.get(identity)
-            if shell is None:
-                shell = {
-                    "nucleus": nucleus,
-                    "l": l,
-                    "exps": exps,
-                    "coefs": np.asarray(aos_cart.radial.coefficients)[list(radial_indices)],
-                    "orders_to_idx": {},
-                    "orders_to_scale": {},
-                    "radial_indices": radial_indices,
-                }
-                shells.append(shell)
-                shells_by_identity[identity] = shell
-            scale = aos_cart.ao_coefficient_scales[ao_idx]
-            if scale == 0 or order in shell["orders_to_idx"]:
-                raise ValueError(f"Invalid Cartesian component {order} for shell l={l} at nucleus {nucleus}.")
-            shell["orders_to_idx"][order] = ao_idx
-            shell["orders_to_scale"][order] = scale
-            continue
-
-        for shell in shells:
-            scale = _match_shell(shell, nucleus, l, exps, coefs)
-            if scale is not None:
-                if order in shell["orders_to_idx"]:
-                    raise ValueError(f"Duplicate Cartesian order {order} for shell l={l} at nucleus {nucleus}.")
-                shell["orders_to_idx"][order] = ao_idx
-                shell["orders_to_scale"][order] = scale
-                break
-        else:
-            if not np.any(coefs):
-                raise ValueError(f"Cartesian shell l={l} at nucleus {nucleus} has a zero radial contraction.")
-            shells.append(
-                {
-                    "nucleus": nucleus,
-                    "l": l,
-                    "exps": exps,
-                    "coefs": coefs,
-                    "orders_to_idx": {order: ao_idx},
-                    "orders_to_scale": {order: 1.0},
-                }
-            )
+        radial_indices = tuple(aos_cart.ao_prim_to_shell_prim[i] for i in prim_indices)
+        identity = (nucleus, l, radial_indices)
+        shell = shells_by_identity.get(identity)
+        if shell is None:
+            shell = {
+                "nucleus": nucleus,
+                "l": l,
+                "exps": exps,
+                "coefs": np.asarray(aos_cart.radial.coefficients)[list(radial_indices)],
+                "orders_to_idx": {},
+                "radial_indices": radial_indices,
+            }
+            shells.append(shell)
+            shells_by_identity[identity] = shell
+        if order in shell["orders_to_idx"]:
+            raise ValueError(f"Duplicate Cartesian order {order} for shell l={l} at nucleus {nucleus}.")
+        shell["orders_to_idx"][order] = ao_idx
 
     total_sph = sum(2 * shell["l"] + 1 for shell in shells)
     total_cart = aos_cart._num_ao_kernel
@@ -6342,30 +6748,22 @@ def _aos_cart_to_sphe_with_metric(
             )
 
         cart_indices = []
-        component_scales = []
         for order in orders:
             if order not in shell["orders_to_idx"]:
                 raise ValueError(f"Missing Cartesian order {order} for shell l={l} at nucleus {shell['nucleus']}.")
             cart_indices.append(shell["orders_to_idx"][order])
-            component_scales.append(shell["orders_to_scale"][order])
 
         n_sph = 2 * l + 1
         sph_indices = list(range(sph_row_start, sph_row_start + n_sph))
         sph_row_start += n_sph
-        # Native Cartesian AO values equal the common-radial Cartesian values
-        # times ``component_scales``.  Divide the canonical embedding columns
-        # by those scales so that the emitted common-radial spherical AOs are
-        # represented exactly in the native Cartesian basis.
-        transform_shell = _spherical_to_cart_matrix(l) / np.asarray(component_scales, dtype=dtype_np)[None, :]
-        transform_matrix[np.ix_(sph_indices, cart_indices)] = transform_shell
+        transform_matrix[np.ix_(sph_indices, cart_indices)] = _spherical_to_cart_matrix(l)
 
         for m in range(-l, l + 1):
             ao_new_idx = len(new_nucleus_index)
             new_nucleus_index.append(shell["nucleus"])
             new_angular_momentums.append(l)
             new_magnetic_quantum_numbers.append(m)
-            if physical_shells:
-                new_radial_indices.extend(shell["radial_indices"])
+            new_radial_indices.extend(shell["radial_indices"])
 
             for exp, coef in zip(shell["exps"], shell["coefs"], strict=True):
                 new_orbital_indices.append(ao_new_idx)
@@ -6381,15 +6779,6 @@ def _aos_cart_to_sphe_with_metric(
         overlap = np.asarray(compute_overlap_matrix(periodic_source))
     cart_to_sphe = _global_cart_to_sphe_metric_map(transform_matrix, overlap)
 
-    physical_fields = (
-        dict(
-            radial=aos_cart.radial,
-            ao_prim_to_shell_prim=new_radial_indices,
-            ao_coefficient_scales=(1.0,) * total_sph,
-        )
-        if physical_shells
-        else {}
-    )
     aos_sphe = AOs_sphe_gto_data._from_full_basis(
         structure_data=aos_cart.structure_data,
         nucleus_index=new_nucleus_index,
@@ -6403,7 +6792,8 @@ def _aos_cart_to_sphe_with_metric(
         coefficients=np.array(new_coefficients, dtype=dtype_np),
         angular_momentums=new_angular_momentums,
         magnetic_quantum_numbers=new_magnetic_quantum_numbers,
-        **physical_fields,
+        radial=aos_cart.radial,
+        ao_prim_to_shell_prim=new_radial_indices,
     )
 
     if periodic_source is not None:
@@ -6510,8 +6900,7 @@ def check_ao_eval_value_range(aos_data: AOs_base_data) -> None:
     are unaffected; call this function directly before evaluating a bare leaf's
     standalone values in mixed precision.
 
-    The standalone AO value kernels (XLA ``_compute_AOs`` and the Rust f32
-    value kernel) form, in the ``ao_eval`` dtype, the per-primitive
+    The standalone XLA AO value kernel ``_compute_AOs`` forms, in the ``ao_eval`` dtype, the per-primitive
     normalization ``N`` (rounded once from storage precision), the radial factor
     ``N exp(-a r^2)``, the angular polynomial (Cartesian ``x^nx y^ny z^nz`` or
     the Racah-normalised solid harmonic, ``|S_lm| <= r^l``) and their product.
@@ -6534,7 +6923,7 @@ def check_ao_eval_value_range(aos_data: AOs_base_data) -> None:
        reaches ``tiny``.
 
     The bounds include the contraction coefficient ``c`` of every primitive
-    with the kernels' order of operations: the XLA and Rust f32
+    with the kernels' order of operations: the XLA fp32
     Cartesian kernels round ``c`` to the ``ao_eval`` dtype and form
     ``exp(-a r^2)``, ``c exp(-a r^2)`` and ``N (c exp(-a r^2))``; the periodic
     spherical kernels keep ``N``, ``c`` and ``a`` at storage precision, form
@@ -7040,7 +7429,7 @@ def _build_image_expanded_arrays_ragged(
     nuc_mol = np.asarray(aos_data.nucleus_index, dtype=np.int64)
     orb_mol = np.asarray(aos_data.orbital_indices, dtype=np.int64)
     exps_mol = np.asarray(aos_data.exponents, dtype=np.float64)
-    coef_mol = np.asarray(aos_data.coefficients, dtype=np.float64)
+    coef_mol = np.asarray(aos_data._stored_coefficients, dtype=np.float64)
     ang_mol = np.asarray(aos_data.angular_momentums, dtype=np.int64)
 
     # Per-home-AO primitive slices (contiguous in the canonical group-by-AO layout,
@@ -7070,7 +7459,6 @@ def _build_image_expanded_arrays_ragged(
         coefficients=np.asarray(coef_r, dtype=np.float64),
         radial=aos_data.radial,
         ao_prim_to_shell_prim=tuple(radial_map),
-        ao_coefficient_scales=(tuple(aos_data.ao_coefficient_scales[h] for h in kth) if aos_data.ao_coefficient_scales else ()),
         angular_momentums=tuple(int(ang_mol[h]) for h in kth),
         _n_image=int(lay["n_image_union"]),  # display only (info line)
         _image_indices=tuple(tuple(int(c) for c in row) for row in kimg),  # (M, 3) per kernel-AO
@@ -7107,7 +7495,7 @@ def _detile_ragged_to_molecular(
     ang_full = np.asarray(aos_data.angular_momentums, dtype=np.int64)
     orb_full = np.asarray(aos_data.orbital_indices, dtype=np.int64)
     exps_full = np.asarray(aos_data.exponents, dtype=np.float64)
-    coef_full = np.asarray(aos_data.coefficients, dtype=np.float64)
+    coef_full = np.asarray(aos_data._stored_coefficients, dtype=np.float64)
 
     is_t0 = (img == 0).all(axis=1)
     rep = np.full(M_c, -1, dtype=np.int64)  # home AO -> its T_0 kernel-AO
@@ -7138,7 +7526,6 @@ def _detile_ragged_to_molecular(
         coefficients=np.asarray(mol_coef, dtype=np.float64),
         radial=aos_data.radial,
         ao_prim_to_shell_prim=tuple(mol_map),
-        ao_coefficient_scales=(tuple(aos_data.ao_coefficient_scales[k] for k in rep) if aos_data.ao_coefficient_scales else ()),
         angular_momentums=tuple(int(ang_full[rep[h]]) for h in range(M_c)),
     )
     if isinstance(aos_data, AOs_cart_pgto_data):
@@ -7206,7 +7593,7 @@ def _with_periodic_image_expansion_debug(
     angular_momentums_mol = list(aos_data.angular_momentums)
     orbital_indices_mol = list(aos_data.orbital_indices)
     exponents_mol = np.asarray(aos_data.exponents, dtype=np.float64).tolist()
-    coefficients_mol = np.asarray(aos_data.coefficients, dtype=np.float64).tolist()
+    coefficients_mol = np.asarray(aos_data._stored_coefficients, dtype=np.float64).tolist()
     L_per_prim = [angular_momentums_mol[i] for i in orbital_indices_mol]
 
     # Per-ATOM image-set union (inline r_cut, inline atom-to-cell
@@ -7396,12 +7783,11 @@ def _compute_overlap_1d_cart_pairs(
     order_a: npt.NDArray[np.int64],
     order_b: npt.NDArray[np.int64],
 ) -> npt.NDArray[np.float64]:
-    r"""Closed-form 1D overlaps of Cartesian polynomial Gaussians for a block of primitive pairs.
+    r"""Closed-form 1D overlaps of Cartesian polynomial Gaussians, broadcast over all inputs.
 
-    Bra arrays have shape ``(P, 1)`` and ket arrays ``(1, Q)``; the result is
-    ``(P, Q)``. For each pair, with ``p = alpha + beta`` and product centre
-    ``X_P``, the binomial expansion of ``(x - A)^{l_a} (x - B)^{l_b}`` about
-    ``X_P`` gives
+    The result has the broadcast shape of the six arguments. For each entry,
+    with ``p = alpha + beta`` and product centre ``X_P``, the binomial
+    expansion of ``(x - A)^{l_a} (x - B)^{l_b}`` about ``X_P`` gives
 
     .. math::
        \sum_{i \le l_a} \sum_{j \le l_b,\, i + j\ \mathrm{even}}
@@ -7409,13 +7795,20 @@ def _compute_overlap_1d_cart_pairs(
        \int t^{i+j} e^{-p t^2} dt .
 
     Terms with ``i > l_a`` or ``j > l_b`` are masked to zero, so mixed angular
-    momenta share one loop over ``(i, j)``.
+    momenta share one loop over ``(i, j)``. The moments depend on ``p`` only,
+    so a caller that broadcasts the polynomial orders over trailing axes (one
+    primitive pair, every order pair) forms each moment once per primitive
+    pair.
     """
     exponent_sum = alpha + beta
     product_center = (alpha * center_a + beta * center_b) / exponent_sum
     shift_a = product_center - center_a
     shift_b = product_center - center_b
-    value = np.zeros(np.broadcast_shapes(alpha.shape, beta.shape), dtype=np.float64)
+    shape = np.broadcast_shapes(alpha.shape, beta.shape, np.shape(center_a), np.shape(center_b), order_a.shape, order_b.shape)
+    value = np.zeros(shape, dtype=np.float64)
+    # Each ket coefficient depends on j only and each moment on i + j only.
+    coeffs_j: dict[int, npt.NDArray[np.float64]] = {}
+    moments: dict[int, npt.NDArray[np.float64]] = {}
     for i in range(int(np.max(order_a)) + 1):
         coeff_i = np.where(
             order_a >= i,
@@ -7425,12 +7818,15 @@ def _compute_overlap_1d_cart_pairs(
         for j in range(int(np.max(order_b)) + 1):
             if (i + j) % 2 != 0:
                 continue
-            coeff_j = np.where(
-                order_b >= j,
-                scipy.special.comb(order_b, j) * shift_b ** np.maximum(order_b - j, 0),
-                0.0,
-            )
-            value += coeff_i * coeff_j * _gaussian_moment_even(i + j, exponent_sum)
+            if j not in coeffs_j:
+                coeffs_j[j] = np.where(
+                    order_b >= j,
+                    scipy.special.comb(order_b, j) * shift_b ** np.maximum(order_b - j, 0),
+                    0.0,
+                )
+            if i + j not in moments:
+                moments[i + j] = _gaussian_moment_even(i + j, exponent_sum)
+            value += coeff_i * coeffs_j[j] * moments[i + j]
     return value
 
 
@@ -7458,39 +7854,59 @@ def _compute_overlap_1d_cart(
     return float(value[0, 0])
 
 
-def _group_aos_by_primitive_budget(primitive_counts: npt.NDArray[np.int64], target: int) -> list[tuple[int, int]]:
-    """Split a sequence of AOs into consecutive ``[start, end)`` groups of at most ``target`` primitives.
+def _transform_overlap(
+    left: npt.NDArray[np.float64],
+    overlap: npt.NDArray[np.float64] | npt.NDArray[np.complex128],
+    right: npt.NDArray[np.float64],
+) -> npt.NDArray[np.float64] | npt.NDArray[np.complex128]:
+    """``left @ overlap @ right.T`` for shell-block-diagonal basis transforms (sphe <- cart).
 
-    A single AO with more than ``target`` primitives forms its own group.
+    The transforms have one dense block per shell, so they are applied as
+    sparse matrices: each shell block of the result is formed from its own
+    shell blocks only, without the dense ``M^3`` products.
     """
-    groups: list[tuple[int, int]] = []
-    start = 0
-    running = 0
-    for index, count in enumerate(np.asarray(primitive_counts, dtype=np.int64)):
-        if index > start and running + int(count) > target:
-            groups.append((start, index))
-            start = index
-            running = 0
-        running += int(count)
-    if start < len(primitive_counts):
-        groups.append((start, len(primitive_counts)))
-    return groups
+    left_sparse = scipy.sparse.csr_array(np.asarray(left))
+    right_sparse = left_sparse if right is left else scipy.sparse.csr_array(np.asarray(right))
+    return np.asarray((right_sparse @ np.asarray(left_sparse @ np.asarray(overlap)).T).T)
 
 
-def _segment_sum(values: npt.NDArray[np.float64], counts: npt.NDArray[np.int64], axis: int) -> npt.NDArray[np.float64]:
-    """Sum consecutive segments of ``counts[k]`` entries along ``axis`` (0 or 1); empty segments give zero."""
-    shape = list(values.shape)
-    shape[axis] = counts.size
-    out = np.zeros(shape, dtype=values.dtype)
-    nonempty = counts > 0
-    if np.any(nonempty):
-        starts = np.concatenate(([0], np.cumsum(counts)[:-1]))[nonempty]
-        reduced = np.add.reduceat(values, starts, axis=axis)
-        if axis == 0:
-            out[nonempty, :] = reduced
-        else:
-            out[:, nonempty] = reduced
-    return out
+def _group_cart_shells(
+    kernel_aos: npt.NDArray[np.int64],
+    primitives_of_ao: Sequence[npt.NDArray[np.int64]],
+    centers: npt.NDArray[np.float64],
+    exponents: npt.NDArray[np.float64],
+    angular_momentums: npt.NDArray[np.int64],
+    orders: npt.NDArray[np.int64],
+) -> list[tuple[npt.NDArray[np.int64], npt.NDArray[np.int64], npt.NDArray[np.int64]]]:
+    """Group Cartesian AOs into shell classes for the analytic overlap.
+
+    A shell is the set of ``kernel_aos`` with the same centre, the same
+    primitive exponents in the same order, and the same angular momentum;
+    its components may carry different contraction coefficients and
+    normalizations. Shells with the same primitive count and the same ordered
+    component powers form a class, so one class is evaluated as one array
+    batch. Returns ``(ao_ids, primitive_ids, powers)`` per class:
+    ``ao_ids`` ``(n_shell, n_comp)``, ``primitive_ids``
+    ``(n_shell, n_comp, n_prim)``, ``powers`` ``(n_comp, 3)``. Shells without
+    primitives are dropped (their rows and columns stay zero).
+    """
+    shells: dict[tuple, list[int]] = {}
+    for ao in np.asarray(kernel_aos, dtype=np.int64):
+        primitives = primitives_of_ao[int(ao)]
+        if primitives.size == 0:
+            continue
+        key = (tuple(centers[ao]), tuple(exponents[primitives]), int(angular_momentums[ao]))
+        shells.setdefault(key, []).append(int(ao))
+    classes: dict[tuple, list[list[int]]] = {}
+    for members in shells.values():
+        signature = (len(primitives_of_ao[members[0]]), tuple(tuple(orders[ao]) for ao in members))
+        classes.setdefault(signature, []).append(members)
+    grouped = []
+    for (_, powers), shell_list in classes.items():
+        ao_ids = np.asarray(shell_list, dtype=np.int64)
+        primitive_ids = np.stack([np.stack([primitives_of_ao[ao] for ao in members]) for members in shell_list])
+        grouped.append((ao_ids, primitive_ids, np.asarray(powers, dtype=np.int64)))
+    return grouped
 
 
 def _compute_overlap_matrix_cart_analytic(aos_cart_data: AOs_cart_gto_data) -> npt.NDArray[np.float64]:
@@ -7508,6 +7924,14 @@ def _compute_overlap_matrix_cart_analytic(aos_cart_data: AOs_cart_gto_data) -> n
     ``n_image - 1`` row blocks would be wasted work and -- more importantly --
     wasted memory (the allocation scales as ``n_image^2`` instead of
     ``n_image``).
+
+    The work is organised by shell pairs (:py:func:`_group_cart_shells`):
+    for each primitive pair of a bra and a ket shell, the 1D integrals of
+    every power pair on each axis are formed once and shared by all
+    Cartesian components. Each matrix element keeps the per-primitive-pair
+    arithmetic of the AO-pair formula (Gaussian prefactor, three 1D factors,
+    then the primitive weights) and sums the primitive pairs, ket primitives
+    first. No primitive pair is screened out.
     """
     # Zone is ``det_eval``: the overlap matrix is consumed by det/SVD math
     # (S^{1/2}, polar retraction, geminal AO->MO conversion). Tagging the
@@ -7521,8 +7945,6 @@ def _compute_overlap_matrix_cart_analytic(aos_cart_data: AOs_cart_gto_data) -> n
     overlap_matrix = np.zeros((num_ao_home, num_ao), dtype=dtype_np)
 
     centers = np.asarray(aos_cart_data._atomic_center_carts_np, dtype=dtype_np)
-    orbital_indices = list(aos_cart_data.orbital_indices)
-
     exponents = np.asarray(aos_cart_data.exponents, dtype=dtype_np)
     coefficients = np.asarray(aos_cart_data.coefficients, dtype=dtype_np)
 
@@ -7541,8 +7963,7 @@ def _compute_overlap_matrix_cart_analytic(aos_cart_data: AOs_cart_gto_data) -> n
     # map each home AO to its ``T_0 = (0,0,0)`` kernel-AO; for molecular /
     # single-image leaves the first ``M_c`` kernel-AOs already ARE the home cell
     # (``rep == arange``). Columns range over ALL kernel-AOs (the image fold
-    # downstream collapses them); no upper-triangle shortcut since the home rows
-    # are not a prefix in the ragged order.
+    # downstream collapses them).
     if getattr(aos_cart_data, "_ragged_buckets", ()):
         kth = np.asarray(aos_cart_data._ragged_kernel_to_home, dtype=np.int64)
         img = np.asarray(aos_cart_data._image_indices, dtype=np.int64).reshape(-1, 3)
@@ -7551,69 +7972,106 @@ def _compute_overlap_matrix_cart_analytic(aos_cart_data: AOs_cart_gto_data) -> n
         rep[kth[is_t0]] = np.nonzero(is_t0)[0]
     else:
         rep = np.arange(num_ao_home, dtype=np.int64)
+    row_of_kernel_ao = np.full(num_ao, -1, dtype=np.int64)
+    row_of_kernel_ao[rep] = np.arange(num_ao_home, dtype=np.int64)
 
-    # Primitive-pair blocks (vectorized). Primitives are sorted by kernel AO so
-    # each AO owns one contiguous primitive segment; a block is a group of bra
-    # home AOs times a group of ket kernel AOs, cut at AO boundaries so that
-    # about ``ANALYTIC_OVERLAP_PAIR_WORK_ARRAYS`` live (bra, ket) float64
-    # arrays stay within ``jqmc._setting.ANALYTIC_OVERLAP_PAIR_BUDGET_BYTES``
-    # (read at call time so a caller can lower it).
-    orbital_index_array = np.asarray(orbital_indices, dtype=np.int64)
+    # Primitives of each kernel AO, in primitive order.
+    orbital_index_array = np.asarray(aos_cart_data.orbital_indices, dtype=np.int64)
     primitive_order = np.argsort(orbital_index_array, kind="stable")
-    primitive_counts = np.bincount(orbital_index_array, minlength=num_ao).astype(np.int64)
-    primitive_offsets = np.concatenate(([0], np.cumsum(primitive_counts)))
+    primitive_offsets = np.concatenate(([0], np.cumsum(np.bincount(orbital_index_array, minlength=num_ao))))
+    primitives_of_ao = [primitive_order[primitive_offsets[a] : primitive_offsets[a + 1]] for a in range(num_ao)]
     primitive_weight = coefficients * normalization
-    primitive_centers = centers[orbital_index_array]
-    primitive_orders = np.stack([nx, ny, nz], axis=1).astype(np.int64)[orbital_index_array]
-
-    def _primitives_of(aos: npt.NDArray[np.int64]) -> npt.NDArray[np.int64]:
-        return np.concatenate(
-            [primitive_order[primitive_offsets[a] : primitive_offsets[a + 1]] for a in aos] + [np.zeros(0, dtype=np.int64)]
-        )
-
-    target = max(
-        1, int(np.sqrt(_setting.ANALYTIC_OVERLAP_PAIR_BUDGET_BYTES / (8.0 * _setting.ANALYTIC_OVERLAP_PAIR_WORK_ARRAYS)))
+    powers = np.stack([nx, ny, nz], axis=1).astype(np.int64)
+    angular = np.asarray(aos_cart_data.angular_momentums, dtype=np.int64)
+    # Molecular leaves: bra and ket are the same AO set, so only shell pairs of
+    # the upper triangle are evaluated and mirrored (the caller symmetrizes).
+    symmetric = not getattr(aos_cart_data, "_ragged_buckets", ()) and num_ao_home == num_ao
+    bra_classes = _group_cart_shells(rep, primitives_of_ao, centers, exponents, angular, powers)
+    ket_classes = (
+        bra_classes
+        if symmetric
+        else _group_cart_shells(np.arange(num_ao, dtype=np.int64), primitives_of_ao, centers, exponents, angular, powers)
     )
-    bra_aos_all = rep.astype(np.int64)
-    ket_aos_all = np.arange(num_ao, dtype=np.int64)
-    for bra_start, bra_end in _group_aos_by_primitive_budget(primitive_counts[bra_aos_all], target):
-        bra_aos = bra_aos_all[bra_start:bra_end]
-        bra = _primitives_of(bra_aos)
-        if bra.size == 0:
-            continue
-        for ket_start, ket_end in _group_aos_by_primitive_budget(primitive_counts[ket_aos_all], target):
-            ket_aos = ket_aos_all[ket_start:ket_end]
-            ket = _primitives_of(ket_aos)
-            if ket.size == 0:
+
+    # Shell-pair chunks hold about ``ANALYTIC_OVERLAP_PAIR_WORK_ARRAYS`` live
+    # arrays of at most this many float64 entries
+    # (``jqmc._setting.ANALYTIC_OVERLAP_PAIR_BUDGET_BYTES``, read at call time
+    # so a caller can lower it).
+    target = max(1, int(_setting.ANALYTIC_OVERLAP_PAIR_BUDGET_BYTES // (8 * _setting.ANALYTIC_OVERLAP_PAIR_WORK_ARRAYS)))
+    for bra_class, (bra_aos, bra_prims, bra_powers) in enumerate(bra_classes):
+        for ket_class, (ket_aos, ket_prims, ket_powers) in enumerate(ket_classes):
+            if symmetric and ket_class < bra_class:
                 continue
-            alpha = exponents[bra][:, None]
-            beta = exponents[ket][None, :]
-            center_bra = primitive_centers[bra]
-            center_ket = primitive_centers[ket]
-            rab2 = np.sum((center_bra[:, None, :] - center_ket[None, :, :]) ** 2, axis=-1)
-            pair_values = np.exp(-alpha * beta / (alpha + beta) * rab2)
-            for axis in range(3):
-                pair_values *= _compute_overlap_1d_cart_pairs(
+            n_bra, n_comp_bra, n_prim_bra = bra_prims.shape
+            n_ket, n_comp_ket, n_prim_ket = ket_prims.shape
+            max_bra = int(bra_powers.max())
+            max_ket = int(ket_powers.max())
+            pair_size = n_prim_bra * n_prim_ket * max(n_comp_bra * n_comp_ket, 3 * (max_bra + 1) * (max_ket + 1))
+            chunk = max(1, target // pair_size)
+            if symmetric and ket_class == bra_class:
+                bra_shells, ket_shells = np.triu_indices(n_bra)
+            else:
+                bra_shells, ket_shells = (index.ravel() for index in np.indices((n_bra, n_ket)))
+            for start in range(0, bra_shells.size, chunk):
+                bra_shell = bra_shells[start : start + chunk]
+                ket_shell = ket_shells[start : start + chunk]
+                # Exponents and centres are shared by the components of a shell.
+                alpha = exponents[bra_prims[bra_shell, 0]][:, :, None]  # (n, P, 1)
+                beta = exponents[ket_prims[ket_shell, 0]][:, None, :]  # (n, 1, Q)
+                center_bra = centers[bra_aos[bra_shell, 0]]
+                center_ket = centers[ket_aos[ket_shell, 0]]
+                rab2 = np.sum((center_bra - center_ket) ** 2, axis=-1)[:, None, None]
+                gaussian = np.exp(-alpha * beta / (alpha + beta) * rab2)  # (n, P, Q)
+                # Shell pairs whose Gaussian prefactors all underflow to zero add
+                # exactly nothing; their block stays zero.
+                live = np.any(gaussian != 0.0, axis=(1, 2))
+                if not np.all(live):
+                    bra_shell, ket_shell = bra_shell[live], ket_shell[live]
+                    alpha, beta, gaussian = alpha[live], beta[live], gaussian[live]
+                    center_bra, center_ket = center_bra[live], center_ket[live]
+                if bra_shell.size == 0:
+                    continue
+                # 1D integrals of every power pair on all three axes, once per
+                # primitive pair: (axis, bra power, ket power, n, P, Q). The
+                # small table axes lead so that every array operation runs over
+                # the long primitive-pair axes.
+                table = _compute_overlap_1d_cart_pairs(
                     alpha,
                     beta,
-                    center_bra[:, axis][:, None],
-                    center_ket[:, axis][None, :],
-                    primitive_orders[bra, axis][:, None],
-                    primitive_orders[ket, axis][None, :],
+                    center_bra.T[:, None, None, :, None, None],
+                    center_ket.T[:, None, None, :, None, None],
+                    np.arange(max_bra + 1, dtype=np.int64)[:, None, None, None, None],
+                    np.arange(max_ket + 1, dtype=np.int64)[:, None, None, None],
                 )
-            pair_values *= primitive_weight[bra][:, None] * primitive_weight[ket][None, :]
-            block = _segment_sum(pair_values, primitive_counts[ket_aos], axis=1)
-            overlap_matrix[bra_start:bra_end, ket_start:ket_end] = _segment_sum(block, primitive_counts[bra_aos], axis=0)
+                pair_values = np.broadcast_to(gaussian, (n_comp_bra, n_comp_ket, *gaussian.shape)).copy()
+                for axis in range(3):
+                    pair_values *= table[axis][bra_powers[:, axis][:, None], ket_powers[:, axis][None, :]]
+                weight_bra = primitive_weight[bra_prims[bra_shell]].transpose(1, 0, 2)[:, None, :, :, None]
+                weight_ket = primitive_weight[ket_prims[ket_shell]].transpose(1, 0, 2)[None, :, :, None, :]
+                pair_values *= weight_bra * weight_ket  # (bra component, ket component, n, P, Q)
+                block = pair_values.sum(axis=-1).sum(axis=-1).transpose(2, 0, 1)  # ket, then bra primitives
+                rows = row_of_kernel_ao[bra_aos[bra_shell]]
+                cols = ket_aos[ket_shell]
+                if symmetric:
+                    overlap_matrix[cols[:, :, None], rows[:, None, :]] = block.transpose(0, 2, 1)
+                # Written last, so a diagonal shell pair keeps its own block.
+                overlap_matrix[rows[:, :, None], cols[:, None, :]] = block
 
     return overlap_matrix
 
 
 def _compute_overlap_matrix_debug(
-    aos_data: AOs_sphe_gto_data | AOs_cart_gto_data,
-    num_grid_points: int = 35,
+    aos_data: AOs_sphe_gto_data | AOs_cart_gto_data | AOs_composite_data,
+    *,
+    num_grid_points: int | tuple[int, int, int] | None = None,
     tail_tolerance: float = 1.0e-11,
 ) -> npt.NDArray[np.float64] | npt.NDArray[np.complex128]:
-    """Numerically compute the AO overlap matrix by 3D midpoint integration.
+    r"""Numerical reference for :py:func:`compute_overlap_matrix`, with its signature.
+
+    The keyword-only arguments set the quadrature resolution and default to the
+    values stated below; the comparison input is ``aos_data`` alone, as in production.
+
+    **GTO leaf** (``num_grid_points``: an int, default 35): 3D midpoint integration.
 
     For molecular ``aos_data`` (``_n_image == 1``): integrate over the
     Cartesian box spanning the AO centres plus a margin derived from
@@ -7639,11 +8097,118 @@ def _compute_overlap_matrix_debug(
     periodic input (post-kernel reshape-sum), so the overlap output is
     the molecular-rank ``(M_c, M_c)`` matrix expected by callers
     without any further reduction.
+
+    **Periodic composite** (``num_grid_points``: a per-axis triple, default
+    :py:func:`_composite_overlap_default_grid`; ``tail_tolerance`` unused): cell quadrature.
+
+    Independent reference for :py:func:`_compute_overlap_matrix_composite`
+    (which assembles the exact matrix from child blocks). The midpoint rule does not resolve hard
+    pGTO exponents unless ``num_grid_points`` is chosen fine enough.
+
+    A composite over a shared periodic cell (e.g. ``pGTO + plane-wave``,
+    ``pGTO + B-spline``) has a well-defined Gram matrix
+
+    .. math::
+       S_{\mu\nu} = \int_\Omega \chi_\mu(r)^*\,\chi_\nu(r)\,dr ,
+
+    where ``chi`` ranges over the concatenated AO list of all children. A
+    homogeneous complex-plane-wave composite at a shared twist is assembled
+    analytically. With no single closed form across mixed bases, other
+    composites are evaluated by a uniform fractional midpoint rule over one cell: fractional midpoints
+    ``((i + 0.5)/N_a)`` mapped to Cartesian by the cell matrix,
+    ``volume_element = V_cell / prod(N)``, and
+    ``S = volume_element * (vals.conj() @ vals.T)`` with ``vals`` from the
+    JIT-compiled :py:func:`compute_AOs` over the whole composite. The
+    grid is processed in ``N_g``-axis chunks of at most
+    ``_COMPOSITE_OVERLAP_VALS_BUDGET_BYTES`` so the
+    ``(num_ao, chunk)`` real or complex slab is bounded; on systems with
+    ``num_ao`` in the thousands and a default grid in the 10^5-point range
+    a single-pass evaluation would hit several GB per MPI rank and would be
+    the dominant per-rank allocation. Returned at molecular rank
+    ``(num_ao, num_ao)`` (the pGTO children already collapse their image
+    axis inside ``compute_AOs``).
     """
+    if isinstance(aos_data, AOs_composite_data):
+        cell = np.asarray(aos_data.structure_data.cell, dtype=np.float64)
+        cell_volume = float(np.abs(np.linalg.det(cell)))
+
+        # A concatenation of complex plane-wave children at one shared twist has
+        # an exact analytic Gram matrix.  In particular, cross-child entries are
+        # zero unless the children contain the same reciprocal vector.  Do not
+        # route this case through the fp32 AO-value quadrature in mixed mode: that
+        # turns the mathematically exact sin(pi*n) cancellation into O(1e-5)
+        # off-diagonal noise before the result is stored in the fp64 det_eval zone.
+        children = aos_data.children
+        if children and all(isinstance(child, AOs_plane_wave_complex_data) for child in children):
+            k_ref = np.asarray(children[0].k_frac_np, dtype=np.float64)
+            if all(np.array_equal(np.asarray(child.k_frac_np, dtype=np.float64), k_ref) for child in children[1:]):
+                g_vectors = np.concatenate([np.asarray(child.g_vectors, dtype=np.float64) for child in children], axis=0)
+                same_g = np.all(np.abs(g_vectors[:, None, :] - g_vectors[None, :, :]) < 1.0e-10, axis=-1)
+                return cell_volume * same_g.astype(np.complex128)
+
+        real_dtype_np = get_dtype_np("ao_eval")
+        dtype_np = np.result_type(real_dtype_np, np.complex64) if is_complex_aos(aos_data) else np.dtype(real_dtype_np)
+
+        # Preserve ao_eval samples; overlap contraction follows existing det_eval
+        # ownership declared by compute_overlap_matrix and the analytic GTO path.
+        zone_repair = np.dtype(dtype_np) == np.dtype(np.complex64) and jax.default_backend() == "cpu"
+        accumulation_dtype = get_complex_dtype_np("det_eval") if zone_repair else dtype_np
+        evaluate_AOs = _compute_composite_overlap_AOs if zone_repair else compute_AOs
+
+        grid = _composite_overlap_default_grid(aos_data) if num_grid_points is None else tuple(int(n) for n in num_grid_points)
+        n0, n1, n2 = grid
+
+        s0 = (np.arange(n0, dtype=np.float64) + 0.5) / n0
+        s1 = (np.arange(n1, dtype=np.float64) + 0.5) / n1
+        s2 = (np.arange(n2, dtype=np.float64) + 0.5) / n2
+        fa, fb, fc = np.meshgrid(s0, s1, s2, indexing="ij")
+        r_frac = np.stack([fa.ravel(), fb.ravel(), fc.ravel()], axis=-1)
+        r_carts = r_frac @ cell  # (N_g, 3) Cartesian
+        volume_element = cell_volume / float(n0 * n1 * n2)
+
+        num_ao = int(aos_data.num_ao)
+        n_g = int(r_carts.shape[0])
+        # Budget against the largest pre-fold child rank, not the molecular
+        # composite rank: pGTO children evaluate at the image-tiled kernel
+        # rank ``n_image * num_ao_mol`` before the image fold reduces them
+        # back to ``num_ao_mol``, and that pre-fold ``(rank_kernel, chunk)``
+        # slab dominates JAX-device memory inside ``compute_AOs``. On a 128-atom
+        # system the pGTO child has ``_num_ao_kernel = 17280`` (27 images x 640 mol
+        # AOs), an order of magnitude above the composite ``num_ao = 2743``.
+        worst_rank = num_ao
+        for child in children:
+            worst_rank = max(worst_rank, int(getattr(child, "_num_ao_kernel", getattr(child, "num_ao", 0))))
+        bytes_per_grid_col = worst_rank * np.dtype(dtype_np).itemsize
+        if zone_repair:
+            # Promoted host samples and their conjugated copy are additional to
+            # the pre-fold child AO slab. Tiny PW phase padding is fixed O(7*M_pw)
+            # real workspace, not extra AO columns or image-expanded samples.
+            bytes_per_grid_col += 2 * num_ao * np.dtype(accumulation_dtype).itemsize
+        chunk = max(1, _COMPOSITE_OVERLAP_VALS_BUDGET_BYTES // max(1, bytes_per_grid_col))
+        if chunk >= n_g:
+            chunk = n_g
+
+        overlap_matrix = np.zeros((num_ao, num_ao), dtype=accumulation_dtype)
+        for start in range(0, n_g, chunk):
+            end = min(start + chunk, n_g)
+            vals_chunk = np.asarray(
+                evaluate_AOs(aos_data, jnp.asarray(r_carts[start:end], dtype=jnp.float64)),
+                dtype=dtype_np,
+            )  # (num_ao, end-start)
+            vals_work = np.asarray(vals_chunk, dtype=accumulation_dtype)
+            overlap_matrix += vals_work.conj() @ vals_work.T
+            del vals_work
+            del vals_chunk
+        overlap_matrix *= volume_element
+        overlap_matrix = 0.5 * (overlap_matrix + overlap_matrix.conj().T)
+        return overlap_matrix.astype(dtype_np)
+
     dtype_np = np.result_type(
         get_dtype_np("ao_eval"),
         np.complex64 if is_complex_aos(aos_data) else np.float32,
     )
+    if num_grid_points is None:
+        num_grid_points = 35
     if aos_data._n_image > 1:
         cell = np.asarray(aos_data.structure_data.cell, dtype=np.float64)
         steps = (np.arange(num_grid_points, dtype=np.float64) + 0.5) / num_grid_points
@@ -7732,9 +8297,12 @@ def _compute_overlap_matrix_plane_wave(aos_data: AOs_plane_wave_data) -> npt.NDA
     The :math:`G_a = -G_b` term collapses the ``G = 0`` constant to ``V`` and
     leaves the standard half-space basis exactly diagonal (``V`` for the
     constant, ``V/2`` otherwise). Returned at molecular rank ``(num_ao,
-    num_ao)`` (plane-wave leaves carry no periodic image expansion).
+    num_ao)`` (plane-wave leaves carry no periodic image expansion), in the
+    ``det_eval`` dtype (fp64 in both modes, like the complex plane-wave
+    overlap): it is the metric in which MO sets are orthonormalized and
+    checked, so it must equal the closed form of ``_overlap_gram`` to fp64.
     """
-    dtype_np = get_dtype_np("ao_eval")
+    dtype_np = get_dtype_np("det_eval")
     cell = np.asarray(aos_data.structure_data.cell, dtype=np.float64)
     cell_volume = float(np.abs(np.linalg.det(cell)))
 
@@ -7862,7 +8430,9 @@ def _compute_overlap_matrix_bspline_exact(
         axes=(1, 2, 3),
     )
     weighted *= np.sqrt(eigenvalues)[None, ...]
-    weighted = weighted.reshape(num_ao, -1)
+    # Explicit control-point count: a table with no bands (an empty k block of a
+    # tiled orbital set) has the exact 0 x 0 overlap.
+    weighted = weighted.reshape(num_ao, int(np.prod(shape)))
     n_prod = float(np.prod(shape))
     cell_volume = float(np.abs(np.linalg.det(np.asarray(cell, dtype=np.float64))))
     overlap = (cell_volume / (n_prod * n_prod)) * (weighted.conj() @ weighted.T)
@@ -7917,10 +8487,15 @@ def _compute_overlap_matrix_periodic_cart_lattice(
     The lattice cutoff uses ``rho = alpha*beta/(alpha+beta)`` and total
     angular degree, rather than reusing the faster-decaying AO-value image
     cutoff.  Each retained term is still an ordinary closed-form whole-space
-    Cartesian Gaussian overlap. Components sharing the same centre and radial
-    exponents reuse their primitive-pair products; only one Hermitian half
-    is evaluated. Coefficients, Cartesian normalizations and pair cutoffs
-    retain their original definitions.
+    Cartesian Gaussian overlap. Coefficients, Cartesian normalizations and
+    pair cutoffs retain their original definitions.
+
+    The work is batched by shell pairs (:py:func:`_group_cart_shells`): the
+    primitive pairs of all shell pairs of one class pair that share
+    ``(rho, L)`` share one image set and are evaluated together over it, with
+    the 1D integrals of every power pair formed once per primitive pair and
+    image and shared by all Cartesian components. Only one Hermitian half of
+    the shell pairs is evaluated.
     """
     if term_tolerance <= 0.0 or term_tolerance >= 1.0:
         raise ValueError("periodic-pGTO overlap term_tolerance must satisfy 0 < tol < 1.")
@@ -7933,7 +8508,9 @@ def _compute_overlap_matrix_periodic_cart_lattice(
     cell = np.asarray(aos_cart_data.structure_data.cell, dtype=np.float64)
     centers = np.asarray(aos_cart_data._atomic_center_carts_np, dtype=np.float64)
     orbital_indices = np.asarray(aos_cart_data.orbital_indices, dtype=np.int64)
-    primitive_indices = [np.nonzero(orbital_indices == ao)[0] for ao in range(num_ao)]
+    primitive_order = np.argsort(orbital_indices, kind="stable")
+    primitive_offsets = np.concatenate(([0], np.cumsum(np.bincount(orbital_indices, minlength=num_ao))))
+    primitives_of_ao = [primitive_order[primitive_offsets[a] : primitive_offsets[a + 1]] for a in range(num_ao)]
     exponents = np.asarray(aos_cart_data.exponents, dtype=np.float64)
     coefficients = np.asarray(aos_cart_data.coefficients, dtype=np.float64)
     angular_primitive = np.asarray(aos_cart_data._angular_momentums_prim_np, dtype=np.int32)
@@ -7942,86 +8519,107 @@ def _compute_overlap_matrix_periodic_cart_lattice(
         * (8.0 * exponents) ** angular_primitive
         * np.asarray(aos_cart_data._normalization_factorial_ratio_prim_jnp, dtype=np.float64)
     )
-    nx = np.asarray(aos_cart_data.polynominal_order_x, dtype=np.int32)
-    ny = np.asarray(aos_cart_data.polynominal_order_y, dtype=np.int32)
-    nz = np.asarray(aos_cart_data.polynominal_order_z, dtype=np.int32)
+    powers = np.stack(
+        [
+            np.asarray(order, dtype=np.int64)
+            for order in (
+                aos_cart_data.polynominal_order_x,
+                aos_cart_data.polynominal_order_y,
+                aos_cart_data.polynominal_order_z,
+            )
+        ],
+        axis=1,
+    )
+    angular = np.asarray(aos_cart_data.angular_momentums, dtype=np.int64)
     k_frac = None if k_point is None else np.asarray(k_point, dtype=np.float64)
-    image_cache: dict[tuple[float, int], tuple[np.ndarray, np.ndarray]] = {}
     cell_offsets = _lattice_cell_offsets(cell, centers)
+    classes = _group_cart_shells(np.arange(num_ao, dtype=np.int64), primitives_of_ao, centers, exponents, angular, powers)
 
-    # Components with the same centre and ordered primitive exponents share
-    # every image list and translated Gaussian product. Their coefficients and
-    # Cartesian normalization factors remain component-specific.
-    radial_groups = {}
-    for mu, primitive_mu in enumerate(primitive_indices):
-        key = (
-            tuple(centers[mu]),
-            tuple(exponents[primitive_mu]),
-            tuple(angular_primitive[primitive_mu]),
-        )
-        radial_groups.setdefault(key, []).append(mu)
-    groups = [np.asarray(group, dtype=np.int64) for group in radial_groups.values()]
-
-    for group_mu, mus in enumerate(groups):
-        center_mu = centers[mus[0]]
-        prim_mu = np.stack([primitive_indices[mu] for mu in mus])
-        for group_nu in range(group_mu, len(groups)):
-            nus = groups[group_nu]
-            center_nu = centers[nus[0]]
-            prim_nu = np.stack([primitive_indices[nu] for nu in nus])
-            if group_mu == group_nu:
-                component_mu, component_nu = np.triu_indices(len(mus))
+    # Every primitive pair of every shell pair in the Hermitian half, as flat
+    # entries per class pair, grouped by the key ``(rho, L)`` of its image set.
+    class_pairs = []
+    groups: dict[tuple[float, int], list[tuple[int, npt.NDArray[np.int64]]]] = {}
+    for bra_class, (bra_aos, bra_prims, _) in enumerate(classes):
+        for ket_class in range(bra_class, len(classes)):
+            ket_aos, ket_prims, _ = classes[ket_class]
+            n_bra, _, n_prim_bra = bra_prims.shape
+            n_ket, _, n_prim_ket = ket_prims.shape
+            if ket_class == bra_class:
+                bra_shells, ket_shells = np.triu_indices(n_bra)
             else:
-                component_mu, component_nu = np.indices((len(mus), len(nus)))
-                component_mu, component_nu = component_mu.ravel(), component_nu.ravel()
-            ao_mu, ao_nu = mus[component_mu], nus[component_nu]
-            axis_orders = [
-                np.unique(np.stack((orders[ao_mu], orders[ao_nu]), axis=1), axis=0, return_inverse=True)
-                for orders in (nx, ny, nz)
-            ]
-            pair_offset = cell_offsets[mus[0]] - cell_offsets[nus[0]]
-            shifted_pair = np.any(pair_offset != 0)
-            values = np.zeros(len(ao_mu), dtype=dtype)
-            for radial_mu in range(prim_mu.shape[1]):
-                primitive_mu = prim_mu[0, radial_mu]
-                alpha = float(exponents[primitive_mu])
-                for radial_nu in range(prim_nu.shape[1]):
-                    primitive_nu = prim_nu[0, radial_nu]
-                    beta = float(exponents[primitive_nu])
-                    rho = alpha * beta / (alpha + beta)
-                    total_angular = int(angular_primitive[primitive_mu] + angular_primitive[primitive_nu])
-                    cache_key = (rho, total_angular)
-                    cached = image_cache.get(cache_key)
-                    if cached is None:
-                        indices = _primitive_image_list_indices(cell, rho, total_angular, term_tolerance)
-                        translations = np.asarray(indices, dtype=np.float64) @ cell
-                        image_cache[cache_key] = (indices, translations)
-                    else:
-                        indices, translations = cached
-                    if shifted_pair:
-                        indices = indices + pair_offset[None, :]
-                        translations = np.asarray(indices, dtype=np.float64) @ cell
-                    translated_nu = center_nu[None, :] + translations
-                    rab2 = np.sum((center_mu[None, :] - translated_nu) ** 2, axis=1)
-                    primitive_values = np.broadcast_to(np.exp(-rho * rab2), (len(ao_mu), len(indices))).copy()
-                    for axis, (orders, inverse) in enumerate(axis_orders):
-                        factors = np.stack(
-                            [
-                                _compute_overlap_1d_cart_vectorized(
-                                    alpha, beta, center_mu[axis], translated_nu[:, axis], int(order_a), int(order_b)
-                                )
-                                for order_a, order_b in orders
-                            ]
-                        )
-                        primitive_values *= factors[inverse]
-                    if k_frac is not None:
-                        primitive_values = primitive_values * np.exp(2j * np.pi * (indices @ k_frac))[None, :]
-                    p_mu = prim_mu[component_mu, radial_mu]
-                    p_nu = prim_nu[component_nu, radial_nu]
-                    prefactor = coefficients[p_mu] * coefficients[p_nu] * normalization[p_mu] * normalization[p_nu]
-                    values += prefactor * np.sum(primitive_values, axis=1)
-            overlap[ao_mu, ao_nu] = values
-            overlap[ao_nu, ao_mu] = values.conj()
+                bra_shells, ket_shells = (index.ravel() for index in np.indices((n_bra, n_ket)))
+            # Entry (shell pair, bra primitive, ket primitive), flattened.
+            entry_pair, entry_p, entry_q = (index.ravel() for index in np.indices((bra_shells.size, n_prim_bra, n_prim_ket)))
+            alpha = exponents[bra_prims[bra_shells[entry_pair], 0, entry_p]]
+            beta = exponents[ket_prims[ket_shells[entry_pair], 0, entry_q]]
+            rho = alpha * beta / (alpha + beta)
+            total_angular = int(angular_primitive[bra_prims[0, 0, 0]] + angular_primitive[ket_prims[0, 0, 0]])
+            index = len(class_pairs)
+            class_pairs.append((bra_class, ket_class, bra_shells, ket_shells, entry_pair, entry_p, entry_q, alpha, beta))
+            unique_rho, inverse = np.unique(rho, return_inverse=True)
+            for value, members in zip(
+                unique_rho, np.split(np.argsort(inverse, kind="stable"), np.cumsum(np.bincount(inverse))[:-1])
+            ):
+                groups.setdefault((float(value), total_angular), []).append((index, members))
+    blocks = [
+        np.zeros((pair[2].size, classes[pair[0]][0].shape[1], classes[pair[1]][0].shape[1]), dtype=dtype)
+        for pair in class_pairs
+    ]
+
+    image_sets = _primitive_image_list_indices_batch(
+        cell, [key[0] for key in groups], [key[1] for key in groups], term_tolerance
+    )
+    target = max(1, int(_setting.ANALYTIC_OVERLAP_PAIR_BUDGET_BYTES // (16 * _setting.ANALYTIC_OVERLAP_PAIR_WORK_ARRAYS)))
+    for ((rho, _), members_by_pair), image_indices in zip(groups.items(), image_sets, strict=True):
+        for index, members in members_by_pair:
+            bra_class, ket_class, bra_shells, ket_shells, entry_pair, entry_p, entry_q, alpha, beta = class_pairs[index]
+            bra_aos, bra_prims, bra_powers = classes[bra_class]
+            ket_aos, ket_prims, ket_powers = classes[ket_class]
+            n_comp_bra, n_comp_ket = bra_aos.shape[1], ket_aos.shape[1]
+            max_bra, max_ket = int(bra_powers.max()), int(ket_powers.max())
+            entry_size = len(image_indices) * max(n_comp_bra * n_comp_ket, 3 * (max_bra + 1) * (max_ket + 1))
+            chunk = max(1, target // entry_size)
+            for start in range(0, members.size, chunk):
+                entries = members[start : start + chunk]
+                pair = entry_pair[entries]
+                bra_ao = bra_aos[bra_shells[pair], 0]
+                ket_ao = ket_aos[ket_shells[pair], 0]
+                center_mu = centers[bra_ao]  # (n, 3)
+                # The cell-cell image set covers centres in one cell; shift it
+                # by the cells the two centres sit in.
+                indices = image_indices[None, :, :] + (cell_offsets[bra_ao] - cell_offsets[ket_ao])[:, None, :]
+                translated_nu = centers[ket_ao][:, None, :] + np.asarray(indices, dtype=np.float64) @ cell
+                rab2 = np.sum((center_mu[:, None, :] - translated_nu) ** 2, axis=-1)  # (n, images)
+                gaussian = np.exp(-rho * rab2)
+                # (axis, bra power, ket power, n, images)
+                table = _compute_overlap_1d_cart_pairs(
+                    alpha[entries][:, None],
+                    beta[entries][:, None],
+                    center_mu.T[:, None, None, :, None],
+                    translated_nu.transpose(2, 0, 1)[:, None, None, :, :],
+                    np.arange(max_bra + 1, dtype=np.int64)[:, None, None, None],
+                    np.arange(max_ket + 1, dtype=np.int64)[:, None, None],
+                )
+                values = np.broadcast_to(gaussian, (n_comp_bra, n_comp_ket, *gaussian.shape)).copy()
+                for axis in range(3):
+                    values *= table[axis][bra_powers[:, axis][:, None], ket_powers[:, axis][None, :]]
+                if k_frac is not None:
+                    values = values * np.exp(2j * np.pi * (indices @ k_frac))
+                p_mu = bra_prims[bra_shells[pair], :, entry_p[entries]]  # (n, bra component)
+                p_nu = ket_prims[ket_shells[pair], :, entry_q[entries]]  # (n, ket component)
+                prefactor = (
+                    coefficients[p_mu][:, :, None]
+                    * coefficients[p_nu][:, None, :]
+                    * normalization[p_mu][:, :, None]
+                    * normalization[p_nu][:, None, :]
+                )
+                np.add.at(blocks[index], pair, prefactor * np.moveaxis(np.sum(values, axis=-1), -1, 0))
+    for (bra_class, ket_class, bra_shells, ket_shells, *_), block in zip(class_pairs, blocks, strict=True):
+        rows = classes[bra_class][0][bra_shells]
+        cols = classes[ket_class][0][ket_shells]
+        overlap[cols[:, :, None], rows[:, None, :]] = block.conj().transpose(0, 2, 1)
+        # Written last, so a diagonal shell pair keeps its own block.
+        overlap[rows[:, :, None], cols[:, None, :]] = block
     return 0.5 * (overlap + overlap.conj().T)
 
 
@@ -8119,9 +8717,6 @@ def _compute_overlap_matrix_periodic_cart_lattice_debug(
     return 0.5 * (overlap + overlap.conj().T)
 
 
-_PERIODIC_PGTO_LATTICE_OVERLAP_CACHE: dict[tuple[int, float], tuple[weakref.ReferenceType, np.ndarray]] = {}
-
-
 def _compute_overlap_matrix_periodic_pgto_lattice(
     aos_data: AOs_pGTO_base_data,
     *,
@@ -8136,10 +8731,6 @@ def _compute_overlap_matrix_periodic_pgto_lattice(
         # otherwise valid Gram matrix spuriously indefinite.
         term_tolerance = get_pgto_lattice_overlap_term_tolerance(get_dtype_np("det_eval"))
     term_tolerance = float(term_tolerance)
-    cache_key = (id(aos_data), term_tolerance)
-    cached = _PERIODIC_PGTO_LATTICE_OVERLAP_CACHE.get(cache_key)
-    if cached is not None and cached[0]() is aos_data:
-        return np.array(cached[1], copy=True)
     molecular = _detile_ragged_to_molecular(aos_data)
     k_point = aos_data.k_point if is_complex_aos(aos_data) else None
     if isinstance(molecular, AOs_sphe_gto_data):
@@ -8149,7 +8740,7 @@ def _compute_overlap_matrix_periodic_pgto_lattice(
             k_point=k_point,
             term_tolerance=term_tolerance,
         )
-        overlap = transform @ cart_overlap @ transform.T
+        overlap = _transform_overlap(transform, cart_overlap, transform)
         overlap = 0.5 * (overlap + overlap.conj().T)
     elif isinstance(molecular, AOs_cart_gto_data):
         overlap = _compute_overlap_matrix_periodic_cart_lattice(
@@ -8159,18 +8750,7 @@ def _compute_overlap_matrix_periodic_pgto_lattice(
         )
     else:
         raise TypeError(f"Unsupported periodic pGTO leaf: {type(aos_data).__name__}.")
-    overlap = np.asarray(overlap)
-    overlap.setflags(write=False)
-
-    def _drop(
-        _reference: weakref.ReferenceType[AOs_pGTO_base_data],
-        *,
-        key: tuple[int, float] = cache_key,
-    ) -> None:
-        _PERIODIC_PGTO_LATTICE_OVERLAP_CACHE.pop(key, None)
-
-    _PERIODIC_PGTO_LATTICE_OVERLAP_CACHE[cache_key] = (weakref.ref(aos_data, _drop), overlap)
-    return np.array(overlap, copy=True)
+    return np.asarray(overlap)
 
 
 def _composite_overlap_default_grid(aos_data: AOs_composite_data) -> tuple[int, int, int]:
@@ -8230,114 +8810,6 @@ def _compute_composite_overlap_AOs(aos_data: AOs_base_data, r_carts: jax.Array) 
     return compute_AOs(aos_data, r_carts)
 
 
-def _compute_overlap_matrix_composite_debug(
-    aos_data: AOs_composite_data,
-    num_grid_points: tuple[int, int, int] | None = None,
-) -> npt.NDArray[np.float64] | npt.NDArray[np.complex128]:
-    r"""Numerical cell-quadrature reference for the periodic composite overlap.
-
-    Independent reference for :py:func:`_compute_overlap_matrix_composite`
-    (which assembles the exact matrix from child blocks). The midpoint rule does not resolve hard
-    pGTO exponents unless ``num_grid_points`` is chosen fine enough.
-
-    A composite over a shared periodic cell (e.g. ``pGTO + plane-wave``,
-    ``pGTO + B-spline``) has a well-defined Gram matrix
-
-    .. math::
-       S_{\mu\nu} = \int_\Omega \chi_\mu(r)^*\,\chi_\nu(r)\,dr ,
-
-    where ``chi`` ranges over the concatenated AO list of all children. A
-    homogeneous complex-plane-wave composite at a shared twist is assembled
-    analytically. With no single closed form across mixed bases, other
-    composites are evaluated by a uniform fractional midpoint rule over one cell: fractional midpoints
-    ``((i + 0.5)/N_a)`` mapped to Cartesian by the cell matrix,
-    ``volume_element = V_cell / prod(N)``, and
-    ``S = volume_element * (vals.conj() @ vals.T)`` with ``vals`` from the
-    JIT-compiled :py:func:`compute_AOs` over the whole composite. The
-    grid is processed in ``N_g``-axis chunks of at most
-    ``_COMPOSITE_OVERLAP_VALS_BUDGET_BYTES`` so the
-    ``(num_ao, chunk)`` real or complex slab is bounded; on systems with
-    ``num_ao`` in the thousands and a default grid in the 10^5-point range
-    a single-pass evaluation would hit several GB per MPI rank and would be
-    the dominant per-rank allocation. Returned at molecular rank
-    ``(num_ao, num_ao)`` (the pGTO children already collapse their image
-    axis inside ``compute_AOs``).
-    """
-    cell = np.asarray(aos_data.structure_data.cell, dtype=np.float64)
-    cell_volume = float(np.abs(np.linalg.det(cell)))
-
-    # A concatenation of complex plane-wave children at one shared twist has
-    # an exact analytic Gram matrix.  In particular, cross-child entries are
-    # zero unless the children contain the same reciprocal vector.  Do not
-    # route this case through the fp32 AO-value quadrature in mixed mode: that
-    # turns the mathematically exact sin(pi*n) cancellation into O(1e-5)
-    # off-diagonal noise before the result is stored in the fp64 det_eval zone.
-    children = aos_data.children
-    if children and all(isinstance(child, AOs_plane_wave_complex_data) for child in children):
-        k_ref = np.asarray(children[0].k_frac_np, dtype=np.float64)
-        if all(np.array_equal(np.asarray(child.k_frac_np, dtype=np.float64), k_ref) for child in children[1:]):
-            g_vectors = np.concatenate([np.asarray(child.g_vectors, dtype=np.float64) for child in children], axis=0)
-            same_g = np.all(np.abs(g_vectors[:, None, :] - g_vectors[None, :, :]) < 1.0e-10, axis=-1)
-            return cell_volume * same_g.astype(np.complex128)
-
-    real_dtype_np = get_dtype_np("ao_eval")
-    dtype_np = np.result_type(real_dtype_np, np.complex64) if is_complex_aos(aos_data) else np.dtype(real_dtype_np)
-
-    # Preserve ao_eval samples; overlap contraction follows existing det_eval
-    # ownership declared by compute_overlap_matrix and the analytic GTO path.
-    zone_repair = np.dtype(dtype_np) == np.dtype(np.complex64) and jax.default_backend() == "cpu"
-    accumulation_dtype = get_complex_dtype_np("det_eval") if zone_repair else dtype_np
-    evaluate_AOs = _compute_composite_overlap_AOs if zone_repair else compute_AOs
-
-    grid = _composite_overlap_default_grid(aos_data) if num_grid_points is None else tuple(int(n) for n in num_grid_points)
-    n0, n1, n2 = grid
-
-    s0 = (np.arange(n0, dtype=np.float64) + 0.5) / n0
-    s1 = (np.arange(n1, dtype=np.float64) + 0.5) / n1
-    s2 = (np.arange(n2, dtype=np.float64) + 0.5) / n2
-    fa, fb, fc = np.meshgrid(s0, s1, s2, indexing="ij")
-    r_frac = np.stack([fa.ravel(), fb.ravel(), fc.ravel()], axis=-1)
-    r_carts = r_frac @ cell  # (N_g, 3) Cartesian
-    volume_element = cell_volume / float(n0 * n1 * n2)
-
-    num_ao = int(aos_data.num_ao)
-    n_g = int(r_carts.shape[0])
-    # Budget against the largest pre-fold child rank, not the molecular
-    # composite rank: pGTO children evaluate at the image-tiled kernel
-    # rank ``n_image * num_ao_mol`` before the image fold reduces them
-    # back to ``num_ao_mol``, and that pre-fold ``(rank_kernel, chunk)``
-    # slab dominates JAX-device memory inside ``compute_AOs``. On a 128-atom
-    # system the pGTO child has ``_num_ao_kernel = 17280`` (27 images x 640 mol
-    # AOs), an order of magnitude above the composite ``num_ao = 2743``.
-    worst_rank = num_ao
-    for child in children:
-        worst_rank = max(worst_rank, int(getattr(child, "_num_ao_kernel", getattr(child, "num_ao", 0))))
-    bytes_per_grid_col = worst_rank * np.dtype(dtype_np).itemsize
-    if zone_repair:
-        # Promoted host samples and their conjugated copy are additional to
-        # the pre-fold child AO slab. Tiny PW phase padding is fixed O(7*M_pw)
-        # real workspace, not extra AO columns or image-expanded samples.
-        bytes_per_grid_col += 2 * num_ao * np.dtype(accumulation_dtype).itemsize
-    chunk = max(1, _COMPOSITE_OVERLAP_VALS_BUDGET_BYTES // max(1, bytes_per_grid_col))
-    if chunk >= n_g:
-        chunk = n_g
-
-    overlap_matrix = np.zeros((num_ao, num_ao), dtype=accumulation_dtype)
-    for start in range(0, n_g, chunk):
-        end = min(start + chunk, n_g)
-        vals_chunk = np.asarray(
-            evaluate_AOs(aos_data, jnp.asarray(r_carts[start:end], dtype=jnp.float64)),
-            dtype=dtype_np,
-        )  # (num_ao, end-start)
-        vals_work = np.asarray(vals_chunk, dtype=accumulation_dtype)
-        overlap_matrix += vals_work.conj() @ vals_work.T
-        del vals_work
-        del vals_chunk
-    overlap_matrix *= volume_element
-    overlap_matrix = 0.5 * (overlap_matrix + overlap_matrix.conj().T)
-    return overlap_matrix.astype(dtype_np)
-
-
 def _compute_overlap_matrix_composite(
     aos_data: AOs_composite_data,
 ) -> npt.NDArray[np.float64] | npt.NDArray[np.complex128]:
@@ -8359,7 +8831,7 @@ def _compute_overlap_matrix_composite(
     their Gram matrix (Hermitian positive semidefinite up to round-off and the
     stated spectral truncation). Returned in the ``det_eval`` real / complex
     dtype. The numerical cell quadrature of the whole matrix is kept as the
-    independent reference :py:func:`_compute_overlap_matrix_composite_debug`.
+    independent reference :py:func:`_compute_overlap_matrix_debug`.
     """
     children = aos_data.children
     dtype = np.dtype(get_complex_dtype_np("det_eval") if is_complex_aos(aos_data) else get_dtype_np("det_eval"))
@@ -8701,36 +9173,65 @@ def _pgto_bspline_cross_overlap(
     return transform @ cartesian
 
 
-def _pgto_pgto_cross_overlap(pgto_a: AOs_pGTO_base_data, pgto_b: AOs_pGTO_base_data) -> npt.NDArray[np.complex128]:
-    """Analytic one-lattice cross overlap of two pGTO children (merged molecular Cartesian leaf)."""
-    cart_a, transform_a = _pgto_molecular_cartesian(pgto_a)
-    cart_b, transform_b = _pgto_molecular_cartesian(pgto_b)
-    n_a = int(cart_a.num_ao)
-    prim_a = int(cart_a.num_ao_prim)
+def _merged_cartesian_leaf(cart_leaves: Sequence[AOs_cart_gto_data]) -> AOs_cart_gto_data:
+    """One molecular Cartesian leaf holding the AOs of ``cart_leaves`` in order (shared structure)."""
 
     def _field(name: str) -> tuple:
-        return tuple(getattr(cart_a, name)) + tuple(getattr(cart_b, name))
+        return tuple(value for leaf in cart_leaves for value in getattr(leaf, name))
 
-    merged = AOs_cart_gto_data._from_full_basis(
-        structure_data=cart_a.structure_data,
+    offsets = np.concatenate(([0], np.cumsum([int(leaf.num_ao) for leaf in cart_leaves])))
+    return AOs_cart_gto_data._from_full_basis(
+        structure_data=cart_leaves[0].structure_data,
         nucleus_index=_field("nucleus_index"),
-        num_ao=n_a + int(cart_b.num_ao),
-        num_ao_prim=prim_a + int(cart_b.num_ao_prim),
-        orbital_indices=tuple(int(x) for x in cart_a.orbital_indices) + tuple(int(x) + n_a for x in cart_b.orbital_indices),
-        exponents=np.concatenate([np.asarray(cart_a.exponents), np.asarray(cart_b.exponents)]),
-        coefficients=np.concatenate([np.asarray(cart_a.coefficients), np.asarray(cart_b.coefficients)]),
+        num_ao=int(offsets[-1]),
+        num_ao_prim=sum(int(leaf.num_ao_prim) for leaf in cart_leaves),
+        orbital_indices=tuple(
+            int(x) + int(offset) for leaf, offset in zip(cart_leaves, offsets[:-1], strict=True) for x in leaf.orbital_indices
+        ),
+        exponents=np.concatenate([np.asarray(leaf.exponents) for leaf in cart_leaves]),
+        coefficients=np.concatenate([np.asarray(leaf.coefficients) for leaf in cart_leaves]),
         angular_momentums=_field("angular_momentums"),
         polynominal_order_x=_field("polynominal_order_x"),
         polynominal_order_y=_field("polynominal_order_y"),
         polynominal_order_z=_field("polynominal_order_z"),
     )
+
+
+def _compute_overlap_matrix_molecular_composite(composite: AOs_composite_data) -> npt.NDArray[np.float64]:
+    r"""Analytic all-space overlap of a molecular GTO composite.
+
+    Every child is written in Cartesian form, ``chi_child = T_child chi_cart``
+    (:py:func:`_aos_sphe_to_cart`; ``T = 1`` for a Cartesian child); the children
+    are merged into one Cartesian leaf whose analytic overlap
+    (:py:func:`_compute_overlap_matrix_cart_analytic`) holds every diagonal and
+    cross block, and ``S = T S_cart T^T`` with the block-diagonal ``T``.
+    """
+    converted = [_aos_sphe_to_cart(child) for child in composite.children]
+    merged = _merged_cartesian_leaf([cart for cart, _ in converted])
+    overlap_cart = _compute_overlap_matrix_cart_analytic(merged)
+    transforms = [np.asarray(t, dtype=np.float64) for _, t in converted]
+    transform = np.zeros((sum(t.shape[0] for t in transforms), sum(t.shape[1] for t in transforms)), dtype=np.float64)
+    row, column = 0, 0
+    for t in transforms:
+        transform[row : row + t.shape[0], column : column + t.shape[1]] = t
+        row, column = row + t.shape[0], column + t.shape[1]
+    overlap = transform @ overlap_cart @ transform.T
+    return 0.5 * (overlap + overlap.T)
+
+
+def _pgto_pgto_cross_overlap(pgto_a: AOs_pGTO_base_data, pgto_b: AOs_pGTO_base_data) -> npt.NDArray[np.complex128]:
+    """Analytic one-lattice cross overlap of two pGTO children (merged molecular Cartesian leaf)."""
+    cart_a, transform_a = _pgto_molecular_cartesian(pgto_a)
+    cart_b, transform_b = _pgto_molecular_cartesian(pgto_b)
+    n_a = int(cart_a.num_ao)
+    merged = _merged_cartesian_leaf([cart_a, cart_b])
     k_point = pgto_a.k_point if is_complex_aos(pgto_a) else None
     overlap = _compute_overlap_matrix_periodic_cart_lattice(
         merged,
         k_point=k_point,
         term_tolerance=get_pgto_lattice_overlap_term_tolerance(get_dtype_np("det_eval")),
     )
-    return transform_a @ overlap[:n_a, n_a:] @ transform_b.T
+    return _transform_overlap(transform_a, overlap[:n_a, n_a:], transform_b)
 
 
 def _build_prim_groups_by_K(
@@ -8854,7 +9355,8 @@ def _compute_AOs_sphe_molecular_guarded(aos: AOs_sphe_gto_data, points: jax.Arra
     shell_indices = jnp.asarray(shell_map[primitive_indices])
     primitive_indices_jax = jnp.asarray(primitive_indices)
     exponent_storage = jnp.asarray(aos.radial.exponents)[shell_indices]
-    coefficients = jnp.asarray(aos.radial.coefficients)[shell_indices]
+    # Evaluated (unit-norm) contractions: stored coefficients times their in-trace normalization.
+    coefficients = aos._unit_norm_contractions_jnp()[shell_indices]
     centres = aos._uq_center_index_prim_jnp[primitive_indices_jax]
     ell = aos._angular_momentums_prim_jnp[primitive_indices_jax]
     prefactor = _sphe_primitive_prefactors(exponent_storage, coefficients, ell, dtype)
@@ -9400,8 +9902,8 @@ def _compute_S_l_m_and_grad_lap(r_R_diffs_uq: jnp.ndarray, n_lm: int = 49) -> tu
     untruncated behaviour for callers that do not specialise.
 
     Pinned to the ``ao_grad_lap`` zone (fp64 in both full and mixed mode).
-    Both grad and lap consumers (``_compute_AOs_grad_analytic_sphe`` and
-    ``_compute_AOs_laplacian_analytic_sphe``) live in the same
+    Its consumer, the grad and lap outputs of
+    ``_compute_AOs_value_grad_lap_sphe``, lives in the same
     ``ao_grad_lap`` zone, so no further down-cast is required at the
     consumer site. Running the helper at fp64 is mandated by the
     catastrophic cancellation in the laplacian arithmetic
@@ -9667,26 +10169,24 @@ def _compute_S_l_m_and_grad_lap(r_R_diffs_uq: jnp.ndarray, n_lm: int = 49) -> tu
 
 
 def _compute_S_l_m_debug(
-    angular_momentum: int,
-    magnetic_quantum_number: int,
-    atomic_center_cart: list[float],
-    r_cart: list[float],
-    *,
-    zone: str = "ao_eval",
-) -> float:
-    r"""Solid harmonics part of a primitve AO.
+    r_R_diffs: npt.ArrayLike,
+    n_lm: int = 49,
+    cast_to_ao_eval: bool = False,
+) -> tuple[int, npt.NDArray[np.floating]]:
+    r"""Reference for :py:func:`_compute_S_l_m`, with its signature and output layout.
 
-    Compute the solid harmonics, i.e., r^l * spherical hamonics part (c.f., regular solid harmonics) of a given AO
+    Evaluates every regular solid harmonic (r^l times the real spherical harmonic) by the
+    general closed form, one point at a time, in the floating dtype of ``r_R_diffs``.
 
     Args:
-        angular_momentum (int): Angular momentum of the AO, i.e., l
-        magnetic_quantum_number (int): Magnetic quantum number of the AO, i.e m = -l .... +l
-        atomic_center_cart (list[float]): Center of the nucleus associated to the AO.
-        r_cart (list[float]): Cartesian coordinate of an electron
-        zone (str): Precision Zone whose dtype is used for the evaluation. Default ``"ao_eval"``.
+        r_R_diffs (npt.ArrayLike): electron minus nucleus displacements, dim ``(..., 3)``.
+        n_lm (int): number of leading (l, m) entries returned (global index ``l**2 + (m + l)``).
+        cast_to_ao_eval (bool): if True, cast the result to the ``ao_eval`` zone dtype.
 
     Returns:
-        float: Value of the spherical harmonics part * r^l (i.e., regular solid harmonics).
+        tuple[int, npt.NDArray]: ``(n_lm, S_l_m)`` with ``S_l_m`` of dim ``(n_lm, ...)``.
+
+    Unlike the production tables, the closed form holds for every l.
 
     Note:
         A real basis of spherical harmonics Y_{l,m} : S^2 -> R can be defined in terms of
@@ -9712,379 +10212,75 @@ def _compute_S_l_m_debug(
         They can be hardcoded into a code, or they can be computed analytically (e.g., https://en.wikipedia.org/wiki/Solid_harmonics).
         The latter one is the strategy employed in this code,
     """
-    dtype_np = get_dtype_np(zone)
-    displacement = np.asarray(np.asarray(r_cart) - np.asarray(atomic_center_cart), dtype=dtype_np)
-    x, y, z = displacement
-    r_norm = LA.norm(displacement)
-    l, m = int(angular_momentum), int(magnetic_quantum_number)
-    m_abs = abs(m)
+    displacements = np.asarray(r_R_diffs)
+    if not np.issubdtype(displacements.dtype, np.floating):
+        displacements = displacements.astype(np.float64)
+    dtype_np = displacements.dtype.type
 
-    # solid harmonics for (x,y) dependent part:
-    def A_m(x: float, y: float) -> float:
-        return np.sum(
-            [
-                dtype_np(scipy.special.binom(m_abs, p) * (1, 0, -1, 0)[(m_abs - p) % 4])
-                * np.power(x, p, dtype=dtype_np)
-                * np.power(y, m_abs - p, dtype=dtype_np)
-                for p in range(m_abs + 1)
-            ],
-            dtype=dtype_np,
-        )
+    def solid_harmonic(l: int, m: int, x: float, y: float, z: float) -> float:
+        r_norm = LA.norm(np.asarray([x, y, z], dtype=dtype_np))
+        m_abs = abs(m)
 
-    def B_m(x: float, y: float) -> float:
-        return np.sum(
-            [
-                dtype_np(scipy.special.binom(m_abs, p) * (0, 1, 0, -1)[(m_abs - p) % 4])
-                * np.power(x, p, dtype=dtype_np)
-                * np.power(y, m_abs - p, dtype=dtype_np)
-                for p in range(m_abs + 1)
-            ],
-            dtype=dtype_np,
-        )
+        # solid harmonics for (x,y) dependent part:
+        def A_m(x: float, y: float) -> float:
+            return np.sum(
+                [
+                    dtype_np(scipy.special.binom(m_abs, p) * (1, 0, -1, 0)[(m_abs - p) % 4])
+                    * np.power(x, p, dtype=dtype_np)
+                    * np.power(y, m_abs - p, dtype=dtype_np)
+                    for p in range(m_abs + 1)
+                ],
+                dtype=dtype_np,
+            )
 
-    # solid harmonics for (z) dependent part:
-    def lambda_lm(k: int) -> float:
-        return dtype_np(
-            (-1.0) ** (k)
-            * 2.0 ** (-l)
-            * scipy.special.binom(l, k)
-            * scipy.special.binom(2 * l - 2 * k, l)
-            * scipy.special.factorial(l - 2 * k)
-            / scipy.special.factorial(l - 2 * k - m_abs)
-        )
+        def B_m(x: float, y: float) -> float:
+            return np.sum(
+                [
+                    dtype_np(scipy.special.binom(m_abs, p) * (0, 1, 0, -1)[(m_abs - p) % 4])
+                    * np.power(x, p, dtype=dtype_np)
+                    * np.power(y, m_abs - p, dtype=dtype_np)
+                    for p in range(m_abs + 1)
+                ],
+                dtype=dtype_np,
+            )
 
-    # solid harmonics for (z) dependent part:
-    def Lambda_lm(r_norm: float, z: float) -> float:
-        return np.sqrt(
-            dtype_np((2 - int(m_abs == 0)) * scipy.special.factorial(l - m_abs) / scipy.special.factorial(l + m_abs))
-        ) * np.sum(
-            [
-                lambda_lm(k) * np.power(r_norm, 2 * k, dtype=dtype_np) * np.power(z, l - 2 * k - m_abs, dtype=dtype_np)
-                for k in range((l - m_abs) // 2 + 1)
-            ],
-            dtype=dtype_np,
-        )
+        # solid harmonics for (z) dependent part:
+        def lambda_lm(k: int) -> float:
+            return dtype_np(
+                (-1.0) ** (k)
+                * 2.0 ** (-l)
+                * scipy.special.binom(l, k)
+                * scipy.special.binom(2 * l - 2 * k, l)
+                * scipy.special.factorial(l - 2 * k)
+                / scipy.special.factorial(l - 2 * k - m_abs)
+            )
 
-    # solid harmonics eveluated in Cartesian coord. (x,y,z):
-    if m >= 0:
-        gamma = Lambda_lm(r_norm, z) * A_m(x, y)
-    if m < 0:
-        gamma = Lambda_lm(r_norm, z) * B_m(x, y)
-    return gamma
+        # solid harmonics for (z) dependent part:
+        def Lambda_lm(r_norm: float, z: float) -> float:
+            return np.sqrt(
+                dtype_np((2 - int(m_abs == 0)) * scipy.special.factorial(l - m_abs) / scipy.special.factorial(l + m_abs))
+            ) * np.sum(
+                [
+                    lambda_lm(k) * np.power(r_norm, 2 * k, dtype=dtype_np) * np.power(z, l - 2 * k - m_abs, dtype=dtype_np)
+                    for k in range((l - m_abs) // 2 + 1)
+                ],
+                dtype=dtype_np,
+            )
 
+        # solid harmonics eveluated in Cartesian coord. (x,y,z):
+        if m >= 0:
+            return Lambda_lm(r_norm, z) * A_m(x, y)
+        return Lambda_lm(r_norm, z) * B_m(x, y)
 
-@jit
-def _compute_AOs_laplacian_analytic_cart(aos_data: AOs_cart_gto_data, r_carts: jnp.ndarray) -> jax.Array:
-    r"""Analytic Laplacian for Cartesian AOs (contracted).
-
-    Implementation note (perf, poly-after-reduce):
-        Same AO-rank assembly as ``_compute_AOs_value_grad_lap_cart``.
-        Three radial moments ``NR``, ``ZNR``, ``Z^2NR`` are reduced from
-        primitive rank to AO rank, then
-
-        .. math::
-           \nabla^2 \phi = NR \cdot \nabla^2 P
-                            - 4\, ZNR \cdot (x \partial_x P + y \partial_y P + z \partial_z P)
-                            + (4 r^2\, Z^2NR - 6\, ZNR) \cdot P
-
-        is assembled at AO rank, so no
-        ``(n_walker, num_ao_prim, n_elec)`` prim-rank Laplacian
-        intermediate is formed.
-    """
-    dtype_jnp = get_dtype_jnp("ao_grad_lap")
-    # Reconstruct r-R in caller-supplied precision (fp64 from MCMC walker state)
-    # via JAX promotion, then downcast to the ao_grad_lap zone (Principle 3b).
-    # r_carts forwarded as-is (Principle 3a); R_carts read from fp64 storage
-    # accessor on the basis-data dataclass.
-    R_carts = aos_data._atomic_center_carts_prim_jnp
-    diff = (r_carts[None, :, :] - R_carts[:, None, :]).astype(dtype_jnp)
-    c = aos_data._coefficients_jnp.astype(dtype_jnp)
-    Z = aos_data._exponents_jnp.astype(dtype_jnp)
-    l = aos_data._angular_momentums_prim_jnp
-
-    N_fact = aos_data._normalization_factorial_ratio_prim_jnp.astype(dtype_jnp)
-    # Static-unrolled (8 Z)**l avoids the XLA repeated-squaring while-loop
-    # emitted by ``base ** l`` when ``l`` is a traced int array. The bound is the
-    # largest total degree (``L_NORM``), not the coordinate-power bound ``L_MAX``
-    # (they differ for incomplete Cartesian shells, issue #110).
-    L_MAX = _cart_max_polynomial_order(aos_data)
-    L_NORM = _cart_max_angular_momentum(aos_data)
-    N_Z = (2.0 * Z / jnp.pi) ** (3.0 / 2.0) * _int_pow_unrolled_cart(8.0 * Z, l, L_NORM)
-    N = jnp.sqrt(N_Z * N_fact)
-
-    r2_prim = jnp.sum(diff**2, axis=-1)
-    pref_prim = N[:, None] * c[:, None] * jnp.exp(-Z[:, None] * r2_prim)
-
-    # Three radial moments contracted at primitive rank -> reduced to AO rank.
-    Z_b = Z[:, None]
-    NR_ao = _reduce_primitives_to_aos(pref_prim, aos_data)
-    ZNR_ao = _reduce_primitives_to_aos(Z_b * pref_prim, aos_data)
-    Z2NR_ao = _reduce_primitives_to_aos(Z_b * Z_b * pref_prim, aos_data)
-
-    # AO-level coordinates.
-    R_carts_ao = aos_data._atomic_center_carts_jnp
-    diff_ao = (r_carts[None, :, :] - R_carts_ao[:, None, :]).astype(dtype_jnp)
-    x, y, z = diff_ao[..., 0], diff_ao[..., 1], diff_ao[..., 2]
-    r2_ao = jnp.sum(diff_ao**2, axis=-1)
-
-    nx_ao = jnp.asarray(aos_data.polynominal_order_x, dtype=jnp.int32)
-    ny_ao = jnp.asarray(aos_data.polynominal_order_y, dtype=jnp.int32)
-    nz_ao = jnp.asarray(aos_data.polynominal_order_z, dtype=jnp.int32)
-
-    # Static-unrolled integer powers at AO rank. See grad analog above for
-    # rationale of the shifted-exponent formulation; here we additionally
-    # need ``d/d^2_x x^n = n(n-1) x^(n-2)``.
-    px = _int_pow_unrolled_cart(x, nx_ao, L_MAX)
-    py = _int_pow_unrolled_cart(y, ny_ao, L_MAX)
-    pz = _int_pow_unrolled_cart(z, nz_ao, L_MAX)
-    qpx = _int_pow_unrolled_cart(x, jnp.maximum(nx_ao - 1, 0), L_MAX)
-    qpy = _int_pow_unrolled_cart(y, jnp.maximum(ny_ao - 1, 0), L_MAX)
-    qpz = _int_pow_unrolled_cart(z, jnp.maximum(nz_ao - 1, 0), L_MAX)
-    qppx = _int_pow_unrolled_cart(x, jnp.maximum(nx_ao - 2, 0), L_MAX)
-    qppy = _int_pow_unrolled_cart(y, jnp.maximum(ny_ao - 2, 0), L_MAX)
-    qppz = _int_pow_unrolled_cart(z, jnp.maximum(nz_ao - 2, 0), L_MAX)
-
-    nx_b = nx_ao[:, None].astype(dtype_jnp)
-    ny_b = ny_ao[:, None].astype(dtype_jnp)
-    nz_b = nz_ao[:, None].astype(dtype_jnp)
-
-    P = px * py * pz
-    lapP = (
-        (nx_b * (nx_b - 1.0) * qppx) * py * pz + px * (ny_b * (ny_b - 1.0) * qppy) * pz + px * py * (nz_b * (nz_b - 1.0) * qppz)
-    )
-    rdotgradP = x * (nx_b * qpx) * py * pz + y * px * (ny_b * qpy) * pz + z * px * py * (nz_b * qpz)
-    lap = NR_ao * lapP - 4.0 * ZNR_ao * rdotgradP + (4.0 * r2_ao * Z2NR_ao - 6.0 * ZNR_ao) * P
-    return lap
-
-
-@jit
-def _compute_AOs_laplacian_analytic_sphe(aos_data: AOs_sphe_gto_data, r_carts: jnp.ndarray) -> jax.Array:
-    """Analytic Laplacian for spherical AOs (contracted)."""
-    dtype_jnp = get_dtype_jnp("ao_grad_lap")
-    # Reconstruct r-R in caller-supplied precision (fp64 from MCMC walker state)
-    # via JAX promotion, then downcast to the ao_grad_lap zone (Principle 3b).
-    # r_carts forwarded as-is (Principle 3a); R_carts read from fp64 storage
-    # accessor on the basis-data dataclass.
-    R_carts = aos_data._atomic_center_carts_prim_jnp
-    R_carts_unique = aos_data._uq_center_carts_jnp
-    r_R_diffs = (r_carts[None, :, :] - R_carts[:, None, :]).astype(dtype_jnp)
-    r_R_diffs_uq = (r_carts[None, :, :] - R_carts_unique[:, None, :]).astype(dtype_jnp)
-    nucleus_index_prim_jnp = aos_data._uq_center_index_prim_jnp
-    c_jnp = aos_data._coefficients_jnp.astype(dtype_jnp)
-    Z_jnp = aos_data._exponents_jnp.astype(dtype_jnp)
-    l_jnp = aos_data._angular_momentums_prim_jnp
-    m_jnp = aos_data._magnetic_quantum_numbers_prim_jnp
-
-    l_f64 = l_jnp.astype(dtype_jnp)
-    Z_f64 = Z_jnp.astype(dtype_jnp)
-    factorial_l_plus_1 = jnp.exp(jscipy.special.gammaln(l_f64 + 2.0))
-    factorial_2l_plus_2 = jnp.exp(jscipy.special.gammaln(2.0 * l_f64 + 3.0))
-
-    N_n_dup = jnp.sqrt(
-        (2.0 ** (2 * l_f64 + 3) * factorial_l_plus_1 * (2 * Z_f64) ** (l_f64 + 1.5)) / (factorial_2l_plus_2 * jnp.sqrt(jnp.pi))
-    )
-    N_l_m_dup = jnp.sqrt((2 * l_f64 + 1) / (4 * jnp.pi))
-
-    r_squared = jnp.sum(r_R_diffs**2, axis=-1)
-    R_n_dup = c_jnp[:, None] * jnp.exp(-Z_jnp[:, None] * r_squared)
-
-    # Truncate the solid-harmonic table to (l_max+1)**2: the basis never
-    # references harmonics above its max angular momentum, so computing the
-    # full l=0..6 set (49) is pure waste. Basis-derived, trace-time static.
-    n_lm = (int(aos_data._angular_momentums_prim_np.max()) + 1) ** 2
-    S_l_m_vals_all, S_l_m_grads_all, S_l_m_laps_all = _compute_S_l_m_and_grad_lap(r_R_diffs_uq, n_lm=n_lm)
-    max_ml = S_l_m_vals_all.shape[1]  # per-nucleus stride = rows actually tabulated
-
-    # Angular table is (num_R, n_lm, num_e[, 3]); C-order flatten of the
-    # (num_R, n_lm) axes so global_R_l_m_index = nucleus*n_lm + global_l_m
-    # addresses the right row without a standalone transpose.
-    S_l_m_vals_flat = S_l_m_vals_all.reshape((S_l_m_vals_all.shape[0] * S_l_m_vals_all.shape[1], S_l_m_vals_all.shape[2]))
-    S_l_m_grads_flat = S_l_m_grads_all.reshape(
-        (S_l_m_grads_all.shape[0] * S_l_m_grads_all.shape[1], S_l_m_grads_all.shape[2], 3)
-    )
-    S_l_m_laps_flat = S_l_m_laps_all.reshape((S_l_m_laps_all.shape[0] * S_l_m_laps_all.shape[1], S_l_m_laps_all.shape[2]))
-
-    global_l_m_index = l_jnp**2 + (m_jnp + l_jnp)
-    global_R_l_m_index = nucleus_index_prim_jnp * max_ml + global_l_m_index
-    S_l_m_dup = S_l_m_vals_flat[global_R_l_m_index]
-    S_l_m_grad_dup = S_l_m_grads_flat[global_R_l_m_index]
-    S_l_m_lap_dup = S_l_m_laps_flat[global_R_l_m_index]
-
-    pref = N_n_dup[:, None] * R_n_dup * N_l_m_dup[:, None]
-    AOs_dup = pref * S_l_m_dup
-
-    grad_S_dot_r = jnp.sum(S_l_m_grad_dup * r_R_diffs, axis=-1)
-    lap_dup = (
-        pref * S_l_m_lap_dup
-        + AOs_dup * (4.0 * (Z_jnp[:, None] ** 2) * r_squared - 6.0 * Z_jnp[:, None])
-        - 4.0 * Z_jnp[:, None] * pref * grad_S_dot_r
-    )
-
-    lap = _reduce_primitives_to_aos(lap_dup, aos_data)
-    return lap
-
-
-@jit
-def _compute_AOs_grad_analytic_cart(
-    aos_data: AOs_cart_gto_data, r_carts: jnp.ndarray
-) -> tuple[jax.Array, jax.Array, jax.Array]:
-    r"""Analytic gradients for Cartesian AOs (contracted).
-
-    Implementation note (perf, poly-after-reduce):
-        Same AO-rank assembly as ``_compute_AOs_value_grad_lap_cart``.
-        Two radial moments ``NR = Sum_p N_p c_p e^{-Z_p r^2}`` and
-        ``ZNR = Sum_p Z_p N_p c_p e^{-Z_p r^2}`` are reduced from
-        primitive rank to AO rank, then
-
-        .. math::
-           \partial_a \phi = NR \cdot \partial_a P - 2 x_a\, ZNR \cdot P
-
-        is assembled at AO rank. Eliminates the
-        ``(n_walker, num_ao_prim, n_elec, 3)`` prim-rank gradient
-        intermediate that would otherwise dominate the kinetic_disc /
-        kinetic_continuum HLO when the standalone grad API is reached
-        (e.g. via ``compute_AOs_grad`` callers).
-    """
-    dtype_jnp = get_dtype_jnp("ao_grad_lap")
-    # Reconstruct r-R in caller-supplied precision (fp64 from MCMC walker state)
-    # via JAX promotion, then downcast to the ao_grad_lap zone (Principle 3b).
-    # r_carts forwarded as-is (Principle 3a); R_carts read from fp64 storage
-    # accessor on the basis-data dataclass.
-    R_carts = aos_data._atomic_center_carts_prim_jnp
-    diff = (r_carts[None, :, :] - R_carts[:, None, :]).astype(dtype_jnp)
-    c = aos_data._coefficients_jnp.astype(dtype_jnp)
-    Z = aos_data._exponents_jnp.astype(dtype_jnp)
-    l = aos_data._angular_momentums_prim_jnp
-
-    N_fact = aos_data._normalization_factorial_ratio_prim_jnp.astype(dtype_jnp)
-    # Static-unrolled (8 Z)**l avoids the XLA repeated-squaring while-loop.
-    # Bound: largest total degree ``L_NORM`` (not ``L_MAX``; issue #110).
-    L_MAX = _cart_max_polynomial_order(aos_data)
-    L_NORM = _cart_max_angular_momentum(aos_data)
-    N_Z = (2.0 * Z / jnp.pi) ** (3.0 / 2.0) * _int_pow_unrolled_cart(8.0 * Z, l, L_NORM)
-    N = jnp.sqrt(N_Z * N_fact)
-
-    r2_prim = jnp.sum(diff**2, axis=-1)
-    pref_prim = N[:, None] * c[:, None] * jnp.exp(-Z[:, None] * r2_prim)
-
-    # Two radial moments contracted at primitive rank -> reduced to AO rank.
-    Z_b = Z[:, None]
-    NR_ao = _reduce_primitives_to_aos(pref_prim, aos_data)  # Sum_p pref_p
-    ZNR_ao = _reduce_primitives_to_aos(Z_b * pref_prim, aos_data)  # Sum_p Z_p pref_p
-
-    # AO-level coordinates: each AO sits on exactly one atom.
-    R_carts_ao = aos_data._atomic_center_carts_jnp
-    diff_ao = (r_carts[None, :, :] - R_carts_ao[:, None, :]).astype(dtype_jnp)
-    x, y, z = diff_ao[..., 0], diff_ao[..., 1], diff_ao[..., 2]
-
-    # AO-rank polynomial orders (length num_ao). Static, constant-folded.
-    nx_ao = jnp.asarray(aos_data.polynominal_order_x, dtype=jnp.int32)
-    ny_ao = jnp.asarray(aos_data.polynominal_order_y, dtype=jnp.int32)
-    nz_ao = jnp.asarray(aos_data.polynominal_order_z, dtype=jnp.int32)
-
-    # Static-unrolled integer powers at AO rank. Shifted exponent
-    # ``max(n - 1, 0)`` combined with prefactor ``n`` expresses
-    # ``d/d_x x^n = n x^(n-1)`` directly; for ``n == 0`` the prefactor zeros
-    # the term, matching the analytic limit (no eps, no divisions).
-    px = _int_pow_unrolled_cart(x, nx_ao, L_MAX)
-    py = _int_pow_unrolled_cart(y, ny_ao, L_MAX)
-    pz = _int_pow_unrolled_cart(z, nz_ao, L_MAX)
-    qpx = _int_pow_unrolled_cart(x, jnp.maximum(nx_ao - 1, 0), L_MAX)
-    qpy = _int_pow_unrolled_cart(y, jnp.maximum(ny_ao - 1, 0), L_MAX)
-    qpz = _int_pow_unrolled_cart(z, jnp.maximum(nz_ao - 1, 0), L_MAX)
-
-    nx_b = nx_ao[:, None].astype(dtype_jnp)
-    ny_b = ny_ao[:, None].astype(dtype_jnp)
-    nz_b = nz_ao[:, None].astype(dtype_jnp)
-
-    P = px * py * pz  # (num_ao, n_elec)
-
-    # d/d_a phi = NR * d/d_a P - 2 x_a * ZNR * P
-    gx = NR_ao * ((nx_b * qpx) * py * pz) - 2.0 * x * ZNR_ao * P
-    gy = NR_ao * (px * (ny_b * qpy) * pz) - 2.0 * y * ZNR_ao * P
-    gz = NR_ao * (px * py * (nz_b * qpz)) - 2.0 * z * ZNR_ao * P
-
-    return gx, gy, gz
-
-
-@jit
-def _compute_AOs_grad_analytic_sphe(
-    aos_data: AOs_sphe_gto_data, r_carts: jnp.ndarray
-) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Analytic gradients for spherical AOs (contracted)."""
-    dtype_jnp = get_dtype_jnp("ao_grad_lap")
-    # Reconstruct r-R in caller-supplied precision (fp64 from MCMC walker state)
-    # via JAX promotion, then downcast to the ao_grad_lap zone (Principle 3b).
-    # r_carts forwarded as-is (Principle 3a); R_carts read from fp64 storage
-    # accessor on the basis-data dataclass.
-    R_carts = aos_data._atomic_center_carts_prim_jnp
-    R_carts_unique = aos_data._uq_center_carts_jnp
-    r_R_diffs = (r_carts[None, :, :] - R_carts[:, None, :]).astype(dtype_jnp)
-    r_R_diffs_uq = (r_carts[None, :, :] - R_carts_unique[:, None, :]).astype(dtype_jnp)
-    nucleus_index_prim_jnp = aos_data._uq_center_index_prim_jnp
-    c_jnp = aos_data._coefficients_jnp.astype(dtype_jnp)
-    Z_jnp = aos_data._exponents_jnp.astype(dtype_jnp)
-    l_jnp = aos_data._angular_momentums_prim_jnp
-    m_jnp = aos_data._magnetic_quantum_numbers_prim_jnp
-
-    l_f64 = l_jnp.astype(dtype_jnp)
-    Z_f64 = Z_jnp.astype(dtype_jnp)
-    factorial_l_plus_1 = jnp.exp(jscipy.special.gammaln(l_f64 + 2.0))
-    factorial_2l_plus_2 = jnp.exp(jscipy.special.gammaln(2.0 * l_f64 + 3.0))
-
-    N_n_dup = jnp.sqrt(
-        (2.0 ** (2 * l_f64 + 3) * factorial_l_plus_1 * (2 * Z_f64) ** (l_f64 + 1.5)) / (factorial_2l_plus_2 * jnp.sqrt(jnp.pi))
-    )
-    N_l_m_dup = jnp.sqrt((2 * l_f64 + 1) / (4 * jnp.pi))
-
-    r_squared = jnp.sum(r_R_diffs**2, axis=-1)
-    R_n_dup = c_jnp[:, None] * jnp.exp(-Z_jnp[:, None] * r_squared)
-
-    # Use a single ``_compute_S_l_m_and_grad_lap`` call and reuse its value
-    # output instead of re-running ``_compute_S_l_m``. The helper is pinned
-    # to the ``ao_grad_lap`` zone (fp64), and this caller is also in the
-    # ``ao_grad_lap`` zone -- so the ``.astype(dtype_jnp)`` calls
-    # below are no-ops at runtime but kept for explicit Principle 3b
-    # documentation. Lap output is unused -- JAX DCE eliminates it because
-    # this whole function is inlined inside the caller's @jit and the lap
-    # branch never reaches a sink.
-    # Truncate the solid-harmonic table to (l_max+1)**2 (see fused/lap kernels).
-    n_lm = (int(aos_data._angular_momentums_prim_np.max()) + 1) ** 2
-    S_l_m_dup_all_l_m, S_l_m_grad_all_l_m, _ = _compute_S_l_m_and_grad_lap(r_R_diffs_uq, n_lm=n_lm)
-    max_ml = S_l_m_dup_all_l_m.shape[1]  # per-nucleus stride = rows actually tabulated
-    S_l_m_dup_all_l_m = S_l_m_dup_all_l_m.astype(dtype_jnp)
-    S_l_m_grad_all_l_m = S_l_m_grad_all_l_m.astype(dtype_jnp)
-
-    # Angular table is (num_R, n_lm, num_e[, 3]); C-order flatten of the
-    # (num_R, n_lm) axes (max_ml = n_lm) -- no transpose. See fused kernel.
-    S_l_m_dup_all_l_m_reshaped = S_l_m_dup_all_l_m.reshape(
-        (S_l_m_dup_all_l_m.shape[0] * S_l_m_dup_all_l_m.shape[1], S_l_m_dup_all_l_m.shape[2])
-    )
-    S_l_m_grad_all_l_m_reshaped = S_l_m_grad_all_l_m.reshape(
-        (
-            S_l_m_grad_all_l_m.shape[0] * S_l_m_grad_all_l_m.shape[1],
-            S_l_m_grad_all_l_m.shape[2],
-            S_l_m_grad_all_l_m.shape[3],
-        )
-    )
-
-    global_l_m_index = l_jnp**2 + (m_jnp + l_jnp)
-    global_R_l_m_index = nucleus_index_prim_jnp * max_ml + global_l_m_index
-    S_l_m_dup = S_l_m_dup_all_l_m_reshaped[global_R_l_m_index]
-    S_l_m_grad_dup = S_l_m_grad_all_l_m_reshaped[global_R_l_m_index]
-
-    pref = N_n_dup[:, None] * R_n_dup * N_l_m_dup[:, None]
-    AOs_dup = pref * S_l_m_dup
-
-    grad_from_R = AOs_dup[..., None] * (-2.0 * Z_jnp[:, None, None] * r_R_diffs)
-    grad_from_S = pref[..., None] * S_l_m_grad_dup
-    grad_dup = grad_from_R + grad_from_S
-
-    gx = _reduce_primitives_to_aos(grad_dup[..., 0], aos_data)
-    gy = _reduce_primitives_to_aos(grad_dup[..., 1], aos_data)
-    gz = _reduce_primitives_to_aos(grad_dup[..., 2], aos_data)
-
-    return gx, gy, gz
+    lm_pairs = [(l, m) for l in range(isqrt(n_lm) + 1) for m in range(-l, l + 1)][:n_lm]
+    points = displacements.reshape(-1, 3)
+    S_l_m = np.asarray(
+        [[solid_harmonic(l, m, x, y, z) for x, y, z in points] for l, m in lm_pairs],
+        dtype=dtype_np,
+    ).reshape((len(lm_pairs), *displacements.shape[:-1]))
+    if cast_to_ao_eval:
+        S_l_m = S_l_m.astype(get_dtype_np("ao_eval"))
+    return len(lm_pairs), S_l_m
 
 
 @jit
@@ -10126,9 +10322,8 @@ def _compute_AOs_value_grad_lap_cart(
     dtype_eval = get_dtype_jnp(aos_data._value_zone)
     dtype_jnp = get_dtype_jnp("ao_grad_lap")
     # Reconstruct r-R in caller-supplied precision (fp64) via JAX promotion
-    # then downcast to the shared ao_grad_lap zone (Principle 3b). Mirrors
-    # _compute_AOs_grad_analytic_cart / _compute_AOs_laplacian_analytic_cart
-    # so grad/lap parity vs the standalone APIs is bitwise in full mode.
+    # then downcast to the shared ao_grad_lap zone (Principle 3b). The
+    # standalone gradient and Laplacian are slices of this kernel.
     R_carts = aos_data._atomic_center_carts_prim_jnp
     diff = (r_carts[None, :, :] - R_carts[:, None, :]).astype(dtype_jnp)
     c = aos_data._coefficients_jnp.astype(dtype_jnp)
@@ -10175,8 +10370,7 @@ def _compute_AOs_value_grad_lap_cart(
     # Static-unrolled integer powers at AO rank. Shifted exponents
     # (``max(n - 1, 0)``, ``max(n - 2, 0)``) combined with the integer
     # prefactors (``n``, ``n(n-1)``) express the first and second
-    # derivatives of ``x^n`` in product form, matching the layout used
-    # by the standalone analytic grad/lap kernels.
+    # derivatives of ``x^n`` in product form.
     px = _int_pow_unrolled_cart(x, nx_ao, L_MAX)
     py = _int_pow_unrolled_cart(y, ny_ao, L_MAX)
     pz = _int_pow_unrolled_cart(z, nz_ao, L_MAX)
@@ -10233,9 +10427,8 @@ def _compute_AOs_value_grad_lap_sphe(
     dtype_eval = get_dtype_jnp(aos_data._value_zone)
     dtype_jnp = get_dtype_jnp("ao_grad_lap")
     # Reconstruct r-R in caller-supplied precision (fp64) via JAX promotion
-    # then downcast to the shared ao_grad_lap zone (Principle 3b). Mirrors
-    # _compute_AOs_laplacian_analytic_sphe so grad/lap parity vs the
-    # standalone APIs is bitwise in full mode.
+    # then downcast to the shared ao_grad_lap zone (Principle 3b). The
+    # standalone gradient and Laplacian are slices of this kernel.
     R_carts = aos_data._atomic_center_carts_prim_jnp
     R_carts_unique = aos_data._uq_center_carts_jnp
     r_R_diffs = (r_carts[None, :, :] - R_carts[:, None, :]).astype(dtype_jnp)
@@ -10282,7 +10475,7 @@ def _compute_AOs_value_grad_lap_sphe(
     S_l_m_grad_dup = S_l_m_grads_flat[global_R_l_m_index]
     S_l_m_lap_dup = S_l_m_laps_flat[global_R_l_m_index]
 
-    # Shared body identical to the standalone grad/lap kernels.
+    # Shared body of the value, gradient and Laplacian.
     pref = N_n_dup[:, None] * R_n_dup * N_l_m_dup[:, None]
     AOs_dup = pref * S_l_m_dup
 
@@ -10440,44 +10633,32 @@ def _compute_AOs_grad_debug(
     aos_data: AOs_base_data,
     r_carts: npt.NDArray[np.float64],
 ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]]:
-    """Compute Cartesian Gradients of AOs.
+    """Return central-difference AO gradients in Cartesian x, y, z order.
 
-    The method is for computing the Carteisan gradients (x,y,z) of
-    the given atomic orbital at r_carts using FDM for debugging JAX
-    implementations. See :py:func:`compute_AOs_grad`.
+    Coordinates have shape ``(N_e, 3)`` in Bohr; each gradient has shape
+    ``(num_ao, N_e)``. The fixed step is ``1e-5`` Bohr. This reference
+    shares the :py:func:`compute_AOs` value evaluator, while computing
+    derivatives independently of the analytic gradient kernels. Float32
+    value rounding limits its accuracy at this step in mixed precision.
     """
-    # Gradients of AOs (numerical)
     diff_h = 1.0e-5
 
-    # grad x
-    diff_p_x_r_carts = r_carts.copy()
-    diff_p_x_r_carts[:, 0] += diff_h
-    ao_matrix_diff_p_x = compute_AOs(aos_data, diff_p_x_r_carts)
-    diff_m_x_r_carts = r_carts.copy()
-    diff_m_x_r_carts[:, 0] -= diff_h
-    ao_matrix_diff_m_x = compute_AOs(aos_data, diff_m_x_r_carts)
+    # Evaluate x+/x-, y+/y-, z+/z- before forming the differences.
+    displaced_values = []
+    for axis in range(3):
+        r_plus = r_carts.copy()
+        r_plus[:, axis] += diff_h
+        values_plus = compute_AOs(aos_data, r_plus)
+        r_minus = r_carts.copy()
+        r_minus[:, axis] -= diff_h
+        values_minus = compute_AOs(aos_data, r_minus)
+        displaced_values.append((values_plus, values_minus))
 
-    # grad y
-    diff_p_y_r_carts = r_carts.copy()
-    diff_p_y_r_carts[:, 1] += diff_h
-    ao_matrix_diff_p_y = compute_AOs(aos_data, diff_p_y_r_carts)
-    diff_m_y_r_carts = r_carts.copy()
-    diff_m_y_r_carts[:, 1] -= diff_h
-    ao_matrix_diff_m_y = compute_AOs(aos_data, diff_m_y_r_carts)
+    gradients = []
+    for values_plus, values_minus in displaced_values:
+        gradients.append((values_plus - values_minus) / (2.0 * diff_h))
 
-    # grad z
-    diff_p_z_r_carts = r_carts.copy()
-    diff_p_z_r_carts[:, 2] += diff_h
-    ao_matrix_diff_p_z = compute_AOs(aos_data, diff_p_z_r_carts)
-    diff_m_z_r_carts = r_carts.copy()
-    diff_m_z_r_carts[:, 2] -= diff_h
-    ao_matrix_diff_m_z = compute_AOs(aos_data, diff_m_z_r_carts)
-
-    ao_matrix_grad_x = (ao_matrix_diff_p_x - ao_matrix_diff_m_x) / (2.0 * diff_h)
-    ao_matrix_grad_y = (ao_matrix_diff_p_y - ao_matrix_diff_m_y) / (2.0 * diff_h)
-    ao_matrix_grad_z = (ao_matrix_diff_p_z - ao_matrix_diff_m_z) / (2.0 * diff_h)
-
-    return ao_matrix_grad_x, ao_matrix_grad_y, ao_matrix_grad_z
+    return gradients[0], gradients[1], gradients[2]
 
 
 def compute_AOs_laplacian(aos_data: AOs_base_data, r_carts: jax.Array) -> jax.Array:
@@ -10643,11 +10824,8 @@ def compute_overlap_matrix(aos_data: AOs_base_data) -> jax.Array:
 
     Returns an overlap matrix with shape
     ``(num_ao_molecular_view, num_ao_molecular_view)`` regardless of
-    ``pbc_flag``.
-
-    Raises:
-        NotImplementedError: For a molecular (open-boundary) GTO composite,
-            which has no cell to integrate over.
+    ``pbc_flag``. A molecular (open-boundary) GTO composite uses the analytic
+    all-space overlap of its merged basis.
     """
     # Zone is ``det_eval`` (not ``ao_eval``): the overlap matrix is never on
     # the AO-eval forward hot loop. Known consumers are det/SVD math

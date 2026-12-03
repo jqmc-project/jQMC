@@ -1,7 +1,7 @@
 """Reviewed B/C/P/R derivative inventories (GDD engine, requirement side).
 
 Implements the inventory half of ``derivatives.production_inventory.v1``: the
-reviewed branch (B01-B31), validity (C01-C12), parameter-leaf (P01-P15), and
+reviewed branch (B01-B31), validity (C01-C12), parameter-leaf (P01-P13), and
 numerical-regime (R01-R10) tables that the guarantee contract's ``source_id``
 references resolve to.  ``tests/test_jqmc_kernel/gen_coverage_readme.py``
 renders the human-readable ledger from these rows; the completion gates verify
@@ -131,8 +131,8 @@ PRODUCTION_BRANCH_INVENTORY = (
         "B14",
         "ln_Psi,e_L,e_L_t,e_L_n",
         "J3 orbital representation",
-        "direct AO; MO-backed; composite child topology; real/complex",
-        "J3 `orb_data` is independent of the geminal orbital representation",
+        "GTO/pGTO AO leaf; real/complex storage",
+        "J3 `orb_data` is an independent GTO/pGTO basis; MO, plane-wave, B-spline and composite J3 bases are refused",
     ),
     (
         "B15",
@@ -168,7 +168,8 @@ PRODUCTION_BRANCH_INVENTORY = (
         "B19",
         "ln_Psi,e_L",
         "basis-parameter capability",
-        "single radial leaf; parameterless PW/B-spline; composite child blocks/raw leaves; unsupported future radial leaf",
+        "geminal: single radial leaf, parameterless PW/B-spline, composite child blocks/raw leaves; "
+        "J3: single GTO/pGTO radial leaf; unsupported future radial leaf",
         "geminal and J3 publication contracts differ; every flag must yield a gradient, n/a, or an intentional error",
     ),
     ("B20", "e_L,e_L_t,e_L_n", "Hamiltonian", "all-electron; ECP", "`ecp_flag`; ln_Psi is potential-independent"),
@@ -274,7 +275,7 @@ PRODUCTION_VALIDITY_CONSTRAINTS = (
     (
         "C09",
         "basis parameters",
-        "PW/B-spline are n/a; GTO/pGTO produce flat blocks; composite J3 requires per-child flat plus raw accounting; "
+        "PW/B-spline are n/a; GTO/pGTO produce flat blocks; the J3 basis is a single GTO/pGTO leaf; "
         "unsupported future radial leaves raise intentionally",
     ),
     (
@@ -338,20 +339,6 @@ PARAMETER_LEAF_INVENTORY = (
     ("P11", "`opt_JDTN_u_param`", "DTN u", "`j3_poly_alpha`", "only when `use_u` is true"),
     ("P12", "`opt_JDTN_chi_param`", "DTN chi", "`j3_poly_beta`", "only when `use_chi` is true"),
     ("P13", "`opt_JDTN_f_param`", "DTN f", "`j3_poly_gamma`", "only when `use_f` is true"),
-    (
-        "P14",
-        "`opt_J3_basis_exp`",
-        "composite J3 GTO/pGTO child",
-        "raw `children[i].radial.exponents`; variational block `j3_child{i}_basis_exp`",
-        "raw equality, flat publication, and optimizer update routing are all required",
-    ),
-    (
-        "P15",
-        "`opt_J3_basis_coeff`",
-        "composite J3 GTO/pGTO child",
-        "raw `children[i].radial.coefficients`; variational block `j3_child{i}_basis_coeff`",
-        "raw equality, flat publication, and optimizer update routing are all required",
-    ),
 )
 
 PRODUCTION_NUMERICAL_REGIMES = (

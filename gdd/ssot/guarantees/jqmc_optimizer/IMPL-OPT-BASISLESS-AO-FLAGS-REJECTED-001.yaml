@@ -1,0 +1,26 @@
+id: IMPL-OPT-BASISLESS-AO-FLAGS-REJECTED-001
+kind: implementation
+name: Basis flags on an AO basis without Gaussian parameters are rejected before sampling
+plain_language: >-
+  opt_lambda_basis_exp / opt_lambda_basis_coeff and opt_J3_basis_exp / opt_J3_basis_coeff optimize Gaussian basis
+  parameters. When no AO leaf under the geminal owns such parameters, as for a plane-wave or a B-spline
+  basis, run_optimize raises a ValueError naming the flag and the AO basis type before any step is sampled and leaves the
+  sampler's Hamiltonian unchanged, both for the flag alone and together with other flags. A Gaussian + plane-wave
+  composite basis is accepted and its Gaussian child is optimized.
+verdict_methods: [VM-ERROR-DISPOSITION-001, VM-IMPL-REVIEWED-CONTRACT-001]
+required_evidence:
+- verdict_method: VM-ERROR-DISPOSITION-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_basisless_ao_flags_refused.py::test_basis_flag_on_an_ao_basis_without_gaussian_parameters_is_refused_before_sampling
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {case: pw-geminal-alone}
+    - {case: pw-geminal-with-opt_geminal}
+    - {case: bspline-geminal-alone}
+    - {case: bspline-geminal-with-opt_geminal}
+- verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_basisless_ao_flags_refused.py::test_basis_flag_on_a_composite_gaussian_plus_plane_wave_basis_still_optimizes_the_gaussian_child
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {}

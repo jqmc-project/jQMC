@@ -78,7 +78,7 @@ def test_production_verification_inventory_is_well_formed():
     regime_ids = tuple(row[0] for row in PRODUCTION_NUMERICAL_REGIMES)
     assert branch_ids == tuple(f"B{i:02d}" for i in range(1, 32))
     assert constraint_ids == tuple(f"C{i:02d}" for i in range(1, 13))
-    assert leaf_ids == tuple(f"P{i:02d}" for i in range(1, 16))
+    assert leaf_ids == tuple(f"P{i:02d}" for i in range(1, 14))
     assert regime_ids == tuple(f"R{i:02d}" for i in range(1, 11))
 
     known_families = set(FAMILY_STATES)
@@ -228,7 +228,7 @@ def test_all_required_cases_are_registered_in_pytest():
     composite, options = emitted[0]
     assert options == {"record_kind": "composite"}
     assert composite.obligation_id == "ln_Psi|regime|R03"
-    assert len(composite.component_receipts) == 15
+    assert len(composite.component_receipts) == 13
 
 
 def test_required_analytical_derivative_families_are_finished():

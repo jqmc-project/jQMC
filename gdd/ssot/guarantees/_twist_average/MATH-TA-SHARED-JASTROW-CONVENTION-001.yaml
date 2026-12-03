@@ -9,7 +9,7 @@ plain_language: >-
   shared-state persistence APIs preserve the same nonzero correlation factor,
   including one-electron lattice translations requiring restored pGTO images.
   Parameter copies are exact; numerical values use each mode's existing strict
-  AO/MO/Jastrow policy. These fixed-input tests do not assert stochastic energy
+  AO/Jastrow policy. These fixed-input tests do not assert stochastic energy
   convergence or a full multi-rank optimizer trajectory.
 verdict_methods: [VM-MATH-REVIEWED-IDENTITY-001]
 required_evidence:
@@ -17,13 +17,9 @@ required_evidence:
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_shared_jastrow_convention.py::test_gamma_and_signed_twist_inputs_keep_one_live_shared_jastrow
     required_precision_modes: [full, mixed]
-    required_parameter_cases:
-    - {representation: AO}
-    - {representation: MO}
+    required_parameter_cases: [{}]
   - pytest_node: tests/test_jqmc_kernel/test_shared_jastrow_convention.py::test_shared_jastrow_update_and_restart_keep_periodic_values
     required_precision_modes: [full, mixed]
     required_parameter_cases:
-    - {storage: shared-jastrow, representation: AO}
-    - {storage: optimizer-checkpoint, representation: AO}
-    - {storage: shared-jastrow, representation: MO}
-    - {storage: optimizer-checkpoint, representation: MO}
+    - {storage: shared-jastrow}
+    - {storage: optimizer-checkpoint}

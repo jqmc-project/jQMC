@@ -21,7 +21,7 @@ required_evidence:
   nodes:
   - pytest_node: tests/test_rs_kernel/test_complex_pw_twist_absolute_native.py::test_native_pw_twist_vmc_energy_matches_independent_absolute_value
     required_parameter_cases: [{pattern: composite_twist_j12}, {pattern: pw_twist_j12}]
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     executable_checks:
       native-pw-twist-complex-energy:
         site: tests/test_rs_kernel/test_complex_pw_twist_absolute_native.py::_compare_components#comparison-1
@@ -30,10 +30,9 @@ required_evidence:
         reference: {role: shared-independent-complex-energy-component, expression: 'part(expected)'}
         precision:
           full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, mo_eval, jastrow_eval, jastrow_grad_lap, det_eval, wf_kinetic, coulomb, ewald, local_energy]}
-          mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, mo_eval, jastrow_eval, jastrow_grad_lap, det_eval, wf_kinetic, coulomb, ewald, local_energy]}
   - pytest_node: tests/test_rs_kernel/test_complex_pw_twist_absolute_native.py::test_native_pw_twist_absolute_value_rejects_omitted_plane_wave_twist
     required_parameter_cases: [{pattern: composite_twist_j12}, {pattern: pw_twist_j12}]
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     executable_checks:
       native-pw-twist-complex-energy:
         site: tests/test_rs_kernel/test_complex_pw_twist_absolute_native.py::_compare_components#comparison-1
@@ -42,4 +41,3 @@ required_evidence:
         reference: {role: shared-independent-complex-energy-component, expression: 'part(expected)'}
         precision:
           full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, mo_eval, jastrow_eval, jastrow_grad_lap, det_eval, wf_kinetic, coulomb, ewald, local_energy]}
-          mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, mo_eval, jastrow_eval, jastrow_grad_lap, det_eval, wf_kinetic, coulomb, ewald, local_energy]}

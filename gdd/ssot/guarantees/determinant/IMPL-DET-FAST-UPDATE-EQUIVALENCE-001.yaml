@@ -577,7 +577,7 @@ required_evidence:
             - det_ratio
   - pytest_node: tests/test_jqmc_kernel/test_determinant.py::TestDeterminantStreamingState::test_det_winv_multi_hop_matches_full_debug_oracle
     executable_checks:
-      d8-n-123:
+      pair-n-123:
         site: tests/test_jqmc_kernel/test_determinant.py::TestDeterminantStreamingState.test_det_winv_multi_hop_matches_full_debug_oracle._assert_oracle#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -589,10 +589,10 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-AGGREGATOR-LOOSE-R-PYTHON-FP64-AGGREGATOR-LOOSE-001
+            pair: TOL-PAIR-PYTHON-FP64-AGGREGATOR-LOOSE-R-PYTHON-FP64-AGGREGATOR-LOOSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-PYTHON-FP64-AGGREGATOR-LOOSE-R-PYTHON-FP64-AGGREGATOR-LOOSE-001
+            pair: TOL-PAIR-PYTHON-FP64-AGGREGATOR-LOOSE-R-PYTHON-FP64-AGGREGATOR-LOOSE-001
   - pytest_node: tests/test_jqmc_kernel/test_determinant.py::TestDeterminantStreamingState::test_conditioned_sm_inverse_chain_matches_fresh_cached_state
     required_parameter_cases: [{}]
     required_precision_modes:
@@ -790,11 +790,11 @@ required_evidence:
         site: tests/test_jqmc_kernel/test_determinant.py::TestDeterminantStreamingState.test_conditioned_sm_inverse_chain_matches_fresh_cached_state#comparison-3
         comparator: numpy.testing.assert_allclose
         actual:
-          role: carried-final-inverse
-          expression: A_inv
+          role: carried-final-inverse-scale-free
+          expression: np.asarray(A_inv) * carried_scale
         reference:
-          role: fresh-final-position-inverse
-          expression: np.linalg.inv(G_final)
+          role: fresh-final-position-inverse-scale-free
+          expression: fresh_inverse * fresh_scale
         precision:
           full:
             policy: CMP-ZONE-ALLCLOSE-STRICT-001
@@ -803,8 +803,24 @@ required_evidence:
           mixed:
             policy: CMP-ZONE-ALLCLOSE-STRICT-001
             zones: *id003
-      same-zone-derivatives:
+      final-inverse-scale:
         site: tests/test_jqmc_kernel/test_determinant.py::TestDeterminantStreamingState.test_conditioned_sm_inverse_chain_matches_fresh_cached_state#comparison-4
+        comparator: numpy.testing.assert_allclose
+        actual:
+          role: carried-final-inverse-scale
+          expression: carried_scale
+        reference:
+          role: fresh-final-position-inverse-scale
+          expression: fresh_scale
+        precision:
+          full:
+            policy: CMP-ZONE-ALLCLOSE-STRICT-001
+            zones: *id003
+          mixed:
+            policy: CMP-ZONE-ALLCLOSE-STRICT-001
+            zones: *id003
+      same-zone-derivatives:
+        site: tests/test_jqmc_kernel/test_determinant.py::TestDeterminantStreamingState.test_conditioned_sm_inverse_chain_matches_fresh_cached_state#comparison-5
         comparator: numpy.testing.assert_allclose
         actual:
           role: carried-inverse-fast-derivatives
@@ -828,7 +844,7 @@ required_evidence:
           - laplacian-up
           - laplacian-down
       full-recompute-derivatives:
-        site: tests/test_jqmc_kernel/test_determinant.py::TestDeterminantStreamingState.test_conditioned_sm_inverse_chain_matches_fresh_cached_state#comparison-5
+        site: tests/test_jqmc_kernel/test_determinant.py::TestDeterminantStreamingState.test_conditioned_sm_inverse_chain_matches_fresh_cached_state#comparison-6
         comparator: numpy.testing.assert_allclose
         actual:
           role: carried-inverse-fast-derivatives
@@ -855,6 +871,7 @@ required_evidence:
     condition_check_iterations:
       ? tests/test_jqmc_kernel/test_determinant.py::TestDeterminantStreamingState.test_conditioned_sm_inverse_chain_matches_fresh_cached_state#assert-3
       : comparison: inverse-hop
+        expression: np.max(np.abs(residual)) <= max(atol, rtol * cond_g)
   - pytest_node: tests/test_jqmc_kernel/test_single_spin_determinant_ratios.py::test_single_spin_ratios_follow_explicit_moves
     required_precision_modes: [full, mixed]
     required_parameter_cases:

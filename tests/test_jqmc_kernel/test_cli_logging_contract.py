@@ -32,6 +32,7 @@
 # ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
+import fnmatch
 import io
 import logging
 import sys
@@ -42,7 +43,7 @@ import numpy as np
 import pytest
 import toml
 
-from jqmc import jqmc_cli
+from jqmc import jqmc_cli, output_json
 
 pytestmark = [pytest.mark.light, pytest.mark.without_chdir]
 
@@ -120,6 +121,18 @@ def test_toml_verbosity_controls_levels_and_output(tmp_path, monkeypatch, verbos
     if mpi_logging:
         assert stdout == ""
         assert sorted(path.name for path in tmp_path.glob("log_jqmc_mpirank_*.log")) == [expected_destination]
+
+
+@pytest.mark.gdd_electron_configuration(mode="not-required", reason="TOML and logging setup only; no Hamiltonian or electrons")
+@pytest.mark.parametrize("rank", [0, 1])
+def test_the_public_per_rank_names_are_those_of_the_files_a_per_rank_run_writes(tmp_path, monkeypatch, rank):
+    """``rank_log_filename`` is the log a per-rank run prints, and the patterns match every rank's files only."""
+    _, destination, _, _ = _capture_logging(tmp_path, monkeypatch, "mpi-low", rank)
+    assert destination == output_json.rank_log_filename(rank) == f"log_jqmc_mpirank_{rank}.log"
+    assert [path.name for path in tmp_path.glob(output_json.PER_RANK_LOG_PATTERN)] == [destination]
+    assert fnmatch.fnmatch(output_json.output_filename("mpi-low", rank), output_json.PER_RANK_OUTPUT_PATTERN)
+    assert not fnmatch.fnmatch(output_json.OUTPUT_FILENAME, output_json.PER_RANK_OUTPUT_PATTERN)
+    assert not fnmatch.fnmatch(destination, output_json.PER_RANK_OUTPUT_PATTERN)
 
 
 @pytest.mark.gdd_electron_configuration(mode="not-required", reason="invalid TOML rejected before numerical initialization")

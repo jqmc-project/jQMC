@@ -5,7 +5,7 @@ plain_language: 'The linear-method step matches a dense generalized eigenproblem
   dense solution of the real-coordinate system Re(X X^dagger) + epsilon I (the direct host and device routes to the exact
   solution of their fp64 inputs, every CG route to the dense solution within its stopping residual, and the wide CG to the
   direct solve for complex and real-valued complex samples), and the ASR scalars match their pinned references
-  (mathematical).'
+  (mathematical). The untied Gamma and twist ground-truth fixtures carry perturbed MO rows prepared orthonormal in their own AO overlaps.'
 verdict_methods:
 - VM-MATH-REFERENCE-001
 required_evidence:
@@ -13,7 +13,7 @@ required_evidence:
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_complex_opt_gt_linear_method.py::TestT3LinearMethod::test_lm_step_matches_dense_generalized_eig
     executable_checks:
-      d8-n-333:
+      pair-n-333:
         site: tests/test_jqmc_kernel/test_complex_opt_gt_linear_method.py::TestT3LinearMethod.test_lm_step_matches_dense_generalized_eig#comparison-3
         comparator: numpy.testing.assert_allclose
         actual:
@@ -25,11 +25,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-LM-EIGVAL-VS-DENSE-R-LM-EIGVAL-VS-DENSE-001
+            pair: TOL-PAIR-LM-EIGVAL-VS-DENSE-R-LM-EIGVAL-VS-DENSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-LM-EIGVAL-VS-DENSE-R-LM-EIGVAL-VS-DENSE-001
-      d8-n-334:
+            pair: TOL-PAIR-LM-EIGVAL-VS-DENSE-R-LM-EIGVAL-VS-DENSE-001
+      pair-n-334:
         site: tests/test_jqmc_kernel/test_complex_opt_gt_linear_method.py::TestT3LinearMethod.test_lm_step_matches_dense_generalized_eig#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -41,13 +41,13 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-LM-EIGVAL-VS-DENSE-R-LM-EIGVAL-VS-DENSE-001
+            pair: TOL-PAIR-LM-EIGVAL-VS-DENSE-R-LM-EIGVAL-VS-DENSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-LM-EIGVAL-VS-DENSE-R-LM-EIGVAL-VS-DENSE-001
+            pair: TOL-PAIR-LM-EIGVAL-VS-DENSE-R-LM-EIGVAL-VS-DENSE-001
   - pytest_node: tests/test_jqmc_kernel/test_complex_opt_gt_linear_method.py::TestT4ASRScalars::test_asr_scalars_match_pinned_references
     executable_checks:
-      d8-n-335:
+      pair-n-335:
         site: tests/test_jqmc_kernel/test_complex_opt_gt_linear_method.py::TestT4ASRScalars.test_asr_scalars_match_pinned_references#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -59,11 +59,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-AGGREGATOR-INVARIANT-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-AGGREGATOR-INVARIANT-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-AGGREGATOR-INVARIANT-001
-      d8-n-336:
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-AGGREGATOR-INVARIANT-001
+      pair-n-336:
         site: tests/test_jqmc_kernel/test_complex_opt_gt_linear_method.py::TestT4ASRScalars.test_asr_scalars_match_pinned_references#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -75,11 +75,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-AGGREGATOR-INVARIANT-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-AGGREGATOR-INVARIANT-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-AGGREGATOR-INVARIANT-001
-      d8-n-337:
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-AGGREGATOR-INVARIANT-001
+      pair-n-337:
         site: tests/test_jqmc_kernel/test_complex_opt_gt_linear_method.py::TestT4ASRScalars.test_asr_scalars_match_pinned_references#comparison-3
         comparator: numpy.testing.assert_allclose
         actual:
@@ -91,11 +91,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-QUADFORM-VS-DENSE-001
+            pair: TOL-PAIR-BIT-EXACT-R-QUADFORM-VS-DENSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-QUADFORM-VS-DENSE-001
-      d8-n-338:
+            pair: TOL-PAIR-BIT-EXACT-R-QUADFORM-VS-DENSE-001
+      pair-n-338:
         site: tests/test_jqmc_kernel/test_complex_opt_gt_linear_method.py::TestT4ASRScalars.test_asr_scalars_match_pinned_references#comparison-4
         comparator: numpy.testing.assert_allclose
         actual:
@@ -107,10 +107,10 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-QUADFORM-VS-DENSE-R-QUADFORM-VS-DENSE-001
+            pair: TOL-PAIR-QUADFORM-VS-DENSE-R-QUADFORM-VS-DENSE-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-QUADFORM-VS-DENSE-R-QUADFORM-VS-DENSE-001
+            pair: TOL-PAIR-QUADFORM-VS-DENSE-R-QUADFORM-VS-DENSE-001
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_sr_wide_real.py::test_wide_real_cg_matches_direct_on_complex_and_real_valued_complex_samples
   - pytest_node: tests/test_jqmc_kernel/test_sr_direct_solve_accuracy.py::test_direct_sr_solve_matches_exact_solution_of_its_inputs
   - pytest_node: tests/test_rs_kernel/test_optimizer_host_linalg_parity.py::test_sr_cg_relative_stopping_rule_on_every_route

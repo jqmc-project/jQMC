@@ -36,7 +36,7 @@ dataset[^2006JURpccp], whose CCSD(T)/CBS binding energy of the water dimer
 
   The JAGP VMC output and timings quoted below were produced with
   `cg_max_iter = 200` instead of the shipped 2000 (see the JAGP VMC step).
-  Timings depend on the jQMC version and the machine.
+  Timings depend on the machine.
 
   Everything scales with the number of MPI ranks (walkers per rank x ranks
   is the sample size), so with fewer cores reduce `num_mcmc_steps` and
@@ -257,8 +257,8 @@ Hamiltonian data is saved in hamiltonian_data.h5.
 
 `-j2` sets the initial two-body Jastrow parameter and `-j3 ao-medium` builds
 the three-body Jastrow factor on a moderate subset of the atomic orbitals
-(`ao-small`, `ao-large`, `ao`/`ao-full` and `mo` are the other choices; see
-the command-line reference).
+(`ao-small` and `ao-large` select smaller and larger subsets, while
+`ao`/`ao-full` use the full AO basis; see the command-line reference).
 
 <!-- include: 03_S22_water_dimer/02vmc_JSD/vmc.toml -->
 ```toml
@@ -301,10 +301,10 @@ Launch the job:
 mpirun -np 128 jqmc vmc.toml > out_vmc 2> out_vmc.e
 ```
 
-and inspect it with
+and inspect the optimization steps recorded in `jqmc_output.jsonl` with
 
 ```bash
-jqmc-tool vmc analyze-output out_vmc
+jqmc-tool vmc analyze-output jqmc_output.jsonl
 ```
 
 `Max generalized force` (the largest energy derivative with respect to a
@@ -317,7 +317,7 @@ continued for another 150 steps with `vmc_cont.toml`, which differs from
 
 ```bash
 mpirun -np 128 jqmc vmc_cont.toml > out_vmc_cont 2> out_vmc_cont.e
-jqmc-tool vmc analyze-output out_vmc out_vmc_cont
+jqmc-tool vmc analyze-output jqmc_output.jsonl   # both runs: the restart appends its run
 ```
 
 ```text
@@ -343,7 +343,7 @@ The same protocol (150 + 150 steps) was applied to the monomers, which have
 and 3.9 (monomer 2).
 
 ```bash
-jqmc-tool vmc analyze-output out_vmc out_vmc_cont -s vmc_JSD.jpg
+jqmc-tool vmc analyze-output jqmc_output.jsonl -s vmc_JSD.jpg
 ```
 
 ![VMC JSD optimization of the dimer](03_S22_water_dimer/02vmc_JSD/vmc_JSD.jpg)
@@ -573,11 +573,8 @@ opt_lambda_basis_coeff = false
 >   (`jqmc-example03` and `jqmc-example05` optimize determinant parameters
 >   with `epsilon_AS = 0.0`).
 > - `cg_max_iter = 2000` bounds the conjugate-gradient iterations of the SR
->   linear solve above what the solve needs. With 10249 parameters it
->   needed about 900 to 1350 iterations to converge at the absolute
->   tolerances `1e-4` to `1e-6` of the jQMC version used for this
->   optimization (the current `cg_tol` is relative, default `1e-5`), i.e.
->   90-130 s per step on one node with that version. The output below, and
+>   linear solve above what the solve needs. With 10249 parameters the
+>   solve needs on the order of 10^3 iterations. The output below, and
 >   the JAGP results derived from it, were produced with
 >   `cg_max_iter = 200`, which truncated every solve (about 60 s per step:
 >   10 s sampling, 50 s SR); the truncated solve still gave a descent
@@ -586,7 +583,7 @@ opt_lambda_basis_coeff = false
 
 ```bash
 mpirun -np 128 jqmc vmc.toml > out_vmc 2> out_vmc.e
-jqmc-tool vmc analyze-output out_vmc
+jqmc-tool vmc analyze-output jqmc_output.jsonl
 ```
 
 ```text
@@ -633,7 +630,7 @@ hamper wave-function optimization in practice[^2020PAT].
 [^2020PAT]: [S. Pathak and L. K. Wagner, *AIP Advances* **10**, 085213 (2020)](https://doi.org/10.1063/5.0004008).
 
 ```bash
-jqmc-tool vmc analyze-output out_vmc -s vmc_JAGP.jpg
+jqmc-tool vmc analyze-output jqmc_output.jsonl -s vmc_JAGP.jpg
 ```
 
 ![VMC JAGP optimization of the dimer](03_S22_water_dimer/05vmc_JAGP/vmc_JAGP.jpg)

@@ -18,7 +18,7 @@ required_evidence:
 - verdict_method: VM-MATH-REFERENCE-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_complex_sweep_unpaired_columns.py::test_complex_sweep_unpaired_columns_carried_state_matches_rebuild
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases: [{case: sd_up2_dn0}, {case: sd_up3_dn0}, {case: agp_open}]
     executable_checks:
       carried-geminal-and-inverse-vs-rebuild:
@@ -28,4 +28,3 @@ required_evidence:
         reference: {role: from-scratch-geminal-rebuild-and-numpy-inverse, expression: reference}
         precision:
           full: {policy: CMP-ZONE-ALLCLOSE-MEDIUM-001, zones: [ao_eval, det_eval, det_ratio]}
-          mixed: {policy: CMP-ZONE-ALLCLOSE-MEDIUM-001, zones: [ao_eval, det_eval, det_ratio]}

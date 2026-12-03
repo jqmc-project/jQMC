@@ -90,6 +90,28 @@ def _build_jastrow_dtn(
     )
 
 
+#: Every key ``run_qe2jqmc`` reads from ``qe_params``; any other key is refused.
+_QE_PARAM_KEYS = frozenset(
+    {
+        "qe_save_dir",
+        "kind",
+        "upf_paths",
+        "twist_average",
+        "tiling",
+        "supertwist",
+        "orbital_selection",
+        "ecutwfc",
+        "alpha_min",
+        "exp_tail_eps",
+        "max_cond_number",
+        "mesh_factor",
+        "spline_order",
+        "ewald_tol",
+        "ecp_z_cores",
+    }
+)
+
+
 def run_qe2jqmc(qe_params: dict, jastrow_params: dict, hamiltonian_h5: str) -> None:
     """Execute the QE -> jQMC conversion and write ``hamiltonian_h5``.
 
@@ -112,6 +134,7 @@ def run_qe2jqmc(qe_params: dict, jastrow_params: dict, hamiltonian_h5: str) -> N
         PW_PGTO_AUTO_RESIDUAL_TARGET,
         PW_PGTO_SVD_RCOND,
     )
+    from .coulomb_potential import _validate_ewald_tol
     from .pw_pgto_projection import (
         PW_TAPER_KINDS,
         MixedBasisSweep,
@@ -125,7 +148,7 @@ def run_qe2jqmc(qe_params: dict, jastrow_params: dict, hamiltonian_h5: str) -> N
         project_pw_to_spline,
         taper_qe_reference,
     )
-    from .pgto_exponent_optimizer import PGTOExponentBoundsError, optimize_pgto_exponents
+    from .pgto_exponent_optimizer import _optimize_auto_trial_exponents, optimize_pgto_exponents
     from .qe_to_jqmc import (
         _build_qe_coulomb_potential_data,
         _require_upf_for_every_species,
@@ -133,13 +156,25 @@ def run_qe2jqmc(qe_params: dict, jastrow_params: dict, hamiltonian_h5: str) -> N
         build_hamiltonian_from_wavefunction,
         build_wavefunction_from_projection,
         check_binary_occupations,
+        select_qe_orbitals,
     )
-    from .qe_wrapper import _find_save_dir, load_qe_kpoint_list, load_qe_reference, qe_save_is_lsda, truncate_qe_reference_bands
+    from .orbital_selection import OrbitalSelectionRecord, check_orbital_selection, write_orbital_selection
+    from .qe_wrapper import (
+        _find_save_dir,
+        load_qe_kpoint_list,
+        load_qe_reference,
+        load_qe_tot_magnetization,
+        qe_save_is_lsda,
+        truncate_qe_reference_bands,
+    )
     from .structure import _tiling_determinant_adjugate, normalize_tiling_matrix
     from .trexio_wrapper import _convert_from_atomic_labels_to_atomic_numbers
     from .upf_wrapper import ECPData, UPFExponentInit
 
     # --- conversion options --------------------------------------------
+    unknown = sorted(set(qe_params) - _QE_PARAM_KEYS)
+    if unknown:
+        raise ValueError(f"run_qe2jqmc: unknown qe_params keys {unknown}; the accepted keys are {sorted(_QE_PARAM_KEYS)}.")
     qe_save_dir = str(qe_params["qe_save_dir"])
     kind = str(qe_params["kind"])
     upf_paths = list(qe_params.get("upf_paths") or [])
@@ -148,6 +183,7 @@ def run_qe2jqmc(qe_params: dict, jastrow_params: dict, hamiltonian_h5: str) -> N
     tiling_matrix = None if tiling_raw is None or len(tiling_raw) == 0 else normalize_tiling_matrix(tiling_raw)
     tiling_determinant = 1 if tiling_matrix is None else abs(_tiling_determinant_adjugate(tiling_matrix)[0])
     requested_supertwist = qe_params.get("supertwist")
+    orbital_selection = check_orbital_selection(qe_params.get("orbital_selection", "integer"))
     if requested_supertwist is not None and (tiling_matrix is None or twist_average):
         raise ValueError("supertwist requires tiling and selects a single sector; do not combine it with twist_average")
 
@@ -226,21 +262,17 @@ def run_qe2jqmc(qe_params: dict, jastrow_params: dict, hamiltonian_h5: str) -> N
     if spline_order not in (3, 5):
         raise ValueError(f"spline_order must be 3 (cubic) or 5 (quintic); got {spline_order}.")
     _ewald_tol = qe_params.get("ewald_tol")
-    ewald_tol = 1.0e-10 if _ewald_tol is None else float(_ewald_tol)
-    if not ewald_tol > 0.0:
-        raise ValueError(f"ewald_tol must be > 0 (got {ewald_tol}).")
+    ewald_tol = 1.0e-10 if _ewald_tol is None else _validate_ewald_tol(float(_ewald_tol))
     ecp_z_cores = qe_params.get("ecp_z_cores") or []
-    # Band-order Cholesky orthonormalization of pure-pGTO MOs in the
-    # periodic AO metric. ``is None`` keeps an explicit False.
-    _orthonormalize = qe_params.get("orthonormalize")
-    orthonormalize = True if _orthonormalize is None else bool(_orthonormalize)
 
     # --- Jastrow options -----------------------------------------------
     j1_parameter = jastrow_params.get("j1_parameter")
     j1_type = str(jastrow_params.get("j1_type") or "exp")
     j2_parameter = jastrow_params.get("j2_parameter")
     j2_type = str(jastrow_params.get("j2_type") or "pade")
-    j3_basis_type = str(jastrow_params.get("j3_basis_type") or "none")
+    from .jqmc_tool import validate_j3_basis_type
+
+    j3_basis_type = validate_j3_basis_type(jastrow_params.get("j3_basis_type") or "none")
     jastrow_dtn = str(jastrow_params.get("jastrow_dtn") or "none")
 
     def _dtn_int(name: str, default: int) -> int:
@@ -264,12 +296,8 @@ def run_qe2jqmc(qe_params: dict, jastrow_params: dict, hamiltonian_h5: str) -> N
     dtn_cutoff_ratio_f = _ratio("dtn_cutoff_ratio_f")
 
     if tiling_matrix is not None:
-        if kind not in ("pw", "bspline", "pgto", "pgto+pw"):
-            raise ValueError("QE orbital tiling supports kind='pw', 'bspline', 'pgto' or 'pgto+pw'.")
-        if j3_basis_type.lower() not in {"none", "ao", "ao-full", "ao-small", "ao-medium", "ao-large"}:
-            raise ValueError(
-                "QE tiling requires an independent supercell J3 basis: use ao-small/medium/large/full or none, not mo."
-            )
+        if kind not in ("pw", "bspline", "pgto", "pgto+pw", "pgto+bspline"):
+            raise ValueError("QE orbital tiling supports kind='pw', 'bspline', 'pgto', 'pgto+pw' or 'pgto+bspline'.")
 
     # --- ecutwfc parsing: numeric, "auto", or omitted ------------------
     auto_pw_cutoff = False
@@ -329,7 +357,7 @@ def run_qe2jqmc(qe_params: dict, jastrow_params: dict, hamiltonian_h5: str) -> N
             ecutwfc=ecutwfc,
             mesh_factor=mesh_factor,
             spline_order=spline_order,
-            orthonormalize=orthonormalize,
+            orbital_selection=orbital_selection,
         )
         logger.info("Twist-average Hamiltonian data is saved in %s.", hamiltonian_h5)
         return
@@ -340,22 +368,47 @@ def run_qe2jqmc(qe_params: dict, jastrow_params: dict, hamiltonian_h5: str) -> N
     # through its highest occupied band. No minority-spin virtual rows are
     # generated merely to match the majority-spin row count.
     is_lsda = qe_save_is_lsda(qe_save_dir)
+    # Only the occupation rule of an LSDA run reads the fixed magnetization.
+    tot_magnetization = None
+    if orbital_selection == "occupation" and is_lsda:
+        import os
+
+        tot_magnetization = load_qe_tot_magnetization(os.path.join(_find_save_dir(qe_save_dir), "data-file-schema.xml"))
     reference_dn = None
+    twist_selection = None
+    # QMC fixes the electron numbers. An untiled conversion selects the
+    # determinant bands here -- before the expensive projection -- so a refused
+    # input fails with the QE-side remedy ("integer": every occupation 0 or 1,
+    # in both channels for LSDA). The returned references occupy exactly the
+    # selected bands; the geminal builder re-checks them as a backstop. A tiled
+    # conversion selects over the complete coset below; this first source then
+    # supplies only the cell and the UPF shells, and the exponent-fit targets
+    # of the integer route.
     if is_lsda:
         ref_up_full = load_qe_reference(qe_save_dir, spin="up")
         ref_dn_full = load_qe_reference(qe_save_dir, spin="dw")
-        # QMC fixes the electron numbers: accept only integer (N_up, N_dn),
-        # i.e. binary (0/1) band occupations in BOTH channels. Fail here --
-        # before the expensive projection -- with the QE-side remedy; the
-        # geminal builder re-checks as a backstop.
-        check_binary_occupations(ref_up_full.bands.occupations, channel="up")
-        check_binary_occupations(ref_dn_full.bands.occupations, channel="dw")
+        if tiling_matrix is None:
+            (ref_up_full,), (ref_dn_full,), twist_selection = select_qe_orbitals(
+                [ref_up_full],
+                [ref_dn_full],
+                orbital_selection=orbital_selection,
+                source_k_indices=[0],
+                twist="twist 0",
+                tot_magnetization=tot_magnetization,
+            )
+        elif orbital_selection == "integer":
+            check_binary_occupations(ref_up_full.bands.occupations, channel="up")
+            check_binary_occupations(ref_dn_full.bands.occupations, channel="dw")
         occ_idx_up = ref_up_full.bands.occupied_band_indices()
         occ_idx_dn = ref_dn_full.bands.occupied_band_indices()
-        if occ_idx_up.size == 0 or occ_idx_dn.size == 0:
-            raise ValueError("LSDA save has an empty spin channel; cannot build a determinant.")
-        n_keep_up = int(occ_idx_up.max()) + 1
-        n_keep_dn = int(occ_idx_dn.max()) + 1
+        if tiling_matrix is None or orbital_selection == "integer":
+            if occ_idx_up.size == 0 or occ_idx_dn.size == 0:
+                raise ValueError("LSDA save has an empty spin channel; cannot build a determinant.")
+        # A tiled occupation conversion selects the spins and the exponent-fit
+        # targets over the requested coset below; an empty channel of this
+        # first source (which may lie outside that coset) keeps its lowest band.
+        n_keep_up = int(occ_idx_up.max()) + 1 if occ_idx_up.size else 1
+        n_keep_dn = int(occ_idx_dn.max()) + 1 if occ_idx_dn.size else 1
         reference = truncate_qe_reference_bands(ref_up_full, n_keep_up)
         reference_dn = truncate_qe_reference_bands(ref_dn_full, n_keep_dn)
         logger.info(
@@ -368,9 +421,16 @@ def run_qe2jqmc(qe_params: dict, jastrow_params: dict, hamiltonian_h5: str) -> N
         )
     else:
         reference = load_qe_reference(qe_save_dir)
-        # Same integer-filling contract on the restricted path (metallic
-        # smearing is not convertible until grand-canonical TABC lands).
-        check_binary_occupations(reference.bands.occupations)
+        if tiling_matrix is None:
+            (reference,), _, twist_selection = select_qe_orbitals(
+                [reference],
+                None,
+                orbital_selection=orbital_selection,
+                source_k_indices=[0],
+                twist="twist 0",
+            )
+        elif orbital_selection == "integer":
+            check_binary_occupations(reference.bands.occupations)
 
     tiled_sector = None
     if tiling_matrix is not None:
@@ -403,10 +463,76 @@ def run_qe2jqmc(qe_params: dict, jastrow_params: dict, hamiltonian_h5: str) -> N
                 # The dn channel's loss keys carry the ``_dn`` label; the geometry keys are identical.
                 pw_taper_meta.update(_meta_dn)
 
+    # Tiled conversions: the requested coset, selected once as a whole, then
+    # truncated and tapered per source k point exactly as it is projected below.
+    tiled_sources: list[tuple[QEReference, bool, QEReference | None, bool]] | None = None
+    if tiling_matrix is not None:
+        assert tiled_sector is not None
+        # The selection rule runs once over the complete coset, so the k
+        # blocks of one supercell twist may hold different numbers of bands.
+        coset_up = []
+        coset_dn = [] if is_lsda else None
+        for source_index in tiled_sector[1]:
+            ik = source_index + 1
+            if is_lsda:
+                coset_up.append(load_qe_reference(qe_save_dir, ik=ik, spin="up"))
+                coset_dn.append(load_qe_reference(qe_save_dir, ik=ik, spin="dw"))
+            else:
+                coset_up.append(load_qe_reference(qe_save_dir, ik=ik))
+        supertwist_label = "supertwist (" + ", ".join(f"{float(x):.6g}" for x in tiled_sector[0]) + ")"
+        coset_up, coset_dn, twist_selection = select_qe_orbitals(
+            coset_up,
+            coset_dn,
+            orbital_selection=orbital_selection,
+            source_k_indices=list(tiled_sector[1]),
+            twist=supertwist_label,
+            tot_magnetization=tot_magnetization,
+            untiled=False,
+        )
+
+        def _occupied_source(full: QEReference, ik: int) -> tuple[QEReference, bool]:
+            """Truncate to the highest selected band; an empty k block keeps only its lowest band."""
+            occupied = full.bands.occupied_band_indices()
+            if occupied.size:
+                return truncate_qe_reference_bands(full, int(occupied.max()) + 1), True
+            if orbital_selection == "integer":
+                raise ValueError(f"LSDA k-point {ik} has an empty spin channel; cannot build a tiled determinant.")
+            # The block still needs its primitive basis: project the lowest
+            # (unselected) band to build it; the block contributes no orbital.
+            return truncate_qe_reference_bands(full, 1), False
+
+        tiled_sources = []
+        for position, source_index in enumerate(tiled_sector[1]):
+            ik = source_index + 1
+            if is_lsda:
+                ref_up, filled_up = _occupied_source(coset_up[position], ik)
+                ref_dn, filled_dn = _occupied_source(coset_dn[position], ik)
+            else:
+                ref_up, filled_up = coset_up[position], True
+                if not ref_up.bands.occupied_band_indices().size:
+                    ref_up, filled_up = truncate_qe_reference_bands(ref_up, 1), False
+                ref_dn, filled_dn = None, True
+
+            if kind in PW_TAPER_KINDS:
+                ref_up, taper_meta_up = taper_qe_reference(ref_up, g_end=_taper_edge, label=f"_k{ik}")
+                if taper_meta_up is not None:
+                    if pw_taper_meta is None:
+                        pw_taper_meta = {}
+                    pw_taper_meta.update(taper_meta_up)
+                if ref_dn is not None:
+                    ref_dn, taper_meta_dn = taper_qe_reference(ref_dn, g_end=_taper_edge, label=f"_dn_k{ik}")
+                    if taper_meta_dn is not None:
+                        if pw_taper_meta is None:
+                            pw_taper_meta = {}
+                        pw_taper_meta.update(taper_meta_dn)
+            tiled_sources.append((ref_up, filled_up, ref_dn, filled_dn))
+
     logger.info("")
 
+    # The J3 basis of a tiled or a plane-wave / B-spline conversion is the
+    # independent UPF-seeded periodic pGTO basis, so it needs the UPF shells too.
     needs_upf_for_shells = kind in ("pgto", "pgto+pw", "pgto+bspline") or (
-        tiling_matrix is not None and j3_basis_type.lower() != "none"
+        (tiling_matrix is not None or kind in ("pw", "bspline")) and j3_basis_type != "none"
     )
     strategy: UPFExponentInit | None = None
     shells = None
@@ -452,11 +578,26 @@ def run_qe2jqmc(qe_params: dict, jastrow_params: dict, hamiltonian_h5: str) -> N
     # emitted AOs.  Adoption is audited with the FFT-complete projector.
     # Filtering the seed first ensures every optimised primitive is retained by
     # the final projection.  LSDA up/dn channels share one exponent set.
+    # Exponent-fit targets: the template source channels. A tiled occupation
+    # conversion takes them from the requested coset instead, the selected
+    # channels of its first source k point holding a selected band, so no k
+    # point outside the coset decides the fit.
+    if tiled_sources is not None and orbital_selection == "occupation":
+        fit_refs = next(
+            refs
+            for refs in (
+                [ref for ref, filled in ((up, filled_up), (dn, filled_dn)) if ref is not None and filled]
+                for up, filled_up, dn, filled_dn in tiled_sources
+            )
+            if refs
+        )
+    else:
+        fit_refs = [ref for ref in (reference, reference_dn) if ref is not None]
     if kind == "pgto+pw" and g_cut is not None and not auto_pw_cutoff:
         fixed_floor = float(alpha_min_val) if alpha_min_val is not None else alpha_min_from_gcut(g_cut)
         active_shells = filter_shells_by_alpha_min(shells, fixed_floor)
         if any(atom_shells for atom_shells in active_shells):
-            opt_refs = [reference] if reference_dn is None else [reference, reference_dn]
+            opt_refs = fit_refs
             exponent_opt = optimize_pgto_exponents(
                 opt_refs,
                 active_shells,
@@ -499,11 +640,11 @@ def run_qe2jqmc(qe_params: dict, jastrow_params: dict, hamiltonian_h5: str) -> N
     exponent_auto_sweep = None
     if auto_pw_cutoff:
         seed_shells = shells
-        opt_refs = [reference] if reference_dn is None else [reference, reference_dn]
+        opt_refs = fit_refs
         auto_max_g_cut = float(np.sqrt(PW_PGTO_AUTO_MAX_ECUTWFC_RY))
         user_fixed_alpha = None if alpha_min_val is None else float(alpha_min_val)
         seed_sweep = optimize_mixed_basis(
-            reference,
+            fit_refs[0],
             seed_shells,
             residual_target=PW_PGTO_AUTO_RESIDUAL_TARGET,
             drop_diffuse=True,
@@ -521,28 +662,23 @@ def run_qe2jqmc(qe_params: dict, jastrow_params: dict, hamiltonian_h5: str) -> N
             active_shells = filter_shells_by_alpha_min(seed_shells, trial_floor)
             if not any(atom_shells for atom_shells in active_shells):
                 continue
-            try:
-                exponent_opt = optimize_pgto_exponents(
-                    opt_refs,
-                    active_shells,
-                    occ_only=True,
-                    svd_rcond=svd_rcond,
-                    g_cut=float(seed_trial.g_cut),
-                    exponent_floor=trial_floor,
-                    exp_tail_eps=exp_tail_eps,
-                )
-            except PGTOExponentBoundsError as exc:
-                if user_fixed_alpha is not None:
-                    raise
-                # The automatic floor can leave no feasible exponent ladder
-                # for this trial. Retain the seed sweep and every other trial;
-                # an unmet target still raises the normal auto-cutoff error.
-                logger.info("Auto pgto+pw: exponent search infeasible at %.3f Ry: %s", seed_trial.g_cut**2, exc)
-                continue
-            if not exponent_opt.accepted:
+            # The automatic floor can leave no feasible exponent ladder for
+            # this trial (``None``). Retain the seed sweep and every other
+            # trial; an unmet target still raises the normal auto-cutoff
+            # error. A user-fixed alpha_min propagates the bounds error.
+            exponent_opt = _optimize_auto_trial_exponents(
+                opt_refs,
+                active_shells,
+                svd_rcond=svd_rcond,
+                g_cut=float(seed_trial.g_cut),
+                exponent_floor=trial_floor,
+                floor_is_user_fixed=user_fixed_alpha is not None,
+                exp_tail_eps=exp_tail_eps,
+            )
+            if exponent_opt is None or not exponent_opt.accepted:
                 continue
             candidate_up = optimize_mixed_basis(
-                reference,
+                fit_refs[0],
                 exponent_opt.shells_per_atom,
                 residual_target=PW_PGTO_AUTO_RESIDUAL_TARGET,
                 g_cut_values=[float(seed_trial.g_cut)],
@@ -551,9 +687,9 @@ def run_qe2jqmc(qe_params: dict, jastrow_params: dict, hamiltonian_h5: str) -> N
                 occ_only=True,
             )
             candidate_dn_met = True
-            if reference_dn is not None:
+            if len(fit_refs) > 1:
                 candidate_dn = optimize_mixed_basis(
-                    reference_dn,
+                    fit_refs[1],
                     exponent_opt.shells_per_atom,
                     residual_target=PW_PGTO_AUTO_RESIDUAL_TARGET,
                     g_cut_values=[float(seed_trial.g_cut)],
@@ -713,50 +849,19 @@ def run_qe2jqmc(qe_params: dict, jastrow_params: dict, hamiltonian_h5: str) -> N
             _g_cut_shared = float(projection.g_cut) if (kind == "pgto+pw" and auto_pw_cutoff) else None
             projection_dn = _project_reference(reference_dn, g_cut_fixed=_g_cut_shared)
     else:
-        assert tiled_sector is not None
+        assert tiled_sector is not None and tiled_sources is not None
         tiled_references = []
         tiled_projections = []
         if is_lsda:
             tiled_references_dn = []
             tiled_projections_dn = []
-
-        for source_index in tiled_sector[1]:
-            ik = source_index + 1
-            if is_lsda:
-                ref_up_full = load_qe_reference(qe_save_dir, ik=ik, spin="up")
-                ref_dn_full = load_qe_reference(qe_save_dir, ik=ik, spin="dw")
-                check_binary_occupations(ref_up_full.bands.occupations, channel=f"up k[{ik}]")
-                check_binary_occupations(ref_dn_full.bands.occupations, channel=f"dw k[{ik}]")
-                occ_idx_up = ref_up_full.bands.occupied_band_indices()
-                occ_idx_dn = ref_dn_full.bands.occupied_band_indices()
-                if occ_idx_up.size == 0 or occ_idx_dn.size == 0:
-                    raise ValueError(f"LSDA k-point {ik} has an empty spin channel; cannot build a tiled determinant.")
-                ref_up = truncate_qe_reference_bands(ref_up_full, int(occ_idx_up.max()) + 1)
-                ref_dn = truncate_qe_reference_bands(ref_dn_full, int(occ_idx_dn.max()) + 1)
-            else:
-                ref_up = load_qe_reference(qe_save_dir, ik=ik)
-                check_binary_occupations(ref_up.bands.occupations, channel=f"k[{ik}]")
-                ref_dn = None
-
-            if kind in PW_TAPER_KINDS:
-                ref_up, taper_meta_up = taper_qe_reference(ref_up, g_end=_taper_edge, label=f"_k{ik}")
-                if taper_meta_up is not None:
-                    if pw_taper_meta is None:
-                        pw_taper_meta = {}
-                    pw_taper_meta.update(taper_meta_up)
-                if ref_dn is not None:
-                    ref_dn, taper_meta_dn = taper_qe_reference(ref_dn, g_end=_taper_edge, label=f"_dn_k{ik}")
-                    if taper_meta_dn is not None:
-                        if pw_taper_meta is None:
-                            pw_taper_meta = {}
-                        pw_taper_meta.update(taper_meta_dn)
-
+        for ref_up, filled_up, ref_dn, filled_dn in tiled_sources:
             tiled_references.append(ref_up)
-            tiled_projections.append(_project_reference(ref_up))
+            tiled_projections.append(_project_reference(ref_up, occ_only=filled_up))
             if ref_dn is not None:
                 assert tiled_references_dn is not None and tiled_projections_dn is not None
                 tiled_references_dn.append(ref_dn)
-                tiled_projections_dn.append(_project_reference(ref_dn))
+                tiled_projections_dn.append(_project_reference(ref_dn, occ_only=filled_dn))
 
         # Retain these names for the non-tiled assembly below; the tiled branch
         # consumes the complete lists instead.
@@ -805,7 +910,6 @@ def run_qe2jqmc(qe_params: dict, jastrow_params: dict, hamiltonian_h5: str) -> N
             kind=kind,
             qe_reference_dn=reference_dn,
             projection_result_dn=projection_dn,
-            orthonormalize=orthonormalize,
         )
         z_cores_qe = z_cores_tuple
     else:
@@ -820,15 +924,12 @@ def run_qe2jqmc(qe_params: dict, jastrow_params: dict, hamiltonian_h5: str) -> N
             supertwist=tiled_sector[0],
             references_down=tiled_references_dn,
             projections_down=tiled_projections_dn,
-            orthonormalize=orthonormalize,
         )
         # ``tile_structure_data`` orders atoms translation-major, so repeating
         # the primitive per-atom core list preserves atom alignment exactly.
         z_cores_qe = None if z_cores_tuple is None else z_cores_tuple * tiling_determinant
-    mos_data_qe = getattr(geminal_data_qe, "orb_data_up_spin", None)
-
-    j3_choice = j3_basis_type if str(j3_basis_type).lower() != "none" else None
-    if j3_choice is None or str(j3_choice).lower() in ("none", ""):
+    j3_choice = None if j3_basis_type == "none" else j3_basis_type
+    if j3_choice is None:
         jastrow_three_body_data_qe = None
     elif tiling_matrix is not None:
         from .jqmc_tool import build_supercell_jastrow_three_body
@@ -836,17 +937,20 @@ def run_qe2jqmc(qe_params: dict, jastrow_params: dict, hamiltonian_h5: str) -> N
         # Physical atoms are translation-major; the independent J3 shell list
         # follows the same order. It never consumes the Slater k blocks.
         jastrow_three_body_data_qe = build_supercell_jastrow_three_body(
-            structure_data_qe, shells * tiling_determinant, str(j3_choice).lower()
+            structure_data_qe, shells * tiling_determinant, j3_choice
         )
+    elif kind in ("pw", "bspline"):
+        from .jqmc_tool import build_supercell_jastrow_three_body
+
+        # A plane-wave / B-spline determinant has no GTO shells: the J3 is the
+        # independent UPF-seeded periodic pGTO basis, built exactly as on the
+        # twist-average route.
+        jastrow_three_body_data_qe = build_supercell_jastrow_three_body(structure_data_qe, shells, j3_choice)
     else:
         # Keep this import local because jqmc_tool imports run_qe2jqmc lazily.
         from .jqmc_tool import build_jastrow_three_body_for_basis
 
-        jastrow_three_body_data_qe = build_jastrow_three_body_for_basis(
-            aos_data_qe,
-            mos_data_qe,
-            str(j3_choice).lower(),
-        )
+        jastrow_three_body_data_qe = build_jastrow_three_body_for_basis(aos_data_qe, j3_choice)
     coulomb_potential_data_qe, _ = _build_qe_coulomb_potential_data(
         structure_data_qe,
         int(geminal_data_qe.num_electron_up) + int(geminal_data_qe.num_electron_dn),
@@ -901,3 +1005,13 @@ def run_qe2jqmc(qe_params: dict, jastrow_params: dict, hamiltonian_h5: str) -> N
         with h5py.File(hamiltonian_h5, "a") as f:
             for key, value in pw_taper_meta.items():
                 f.attrs[key] = value
+    write_orbital_selection(
+        hamiltonian_h5,
+        OrbitalSelectionRecord(
+            selection=orbital_selection,
+            num_electron_up=int(geminal_data_qe.num_electron_up),
+            num_electron_dn=int(geminal_data_qe.num_electron_dn),
+            twists=(twist_selection,),
+        ),
+    )
+    logger.info("Orbital selection %r recorded in %s.", orbital_selection, hamiltonian_h5)

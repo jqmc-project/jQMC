@@ -1,4 +1,4 @@
-"""Native f32 J1 / J2 kernels must form ``r - R`` before the downcast.
+"""Native J1 / J2 kernels at an fp32-unrepresentable anchor equal their closed forms.
 
 Fixture: the nucleus (J1) or the up electron (J2) at the fp32-unrepresentable
 anchor ``(5.1, 5.2, 5.3)`` Bohr, the moved electron at ``+h`` along x,
@@ -12,12 +12,9 @@ Laplacian; fp32 in mixed, fp64 in full): the reference is evaluated in the zone 
 The XLA kernels form the difference from the fp64 coordinates and downcast
 afterwards (pinned for J1 by
 ``tests/test_jqmc_kernel/test_jastrow_offgrid_nucleus.py``
-and for J2 by the small-displacement nodes). The native mixed-lane
-kernels ``compute_jastrow_one_body_f32`` (value), ``j1_grad_lap_one_spin_f32``
-and ``j2_grad_lap_f32`` (gradient / Laplacian) must likewise not round the nuclear
-(or both electron) coordinates to f32 first, which would move the separation by up to
-2.4e-7 Bohr (1.6% of ``h = 2**-16``, everything at ``2**-26``). Full
-precision runs the f64 kernels; the nodes are the fp64 guard there.
+and for J2 by the small-displacement nodes). The Rust route
+computes in fp64 only, so these nodes run in full precision and guard the native
+fp64 kernels.
 """
 
 # Copyright (C) 2024- Kosuke Nakano

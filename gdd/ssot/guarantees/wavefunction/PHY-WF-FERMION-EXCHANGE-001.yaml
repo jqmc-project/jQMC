@@ -37,7 +37,7 @@ required_evidence:
             - wf_eval
   - pytest_node: tests/test_jqmc_kernel/test_periodic_invariants.py::test_periodic_wavefunction_is_fermion_antisymmetric_under_same_spin_exchange
     executable_checks:
-      d8-n-469:
+      pair-n-469:
         site: tests/test_jqmc_kernel/test_periodic_invariants.py::test_periodic_wavefunction_is_fermion_antisymmetric_under_same_spin_exchange#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -49,7 +49,7 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-FLOOR-MEDIUM-R-FLOOR-MEDIUM-001
+            pair: TOL-PAIR-FLOOR-MEDIUM-R-FLOOR-MEDIUM-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-FLOOR-MEDIUM-R-FLOOR-MEDIUM-001
+            pair: TOL-PAIR-FLOOR-MEDIUM-R-FLOOR-MEDIUM-001

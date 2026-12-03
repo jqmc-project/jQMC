@@ -52,6 +52,8 @@ from jqmc.hamiltonians import Hamiltonian_data, _save_dataclass_to_hdf5
 from jqmc.jastrow_factor import Jastrow_data
 from jqmc.molecular_orbital import MOs_data, compute_MOs_value_grad_lap
 from jqmc.wavefunction import Wavefunction_data, evaluate_ln_wavefunction
+from tests._orthonormal_fixture_mos import loewdin_rows
+from tests._pairing_matrix_norm import orbital_gram
 from tests.conftest import make_pbc_structure
 from tests.test_jqmc_kernel.test_atomic_orbital import _make_aos_data
 
@@ -92,7 +94,9 @@ def _hamiltonian(ao_kind, k_point, time_reversal, change=0):
                     pw = pw.with_negated_k()
             aos = AOs_composite_data.build((aos, pw))
             coeff = np.hstack((coeff, np.full((1, len(indices)), 0.1, dtype=coeff.dtype)))
-        return MOs_data(num_mo=1, aos_data=aos, mo_coefficients=coeff)
+        # The MO row is constructed orthonormal in the AO overlap of this twist/spin
+        # basis (NumPy Loewdin of one row: a positive real scale).
+        return MOs_data(num_mo=1, aos_data=aos, mo_coefficients=loewdin_rows(coeff, orbital_gram(aos)))
 
     geminal = SD_data.build(
         num_electron_up=1,

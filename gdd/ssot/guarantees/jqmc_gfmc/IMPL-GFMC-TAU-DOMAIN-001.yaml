@@ -30,5 +30,6 @@ required_evidence:
     - {tau: 0.0}
     - {tau: 0.1}
   - pytest_node: tests/test_jqmc_kernel/test_integration_checkpoint_nonfinite_mpi.py::test_rank_local_invalid_tau_fails_collectively
+    required_execution_profiles: [{name: mpi, world_size: 2}]
     required_precision_modes: [full, mixed]
     required_parameter_cases: [{}]

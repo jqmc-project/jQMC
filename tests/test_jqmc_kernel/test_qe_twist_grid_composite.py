@@ -62,6 +62,7 @@ from jax import numpy as jnp
 from jqmc import derivatives
 from jqmc._precision import get_tolerance_min, is_mixed_precision_enabled
 from tests._test_data_cache import qe_example_files_root
+from tests._contracted_gto import with_contracted_geminal_basis
 from tests._precision_fidelity import mixed_vs_full
 from tests.test_jqmc_kernel._orbital_mixed_fidelity import assert_mixed_parameter_derivative_fidelity
 from jqmc.hamiltonians import compute_local_energy
@@ -136,7 +137,13 @@ def _draw(ham, seed: int):
     return r_up, r_dn
 
 
-def _assert_param_blocks_allclose(ham, a, b, atol, rtol):
+_LIVE_BASIS_BLOCKS = ("lambda_basis_exp", "lambda_basis_coeff")
+# The QE pGTO child has one-primitive shells only: every AO has unit norm, so its
+# contraction coefficients carry no derivative and the exponents are the live block.
+_LI_TWIST_LIVE_BASIS_BLOCKS = ("lambda_basis_exp",)
+
+
+def _assert_param_blocks_allclose(ham, a, b, atol, rtol, live_blocks=_LIVE_BASIS_BLOCKS):
     """Compare the c-grad pytrees on the PARAMETER blocks only (``collect_param_grads``,
     the same reduction production SR/LM consumes). Raw tree-leaf comparison is WRONG here:
     ``_auto``'s ``jax.grad`` also deposits cotangents on non-parameter leaves embedded in
@@ -155,9 +162,11 @@ def _assert_param_blocks_allclose(ham, a, b, atol, rtol):
         actual, expected = np.asarray(pa[name]), np.asarray(pb[name])
         assert np.all(np.isfinite(actual)) and np.all(np.isfinite(expected)), name
         np.testing.assert_allclose(actual, expected, atol=atol, rtol=rtol, equal_nan=False, err_msg=name)
-        if name in basis_blocks:
+        if name in live_blocks:
             assert np.max(np.abs(actual)) > atol, f"inactive analytical twist composite {name}"
             assert np.max(np.abs(expected)) > atol, f"inactive autodiff twist composite {name}"
+        elif name in basis_blocks:
+            assert np.max(np.abs(actual)) <= atol and np.max(np.abs(expected)) <= atol, f"nonzero twist composite {name}"
 
 
 def _twist_fidelity_case(ik):
@@ -184,16 +193,20 @@ def _all_twist_analytical_axes(case, quantity):
     return {axis: _twist_analytical_axis(case, quantity, flags, axis) for flags, axis in _AXIS_CASES}
 
 
-def _assert_param_blocks_fidelity(actual, reference):
+def _assert_param_blocks_fidelity(actual, reference, live_blocks=_LIVE_BASIS_BLOCKS):
     assert set(actual) == set(reference) and actual, "missing mixed/full parameter blocks"
     basis_blocks = {"lambda_basis_exp", "lambda_basis_coeff"}
     assert basis_blocks <= set(actual), "twist composite lambda basis blocks missing"
     atol, _ = get_tolerance_min(_ZONES, "strict")
     for name in sorted(actual):
         assert_mixed_parameter_derivative_fidelity(actual[name], reference[name], f"twist composite {name} mixed vs full")
-        if name in basis_blocks:
+        if name in live_blocks:
             assert np.max(np.abs(actual[name])) > atol, f"inactive analytical twist composite {name}"
             assert np.max(np.abs(reference[name])) > atol, f"inactive full twist composite {name}"
+        elif name in basis_blocks:
+            assert np.max(np.abs(actual[name])) <= atol and np.max(np.abs(reference[name])) <= atol, (
+                f"nonzero twist composite {name}"
+            )
 
 
 @pytest.mark.light
@@ -254,7 +267,7 @@ def test_twist_grid_composite_grad_vs_auto(quantity, ik):
         mixed, full = mixed_vs_full(lambda: _twist_fidelity_case(ik), lambda case: _all_twist_analytical_axes(case, quantity))
         for axis in mixed:
             if axis == "c":
-                _assert_param_blocks_fidelity(mixed[axis], full[axis])
+                _assert_param_blocks_fidelity(mixed[axis], full[axis], _LI_TWIST_LIVE_BASIS_BLOCKS)
             else:
                 assert_mixed_parameter_derivative_fidelity(
                     mixed[axis], full[axis], f"twist composite {quantity} {axis} mixed vs full"
@@ -275,7 +288,7 @@ def test_twist_grid_composite_grad_vs_auto(quantity, ik):
             a = derivatives.compute_grad_e_L(ham, r_up, r_dn, RT, flags, analytic=True)[axis]
             b = derivatives.compute_grad_e_L(ham, r_up, r_dn, RT, flags, analytic=False)[axis]
         if axis == "c":
-            _assert_param_blocks_allclose(ham, a, b, atol, rtol)
+            _assert_param_blocks_allclose(ham, a, b, atol, rtol, _LI_TWIST_LIVE_BASIS_BLOCKS)
         else:
             for xa, xb in zip(
                 np.atleast_1d(a) if not isinstance(a, tuple) else a, np.atleast_1d(b) if not isinstance(b, tuple) else b
@@ -326,7 +339,7 @@ def test_twist_grid_composite_basis_is_live(quantity, ik):
             lambda: _twist_fidelity_case(ik),
             lambda case: _twist_analytical_axis(case, quantity, flags, axis),
         )
-        _assert_param_blocks_fidelity(mixed, full)
+        _assert_param_blocks_fidelity(mixed, full, _LI_TWIST_LIVE_BASIS_BLOCKS)
         jax.clear_caches()
         return
     ham = _twist_ham(ik)
@@ -338,6 +351,46 @@ def test_twist_grid_composite_basis_is_live(quantity, ik):
         "opt_lambda_basis_exp": True,
         "opt_lambda_basis_coeff": True,
     }
+    atol, rtol = get_tolerance_min(_ZONES, "strict")
+    if quantity == "ln_Psi":
+        actual = derivatives.compute_grad_ln_Psi(ham, r_up, r_dn, flags, analytic=True)["c"]
+        reference = derivatives.compute_grad_ln_Psi(ham, r_up, r_dn, flags, analytic=False)["c"]
+    else:
+        actual = derivatives.compute_grad_e_L(ham, r_up, r_dn, jnp.eye(3), flags, analytic=True)["c"]
+        reference = derivatives.compute_grad_e_L(ham, r_up, r_dn, jnp.eye(3), flags, analytic=False)["c"]
+    _assert_param_blocks_allclose(ham, actual, reference, atol, rtol, _LI_TWIST_LIVE_BASIS_BLOCKS)
+    jax.clear_caches()
+
+
+@pytest.mark.light
+@pytest.mark.parametrize("quantity", ["ln_Psi", "e_L"])
+def test_twist_grid_composite_contracted_basis_is_live(quantity):
+    """With a contracted pGTO child both lambda radial blocks of the twist composite are live and match.
+
+    The QE pGTO child has one primitive per shell; it is contracted over three
+    primitives per shell (``tests._contracted_gto``), so the contraction
+    coefficients carry a derivative. Same comparison as
+    :func:`test_twist_grid_composite_basis_is_live` at the first twist.
+    """
+    ik = 1
+
+    def contracted_case():
+        ham, r_up, r_dn = _twist_fidelity_case(ik)
+        return with_contracted_geminal_basis(ham), r_up, r_dn
+
+    flags = {
+        "opt_geminal": True,
+        "opt_J1_param": True,
+        "opt_J2_param": True,
+        "opt_lambda_basis_exp": True,
+        "opt_lambda_basis_coeff": True,
+    }
+    if is_mixed_precision_enabled():
+        mixed, full = mixed_vs_full(contracted_case, lambda case: _twist_analytical_axis(case, quantity, flags, "c"))
+        _assert_param_blocks_fidelity(mixed, full)
+        jax.clear_caches()
+        return
+    ham, r_up, r_dn = contracted_case()
     atol, rtol = get_tolerance_min(_ZONES, "strict")
     if quantity == "ln_Psi":
         actual = derivatives.compute_grad_ln_Psi(ham, r_up, r_dn, flags, analytic=True)["c"]

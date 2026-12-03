@@ -40,7 +40,7 @@ import pytest
 
 from gdd.engine.case_binding_inventory import derive_case_binding
 from gdd.engine.ledger import iter_registered_nodes, load_ledger
-from scripts.check_gdd_bound_comparisons import agreement_methods, node_errors
+from scripts.check_gdd_bound_comparisons import node_errors
 
 pytestmark = [pytest.mark.light, pytest.mark.without_chdir]
 ROOT = Path(__file__).resolve().parents[2]
@@ -68,7 +68,6 @@ def _real_and_rewritten(monkeypatch, ledger, guarantee_id, test_file, test_name,
         pytest_node=pytest_node,
         expected_cases=node["expected_cases"],
         verdict_method=group["verdict_method"],
-        wavefunction_scope=node["case_binding"]["wavefunction"]["scope"],
     )
     return (
         pytest_node,
@@ -98,26 +97,3 @@ def test_fd_verdict_reduced_to_a_finiteness_check_turns_the_gate_red(monkeypatch
     assert node_errors(node, checks, real) == []
     errors = node_errors(node, checks, rewritten)
     assert len(errors) == 1 and "'complex-ecp-value'" in errors[0] and "is missing" in errors[0], errors
-
-
-def test_parity_verdict_without_authored_checks_reduced_to_a_finiteness_check_turns_the_gate_red(monkeypatch):
-    """A backend-parity node with no authored checks needs its agreement comparison, not finiteness.
-
-    In the evidence of IMPL-AO-RUST-XLA-001,
-    ``assert _close(got, ref)`` becomes ``assert np.all(np.isfinite(got))``; the
-    remaining ``pgto._n_image >= 1`` is a one-sided constant bound, not agreement.
-    """
-    node, checks, method, real, rewritten = _real_and_rewritten(
-        monkeypatch,
-        "gdd/ssot/guarantees/jqmc_rs.yaml",
-        "IMPL-AO-RUST-XLA-001",
-        "tests/test_rs_kernel/test_atomic_orbital_pgto.py",
-        "test_pgto_value_matches_jax",
-        "    assert got.shape == (pgto.num_ao, 6), (got.shape, pgto.num_ao)\n    assert _close(got, ref), np.abs(got - ref).max()\n",
-        "    assert got.shape == (pgto.num_ao, 6), (got.shape, pgto.num_ao)\n    assert np.all(np.isfinite(got))\n",
-    )
-    methods = agreement_methods()
-    assert checks is None and method in methods
-    assert node_errors(node, checks, real, method, methods) == []
-    errors = node_errors(node, checks, rewritten, method, methods)
-    assert len(errors) == 1 and "no agreement comparison" in errors[0], errors

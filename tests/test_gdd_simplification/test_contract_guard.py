@@ -451,3 +451,11 @@ def test_new_skip_capability_is_red():
     before = "def test_value():\n    assert True\n"
     after = "def test_value():\n    pytest.skip('not today')\n"
     assert skip_change_errors(before, after, "tests/test_toy.py", baseline_exists=True)
+
+
+def test_a_new_use_of_a_module_level_skip_mark_is_red():
+    """A decorator that is a module-level name bound to a skip mark is a declared skip of the decorated test."""
+    before = "requires_data = pytest.mark.skipif(MISSING, reason='data')\n\n\ndef test_value():\n    assert True\n"
+    after = before.replace("def test_value", "@requires_data\ndef test_value")
+    assert skip_change_errors(before, before, "tests/test_toy.py") == []
+    assert len(skip_change_errors(before, after, "tests/test_toy.py")) == 1

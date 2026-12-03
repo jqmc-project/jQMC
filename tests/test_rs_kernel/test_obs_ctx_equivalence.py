@@ -104,7 +104,6 @@ def _ctx(ham, complex_, pbc, want_stress):
             complex_,
             pbc,
             want_stress,
-            precision_policy=precision_policy_snapshot(),
         ),
         gd,
         jd,
@@ -199,7 +198,6 @@ def test_complex_bspline_dtn_ctx_shares_geminal_and_matches_free_kernels(tmp_pat
         False,
         False,
         True,
-        precision_policy=precision_policy_snapshot(),
     )
     assert ctx._debug_complex_geminal_storage_count() == 1, (
         "complex observable/DTN contexts must share one parsed ComplexGeminal; "
@@ -218,7 +216,6 @@ def test_complex_bspline_dtn_ctx_shares_geminal_and_matches_free_kernels(tmp_pat
         False,
         False,
         False,
-        precision_policy=precision_policy_snapshot(),
     )
     assert independent_ctx._debug_complex_bspline_coefficient_storage_count() == 4, (
         "time_reversal=False must retain independent up/down real/imag coefficient storage"
@@ -655,7 +652,6 @@ def test_ctx_lazy_force_args_skipped_energy_only():
         False,
         False,
         False,
-        precision_policy=precision_policy_snapshot(),
     )  # want_stress=False, want_force=False
     pos, chg, ru, rd, g, ginv, normals = _sweep_inputs(ham, seed=5)
     # e_L + sweep are always built -> work.
@@ -681,13 +677,22 @@ def _perturb_params(ham):
     return jax.tree_util.tree_unflatten(treedef, new)
 
 
-def test_ctx_cache_invalidation_on_param_update(monkeypatch):
-    """Invalidation contract. The run-level ctx is cached ACROSS run() calls keyed on the
-    IDENTITY of ``hamiltonian_data``: (i) a repeat run() on the same ham REUSES the ctx; (ii) an
-    optimizer-style param update (new ham object) REBUILDS it -- a stale ctx would be silent
-    wrongness. Also pins that the rebuilt ctx reflects the NEW params (e_L changes) and equals a
-    fresh build from the updated ham."""
+def test_run_ctx_is_built_from_the_current_hamiltonian_each_run(monkeypatch):
+    """Each run() builds its native ctx from the CURRENT ``hamiltonian_data``: (i) a repeat run()
+    on the same ham builds a new ctx (no ctx is kept across run() calls); (ii) after an
+    optimizer-style param update (new ham object) the ctx of the next run() reflects the NEW
+    params (e_L changes) and equals a fresh build from the updated ham. The contexts are observed
+    through a recording wrapper of ``jqmc_rs.build_obs_ctx``."""
     monkeypatch.delenv("JQMC_FLAG_RUST_ON_CPU", raising=False)  # -> rust backend on (default)
+    built = []
+    build_obs_ctx = jqmc_rs.build_obs_ctx
+
+    def _recording_build(*args, **kwargs):
+        ctx = build_obs_ctx(*args, **kwargs)
+        built.append(ctx)
+        return ctx
+
+    monkeypatch.setattr(jqmc_rs, "build_obs_ctx", _recording_build)
     ham = rs_ham("mol_cart_sd_j12")
     mcmc = MCMC(
         hamiltonian_data=ham,
@@ -699,21 +704,19 @@ def test_ctx_cache_invalidation_on_param_update(monkeypatch):
         random_discretized_mesh=True,
     )
     mcmc.run(num_mcmc_steps=MCMC_MIN_STEPS)
-    ctx1 = mcmc._MCMC__rs_run_ctx
-    assert ctx1 is not None, "rust backend must have built + cached the run ctx"
-    assert mcmc._MCMC__rs_run_ctx_ham is ham
+    assert len(built) == 1, "the rust backend must build the run ctx"
+    ctx1 = built[0]
 
-    # (i) same ham object -> reuse the cached ctx (no rebuild).
+    # (i) same ham object -> a new ctx is built for the repeat run().
     mcmc.run(num_mcmc_steps=MCMC_MIN_STEPS)
-    assert mcmc._MCMC__rs_run_ctx is ctx1, "a repeat run() on the same ham must reuse the ctx"
+    assert len(built) == 2 and built[1] is not ctx1, "a repeat run() must build its own ctx"
 
-    # (ii) param update (new ham object) -> ctx invalidated + rebuilt.
+    # (ii) param update (new ham object) -> the next run() builds its ctx from ham2.
     ham2 = _perturb_params(ham)
     mcmc.hamiltonian_data = ham2
     mcmc.run(num_mcmc_steps=MCMC_MIN_STEPS)
-    ctx2 = mcmc._MCMC__rs_run_ctx
-    assert ctx2 is not ctx1, "a param update must REBUILD the ctx (no stale reuse)"
-    assert mcmc._MCMC__rs_run_ctx_ham is ham2
+    assert len(built) == 3
+    ctx2 = built[2]
 
     # The rebuilt ctx reflects the NEW params, and equals a fresh build from ham2. Evaluate e_L on
     # a fixed config with a shared ginv, so any difference is the ctx-owned geminal (the params).
@@ -724,7 +727,7 @@ def test_ctx_cache_invalidation_on_param_update(monkeypatch):
     assert not np.isclose(eL1, eL2, rtol=RTOL_NONVACUITY_DISTINCTION, atol=ATOL_NONVACUITY_DISTINCTION), (
         "the rebuilt ctx must reflect the updated params (e_L changed)"
     )
-    fresh = jqmc_rs.build_obs_ctx(
+    fresh = build_obs_ctx(
         ham2.wavefunction_data.geminal_data,
         ham2.wavefunction_data.jastrow_data,
         ham2.coulomb_potential_data,
@@ -732,7 +735,6 @@ def test_ctx_cache_invalidation_on_param_update(monkeypatch):
         False,
         False,
         False,
-        precision_policy=precision_policy_snapshot(),
     )
     _eq(eL2, fresh.e_L(ru, rd, _W, _GP, ginv))
 

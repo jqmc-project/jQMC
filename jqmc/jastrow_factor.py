@@ -62,6 +62,7 @@ from flax import struct
 from jax import grad, hessian, jit, lax, vmap
 from jax import typing as jnpt
 
+from . import _output_json as jsonl
 from ._precision import get_dtype_jnp, get_dtype_np
 from ._route_probe import note_route
 from ._setting import (
@@ -74,11 +75,8 @@ from ._setting import (
 )
 from .atomic_orbital import (
     AOs_base_data,
-    AOs_bspline_complex_data,
     AOs_cart_gto_data,
     AOs_cart_pgto_complex_data,
-    AOs_composite_data,
-    AOs_plane_wave_complex_data,
     AOs_sphe_gto_data,
     AOs_sphe_pgto_complex_data,
     _aos_cart_to_sphe,
@@ -90,14 +88,6 @@ from .atomic_orbital import (
     compute_AOs_grad,
     compute_AOs_laplacian,
     compute_AOs_value_grad_lap,
-)
-from .molecular_orbital import (
-    MOs_data,
-    _compute_MOs_debug,
-    compute_MOs,
-    compute_MOs_grad,
-    compute_MOs_laplacian,
-    compute_MOs_value_grad_lap,
 )
 from .structure import (
     Structure_data,
@@ -363,7 +353,7 @@ class Jastrow_one_body_data:
         """Return a list of strings representing the logged information."""
         info_lines = []
         info_lines.append("**" + self.__class__.__name__)
-        info_lines.append(f"  Jastrow 1b param = {self.jastrow_1b_param}")
+        info_lines.append(jsonl.JASTROW_1B_PARAM(jastrow_1b_param=self.jastrow_1b_param))
         info_lines.append(f"  1b Jastrow functional form is the {self.jastrow_1b_type} type.")
         return info_lines
 
@@ -1120,8 +1110,8 @@ class Jastrow_two_body_data:
         """Return a list of strings representing the logged information."""
         info_lines = []
         info_lines.append("**" + self.__class__.__name__)
-        info_lines.append(f"  Jastrow 2b param = {self.jastrow_2b_param}")
-        info_lines.append(f"  2b Jastrow functional form is the {self.jastrow_2b_type} type.")
+        info_lines.append(jsonl.JASTROW_2B_PARAM(jastrow_2b_param=self.jastrow_2b_param))
+        info_lines.append(jsonl.JASTROW_2B_TYPE(jastrow_2b_type=self.jastrow_2b_type))
         return info_lines
 
     def _logger_info(self) -> None:
@@ -1280,7 +1270,13 @@ def _compute_Jastrow_two_body_molecular_debug(
     r_up_carts: npt.NDArray[np.float64],
     r_dn_carts: npt.NDArray[np.float64],
 ) -> float:
-    """See _api method."""
+    """Evaluate molecular J2 before exponentiation with an independent NumPy reference.
+
+    Coordinates are in Bohr, with shapes ``(N_up, 3)`` and ``(N_dn, 3)``.
+    Every electron pair contributes once, using the same selected exponential
+    or Pade law for opposite and equal spins. Distances, pair values and sums
+    are computed here without calling the production evaluator.
+    """
     j2b_type = jastrow_two_body_data.jastrow_2b_type
 
     def two_body_jastrow_exp(param: float, r_cart_i: npt.NDArray[np.float64], r_cart_j: npt.NDArray[np.float64]) -> float:
@@ -1292,48 +1288,44 @@ def _compute_Jastrow_two_body_molecular_debug(
         return np.linalg.norm(r_cart_i - r_cart_j) / 2.0 * (1.0 + param * np.linalg.norm(r_cart_i - r_cart_j)) ** (-1.0)
 
     if j2b_type == "pade":
-        _j2_anti = two_body_jastrow_pade
-        _j2_para = two_body_jastrow_pade
+        pair_value = two_body_jastrow_pade
     elif j2b_type == "exp":
-        _j2_anti = two_body_jastrow_exp
-        _j2_para = two_body_jastrow_exp
+        pair_value = two_body_jastrow_exp
     else:
         raise ValueError(f"Unknown jastrow_2b_type: {j2b_type}")
 
-    two_body_jastrow = (
-        np.sum(
-            [
-                _j2_anti(
-                    param=jastrow_two_body_data.jastrow_2b_param,
-                    r_cart_i=r_up_cart,
-                    r_cart_j=r_dn_cart,
-                )
-                for (r_up_cart, r_dn_cart) in itertools.product(r_up_carts, r_dn_carts)
-            ]
-        )
-        + np.sum(
-            [
-                _j2_para(
-                    param=jastrow_two_body_data.jastrow_2b_param,
-                    r_cart_i=r_up_cart_i,
-                    r_cart_j=r_up_cart_j,
-                )
-                for (r_up_cart_i, r_up_cart_j) in itertools.combinations(r_up_carts, 2)
-            ]
-        )
-        + np.sum(
-            [
-                _j2_para(
-                    param=jastrow_two_body_data.jastrow_2b_param,
-                    r_cart_i=r_dn_cart_i,
-                    r_cart_j=r_dn_cart_j,
-                )
-                for (r_dn_cart_i, r_dn_cart_j) in itertools.combinations(r_dn_carts, 2)
-            ]
-        )
+    opposite_spin_sum = np.sum(
+        [
+            pair_value(
+                param=jastrow_two_body_data.jastrow_2b_param,
+                r_cart_i=r_up_cart,
+                r_cart_j=r_dn_cart,
+            )
+            for (r_up_cart, r_dn_cart) in itertools.product(r_up_carts, r_dn_carts)
+        ]
+    )
+    parallel_up_sum = np.sum(
+        [
+            pair_value(
+                param=jastrow_two_body_data.jastrow_2b_param,
+                r_cart_i=r_up_cart_i,
+                r_cart_j=r_up_cart_j,
+            )
+            for (r_up_cart_i, r_up_cart_j) in itertools.combinations(r_up_carts, 2)
+        ]
+    )
+    parallel_dn_sum = np.sum(
+        [
+            pair_value(
+                param=jastrow_two_body_data.jastrow_2b_param,
+                r_cart_i=r_dn_cart_i,
+                r_cart_j=r_dn_cart_j,
+            )
+            for (r_dn_cart_i, r_dn_cart_j) in itertools.combinations(r_dn_carts, 2)
+        ]
     )
 
-    return two_body_jastrow
+    return opposite_spin_sum + parallel_up_sum + parallel_dn_sum
 
 
 def _compute_Jastrow_two_body_pbc_debug(
@@ -1379,36 +1371,30 @@ def _compute_Jastrow_two_body_pbc_debug(
     return float(J2)
 
 
-def _phase_free_j3_orbitals(orb_data: AOs_base_data | MOs_data) -> AOs_base_data | MOs_data:
-    """Copy a reference orbital basis without its Bloch phase for shared J3.
+def _phase_free_j3_orbitals(orb_data: AOs_cart_gto_data | AOs_sphe_gto_data) -> AOs_cart_gto_data | AOs_sphe_gto_data:
+    """Copy a GTO/pGTO reference basis without its Bloch phase for shared J3.
 
-    MO, plane-wave and spline coefficients are retained exactly. This does
-    not recompute Gamma-point orbitals: their fixed cell-periodic functions
-    define the shared J3 basis, whose real parts the existing J3 kernels use.
-    Call once on a reference basis, never separately on each twist's MOs.
-    Determinant orbitals are immutable and are not modified by this copy.
+    This does not recompute Gamma-point orbitals: the fixed cell-periodic AOs
+    define the shared J3 basis. Determinant orbitals are immutable and are
+    not modified by this copy.
     """
-    if isinstance(orb_data, MOs_data):
-        return orb_data.replace(aos_data=_phase_free_j3_orbitals(orb_data.aos_data))
-    if isinstance(orb_data, AOs_composite_data):
-        return orb_data.replace(children=tuple(_phase_free_j3_orbitals(child) for child in orb_data.children))
     if isinstance(orb_data, (AOs_cart_pgto_complex_data, AOs_sphe_pgto_complex_data)):
-        # Retain complex storage for a potentially complex fixed MO matrix,
-        # while removing BOTH image-sum and wrap-restore Bloch phases.
+        # Retain complex storage while removing BOTH image-sum and
+        # wrap-restore Bloch phases.
         return orb_data.replace(
             k_point=(0.0, 0.0, 0.0),
             _image_phase_factors=np.ones_like(np.asarray(orb_data._image_phase_factors)),
         )
-    if isinstance(orb_data, (AOs_plane_wave_complex_data, AOs_bspline_complex_data)):
-        return orb_data.replace(k_point=(0.0, 0.0, 0.0))
     if isinstance(orb_data, (AOs_cart_gto_data, AOs_sphe_gto_data)):
         return orb_data.replace(k_point=None)
     return orb_data
 
 
-def _validate_j3_phase_free_basis(orb_data: AOs_base_data | MOs_data, *, concrete_only: bool = False) -> None:
-    """Reject phase-bearing J3 at construction/load, outside numerical kernels.
+def _validate_j3_phase_free_basis(orb_data: AOs_base_data, *, concrete_only: bool = False) -> None:
+    """Reject a non-GTO or phase-bearing J3 basis at construction/load, outside numerical kernels.
 
+    The J3 basis is a GTO (Cartesian/spherical) or periodic pGTO atomic-orbital
+    basis. MO, plane-wave, B-spline and composite J3 bases are refused.
     ``concrete_only`` (construction-time use) inspects the static ``k_point``
     always and the image-phase leaf only when it is a host ``ndarray``, so
     pytree unflattening with tracers or placeholder leaves is never evaluated.
@@ -1418,13 +1404,11 @@ def _validate_j3_phase_free_basis(orb_data: AOs_base_data | MOs_data, *, concret
 
     if isinstance(orb_data, (TiledOrbitalSet_data, AOs_bspline_tiled_complex_data)):
         raise ValueError("J3 requires an independent, untiled physical-supercell basis; determinant tiling is not a J3 basis.")
-    if isinstance(orb_data, MOs_data):
-        _validate_j3_phase_free_basis(orb_data.aos_data, concrete_only=concrete_only)
-        return
-    if isinstance(orb_data, AOs_composite_data):
-        for child in orb_data.children:
-            _validate_j3_phase_free_basis(child, concrete_only=concrete_only)
-        return
+    if not isinstance(orb_data, (AOs_cart_gto_data, AOs_sphe_gto_data)):
+        raise ValueError(
+            "J3 requires a GTO (Cartesian/spherical) or periodic pGTO atomic-orbital basis; "
+            f"got {type(orb_data).__name__}. MO, plane-wave, B-spline and composite J3 bases are not supported."
+        )
     k_point = getattr(orb_data, "k_point", None)
     if k_point is not None and np.any(np.asarray(k_point) != 0):
         raise ValueError(
@@ -1445,25 +1429,28 @@ class Jastrow_three_body_data:
 
     The three-body term uses a square symmetric J3 block plus a last-column
     J1-like vector. Values are returned without
-    exponentiation; callers attach ``exp(J)`` to the wavefunction. The canonical
+    exponentiation; callers attach ``exp(J)`` to the wavefunction. The J3
+    basis is a GTO (Cartesian/spherical) or periodic pGTO AO basis,
+    independent of the determinant basis; MO, plane-wave, B-spline and
+    composite J3 bases are refused at construction and load. The canonical
     J3 orbital basis is real (Gamma); complex non-Gamma orbital leaves are not a
     canonical J3 basis and are rejected at construction/load validation.
     Detailed periodic basis conventions are work in progress.
 
     Args:
-        orb_data (AOs_sphe_gto_data | AOs_cart_gto_data | MOs_data): Basis/orbital data used for both spins.
+        orb_data (AOs_sphe_gto_data | AOs_cart_gto_data): GTO/pGTO AO basis used for both spins.
         j_matrix (npt.NDArray[np.float64]): J matrix with shape ``(orb_num, orb_num + 1)``. dtype: float64.
     """
 
-    orb_data: AOs_sphe_gto_data | AOs_cart_gto_data | MOs_data = struct.field(
+    orb_data: AOs_sphe_gto_data | AOs_cart_gto_data = struct.field(
         pytree_node=True, default_factory=AOs_sphe_gto_data
-    )  #: Orbital basis (AOs or MOs) shared across spins.
+    )  #: GTO/pGTO AO basis shared across spins.
     j_matrix: npt.NDArray[np.float64] = struct.field(
         pytree_node=True, default_factory=lambda: np.array([], dtype=np.float64)
     )  #: J3/J1 matrix; square block plus final column. dtype: float64.
 
     def __post_init__(self) -> None:
-        """Reject a phase-bearing J3 basis on every construction path.
+        """Reject a non-GTO or phase-bearing J3 basis on every construction path.
 
         ``build`` validates through ``sanity_check``, but direct construction,
         ``init_jastrow_three_body_data`` and ``replace`` bypassed it, so a
@@ -1486,7 +1473,7 @@ class Jastrow_three_body_data:
             raise ValueError("J3 coupling matrix must be finite.")
         # The J3 AOs are evaluated in the ao_eval zone as well: mixed precision
         # rejects a basis whose AO values leave its range (issue #111).
-        check_ao_eval_value_range(self.orb_data.aos_data if isinstance(self.orb_data, MOs_data) else self.orb_data)
+        check_ao_eval_value_range(self.orb_data)
         if self.j_matrix.shape != (
             self.orb_num,
             self.orb_num + 1,
@@ -1516,9 +1503,9 @@ class Jastrow_three_body_data:
         """Return a list of strings containing the information stored in the attributes."""
         info_lines = []
         info_lines.append("**" + self.__class__.__name__)
-        info_lines.append(f"  dim. of jastrow_3b_matrix = {self.j_matrix.shape}")
+        info_lines.append(jsonl.JASTROW_3B_SHAPE(jastrow_3b_matrix_shape=self.j_matrix.shape))
         info_lines.append(
-            f"  j3 part of the jastrow_3b_matrix is symmetric? = {np.allclose(self.j_matrix[:, :-1], self.j_matrix[:, :-1].T)}"
+            jsonl.JASTROW_3B_SYMMETRIC(jastrow_3b_symmetric=np.allclose(self.j_matrix[:, :-1], self.j_matrix[:, :-1].T))
         )
         # Replace orb_data.logger_info() with orb_data.get_info() output.
         info_lines.extend(self.orb_data._get_info())
@@ -1540,28 +1527,8 @@ class Jastrow_three_body_data:
 
     @property
     def compute_orb_api(self) -> Callable[..., npt.NDArray[np.float64]]:
-        """Function for computing AOs or MOs.
-
-        The api method to compute AOs or MOs corresponding to instances
-        stored in self.orb_data
-
-        Return:
-            Callable: The api method to compute AOs or MOs.
-
-        Raises:
-            NotImplementedError:
-                If the instances of orb_data is neither AOs_data nor MOs_data.
-        """
-        # ``AOs_composite_data`` (e.g. the QE pgto+pw composite) is a valid AO leaf: it
-        # arrives here after ``_j3_mo_to_bare_ao`` folds an MO-backed composite J3 down to
-        # its bare-AO leaf, and ``compute_AOs`` dispatches through ``aos_data._compute_AOs``
-        # for every ``AOs_base_data`` subtype (composite included). Recognising it keeps the
-        # ECP-mesh J3 base (r/R/eps e_L axes) from raising a bare NotImplementedError.
-        if isinstance(self.orb_data, (AOs_sphe_gto_data, AOs_cart_gto_data, AOs_composite_data)):
-            return compute_AOs
-        if isinstance(self.orb_data, MOs_data):
-            return compute_MOs
-        raise NotImplementedError(f"Unsupported orb_data type: {type(self.orb_data)}")
+        """Function for computing the J3 AOs (the GTO/pGTO basis validated at construction)."""
+        return compute_AOs
 
     @property
     def _j_matrix_jnp(self) -> jax.Array:
@@ -1573,43 +1540,32 @@ class Jastrow_three_body_data:
     @property
     def ao_exponents(self) -> jax.Array:
         """AO Gaussian exponents (jnp view of underlying numpy storage)."""
-        if isinstance(self.orb_data, (AOs_sphe_gto_data, AOs_cart_gto_data)):
-            return jnp.asarray(self.orb_data.radial.exponents)
-        if isinstance(self.orb_data, MOs_data):
-            return jnp.asarray(self.orb_data.aos_data.radial.exponents)
-        raise NotImplementedError(f"Unsupported orb_data type: {type(self.orb_data)}")
+        return jnp.asarray(self.orb_data.radial.exponents)
 
     @property
     def ao_coefficients(self) -> jax.Array:
         """AO contraction coefficients (jnp view of underlying numpy storage)."""
-        if isinstance(self.orb_data, (AOs_sphe_gto_data, AOs_cart_gto_data)):
-            return jnp.asarray(self.orb_data.radial.coefficients)
-        if isinstance(self.orb_data, MOs_data):
-            return jnp.asarray(self.orb_data.aos_data.radial.coefficients)
-        raise NotImplementedError(f"Unsupported orb_data type: {type(self.orb_data)}")
+        return jnp.asarray(self.orb_data.radial.coefficients)
 
     def with_updated_ao_exponents(self, new_exp: npt.NDArray[np.float64]) -> "Jastrow_three_body_data":
         """Return a new instance with updated AO exponents."""
-        if isinstance(self.orb_data, (AOs_sphe_gto_data, AOs_cart_gto_data)):
-            return self.replace(orb_data=self.orb_data._with_updated_basis_parameter("exponents", new_exp))
-        if isinstance(self.orb_data, MOs_data):
-            new_aos = self.orb_data.aos_data._with_updated_basis_parameter("exponents", new_exp)
-            return self.replace(orb_data=self.orb_data.replace(aos_data=new_aos))
-        raise NotImplementedError(f"Unsupported orb_data type: {type(self.orb_data)}")
+        return self.replace(orb_data=self.orb_data._with_updated_basis_parameter("exponents", new_exp))
 
     def with_updated_ao_coefficients(self, new_coeff: npt.NDArray[np.float64]) -> "Jastrow_three_body_data":
         """Return a new instance with updated AO contraction coefficients."""
-        if isinstance(self.orb_data, (AOs_sphe_gto_data, AOs_cart_gto_data)):
-            return self.replace(orb_data=self.orb_data._with_updated_basis_parameter("coefficients", new_coeff))
-        if isinstance(self.orb_data, MOs_data):
-            new_aos = self.orb_data.aos_data._with_updated_basis_parameter("coefficients", new_coeff)
-            return self.replace(orb_data=self.orb_data.replace(aos_data=new_aos))
-        raise NotImplementedError(f"Unsupported orb_data type: {type(self.orb_data)}")
+        return self.replace(orb_data=self.orb_data._with_updated_basis_parameter("coefficients", new_coeff))
+
+    def with_canonical_contractions(self) -> "Jastrow_three_body_data":
+        """Return this J3 term with every stored Gaussian contraction at ``c^T S_l c = 1`` (the J3 is unchanged)."""
+        canonical = self.orb_data.with_canonical_contractions()
+        if canonical is self.orb_data:
+            return self
+        return self.replace(orb_data=canonical)
 
     @classmethod
     def init_jastrow_three_body_data(
         cls,
-        orb_data: AOs_sphe_gto_data | AOs_cart_gto_data | MOs_data,
+        orb_data: AOs_sphe_gto_data | AOs_cart_gto_data,
         random_init: bool = False,
         random_scale: float = 0.01,
         seed: int | None = None,
@@ -1617,7 +1573,7 @@ class Jastrow_three_body_data:
         """Initialization.
 
         Args:
-            orb_data: Orbital container (AOs or MOs) used to size the J-matrix.
+            orb_data: GTO/pGTO AO basis used to size the J-matrix.
             random_init: If True, initialize with small random values instead of zeros (for tests).
             random_scale: Upper bound of uniform sampler when random_init is True (default 0.01).
             seed: Optional seed for deterministic initialization when random_init is True.
@@ -1643,7 +1599,7 @@ class Jastrow_three_body_data:
     def build(
         cls,
         *,
-        orb_data: AOs_sphe_gto_data | AOs_cart_gto_data | MOs_data,
+        orb_data: AOs_sphe_gto_data | AOs_cart_gto_data,
         random_init: bool = False,
         random_scale: float = 0.01,
         seed: int | None = None,
@@ -1662,15 +1618,12 @@ class Jastrow_three_body_data:
     def to_cartesian(self) -> "Jastrow_three_body_data":
         """Convert spherical orbitals to Cartesian and transform the J-matrix.
 
-        If the underlying orbitals are MOs, defer to ``MOs_data.to_cartesian``
-        (the J-matrix size is unchanged). For Cartesian inputs, return self.
+        For Cartesian inputs, return self.
         """
         if isinstance(self.orb_data, AOs_cart_gto_data):
             return self
-        if isinstance(self.orb_data, MOs_data):
-            return Jastrow_three_body_data(orb_data=self.orb_data.to_cartesian(), j_matrix=self.j_matrix)
         if not isinstance(self.orb_data, AOs_sphe_gto_data):
-            raise ValueError("Cartesian conversion is only available from spherical AOs or MOs.")
+            raise ValueError("Cartesian conversion is only available from spherical AOs.")
 
         aos_cart, transform_matrix = _aos_sphe_to_cart(self.orb_data)
 
@@ -1694,15 +1647,12 @@ class Jastrow_three_body_data:
         sides of the quadratic J3 block and to the linear J1 block.  The
         canonical J3 orbital basis is real (Gamma), as documented by this
         class; complex non-Gamma orbital leaves are not a canonical J3 basis.
-        If the underlying orbitals are MOs, defer to ``MOs_data.to_spherical``
-        (the J-matrix size is unchanged). For spherical inputs, return self.
+        For spherical inputs, return self.
         """
         if isinstance(self.orb_data, AOs_sphe_gto_data):
             return self
-        if isinstance(self.orb_data, MOs_data):
-            return Jastrow_three_body_data(orb_data=self.orb_data.to_spherical(), j_matrix=self.j_matrix)
         if not isinstance(self.orb_data, AOs_cart_gto_data):
-            raise ValueError("Spherical conversion is only available from Cartesian AOs or MOs.")
+            raise ValueError("Spherical conversion is only available from Cartesian AOs.")
 
         aos_sphe, cart_to_sphe = _aos_cart_to_sphe(self.orb_data)
 
@@ -1812,7 +1762,7 @@ def _compute_Jastrow_three_body_debug(
     ``jastrow_eval`` zone.
     """
     orbitals = jastrow_three_body_data.orb_data
-    orbital_debug = _compute_MOs_debug if isinstance(orbitals, MOs_data) else _compute_AOs_debug
+    orbital_debug = _compute_AOs_debug
     dtype = get_dtype_np(zone)
     aos_up = np.asarray(np.real(orbital_debug(orbitals, r_up_carts)), dtype=dtype)
     aos_dn = np.asarray(np.real(orbital_debug(orbitals, r_dn_carts)), dtype=dtype)
@@ -1888,6 +1838,14 @@ def _compute_Jastrow_three_body_debug(
 #: is half the shortest non-zero lattice vector (basis independent).  The comoving cutoff policy keeps the direct stress consistent
 #: with the equation of state at any ratio.
 DTN_DEFAULT_CUTOFF_RATIO = 0.95
+
+# Named DTN presets select the (use_u, use_chi, use_f) channels in both converters.
+_DTN_PRESET_MAP: dict[str, tuple[bool, bool, bool]] = {
+    "u": (True, False, False),
+    "u_chi": (True, True, False),
+    "u_f": (True, False, True),
+    "u_chi_f": (True, True, True),
+}
 
 
 def _dtn_default_cutoffs(
@@ -2602,10 +2560,10 @@ class Jastrow_DTN_data:
             raise ValueError(
                 "Legacy J_DTN data with apply_en_cusp=False is unsafe: a free "
                 "chi linear coefficient creates a nuclear kink, so the raw local "
-                "energy contains -chi'(0)/r and its variance can diverge "
-                "(observed 357518 -> 0.687 Ha^2 after cusp projection). Regenerate "
-                "the Hamiltonian with this jQMC version and rerun VMC optimization. "
-                "See doc/notes/wavefunction.md, 'Drummond-Towler-Needs (DTN) Jastrow'."
+                "energy contains -chi'(0)/r and its variance can diverge. "
+                "Regenerate the Hamiltonian with this jQMC version and rerun VMC "
+                "optimization. See the Drummond-Towler-Needs (DTN) Jastrow section "
+                "of the wavefunction technical notes in the jQMC manual."
             )
         if self.cutoff_smoothness < 3:
             raise ValueError(
@@ -2995,23 +2953,35 @@ class Jastrow_DTN_data:
     def _get_info(self) -> list[str]:
         info = ["**" + self.__class__.__name__]
         info.append(
-            f"  terms: use_u={self.use_u}, use_chi={self.use_chi}, use_f={self.use_f}; "
-            f"electron-nucleus cusp constrained; C={self.cutoff_smoothness}"
+            jsonl.JASTROW_DTN_TERMS(
+                use_u=self.use_u,
+                use_chi=self.use_chi,
+                use_f=self.use_f,
+                cusp="electron-nucleus cusp constrained",
+                C=self.cutoff_smoothness,
+            )
         )
-        info.append(f"  orders: N_u={self.n_order_u}, N_chi={self.n_order_chi}, N_eN={self.n_order_eN}, N_ee={self.n_order_ee}")
         info.append(
-            f"  cutoffs: L_u={float(np.asarray(self.L_u)):.4f}, "
-            f"L_chi={np.asarray(self.L_chi).tolist()}, "
-            f"L_f={np.asarray(self.L_f).tolist()}"
+            jsonl.JASTROW_DTN_ORDERS(N_u=self.n_order_u, N_chi=self.n_order_chi, N_eN=self.n_order_eN, N_ee=self.n_order_ee)
+        )
+        info.append(
+            jsonl.JASTROW_DTN_CUTOFFS(
+                L_u=float(np.asarray(self.L_u)), L_chi=np.asarray(self.L_chi).tolist(), L_f=np.asarray(self.L_f).tolist()
+            )
         )
         if self.structure_data.pbc_flag:
             info.append(
-                f"  cutoff ratios: u={self.cutoff_ratio_u:.4f}, "
-                f"chi={np.asarray(self.cutoff_ratio_chi).tolist()}, "
-                f"f={np.asarray(self.cutoff_ratio_f).tolist()} (comoving volumetric stress policy)"
+                jsonl.JASTROW_DTN_CUTOFF_RATIOS(
+                    u=self.cutoff_ratio_u,
+                    chi=np.asarray(self.cutoff_ratio_chi).tolist(),
+                    f=np.asarray(self.cutoff_ratio_f).tolist(),
+                    cutoff_ratio_policy="comoving volumetric stress policy",
+                )
             )
         info.append(
-            f"  indep coefs: alpha={self.alpha_indep.shape}, beta={self.beta_indep.shape}, gamma={self.gamma_indep.shape}"
+            jsonl.JASTROW_DTN_COEFFICIENTS(
+                alpha=self.alpha_indep.shape, beta=self.beta_indep.shape, gamma=self.gamma_indep.shape
+            )
         )
         return info
 
@@ -5446,16 +5416,8 @@ def _check_jastrow_periodicity_match(
 def _orbital_leaf_structures(name: str, orb_data) -> list[tuple[str, Structure_data]]:
     """``(name, structure_data)`` of every leaf of a J3 orbital basis.
 
-    ``MOs_data.structure_data`` forwards to its AO basis, and
-    ``AOs_composite_data.structure_data`` forwards to its first child only, so
-    a composite child on another cell would be invisible to a check of the
-    forwarded structure. Every composite child is therefore listed
-    (issue #147).
+    The J3 basis is a single GTO/pGTO leaf (issue #147, #1264).
     """
-    if isinstance(orb_data, MOs_data) and isinstance(orb_data.aos_data, AOs_composite_data):
-        name, orb_data = f"{name}.aos_data", orb_data.aos_data
-    if isinstance(orb_data, AOs_composite_data):
-        return [(f"{name}.children[{i}]", child.structure_data) for i, child in enumerate(orb_data.children)]
     return [(name, orb_data.structure_data)]
 
 
@@ -5772,21 +5734,13 @@ class Jastrow_data:
         # kernel, never the stored basis parameters, uses the ao_eval dtype.
         new_arr = np.asarray(block.values)
         leaf_block = block.replace(
-            # Strip only the Jastrow-owner prefix.  For a simple GTO this is
-            # ``basis_*``; for a composite it preserves ``child<i>_basis_*``
-            # so AOs_composite_data can route the update to the right child.
+            # Strip only the Jastrow-owner prefix (``j3_basis_*`` -> ``basis_*``).
             name=block.name.removeprefix("j3_"),
             values=new_arr,
             shape=new_arr.shape,
             size=int(new_arr.size),
         )
-        # Unwrap MOs_data: the leaf protocol lives on AOs_*_data; the
-        # MOs wrapper just exposes the inner AO leaf.
-        if isinstance(j3.orb_data, MOs_data):
-            new_aos = j3.orb_data.aos_data.apply_basis_block_update(leaf_block)
-            new_orb_data = j3.orb_data.replace(aos_data=new_aos)
-        else:
-            new_orb_data = j3.orb_data.apply_basis_block_update(leaf_block)
+        new_orb_data = j3.orb_data.apply_basis_block_update(leaf_block)
         return Jastrow_three_body_data(orb_data=new_orb_data, j_matrix=j3.j_matrix)
 
     def accumulate_position_grad(self, grad_jastrow: "Jastrow_data") -> jax.Array:
@@ -5844,17 +5798,7 @@ class Jastrow_data:
             new_j2 = new_j2.replace(structure_data=_strain_structure_data(new_j2.structure_data, F))
         new_j3 = self.jastrow_three_body_data
         if new_j3 is not None:
-            orb = new_j3.orb_data
-            # ``_apply_strain_to_aos`` recurses into AOs_composite_data
-            # children (composite has no structure_data field --- it exposes
-            # the property via children[0]); calling .replace(structure_data=...)
-            # on it raises TypeError. The MOs_data wrapper just delegates
-            # to its inner aos_data leaf.
-            if isinstance(orb, MOs_data):
-                new_orb = orb.replace(aos_data=_apply_strain_to_aos(orb.aos_data, F))
-            else:
-                new_orb = _apply_strain_to_aos(orb, F)
-            new_j3 = new_j3.replace(orb_data=new_orb)
+            new_j3 = new_j3.replace(orb_data=_apply_strain_to_aos(new_j3.orb_data, F))
         new_dtn = self.jastrow_dtn_data
         if new_dtn is not None:
             new_sd = _strain_structure_data(new_dtn.structure_data, F)
@@ -5887,11 +5831,8 @@ class Jastrow_data:
         if grad_jastrow.jastrow_three_body_data is not None:
             grads["j3_matrix"] = grad_jastrow.jastrow_three_body_data.j_matrix
             # AO basis gradients are published through the same leaf protocol
-            # that declares optimizer blocks.  This covers simple GTO leaves
-            # (``j3_basis_*``), parameterless leaves (no blocks), and each GTO
-            # child of a composite (``j3_child<i>_basis_*``).
-            grad_j3_orb = grad_jastrow.jastrow_three_body_data.orb_data
-            grad_j3_aos = grad_j3_orb.aos_data if isinstance(grad_j3_orb, MOs_data) else grad_j3_orb
+            # that declares optimizer blocks (``j3_basis_*``).
+            grad_j3_aos = grad_jastrow.jastrow_three_body_data.orb_data
             for name, values in grad_j3_aos.get_basis_variational_payloads(
                 opt_basis_exp=True,
                 opt_basis_coeff=True,
@@ -6286,110 +6227,6 @@ def _compute_ratio_Jastrow_part_rank1_update(
     else:
         two_body_jastrow_anti_parallel_spins = _two_body_jastrow_exp
         two_body_jastrow_parallel_spins = _two_body_jastrow_exp
-
-    def compute_one_grid_J2(
-        jastrow_2b_param: jax.Array,
-        new_r_up_carts: jax.Array,
-        new_r_dn_carts: jax.Array,
-        old_r_up_carts: jax.Array,
-        old_r_dn_carts: jax.Array,
-    ) -> jax.Array:
-        delta_up = new_r_up_carts - old_r_up_carts
-        delta_dn = new_r_dn_carts - old_r_dn_carts
-        up_moved = jnp.any(delta_up != 0)
-        if num_up == 0:
-            nonzero_dn = jnp.any(delta_dn != 0, axis=1)
-            idx = jnp.argmax(nonzero_dn)
-            up_moved = False
-        elif num_dn == 0:
-            nonzero_up = jnp.any(delta_up != 0, axis=1)
-            idx = jnp.argmax(nonzero_up)
-            up_moved = True
-        else:
-            nonzero_up = jnp.any(delta_up != 0, axis=1)
-            nonzero_dn = jnp.any(delta_dn != 0, axis=1)
-            idx_up = jnp.argmax(nonzero_up)
-            idx_dn = jnp.argmax(nonzero_dn)
-            # jnp.where instead of lax.cond: batched-predicate cond miscompiles
-            # on XLA CPU (jax 0.7.x) inside the vmapped GFMC loops; see the
-            # matching notes on the streaming-advance kernels.
-            idx = jnp.where(up_moved, idx_up, idx_dn)
-
-        def up_case(
-            jastrow_2b_param: jax.Array,
-            new_r_up_carts: jax.Array,
-            new_r_dn_carts: jax.Array,
-            old_r_up_carts: jax.Array,
-            old_r_dn_carts: jax.Array,
-        ) -> jax.Array:
-            new_r_up_carts_extracted = jnp.expand_dims(new_r_up_carts[idx], axis=0)  # shape=(1,3)
-            old_r_up_carts_extracted = jnp.expand_dims(old_r_up_carts[idx], axis=0)  # shape=(1,3)
-            J2_up_up_new = jnp.sum(
-                vmap(two_body_jastrow_parallel_spins, in_axes=(None, None, 0))(
-                    jastrow_2b_param, new_r_up_carts_extracted, new_r_up_carts
-                )
-            )
-            J2_up_up_old = jnp.sum(
-                vmap(two_body_jastrow_parallel_spins, in_axes=(None, None, 0))(
-                    jastrow_2b_param, old_r_up_carts_extracted, old_r_up_carts
-                )
-            )
-            J2_up_dn_new = jnp.sum(
-                vmap(two_body_jastrow_anti_parallel_spins, in_axes=(None, None, 0))(
-                    jastrow_2b_param, new_r_up_carts_extracted, old_r_dn_carts
-                )
-            )
-            J2_up_dn_old = jnp.sum(
-                vmap(two_body_jastrow_anti_parallel_spins, in_axes=(None, None, 0))(
-                    jastrow_2b_param, old_r_up_carts_extracted, old_r_dn_carts
-                )
-            )
-            return jnp.exp(J2_up_dn_new - J2_up_dn_old + J2_up_up_new - J2_up_up_old)
-
-        def dn_case(
-            jastrow_2b_param: jax.Array,
-            new_r_up_carts: jax.Array,
-            new_r_dn_carts: jax.Array,
-            old_r_up_carts: jax.Array,
-            old_r_dn_carts: jax.Array,
-        ) -> jax.Array:
-            new_r_dn_carts_extracted = jnp.expand_dims(new_r_dn_carts[idx], axis=0)  # shape=(1,3)
-            old_r_dn_carts_extracted = jnp.expand_dims(old_r_dn_carts[idx], axis=0)  # shape=(1,3)
-            J2_dn_dn_new = jnp.sum(
-                vmap(two_body_jastrow_parallel_spins, in_axes=(None, None, 0))(
-                    jastrow_2b_param, new_r_dn_carts_extracted, new_r_dn_carts
-                )
-            )
-            J2_dn_dn_old = jnp.sum(
-                vmap(two_body_jastrow_parallel_spins, in_axes=(None, None, 0))(
-                    jastrow_2b_param, old_r_dn_carts_extracted, old_r_dn_carts
-                )
-            )
-            J2_up_dn_new = jnp.sum(
-                vmap(two_body_jastrow_anti_parallel_spins, in_axes=(None, 0, None))(
-                    jastrow_2b_param, old_r_up_carts, new_r_dn_carts_extracted
-                )
-            )
-            J2_up_dn_old = jnp.sum(
-                vmap(two_body_jastrow_anti_parallel_spins, in_axes=(None, 0, None))(
-                    jastrow_2b_param, old_r_up_carts, old_r_dn_carts_extracted
-                )
-            )
-
-            return jnp.exp(J2_up_dn_new - J2_up_dn_old + J2_dn_dn_new - J2_dn_dn_old)
-
-        if num_up == 0:
-            return dn_case(jastrow_2b_param, new_r_up_carts, new_r_dn_carts, old_r_up_carts, old_r_dn_carts)
-        if num_dn == 0:
-            return up_case(jastrow_2b_param, new_r_up_carts, new_r_dn_carts, old_r_up_carts, old_r_dn_carts)
-
-        # jnp.where over both computed branches instead of lax.cond (same
-        # miscompile note as above; a batched cond executed both anyway).
-        return jnp.where(
-            up_moved,
-            up_case(jastrow_2b_param, new_r_up_carts, new_r_dn_carts, old_r_up_carts, old_r_dn_carts),
-            dn_case(jastrow_2b_param, new_r_up_carts, new_r_dn_carts, old_r_up_carts, old_r_dn_carts),
-        )
 
     # J2 part. Projection-scoped meshes carry the log-ratio table and advance
     # it from the accepted one-electron hop; other routes retain the established
@@ -8821,13 +8658,7 @@ def compute_grads_and_laplacian_Jastrow_three_body(
     """
     dtype_jnp = get_dtype_jnp("jastrow_grad_lap")
     orb_data = jastrow_three_body_data.orb_data
-
-    if isinstance(orb_data, MOs_data):
-        compute_orb_vgl = compute_MOs_value_grad_lap
-    elif isinstance(orb_data, (AOs_sphe_gto_data, AOs_cart_gto_data)):
-        compute_orb_vgl = compute_AOs_value_grad_lap
-    else:
-        raise NotImplementedError
+    compute_orb_vgl = compute_AOs_value_grad_lap
 
     # r_*_carts forwarded unchanged to ``compute_orb_vgl``; do not pre-cast
     # (the AO/MO kernels reconstruct ``r - R`` in float64 internally). Single
@@ -8893,9 +8724,7 @@ class Jastrow_three_body_streaming_state:
     after a single-electron move keeps every field consistent with the new
     configuration, with cost ``O(n_ao^2 + n_ao * N_e)`` per step.
 
-    Fields (shapes use ``n_orb`` for the orbital dimension; for MO-based
-    three-body the same ``n_orb`` is used, since orbitals are evaluated by
-    ``compute_MOs`` to dimension ``orb_data._num_orb``):
+    Fields (shapes use ``n_orb`` for the J3 AO dimension ``orb_data._num_orb``):
 
     - ``aos_up`` / ``aos_dn``: ``(n_orb, N_up)`` / ``(n_orb, N_dn)`` orbital values.
     - ``grad_aos_up`` / ``grad_aos_dn``: ``(n_orb, N_up, 3)`` / ``(n_orb, N_dn, 3)``.
@@ -8935,30 +8764,18 @@ class Jastrow_three_body_streaming_state:
 
 
 def _three_body_orb_apis(jastrow_three_body_data: Jastrow_three_body_data) -> _OrbitalApis:
-    """Pick the correct orbital evaluation backends (AO or MO).
+    """Return the J3 AO evaluation backends.
 
-    Returned as a Python tuple so callers can dispatch statically (the
-    orb_data type is JIT-static via the @struct.dataclass). Includes the
-    fused ``(val, gx, gy, gz, lap)`` dispatcher used by the streaming advance
-    hot path so the heavy block (exp / poly / S_l_m) is shared across
-    val/grad/lap.
+    Returned as a Python tuple. Includes the fused ``(val, gx, gy, gz, lap)``
+    dispatcher used by the streaming advance hot path so the heavy block
+    (exp / poly / S_l_m) is shared across val/grad/lap.
     """
-    orb_data = jastrow_three_body_data.orb_data
-    if isinstance(orb_data, MOs_data):
-        return (
-            compute_MOs,
-            compute_MOs_grad,
-            compute_MOs_laplacian,
-            compute_MOs_value_grad_lap,
-        )
-    if isinstance(orb_data, (AOs_sphe_gto_data, AOs_cart_gto_data)):
-        return (
-            compute_AOs,
-            compute_AOs_grad,
-            compute_AOs_laplacian,
-            compute_AOs_value_grad_lap,
-        )
-    raise NotImplementedError(f"Unsupported orb_data type: {type(orb_data)}")
+    return (
+        compute_AOs,
+        compute_AOs_grad,
+        compute_AOs_laplacian,
+        compute_AOs_value_grad_lap,
+    )
 
 
 def _j3_streaming_table_dtype() -> type:
@@ -9613,9 +9430,7 @@ class Jastrow_three_body_ratio_state:
     kernel consumes either via duck-typing (mirrors the
     ``Det_ratio_streaming_state`` / ``Det_streaming_state`` pattern).
 
-    Fields (shapes use ``n_orb`` for the orbital dimension; for MO-based
-    three-body the same ``n_orb`` is used, since orbitals are evaluated by
-    ``compute_MOs`` to dimension ``orb_data._num_orb``):
+    Fields (shapes use ``n_orb`` for the J3 AO dimension ``orb_data._num_orb``):
 
     - ``aos_up`` / ``aos_dn``: ``(n_orb, N_up)`` / ``(n_orb, N_dn)`` orbital values.
     - ``j3_mat_aos_up`` / ``j3_mat_aos_dn``: ``j3_mat @ aos_*`` (shapes match aos_*).

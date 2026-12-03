@@ -111,8 +111,12 @@ _FIXTURE_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "trexio_
 # Coarse grid for the fixture-based tests. build_mpc_data runs the N/2N/4N
 # FFT extrapolation, so the 4N grid is what sets the runtime -- (12,12,12)
 # keeps that at 48^3 and the whole suite in the light tier. Absolute
-# accuracy is not what these tests assert.
+# accuracy is not what these tests assert. An explicit grid must hold the
+# whole cutoff sphere, so the tables on it use _TEST_CUTOFF_HA: 12 points hold
+# the integer frequencies up to 5, which the 5 Ha sphere does not exceed on the
+# lithium (6.63 Bohr) and H2 (11.34 Bohr) cubic cells.
 _TEST_GRID = (12, 12, 12)
+_TEST_CUTOFF_HA = 5.0
 
 
 class _DuckWF:
@@ -338,7 +342,7 @@ class TestKernelInvariants:
     def test_build_mpc_data_fields_are_finite_and_shaped(self):
         """Build MPC data fields are finite and shaped."""
         structure, geminal, _coulomb = _load_fixture()
-        mpc = build_mpc_data(_DuckHam(structure, geminal), grid=_TEST_GRID)
+        mpc = build_mpc_data(_DuckHam(structure, geminal), cutoff_ha=_TEST_CUTOFF_HA, grid=_TEST_GRID)
 
         assert mpc.grid_shape == _TEST_GRID
         assert mpc.v_lr_grid.shape == _TEST_GRID
@@ -360,7 +364,7 @@ class TestKernelInvariants:
         ``V_LR`` interpolation together.
         """
         structure, geminal, _coulomb = _load_fixture()
-        mpc = build_mpc_data(_DuckHam(structure, geminal), grid=_TEST_GRID)
+        mpc = build_mpc_data(_DuckHam(structure, geminal), cutoff_ha=_TEST_CUTOFF_HA, grid=_TEST_GRID)
         r_up, r_dn = _random_electrons(structure, geminal, seed=3)
 
         shift = jnp.asarray(np.asarray(structure.cell, dtype=np.float64)[0])
@@ -386,7 +390,7 @@ class TestKernelInvariants:
 
         results = []
         for seed in (11, 12, 13):
-            mpc = build_mpc_data(ham, grid=_TEST_GRID)
+            mpc = build_mpc_data(ham, cutoff_ha=_TEST_CUTOFF_HA, grid=_TEST_GRID)
             r_up, r_dn = _random_electrons(structure, geminal, seed=seed)
             batched = fn(mpc, r_up[None, ...], r_dn[None, ...])
             results.append(float(np.asarray(batched)[0]))
@@ -397,7 +401,7 @@ class TestKernelInvariants:
     def test_mpc_data_is_a_flat_pytree(self):
         """Only arrays are leaves; nothing unhashable sits in the metadata."""
         structure, geminal, _coulomb = _load_fixture()
-        mpc = build_mpc_data(_DuckHam(structure, geminal), grid=_TEST_GRID)
+        mpc = build_mpc_data(_DuckHam(structure, geminal), cutoff_ha=_TEST_CUTOFF_HA, grid=_TEST_GRID)
         leaves, treedef = jax.tree_util.tree_flatten(mpc)
         assert all(isinstance(x, (jax.Array, np.ndarray)) for x in leaves)
         # Round-tripping requires the metadata to be comparable/hashable.
@@ -552,7 +556,7 @@ class TestCorrection:
         the bound is deliberately loose but far below it.
         """
         structure, geminal, coulomb = _load_fixture()
-        mpc = build_mpc_data(_DuckHam(structure, geminal), grid=_TEST_GRID)
+        mpc = build_mpc_data(_DuckHam(structure, geminal), cutoff_ha=_TEST_CUTOFF_HA, grid=_TEST_GRID)
         r_up, r_dn = _random_electrons(structure, geminal, seed=5)
 
         dV = float(compute_mpc_correction_ee(mpc, coulomb.ewald_data, r_up, r_dn))
@@ -567,7 +571,7 @@ class TestCorrection:
         from jqmc.coulomb_potential import compute_ewald_potential_ee
 
         structure, geminal, coulomb = _load_fixture()
-        mpc = build_mpc_data(_DuckHam(structure, geminal), grid=_TEST_GRID)
+        mpc = build_mpc_data(_DuckHam(structure, geminal), cutoff_ha=_TEST_CUTOFF_HA, grid=_TEST_GRID)
         r_up, r_dn = _random_electrons(structure, geminal, seed=6)
 
         combined = float(compute_mpc_correction_ee(mpc, coulomb.ewald_data, r_up, r_dn))
@@ -599,15 +603,15 @@ class TestCorrection:
         assert d2 < d1, f"not converging in cutoff: increments {d1:.3e} then {d2:.3e} (values {vals})"
 
     @pytest.mark.light
-    @pytest.mark.parametrize("grid_n", [12, 14, 17])
+    @pytest.mark.parametrize("grid_n", [12, 14, 18])
     def test_correction_is_stable_across_grid_sizes(self, grid_n):
         """Nearby grid sizes must give nearly the same correction.
 
         The failure this guards against was grid-size-dependent: the
         frequency sub-sampling broke only for certain N, so a single
-        grid size proves nothing. 12 is even and exact under the old
-        float round-trip, 14 and 17 are not, so the three together
-        would have caught it.
+        grid size proves nothing. 12 is exact under the old float
+        round-trip, 14 and 18 are not, so the three together would have
+        caught it.
 
         The bound is loose because these are genuinely different
         discretisations of the density -- what matters is that no size
@@ -617,8 +621,16 @@ class TestCorrection:
         ham = _DuckHam(structure, geminal)
         r_up, r_dn = _random_electrons(structure, geminal, seed=8)
 
-        ref = float(compute_mpc_correction_ee(build_mpc_data(ham, grid=_TEST_GRID), coulomb.ewald_data, r_up, r_dn))
-        got = float(compute_mpc_correction_ee(build_mpc_data(ham, grid=(grid_n,) * 3), coulomb.ewald_data, r_up, r_dn))
+        ref = float(
+            compute_mpc_correction_ee(
+                build_mpc_data(ham, cutoff_ha=_TEST_CUTOFF_HA, grid=_TEST_GRID), coulomb.ewald_data, r_up, r_dn
+            )
+        )
+        got = float(
+            compute_mpc_correction_ee(
+                build_mpc_data(ham, cutoff_ha=_TEST_CUTOFF_HA, grid=(grid_n,) * 3), coulomb.ewald_data, r_up, r_dn
+            )
+        )
         assert got == pytest.approx(ref, rel=RTOL_MPC_GRID_DISCRETIZATION_STABILITY), (
             f"grid {grid_n}^3 gives {got} against {ref} at {_TEST_GRID} -- "
             "a grid-size-dependent discontinuity, not a discretisation difference"
@@ -653,7 +665,7 @@ class TestSamplerSetup:
         from tests.test_jqmc_kernel._generated_matrix_base import _build_ham_for_cell
 
         ham = _build_ham_for_cell("H2_pbc_ae_cart.h5", False, None, "SD")
-        tables = build_mpc_data(ham, grid=_TEST_GRID)
+        tables = build_mpc_data(ham, cutoff_ha=_TEST_CUTOFF_HA, grid=_TEST_GRID)
         calls = []
 
         def _counting_build(hamiltonian_data, cutoff_ha=MPC_CUTOFF_HA, **kwargs):
@@ -729,6 +741,20 @@ def _former_eager_min_image_r(cell, n_fft, n_max):
             best = jnp.minimum(best, jnp.sum(d * d, axis=-1))
         pieces.append(jnp.sqrt(best))
     return jnp.concatenate(pieces, axis=0).reshape(n1, n2, n3)
+
+
+def _former_eager_min_image_r_chunks(cell, n_fft, n_max):
+    """``_former_eager_min_image_r`` cut into the flat-index chunks that ``jqmc.mpc._min_image_r_chunks`` yields.
+
+    The MPC build reads ``|r|`` chunk by chunk (issue #1073), so this is the
+    seam through which the eager reference sweep replaces the compiled one in
+    a full build.
+    """
+    import jqmc.mpc as mpc_module
+
+    r = _former_eager_min_image_r(cell, n_fft, n_max).reshape(-1)
+    for start in range(0, r.shape[0], mpc_module._MIN_IMAGE_CHUNK):
+        yield r[start : start + mpc_module._MIN_IMAGE_CHUNK]
 
 
 def _assert_same_bits(actual, reference, label):
@@ -901,9 +927,9 @@ class TestSharedSetup:
         import jqmc.mpc as mpc_module
 
         ham = _shared_setup_ham()
-        actual = build_mpc_data(ham, grid=_TEST_GRID)
-        monkeypatch.setattr(mpc_module, "_cell_grid_min_image_r", _former_eager_min_image_r)
-        reference = build_mpc_data(ham, grid=_TEST_GRID)
+        actual = build_mpc_data(ham, cutoff_ha=_TEST_CUTOFF_HA, grid=_TEST_GRID)
+        monkeypatch.setattr(mpc_module, "_min_image_r_chunks", _former_eager_min_image_r_chunks)
+        reference = build_mpc_data(ham, cutoff_ha=_TEST_CUTOFF_HA, grid=_TEST_GRID)
         _assert_close_mpc_data(actual, reference, rtol=RTOL_PYTHON_FP64_LOOSE, atol=ATOL_PYTHON_FP64_LOOSE)
 
     @pytest.mark.light
@@ -917,17 +943,17 @@ class TestSharedSetup:
         import jqmc.mpc as mpc_module
 
         ham = _shared_setup_ham()
-        reference = build_mpc_data(ham, grid=_TEST_GRID)
+        reference = build_mpc_data(ham, cutoff_ha=_TEST_CUTOFF_HA, grid=_TEST_GRID)
 
         channel = []
-        built_on_rank0 = build_mpc_data(ham, grid=_TEST_GRID, comm=_ReplayComm(0, channel))
+        built_on_rank0 = build_mpc_data(ham, cutoff_ha=_TEST_CUTOFF_HA, grid=_TEST_GRID, comm=_ReplayComm(0, channel))
         _assert_same_mpc_data(built_on_rank0, reference)
 
         def _must_not_build(*args, **kwargs):
             raise AssertionError("a non-root rank rebuilt the MPC tables")
 
         monkeypatch.setattr(mpc_module, "_build_mpc_data_local", _must_not_build)
-        received_on_rank1 = build_mpc_data(None, grid=_TEST_GRID, comm=_ReplayComm(1, channel))
+        received_on_rank1 = build_mpc_data(None, cutoff_ha=_TEST_CUTOFF_HA, grid=_TEST_GRID, comm=_ReplayComm(1, channel))
         assert channel == [], "rank 1 did not consume every broadcast"
         _assert_same_mpc_data(received_on_rank1, reference)
 
@@ -949,3 +975,173 @@ class TestSharedSetup:
         with pytest.raises(RuntimeError, match="synthetic rank-0 MPC failure"):
             build_mpc_data(None, comm=_ReplayComm(1, channel))
         assert channel == []
+
+    # -- g_G on the tabulation frequencies (issue #1073) ---------------------
+    #: Cells of the slab-FFT checks: cubic, orthorhombic, skewed (triclinic) and fcc, with their ``n_max``.
+    _G_SLAB_CELLS = {
+        "cubic": (np.diag([6.0, 6.0, 6.0]), 1),
+        "orthorhombic": (np.diag([5.0, 6.0, 7.0]), 1),
+        "triclinic": (np.array([[7.0, 0.0, 0.0], [2.1, 6.0, 0.0], [-1.3, 0.7, 8.2]]), 2),
+        "fcc-si": (np.array([[0.0, 5.08430814, 5.08430814], [5.08430814, 0.0, 5.08430814], [5.08430814, 5.08430814, 0.0]]), 3),
+    }
+    # The 16^3 table grid holds the integer frequencies up to 7; the 15 Ha
+    # sphere does not exceed them on any of these cells (longest axis 8.33 Bohr).
+    _G_SLAB_CUTOFF_HA = 15.0
+
+    @staticmethod
+    def _numpy_whole_grid_g_G(cell, n_fft, target_shape, L, n_max):
+        """Independent whole-grid reference for ``g_G``: numpy only, no production MPC helper.
+
+        Every node of the ``n_fft`` grid at once, minimum image over the whole
+        ``(2 n_max + 1)^3`` image box (no pruning), the Hood ``g`` written out
+        (``y(r) = -r^2 / (2 L^3) + 3 / (2 L)`` inside ``L``, ``1/r`` outside),
+        one ``numpy.fft.fftn`` of the whole grid divided by the node count, and
+        the ``target_shape`` frequencies picked out by their signed integer
+        index -- the formulation the MPC build used before issue #1073.
+        """
+        n_fft = tuple(int(n) for n in n_fft)
+        nodes = np.indices(n_fft).reshape(3, -1).T.astype(np.float64)
+        disp = (nodes / np.asarray(n_fft, dtype=np.float64)) @ cell
+        disp_frac = disp @ np.linalg.inv(cell)
+        disp = (disp_frac - np.rint(disp_frac)) @ cell
+        span = np.arange(-n_max, n_max + 1, dtype=np.float64)
+        images = np.stack(np.meshgrid(span, span, span, indexing="ij"), axis=-1).reshape(-1, 3) @ cell
+        best = np.full(disp.shape[0], np.inf)
+        for image in images:
+            best = np.minimum(best, np.sum((disp + image) ** 2, axis=1))
+        r = np.sqrt(best).reshape(n_fft)
+        g = np.where(r < L, -(r * r) / (2.0 * L**3) + 3.0 / (2.0 * L), 1.0 / np.where(r > 0.0, r, 1.0))
+        g_G = np.real(np.fft.fftn(g)) / g.size
+        picks = [np.rint(np.fft.fftfreq(t) * t).astype(np.int64) % n for t, n in zip(target_shape, n_fft, strict=True)]
+        return g_G[np.ix_(*picks)]
+
+    @classmethod
+    def _numpy_extrapolated_g_G(cls, cell, grid_shape, L, n_max):
+        """Whole-grid reference of ``_extrapolate_g_G``: N/2N/4N levels, Lagrange weights at ``1/N -> 0`` written out.
+
+        Through ``x = 1, 1/2, 1/4`` (units of ``1/N``) the quadratic Lagrange
+        weights at ``x = 0`` are ``1/3, -2, 8/3`` and the line through the two
+        finest points gives ``2 g_4N - g_2N``; the discrepancy is the largest
+        ``|quadratic - linear|`` over all ``N1 N2 N3`` frequencies.
+        """
+        g1, g2, g4 = (
+            cls._numpy_whole_grid_g_G(cell, tuple(f * n for n in grid_shape), grid_shape, L, n_max) for f in (1, 2, 4)
+        )
+        quadratic = g1 / 3.0 - 2.0 * g2 + 8.0 * g4 / 3.0
+        linear = 2.0 * g4 - g2
+        return quadratic, float(np.max(np.abs(quadratic - linear)))
+
+    @pytest.mark.light
+    @pytest.mark.gdd_electron_configuration(
+        mode="not-required", reason="FFT of the Hood g on fixed grid nodes; no electron is placed."
+    )
+    @pytest.mark.parametrize("min_image_chunk", ["production", 2000, 500])
+    @pytest.mark.parametrize("cell_name", ["cubic", "orthorhombic", "triclinic", "fcc-si"])
+    def test_extrapolated_g_G_matches_the_whole_grid_fft_reference(self, cell_name, min_image_chunk, monkeypatch):
+        """``g_G`` built slab by slab on the target frequencies equals the whole-grid FFT sub-sample.
+
+        ``_extrapolate_g_G`` forms only the ``N1 N2 N3`` target frequencies of
+        the N, 2N and 4N grids, x-slab by x-slab. The reference transforms
+        each whole grid with ``numpy.fft.fftn`` and picks the target
+        frequencies (``_numpy_extrapolated_g_G``). The target grid
+        ``(6, 7, 8)`` has odd and even axes; the chunk budget is the production
+        one (one slab per level) or lowered so that the 4N level is cut into
+        one-row (500) or two-row (2000) slabs whose boundaries cross the
+        minimum-image chunks and a last slab is short.
+
+        Verdict: zero rtol, ``ATOL_PYTHON_FP64_TIGHT`` (fp64 ulp at O(1)).
+        ``g`` is bounded by ``3 / (2 L) < 1`` and ``g_G`` is a node average
+        (entries 1e-7..0.36 here), so the summation-order differences of the
+        transforms (2-D then 1-D slab FFT against one 3-D FFT, XLA against
+        numpy) and an ulp in ``|r|`` stay at a couple of ulp of the largest
+        entry (at most 1.1e-16 measured); a wrong frequency, row offset or
+        slab moves entries by the size of ``g_G`` itself. The extrapolation
+        discrepancy, a maximum over all target frequencies, is checked at the
+        same bound.
+        """
+        import jqmc.mpc as mpc_module
+
+        if min_image_chunk != "production":
+            monkeypatch.setattr(mpc_module, "_MIN_IMAGE_CHUNK", min_image_chunk)
+        cell_np, n_max = self._G_SLAB_CELLS[cell_name]
+        grid_shape = (6, 7, 8)
+        L = wigner_seitz_radius(cell_np)
+        actual, actual_discrepancy = mpc_module._extrapolate_g_G(jnp.asarray(cell_np, dtype=jnp.float64), grid_shape, L, n_max)
+        reference, reference_discrepancy = self._numpy_extrapolated_g_G(cell_np, grid_shape, L, n_max)
+        actual = np.asarray(actual)
+        assert actual.shape == reference.shape == grid_shape
+        assert np.all(np.isfinite(actual)) and np.all(np.isfinite(reference))
+        assert np.max(np.abs(reference)) > 0.0 and reference_discrepancy > 0.0
+        np.testing.assert_allclose(actual, reference, rtol=RTOL_PYTHON_FP64_ZERO, atol=ATOL_PYTHON_FP64_TIGHT)
+        np.testing.assert_allclose(
+            actual_discrepancy, reference_discrepancy, rtol=RTOL_PYTHON_FP64_ZERO, atol=ATOL_PYTHON_FP64_TIGHT
+        )
+
+    @staticmethod
+    def _plane_wave_ham(cell):
+        """The plane-wave MPC table fixture of ``_mpc_independent_reference`` on an arbitrary ``cell``.
+
+        Same modes (integer reciprocal-lattice indices), MO coefficients and
+        fractional twist as the fixture; the modes are made Cartesian with
+        ``2 pi m inv(cell)^T`` so they lie on the lattice of ``cell``.
+        """
+        from types import SimpleNamespace
+
+        from jqmc.atomic_orbital import AOs_plane_wave_complex_data
+        from jqmc.determinant import SD_data
+        from jqmc.molecular_orbital import MOs_data
+        from tests._opposite_spin_twist_cases import opposite_twist_partner
+        from tests.test_jqmc_kernel._mpc_independent_reference import (
+            TABLE_FIXTURE_MO_COEFFICIENTS,
+            TABLE_FIXTURE_PW_MODES,
+            TABLE_FIXTURE_TWIST,
+        )
+        from tests.test_jqmc_kernel._noncubic_oracles import build_structure
+
+        structure = build_structure(cell, np.array([[-0.3, 0.0, 0.0], [0.3, 0.0, 0.0]]))
+        g_vectors = 2.0 * np.pi * TABLE_FIXTURE_PW_MODES @ np.linalg.inv(cell).T
+        aos = AOs_plane_wave_complex_data.build(structure, g_vectors, k_point=tuple(TABLE_FIXTURE_TWIST))
+        mos = MOs_data.build(aos_data=aos, mo_coefficients=TABLE_FIXTURE_MO_COEFFICIENTS[None, :])
+        sd = SD_data.build(
+            num_electron_up=1, num_electron_dn=1, mos_up=mos, mos_dn=opposite_twist_partner(mos), time_reversal=False
+        )
+        return SimpleNamespace(structure_data=structure, wavefunction_data=SimpleNamespace(geminal_data=sd))
+
+    @pytest.mark.light
+    @pytest.mark.gdd_electron_configuration(
+        mode="not-required", reason="MPC tables on fixed grid nodes; no electron is placed."
+    )
+    @pytest.mark.parametrize("cell_name", ["cubic", "orthorhombic", "triclinic", "fcc-si"])
+    def test_build_mpc_data_matches_the_whole_grid_g_G_build(self, cell_name, monkeypatch):
+        """Every ``MPC_data`` field equals the build whose ``g_G`` comes from the whole-grid FFT reference.
+
+        The reference build replaces ``_extrapolate_g_G`` by the numpy
+        whole-grid formulation (``_numpy_extrapolated_g_G``); everything else
+        (density, ``h_G``, cutoff mask, ``V_LR`` FFT, B-spline coefficients)
+        is the same production code, so the check isolates the slab FFT of
+        ``g_G``. The 16^3 table grid makes the 4N level a 64^3 grid that the
+        production budget cuts into two slabs (61 rows and a short 3-row
+        slab) crossing a minimum-image chunk boundary.
+
+        Verdict: the central fp64 accumulator bound
+        (``RTOL/ATOL_PYTHON_FP64_LOOSE``), as for the eager-sweep build above:
+        the ulp-level round-off of ``g_G`` passes through the ``V_LR`` FFT and
+        the B-spline solve (at most 3.2e-15 on O(1) tables measured, both
+        precision modes); a misplaced ``g_G`` entry moves the tables far
+        beyond that. ``f_G_discrepancy`` is compared at the same bound.
+        """
+        import jqmc.mpc as mpc_module
+
+        cell_np, _n_max = self._G_SLAB_CELLS[cell_name]
+        ham = self._plane_wave_ham(cell_np)
+        grid = (16, 16, 16)
+        actual = build_mpc_data(ham, cutoff_ha=self._G_SLAB_CUTOFF_HA, grid=grid)
+
+        def _whole_grid_extrapolation(cell, grid_shape, L, n_max):
+            g_G, discrepancy = self._numpy_extrapolated_g_G(np.asarray(cell, dtype=np.float64), grid_shape, L, n_max)
+            return jnp.asarray(g_G, dtype=jnp.float64), discrepancy
+
+        monkeypatch.setattr(mpc_module, "_extrapolate_g_G", _whole_grid_extrapolation)
+        reference = build_mpc_data(ham, cutoff_ha=self._G_SLAB_CUTOFF_HA, grid=grid)
+        assert np.ptp(np.asarray(reference.v_lr_grid)) > 0.0
+        _assert_close_mpc_data(actual, reference, rtol=RTOL_PYTHON_FP64_LOOSE, atol=ATOL_PYTHON_FP64_LOOSE)

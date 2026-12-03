@@ -3,7 +3,7 @@ kind: implementation
 name: Water J123 complete nonlocal ECP mesh route parity
 plain_language: >-
   The committed water_ccecp_ccpvqz.h5 SD/MO spherical-GTO input, with
-  nonzero exp J1/exp J2/MO J3 (PCG64 seed 31), retains every nonlocal
+  nonzero exp J1/exp J2/AO J3 on that GTO basis (PCG64 seed 31), retains every nonlocal
   mesh configuration and contribution when batching replaces scalar
   assembly. One 4-up/4-down electron configuration uses PCG64 seed 0,
   uniform [-1,1] coordinates, without rejection or cond(G) screening.

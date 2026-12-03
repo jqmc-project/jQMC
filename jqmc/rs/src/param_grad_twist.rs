@@ -54,12 +54,11 @@ use numpy::ndarray::{Array2, ArrayView2, Axis};
 use numpy::Complex64;
 
 use crate::complex_det::{
-    grads_and_laplacian_ln_det_complex, j3_grads_lap_complex, ComplexGeminal, ComplexOrb,
+    grads_and_laplacian_ratio_det_complex, j3_grads_lap_complex, ComplexGeminal, ComplexOrb,
 };
-use crate::complex_ecp::compute_ecp_nonlocal_mesh_complex;
 use crate::data::{JastrowData, JastrowOneBodyData, JastrowTwoBodyData};
 use crate::jastrow_factor::compute_grads_and_laplacian_jastrow_part;
-use crate::param_grad::{grad_j1_param, grad_j2_param, j1_param_move_delta};
+use crate::param_grad::j1_param_move_delta;
 use crate::param_grad_dtn::{dtn_kinetic_reduce, DtnMovedOk, DtnOkData};
 use crate::param_grad_el::{j1_field, j2_field};
 
@@ -75,7 +74,7 @@ pub(crate) fn twist_drift(
     r_up: &ArrayView2<f64>,
     r_dn: &ArrayView2<f64>,
 ) -> (Array2<f64>, Array2<f64>) {
-    let (gd_up_c, gd_dn_c, _, _) = grads_and_laplacian_ln_det_complex(gem, r_up, r_dn);
+    let (gd_up_c, gd_dn_c, _, _) = grads_and_laplacian_ratio_det_complex(gem, r_up, r_dn);
     let (gj_up, gj_dn) = twist_gj(Some(jastrow), j3c, j3m, r_up, r_dn);
     let re = |g: &Array2<f64>, gc: &Array2<Complex64>| -> Array2<f64> {
         let mut out = g.clone();
@@ -91,7 +90,7 @@ pub(crate) fn twist_drift(
 
 /// Full complex cotangent drift `gJ + gD`, retained for exact per-walker optimizer
 /// sources. `gJ` is real and is lifted to complex only at this assembly seam.
-fn twist_drift_complex(
+pub(crate) fn twist_drift_complex(
     gem: &ComplexGeminal,
     jastrow: &JastrowData,
     j3c: Option<&ComplexOrb>,
@@ -99,7 +98,7 @@ fn twist_drift_complex(
     r_up: &ArrayView2<f64>,
     r_dn: &ArrayView2<f64>,
 ) -> (Array2<Complex64>, Array2<Complex64>) {
-    let (mut gd_up, mut gd_dn, _, _) = grads_and_laplacian_ln_det_complex(gem, r_up, r_dn);
+    let (mut gd_up, mut gd_dn, _, _) = grads_and_laplacian_ratio_det_complex(gem, r_up, r_dn);
     let (gj_up, gj_dn) = twist_gj(Some(jastrow), j3c, j3m, r_up, r_dn);
     for i in 0..gd_up.nrows() {
         for d in 0..3 {
@@ -268,10 +267,8 @@ pub fn grad_t_dtn_twist(
 ///
 /// J3 is a REAL correlation factor built on `A = Re(orbital)` (jqmc:
 /// `jnp.real(compute_orb(orb_data, r))`), so once `A` is in hand the c-axis reduction is
-/// the SAME basis-free core the real path uses. `ComplexOrb::value` supplies `A` for every
-/// twist J3 leaf: single complex pGTO, MO-wrapped composite pGTO(+)PW / pGTO(+)B-spline,
-/// and the pure complex plane-wave / B-spline leaves. Re is taken AFTER the MO
-/// contraction (`Re(C)Re(AO) != Re(C*AO)`); the gto block is home-cell wrapped, matching
+/// the SAME basis-free core the real path uses. `ComplexOrb::value` supplies `A` for the
+/// pGTO J3 leaf; the gto block is home-cell wrapped, matching
 /// `grad_j3_jmatrix`'s `wrap_electrons` (exact -- `dJ3/dj_matrix` is lattice-shift
 /// invariant -- and required for the ECP mesh points, which roam off the home cell).
 pub fn grad_j3_jmatrix_complex(
@@ -296,27 +293,70 @@ pub fn grad_t_j3_twist(
     r_up: &ArrayView2<f64>,
     r_dn: &ArrayView2<f64>,
 ) -> Array2<f64> {
+    let (a_up, ga_up, la_up) = j3_vgl_re(j3c, r_up);
+    let (a_dn, ga_dn, la_dn) = j3_vgl_re(j3c, r_dn);
+    // Combined drift gJ + Re(gD) (the J3 drift itself is part of gJ via j3c/j3m).
+    let (du, dd) = twist_drift(gem, jastrow, Some(j3c), Some(j3m), r_up, r_dn);
+    j3_jmatrix_kinetic(
+        (&a_up, &ga_up, &la_up),
+        (&a_dn, &ga_dn, &la_dn),
+        &du,
+        &dd,
+        true,
+    )
+}
+
+/// Source form of [`grad_t_j3_twist`]: the complete complex `dT/dj_matrix` of the real
+/// J3 parameter (issue #1421). `dT/dc` is affine in the drift `gJ + gD` with real J3
+/// fields, so the real part is the `gJ + Re(gD)` reduction above and the imaginary part
+/// is the drift-linear term alone, contracted with `Im(gD)`.
+pub fn grad_t_j3_twist_source(
+    gem: &ComplexGeminal,
+    jastrow: &JastrowData,
+    j3c: &ComplexOrb,
+    j3m: &ArrayView2<f64>,
+    r_up: &ArrayView2<f64>,
+    r_dn: &ArrayView2<f64>,
+) -> Array2<Complex64> {
+    let (a_up, ga_up, la_up) = j3_vgl_re(j3c, r_up);
+    let (a_dn, ga_dn, la_dn) = j3_vgl_re(j3c, r_dn);
+    let (du, dd) = twist_drift_complex(gem, jastrow, Some(j3c), Some(j3m), r_up, r_dn);
+    let up = (&a_up, &ga_up, &la_up);
+    let dn = (&a_dn, &ga_dn, &la_dn);
+    let re = j3_jmatrix_kinetic(up, dn, &du.mapv(|z| z.re), &dd.mapv(|z| z.re), true);
+    let im = j3_jmatrix_kinetic(up, dn, &du.mapv(|z| z.im), &dd.mapv(|z| z.im), false);
+    numpy::ndarray::Zip::from(&re)
+        .and(&im)
+        .map_collect(|&a, &b| Complex64::new(a, b))
+}
+
+type J3Vgl = (Array2<f64>, [Array2<f64>; 3], Array2<f64>);
+
+/// Value/grad/laplacian with `Re` LAST (jqmc: `map(jnp.real,
+/// compute_orb_vgl(orb_data, r))`).
+fn j3_vgl_re(j3c: &ComplexOrb, r: &ArrayView2<f64>) -> J3Vgl {
     let re = |m: &Array2<Complex64>| m.mapv(|x| x.re);
-    // ORBITAL-rank value/grad/laplacian with `Re` LAST (jqmc: `map(jnp.real,
-    // compute_orb_vgl(orb_data, r))`). `ComplexOrb::value_grad_lap` covers every J3 leaf --
-    // single complex pGTO, MO-wrapped composite pGTO(+)PW / pGTO(+)B-spline, and the PURE
-    // complex plane-wave / B-spline leaves -- and applies the MO projection before the
-    // projection to Re, since Re(C)Re(AO) != Re(C*AO).
-    let vgl_re = |r: &ArrayView2<f64>| {
-        let (v, g, l) = j3c.value_grad_lap(r);
-        (re(&v), [re(&g[0]), re(&g[1]), re(&g[2])], re(&l))
-    };
-    let (a_up, ga_up, la_up) = vgl_re(r_up);
-    let (a_dn, ga_dn, la_dn) = vgl_re(r_dn);
+    let (v, g, l) = j3c.value_grad_lap(r);
+    (re(&v), [re(&g[0]), re(&g[1]), re(&g[2])], re(&l))
+}
+
+/// `dT/dj_matrix` from the J3 fields and a real drift `(du, dd)`; `with_lap = false`
+/// drops the drift-independent Laplacian term (the imaginary part of the source).
+fn j3_jmatrix_kinetic(
+    up: (&Array2<f64>, &[Array2<f64>; 3], &Array2<f64>),
+    dn: (&Array2<f64>, &[Array2<f64>; 3], &Array2<f64>),
+    du: &Array2<f64>,
+    dd: &Array2<f64>,
+    with_lap: bool,
+) -> Array2<f64> {
+    let (a_up, ga_up, la_up) = up;
+    let (a_dn, ga_dn, la_dn) = dn;
     let orb = a_up.nrows();
     let n_up = a_up.ncols();
     let n_dn = a_dn.ncols();
-
-    // Combined drift gJ + Re(gD) (the J3 drift itself is part of gJ via j3c/j3m).
-    let (du, dd) = twist_drift(gem, jastrow, Some(j3c), Some(j3m), r_up, r_dn);
     // h = -(gJ + gD)
-    let h_up = -&du;
-    let h_dn = -&dd;
+    let h_up = -du;
+    let h_dn = -dd;
     let hga = |h: &Array2<f64>, ga: &[Array2<f64>; 3], n: usize| -> Array2<f64> {
         let mut out = Array2::<f64>::zeros((orb, n));
         for a in 0..orb {
@@ -330,8 +370,8 @@ pub fn grad_t_j3_twist(
         }
         out
     };
-    let hga_up = hga(&h_up, &ga_up, n_up);
-    let hga_dn = hga(&h_dn, &ga_dn, n_dn);
+    let hga_up = hga(&h_up, ga_up, n_up);
+    let hga_dn = hga(&h_dn, ga_dn, n_dn);
 
     let s_up = a_up.sum_axis(Axis(1));
     let s_dn = a_dn.sum_axis(Axis(1));
@@ -360,9 +400,13 @@ pub fn grad_t_j3_twist(
         }
         uu + dd + ud
     };
-    let m_grad = block(&hga_up, &hga_dn) - 0.5 * block(&la_up, &la_dn);
     let mut j1col = hga_up.sum_axis(Axis(1)) + hga_dn.sum_axis(Axis(1));
-    j1col = j1col - 0.5 * (la_up.sum_axis(Axis(1)) + la_dn.sum_axis(Axis(1)));
+    let m_grad = if with_lap {
+        j1col = j1col - 0.5 * (la_up.sum_axis(Axis(1)) + la_dn.sum_axis(Axis(1)));
+        block(&hga_up, &hga_dn) - 0.5 * block(la_up, la_dn)
+    } else {
+        block(&hga_up, &hga_dn)
+    };
 
     let mut out = Array2::<f64>::zeros((orb, orb + 1));
     out.slice_mut(numpy::ndarray::s![.., 0..orb])
@@ -398,13 +442,11 @@ fn moved(base: &ArrayView2<f64>, idx: usize, pos: [f64; 3]) -> Array2<f64> {
 /// The per-candidate complex ECP mesh `(is_up, i, new_pos, det_amp, jr)` shared by every
 /// twist parameter-gradient kernel.
 ///
-/// Production rides the SAME rank-1 determinant / incremental-Jastrow candidate mesh
+/// This rides the SAME rank-1 determinant / incremental-Jastrow candidate mesh
 /// the native complex e_L uses (`gfmc::compute_ecp_nonlocal_mesh_complex_fast` over a
 /// one-shot `MeshFastStateC`): every candidate is a single-electron move from one base,
-/// so a full complex geminal LU plus a full Jastrow value per candidate (the reference
-/// mesh, O(N^3 + N^2 + N orb n_img) per candidate) is pure redundancy. The reference
-/// mesh stays the fallback for a `mesh_fast_state_complex` gate miss and the oracle
-/// under the test-only `JQMC_ECP_PARAM_FORCE_REFERENCE` hook.
+/// so a full complex geminal LU plus a full Jastrow value per candidate would be pure
+/// redundancy.
 #[allow(clippy::too_many_arguments)]
 fn twist_param_mesh(
     gem: &ComplexGeminal,
@@ -425,61 +467,35 @@ fn twist_param_mesh(
     nmax: i32,
 ) -> Vec<(bool, usize, [f64; 3], Complex64, f64)> {
     let rt = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-    if !crate::gfmc::ecp_param_force_reference() {
-        if let Some(mut st) = crate::timed!(
-            "pd_twist.ecp_fast_state",
-            crate::gfmc::mesh_fast_state_complex(gem, jastrow, j3c, j3m, r_up, r_dn)
-        ) {
-            st.enable_candidate_tables();
-            crate::gfmc::record_ecp_param_mesh(None);
-            return crate::timed!(
-                "pd_twist.ecp_fast_mesh",
-                crate::gfmc::compute_ecp_nonlocal_mesh_complex_fast(
-                    gem,
-                    jastrow,
-                    j3c,
-                    j3m,
-                    r_up,
-                    r_dn,
-                    positions,
-                    nucleus_index,
-                    ang_mom,
-                    exponents,
-                    coefficients,
-                    powers,
-                    weights,
-                    grid_points,
-                    &rt,
-                    NN_DEFAULT,
-                    cell.map(|c| (c, nmax)),
-                    &st,
-                )
-            );
-        }
-    }
-    let cands = compute_ecp_nonlocal_mesh_complex(
-        gem,
-        jastrow,
-        j3c,
-        j3m,
-        r_up,
-        r_dn,
-        positions,
-        nucleus_index,
-        ang_mom,
-        exponents,
-        coefficients,
-        powers,
-        weights,
-        grid_points,
-        &rt,
-        NN_DEFAULT,
-        cell,
-        nmax,
-        None,
+    let mut st = crate::timed!(
+        "pd_twist.ecp_fast_state",
+        crate::gfmc::mesh_fast_state_complex(gem, jastrow, j3c, j3m, r_up, r_dn)
     );
-    crate::gfmc::record_ecp_param_mesh(Some(cands.len()));
-    cands
+    st.enable_candidate_tables();
+    crate::gfmc::record_ecp_param_mesh();
+    crate::timed!(
+        "pd_twist.ecp_fast_mesh",
+        crate::gfmc::compute_ecp_nonlocal_mesh_complex_fast(
+            gem,
+            jastrow,
+            j3c,
+            j3m,
+            r_up,
+            r_dn,
+            positions,
+            nucleus_index,
+            ang_mom,
+            exponents,
+            coefficients,
+            powers,
+            weights,
+            grid_points,
+            &rt,
+            NN_DEFAULT,
+            cell.map(|c| (c, nmax)),
+            &st,
+        )
+    )
 }
 
 /// Complex ECP mesh (per-candidate `(is_up, i, new_pos, Re(v_grid))`) plus `Re(sumV)`.
@@ -528,32 +544,6 @@ fn one_move_mesh_re(
         out.push((is_up, i, pos, vg));
     }
     (out, sum_v)
-}
-
-/// Exact complex ECP derivative for a scalar real Jastrow `O_k`.
-fn ecp_reduce_scalar_complex<F>(
-    mesh: &[crate::gfmc::MeshCandidateC],
-    sum_v: Complex64,
-    r_up: &ArrayView2<f64>,
-    r_dn: &ArrayView2<f64>,
-    ok: F,
-) -> Complex64
-where
-    F: Fn(&ArrayView2<f64>, &ArrayView2<f64>) -> f64,
-{
-    let ok_base = ok(r_up, r_dn);
-    let mut acc = Complex64::new(0.0, 0.0);
-    for &(is_up, i, pos, vg) in mesh {
-        let o = if is_up {
-            let m = moved(r_up, i, pos);
-            ok(&m.view(), r_dn)
-        } else {
-            let m = moved(r_dn, i, pos);
-            ok(r_up, &m.view())
-        };
-        acc += vg * o;
-    }
-    acc - sum_v * ok_base
 }
 
 /// AGPn `dV_ecp_nl/d(lambda_diag, lambda_unpaired)` at a twist -- the natural-orbital
@@ -659,7 +649,7 @@ pub fn grad_ecp_j1_twist(
     cell: Option<&ArrayView2<f64>>,
     nmax: i32,
 ) -> Complex64 {
-    let (mesh, sum_v) = one_move_mesh_cplx(
+    let (mesh, _) = one_move_mesh_cplx(
         gem,
         jastrow,
         j3c,
@@ -677,13 +667,7 @@ pub fn grad_ecp_j1_twist(
         cell,
         nmax,
     );
-    if crate::gfmc::ecp_param_force_reference() {
-        crate::gfmc::record_ecp_param_ok(Some(mesh.len() + 1));
-        return ecp_reduce_scalar_complex(&mesh, sum_v, r_up, r_dn, |ru, rd| {
-            grad_j1_param(j1, ru, rd)
-        });
-    }
-    crate::gfmc::record_ecp_param_ok(None);
+    crate::gfmc::record_ecp_param_ok();
     mesh.iter()
         .fold(Complex64::new(0.0, 0.0), |acc, &(is_up, i, pos, vg)| {
             acc + vg * j1_param_move_delta(j1, r_up, r_dn, is_up, i, pos)
@@ -711,7 +695,7 @@ pub fn grad_ecp_j2_twist(
     cell: Option<&ArrayView2<f64>>,
     nmax: i32,
 ) -> Complex64 {
-    let (mesh, sum_v) = one_move_mesh_cplx(
+    let (mesh, _) = one_move_mesh_cplx(
         gem,
         jastrow,
         j3c,
@@ -729,13 +713,7 @@ pub fn grad_ecp_j2_twist(
         cell,
         nmax,
     );
-    if crate::gfmc::ecp_param_force_reference() {
-        crate::gfmc::record_ecp_param_ok(Some(mesh.len() + 1));
-        return ecp_reduce_scalar_complex(&mesh, sum_v, r_up, r_dn, |ru, rd| {
-            grad_j2_param(j2, ru, rd)
-        });
-    }
-    crate::gfmc::record_ecp_param_ok(None);
+    crate::gfmc::record_ecp_param_ok();
     crate::timed!(
         "pd_twist.ecp_j2_reduce",
         crate::param_grad_ecp::mesh_reduce_j2_incremental(j2, r_up, r_dn, mesh.iter().copied())
@@ -965,7 +943,7 @@ pub fn grad_ecp_j3_twist(
     cell: Option<&ArrayView2<f64>>,
     nmax: i32,
 ) -> Array2<f64> {
-    let (mesh, sum_v) = one_move_mesh_re(
+    let (mesh, _) = one_move_mesh_re(
         gem,
         jastrow,
         Some(j3c),
@@ -983,38 +961,84 @@ pub fn grad_ecp_j3_twist(
         cell,
         nmax,
     );
-    if !crate::gfmc::ecp_param_force_reference() {
-        crate::gfmc::record_ecp_param_ok(None);
-        // `A = Re(orbital)` exactly as `grad_j3_jmatrix_complex` (ComplexOrb wraps and
-        // restores the Bloch phase per column, so a candidate column equals the moved
-        // electron's column), then the exact linear one-column increment.
-        let re = |r: &ArrayView2<f64>| j3c.value(r).mapv(|x| x.re);
-        let a_up = re(r_up);
-        let a_dn = re(r_dn);
-        let pts = crate::param_grad::mesh_positions(mesh.iter().map(|m| m.2));
-        let a_cand = re(&pts.view());
-        let moves: Vec<(bool, usize, f64)> = mesh.iter().map(|m| (m.0, m.1, m.3)).collect();
+    crate::gfmc::record_ecp_param_ok();
+    // `A = Re(orbital)` exactly as `grad_j3_jmatrix_complex` (ComplexOrb wraps and
+    // restores the Bloch phase per column, so a candidate column equals the moved
+    // electron's column), then the exact linear one-column increment.
+    let re = |r: &ArrayView2<f64>| j3c.value(r).mapv(|x| x.re);
+    let a_up = re(r_up);
+    let a_dn = re(r_dn);
+    let pts = crate::param_grad::mesh_positions(mesh.iter().map(|m| m.2));
+    let a_cand = re(&pts.view());
+    let moves: Vec<(bool, usize, f64)> = mesh.iter().map(|m| (m.0, m.1, m.3)).collect();
+    let (d_up, d_dn) = crate::param_grad::j3_mesh_column_changes(&a_up, &a_dn, &a_cand, &moves);
+    crate::timed!(
+        "pd_twist.ecp_j3_increment",
+        crate::param_grad::j3_jmatrix_mesh_increment(&a_up, &a_dn, &d_up, &d_dn)
+    )
+}
+
+/// Source form of [`grad_ecp_j3_twist`] (issue #1421): `O_k = dJ3/dj_matrix` is real
+/// and the reduction is linear in the mesh weights, so the complex weights
+/// `det_amp * jr` are kept and the real and imaginary weight parts are reduced with the
+/// same `O_k` columns: `Sum_g W_g O_k(r'_g) - (Sum_g W_g) O_k(r)`, complex.
+#[allow(clippy::too_many_arguments)]
+pub fn grad_ecp_j3_twist_source(
+    gem: &ComplexGeminal,
+    jastrow: &JastrowData,
+    j3c: &ComplexOrb,
+    j3m: &ArrayView2<f64>,
+    r_up: &ArrayView2<f64>,
+    r_dn: &ArrayView2<f64>,
+    positions: &ArrayView2<f64>,
+    nucleus_index: &[i64],
+    ang_mom: &[i64],
+    exponents: &[f64],
+    coefficients: &[f64],
+    powers: &[f64],
+    weights: &[f64],
+    grid_points: &ArrayView2<f64>,
+    cell: Option<&ArrayView2<f64>>,
+    nmax: i32,
+) -> Array2<Complex64> {
+    let (mesh, _) = one_move_mesh_cplx(
+        gem,
+        jastrow,
+        Some(j3c),
+        Some(j3m),
+        r_up,
+        r_dn,
+        positions,
+        nucleus_index,
+        ang_mom,
+        exponents,
+        coefficients,
+        powers,
+        weights,
+        grid_points,
+        cell,
+        nmax,
+    );
+    let to_c = |re: Array2<f64>, im: Array2<f64>| {
+        numpy::ndarray::Zip::from(&re)
+            .and(&im)
+            .map_collect(|&a, &b| Complex64::new(a, b))
+    };
+    crate::gfmc::record_ecp_param_ok();
+    let re = |r: &ArrayView2<f64>| j3c.value(r).mapv(|x| x.re);
+    let a_up = re(r_up);
+    let a_dn = re(r_dn);
+    let pts = crate::param_grad::mesh_positions(mesh.iter().map(|m| m.2));
+    let a_cand = re(&pts.view());
+    let part = |w: &dyn Fn(Complex64) -> f64| {
+        let moves: Vec<(bool, usize, f64)> = mesh.iter().map(|m| (m.0, m.1, w(m.3))).collect();
         let (d_up, d_dn) = crate::param_grad::j3_mesh_column_changes(&a_up, &a_dn, &a_cand, &moves);
-        return crate::timed!(
-            "pd_twist.ecp_j3_increment",
-            crate::param_grad::j3_jmatrix_mesh_increment(&a_up, &a_dn, &d_up, &d_dn)
-        );
-    }
-    crate::gfmc::record_ecp_param_ok(Some(mesh.len() + 1));
-    let ok = |ru: &ArrayView2<f64>, rd: &ArrayView2<f64>| grad_j3_jmatrix_complex(j3c, ru, rd);
-    let base = ok(r_up, r_dn);
-    let mut acc = Array2::<f64>::zeros(base.dim());
-    for &(is_up, i, pos, vg) in &mesh {
-        let o = if is_up {
-            let m = moved(r_up, i, pos);
-            ok(&m.view(), r_dn)
-        } else {
-            let m = moved(r_dn, i, pos);
-            ok(r_up, &m.view())
-        };
-        acc += &(o * vg);
-    }
-    acc - &(base * sum_v)
+        crate::param_grad::j3_jmatrix_mesh_increment(&a_up, &a_dn, &d_up, &d_dn)
+    };
+    crate::timed!(
+        "pd_twist.ecp_j3_increment",
+        to_c(part(&|z| z.re), part(&|z| z.im))
+    )
 }
 
 /// `dV_ecp_nl/d(J3 radial.{exp,coeff})` at a twist.  The J3 radial O_k is
@@ -1066,6 +1090,78 @@ pub fn grad_ecp_j3_radial_twist(
     let base = ok(r_up, r_dn);
     let mut out = (vec![0.0; base.0.len()], vec![0.0; base.1.len()]);
     let axpy = |dst: &mut (Vec<f64>, Vec<f64>), src: &(Vec<f64>, Vec<f64>), scale: f64| {
+        for (d, v) in dst.0.iter_mut().zip(src.0.iter()) {
+            *d += scale * v;
+        }
+        for (d, v) in dst.1.iter_mut().zip(src.1.iter()) {
+            *d += scale * v;
+        }
+    };
+    for &(is_up, i, pos, vg) in &mesh {
+        let moved_ok = if is_up {
+            let moved_up = moved(r_up, i, pos);
+            ok(&moved_up.view(), r_dn)
+        } else {
+            let moved_dn = moved(r_dn, i, pos);
+            ok(r_up, &moved_dn.view())
+        };
+        axpy(&mut out, &moved_ok, vg);
+    }
+    axpy(&mut out, &base, -sum_v);
+    out
+}
+
+/// Source form of [`grad_ecp_j3_radial_twist`] (issue #1421): the real radial `O_k`
+/// is paired with the complex mesh weights, real and imaginary parts reduced with the
+/// same per-candidate `O_k`. Returns complex `(d/d exponents, d/d coefficients)`.
+#[allow(clippy::too_many_arguments)]
+pub fn grad_ecp_j3_radial_twist_source(
+    gem: &ComplexGeminal,
+    jastrow: &JastrowData,
+    j3c: &ComplexOrb,
+    j3m: &ArrayView2<f64>,
+    a2s: &[usize],
+    n_shell: usize,
+    r_up: &ArrayView2<f64>,
+    r_dn: &ArrayView2<f64>,
+    positions: &ArrayView2<f64>,
+    nucleus_index: &[i64],
+    ang_mom: &[i64],
+    exponents: &[f64],
+    coefficients: &[f64],
+    powers: &[f64],
+    weights: &[f64],
+    grid_points: &ArrayView2<f64>,
+    cell: Option<&ArrayView2<f64>>,
+    nmax: i32,
+) -> (Vec<Complex64>, Vec<Complex64>) {
+    let (mesh, sum_v) = one_move_mesh_cplx(
+        gem,
+        jastrow,
+        Some(j3c),
+        Some(j3m),
+        r_up,
+        r_dn,
+        positions,
+        nucleus_index,
+        ang_mom,
+        exponents,
+        coefficients,
+        powers,
+        weights,
+        grid_points,
+        cell,
+        nmax,
+    );
+    let ok = |ru: &ArrayView2<f64>, rd: &ArrayView2<f64>| {
+        crate::param_grad_basis::grad_j3_radial_complex(j3c, j3m, a2s, n_shell, ru, rd)
+    };
+    let base = ok(r_up, r_dn);
+    let zero = Complex64::new(0.0, 0.0);
+    let mut out = (vec![zero; base.0.len()], vec![zero; base.1.len()]);
+    let axpy = |dst: &mut (Vec<Complex64>, Vec<Complex64>),
+                src: &(Vec<f64>, Vec<f64>),
+                scale: Complex64| {
         for (d, v) in dst.0.iter_mut().zip(src.0.iter()) {
             *d += scale * v;
         }

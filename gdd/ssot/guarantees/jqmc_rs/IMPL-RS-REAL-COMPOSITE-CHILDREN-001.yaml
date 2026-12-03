@@ -1,0 +1,72 @@
+id: IMPL-RS-REAL-COMPOSITE-CHILDREN-001
+kind: implementation
+name: Native real orbitals preserve every child of an AO composite
+plain_language: >-
+  Real molecular and Gamma-periodic orbitals whose AO basis is a raw leaf or contains
+  any ordered combination of GTO, pGTO, plane-wave and B-spline children are parsed
+  as an ordered child list by the native backend. Native observables, GFMC measurements,
+  and the production MCMC, GFMC_n and GFMC_t drivers use every child and agree with
+  their XLA references in full precision.
+verdict_methods: [VM-IMPL-BACKEND-PARITY-001]
+required_evidence:
+- verdict_method: VM-IMPL-BACKEND-PARITY-001
+  nodes:
+  - pytest_node: tests/test_rs_kernel/test_composite_children.py::test_composite_observables_match_xla
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {shape: mol_gto_gto}
+    - {shape: mol_cart_sphe}
+    - {shape: gamma_pgto_pgto}
+    - {shape: gamma_pw_bspline}
+    - {shape: gamma_pw_pw}
+    - {shape: gamma_bspline_bspline}
+    - {shape: gamma_bspline_pgto_pw}
+    - {shape: gamma_raw_pw}
+    - {shape: gamma_raw_pgto_pw}
+  - pytest_node: tests/test_rs_kernel/test_composite_children.py::test_composite_driver_runs
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {shape: mol_gto_gto, driver: MCMC}
+    - {shape: mol_gto_gto, driver: GFMC_n}
+    - {shape: mol_gto_gto, driver: GFMC_t}
+    - {shape: mol_cart_sphe, driver: MCMC}
+    - {shape: mol_cart_sphe, driver: GFMC_n}
+    - {shape: mol_cart_sphe, driver: GFMC_t}
+    - {shape: gamma_pgto_pgto, driver: MCMC}
+    - {shape: gamma_pgto_pgto, driver: GFMC_n}
+    - {shape: gamma_pgto_pgto, driver: GFMC_t}
+    - {shape: gamma_pw_bspline, driver: MCMC}
+    - {shape: gamma_pw_bspline, driver: GFMC_n}
+    - {shape: gamma_pw_bspline, driver: GFMC_t}
+    - {shape: gamma_pw_pw, driver: MCMC}
+    - {shape: gamma_pw_pw, driver: GFMC_n}
+    - {shape: gamma_pw_pw, driver: GFMC_t}
+    - {shape: gamma_bspline_bspline, driver: MCMC}
+    - {shape: gamma_bspline_bspline, driver: GFMC_n}
+    - {shape: gamma_bspline_bspline, driver: GFMC_t}
+    - {shape: gamma_bspline_pgto_pw, driver: MCMC}
+    - {shape: gamma_bspline_pgto_pw, driver: GFMC_n}
+    - {shape: gamma_bspline_pgto_pw, driver: GFMC_t}
+    - {shape: gamma_raw_pw, driver: MCMC}
+    - {shape: gamma_raw_pw, driver: GFMC_n}
+    - {shape: gamma_raw_pw, driver: GFMC_t}
+    - {shape: gamma_raw_pgto_pw, driver: MCMC}
+    - {shape: gamma_raw_pgto_pw, driver: GFMC_n}
+    - {shape: gamma_raw_pgto_pw, driver: GFMC_t}
+  - pytest_node: tests/test_rs_kernel/test_composite_children.py::test_composite_gfmc_measurement_matches_xla
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {shape: mol_gto_gto}
+    - {shape: mol_cart_sphe}
+    - {shape: gamma_pgto_pgto}
+    - {shape: gamma_pw_bspline}
+    - {shape: gamma_pw_pw}
+    - {shape: gamma_bspline_bspline}
+    - {shape: gamma_bspline_pgto_pw}
+    - {shape: gamma_raw_pw}
+    - {shape: gamma_raw_pgto_pw}
+  - pytest_node: tests/test_rs_kernel/test_composite_children.py::test_gfmc_position_derivatives_match_xla
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {shape: gamma_pgto_pgto}
+    - {shape: gamma_raw_pw}

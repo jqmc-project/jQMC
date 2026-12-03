@@ -382,6 +382,21 @@ def load_qe_lsda(xml_path: str) -> bool:
     return el is not None and (el.text or "").strip().lower() == "true"
 
 
+def load_qe_tot_magnetization(xml_path: str) -> float | None:
+    """The fixed total magnetization ``input/bands/tot_magnetization`` of the run, or ``None``.
+
+    QE writes the element only when the input fixed ``tot_magnetization``
+    (``N_up - N_dn`` per cell). It fixes the spin populations of an LSDA
+    run; without it a smeared LSDA run lets the populations relax to
+    non-integer values.
+    """
+    root = ET.parse(xml_path).getroot()
+    element = root.find("input/bands/tot_magnetization")
+    if element is None or not (element.text or "").strip():
+        return None
+    return float(element.text)
+
+
 def load_qe_noncollinear(xml_path: str) -> bool:
     """Whether the QE run is noncollinear or spin-orbit (two-component spinors).
 

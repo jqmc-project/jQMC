@@ -51,6 +51,7 @@ import pytest
 from jqmc._setting import ATOL_PYTHON_FP64_BZ_MEAN, ATOL_PYTHON_FP64_TIGHT
 from jqmc._twist_average import TwistAverageEnergy, TwistAverageMPC, TwistAverageResult
 from jqmc.coulomb_potential import Coulomb_potential_data
+from jqmc.jastrow_factor import Jastrow_data
 
 
 pytestmark = [pytest.mark.light, pytest.mark.with_chdir]
@@ -100,8 +101,8 @@ class _InterComm:
         self._remote = [
             np.array([0.0, _PER_TWIST["E"][1]]),
             np.array([0.0, _PER_TWIST["E_std"][1]]),
-            # ``per_twist_stopped``: the remote twist also completed its steps.
-            np.zeros(2, dtype=np.int64),
+            # ``per_twist_stopped`` (steps + 1 and stop reason per twist): the remote twist also completed its steps.
+            np.zeros((2, 2), dtype=np.int64),
             np.array([0.0, _PER_TWIST["dE"][1]]),
             np.array([0.0, _PER_TWIST["dE_std"][1]]),
             np.array([0.0, _PER_TWIST["E_mpc"][1]]),
@@ -127,6 +128,12 @@ class _WorldComm:
     def Get_size(self):
         return 2
 
+    def Barrier(self):
+        pass
+
+    def allgather(self, value):
+        return [value]
+
     def bcast(self, value, root=0):
         assert root == 0
         return value
@@ -140,7 +147,20 @@ class _FakeSampler:
         self.kwargs = kwargs
         self.__class__.instances.append(self)
 
-    def run(self, num_mcmc_steps, max_time=float("inf")):
+    def _restart_size_terms(self):
+        return (0, 0, 0)
+
+    def _set_job_restart_size_terms(self, terms):
+        self.job_restart_size_terms = tuple(terms)
+
+    def run(
+        self,
+        num_mcmc_steps,
+        max_time=float("inf"),
+        num_mcmc_warmup_steps=None,
+        num_mcmc_bin_blocks=None,
+        _manage_external_control=True,
+    ):
         self.num_mcmc_steps = num_mcmc_steps
         self.max_time = max_time
         # A completed MCMC run: the driver reads ``MCMC.mcmc_counter``.
@@ -163,7 +183,7 @@ class _FakeGFMC(_FakeSampler):
     absent here: a driver that read it would fail instead of passing.
     """
 
-    def run(self, num_mcmc_steps, max_time=float("inf")):
+    def run(self, num_mcmc_steps, max_time=float("inf"), *, _manage_external_control=True):
         self.num_mcmc_steps = num_mcmc_steps
         self.max_time = max_time
         self._mcmc_counter = num_mcmc_steps
@@ -230,7 +250,7 @@ def test_mpc_bz_aggregate_uses_unequal_weights_and_joint_per_twist_errors(monkey
     assert inter.calls == 7
     # The local twist completed, so its ``per_twist_stopped`` operand is an all-zero count vector.
     assert inter.sent[2].dtype == np.int64
-    np.testing.assert_array_equal(inter.sent[2], np.zeros(2, dtype=np.int64))
+    np.testing.assert_array_equal(inter.sent[2], np.zeros((2, 2), dtype=np.int64))
     assert result.mpc is not None
     assert result.mpc.cutoff == pytest.approx(_MPC_CUTOFF, abs=ATOL_PYTHON_FP64_TIGHT)
     np.testing.assert_array_equal(result.mpc.per_twist_correction, _PER_TWIST["dE"])
@@ -306,6 +326,9 @@ def test_mpc_resume_rehydrates_all_per_twist_summaries_without_resampling(monkey
         "mpc_cutoff": _MPC_CUTOFF,
     }
     monkeypatch.setattr(checkpoint, "is_twist_complete", lambda *args, **kwargs: True)
+    # The kept file of the complete twist: its array bytes count toward the size of the job.
+    with h5py.File(checkpoint.twist_checkpoint_path(str(tmp_path), 0), "w") as kept_file:
+        kept_file.create_dataset("kept", data=np.zeros(3))
     monkeypatch.setattr(checkpoint, "load_twist_checkpoint_summary", lambda *args, **kwargs: summary)
     monkeypatch.setattr(checkpoint, "twist_identity_digest", lambda ham: "digest")
 
@@ -323,6 +346,8 @@ def test_mpc_resume_rehydrates_all_per_twist_summaries_without_resampling(monkey
         checkpoint_dir=str(tmp_path),
         resume=True,
     )
+    # The shared-state file counts as the bytes a save of the twist's Jastrow writes.
+    common["hamiltonian_list"][0].wavefunction_data.jastrow_data = Jastrow_data()
     if route == "mcmc":
         import jqmc.jqmc_mcmc as mcmc_module
 
@@ -519,7 +544,7 @@ def test_shared_cli_mpc_collector_forwards_the_requested_gfmc_warmup():
     # Pin the three single-twist CLI call sites as well: VMC uses its MCMC
     # locals, while both LRDMC branches must supply their GFMC locals.  This
     # guards against a NameError or wrong routing at these call sites.
-    tree = ast.parse(inspect.getsource(cli._cli))
+    tree = ast.parse(inspect.getsource(cli._run_cli))
     validation_calls = [
         node
         for node in ast.walk(tree)

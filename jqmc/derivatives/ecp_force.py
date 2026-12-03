@@ -66,7 +66,12 @@ from jqmc.coulomb_potential import (
     octahedron_sym_mesh_Nv18,
     tetrahedron_sym_mesh_Nv4,
 )
-from jqmc.determinant import AGP_data, AGPn_data, SD_data, compute_det_geminal_all_elements
+from jqmc.determinant import (
+    AGP_data,
+    AGPn_data,
+    SD_data,
+    compute_det_ratio_geminal_all_elements,
+)
 from jqmc.jastrow_factor import Jastrow_data, _compute_ratio_Jastrow_part_split_spin, compute_Jastrow_part_ratio_zone
 from jqmc.hamiltonians import Hamiltonian_data
 from jqmc.structure import _get_min_dist_rel_R_cart_jnp
@@ -255,8 +260,6 @@ def _ecp_nl_common(
     all_e = jnp.concatenate([r_up, r_dn], 0)  # (Ne,3)
     eidx = jnp.arange(Ne)
 
-    det_den = compute_det_geminal_all_elements(gd, r_up, r_dn)
-
     def _rel_ei(rc: jax.Array, i: jax.Array) -> jax.Array:
         return _get_min_dist_rel_R_cart_jnp(structure_data=sd, r_cart=rc, i_atom=i, dtype=jnp.float64)
 
@@ -318,12 +321,12 @@ def _ecp_nl_common(
         jas_ratio = None  # fast path: the Jastrow factor is exp(mesh_state["dJ"])
     else:
         # One base inverse for the streamed mesh and every base field its
-        # callers difference against it: the value-only table of ``det_den`` /
-        # ``det_xp`` (``one_move_mesh.ratio_table_geminal_inv``).  A supplied
+        # callers difference against it: the value-only table of the mesh
+        # determinant ratios (``one_move_mesh.ratio_table_geminal_inv``).  A supplied
         # running inverse is unchanged.
         geminal_inv = one_move_mesh.ratio_table_geminal_inv(gd, r_up, r_dn, geminal_inv)
-        det_xp = _mesh_map(
-            lambda ru, rd: compute_det_geminal_all_elements(gd, ru, rd),
+        det_ratio = _mesh_map(
+            lambda ru, rd: compute_det_ratio_geminal_all_elements(gd, r_up, r_dn, ru, rd),
             (RU, RD),
         )
         # Jastrow ratio exp(J(R') - J(R)) in the fp64 jastrow_ratio zone (issue #765): the same
@@ -338,7 +341,7 @@ def _ecp_nl_common(
             new_r_up_shifted=RU[: n_up * Nv],
             new_r_dn_shifted=RD[n_up * Nv :],
         ).reshape(Ne, Nv)
-        ratio = (det_xp / det_den).reshape(Ne, Nv) * jas_ratio  # (Ne,Nv)
+        ratio = det_ratio.reshape(Ne, Nv) * jas_ratio  # (Ne,Nv)
         # Per-config displaced geminal inverse via EXACT rank-1 Sherman-Morrison off the base (threaded)
         # inverse -- the ECP move is a rank-1 row/column update of G, so no fresh SVD-pinv per config.
         # Threading it into the streamed drift ``_O_drift`` (-> _det_grad_field) keeps the streamed
@@ -498,12 +501,28 @@ def _whole_value_jastrow_ratio(c: _EcpCommon, ru0: jax.Array, rd0: jax.Array) ->
     return jnp.real(jnp.exp(J_xp - J_den).reshape(c["Ne"], c["ratio"].shape[1]))
 
 
+def _whole_det_ratio(c: _EcpCommon, ru0: jax.Array, rd0: jax.Array) -> jax.Array:
+    """``det(G'_g) / det(G)`` (Ne, Nv, HOLOMORPHIC) from whole determinants at the base and at
+    every mesh configuration of :func:`_ecp_nl_common`.
+
+    The streamed route's determinant ratio, and the definition the differentiable verification
+    value :func:`_dltmove_delta` is built on (on every route).
+    """
+    gd = c["gd"]
+    det_ratio = _mesh_map(
+        lambda ru, rd: compute_det_ratio_geminal_all_elements(gd, ru0, rd0, ru, rd),
+        (c["RU"], c["RD"]),
+    )
+    return det_ratio.reshape(c["Ne"], c["ratio"].shape[1])
+
+
 def _dltmove_delta_terms(
     hamiltonian_data: Hamiltonian_data,
     r_up: jax.Array,
     r_dn: jax.Array,
     RT: jax.Array | None,
     Nv: int | None,
+    geminal_inv: jax.Array | None = None,
 ) -> _DltMoveTerms:
     """Shared per-candidate scalars for the ``dltmove`` ECP non-local correction (MOLECULAR): the
     det-only / full ratios, the angular sum, the SP mask, and the assembly weights.  Returns
@@ -512,7 +531,7 @@ def _dltmove_delta_terms(
     COMPLEX-TWIST CONVENTION (fixed phase).  Two different projections live here and they must not
     be confused:
 
-    * the AMPLITUDE the walk clamps is ``Re(det_xp/det_den)`` -- ``Re`` at the SOURCE, per candidate
+    * the AMPLITUDE the walk clamps is ``Re(det(G'_g)/det(G))`` -- ``Re`` at the SOURCE, per candidate
       (``_compute_V_elements_t`` / ``nn_ecp(project_real=True)``).  ``det_ratio`` therefore stays
       REAL and feeds the SP mask ``m`` and the (real) angular-geometry weight ``rat_ang``;
     * the WF-RATIO DERIVATIVE chain ``d ln ratio/dX`` is holomorphic, so the assembly weights
@@ -521,18 +540,23 @@ def _dltmove_delta_terms(
 
     Using the Re'd ``det_ratio`` in ``W1``/``W2`` computes ``Re(A)*Re(B)`` where the derivative is
     ``Re(A*B)``; the dropped Im.Im cross term is exactly zero at Gamma, so only a twist shows it.
+
+    ``geminal_inv`` is the base-position ``G^{-1}`` the caller threads (the walk's carried inverse);
+    it is passed to :func:`_ecp_nl_common` and returned as ``c["geminal_inv"]``.
     """
-    c = _ecp_nl_common(hamiltonian_data, r_up, r_dn, RT, Nv)
-    gd = c["gd"]
+    c = _ecp_nl_common(hamiltonian_data, r_up, r_dn, RT, Nv, geminal_inv=geminal_inv)
     Ne, Nv = c["Ne"], c["ratio"].shape[1]
     ru0 = jnp.asarray(r_up, jnp.float64)
     rd0 = jnp.asarray(r_dn, jnp.float64)
-    det_den = compute_det_geminal_all_elements(gd, ru0, rd0)
-    det_xp = _mesh_map(
-        lambda ru, rd: compute_det_geminal_all_elements(gd, ru, rd),
-        (c["RU"], c["RD"]),
-    )
-    det_ratio_c = (det_xp / det_den).reshape(Ne, Nv)  # HOLOMORPHIC (derivative chain)
+    if c["fast"]:
+        # Rank-one route: det(G'_g)/det(G) is the Sherman-Morrison determinant factor the mesh
+        # state already carries (``c["ratio"] = det_ratio * exp(dJ)``), from the same table as the
+        # det-only drift / Pulay fields the weights below are contracted with; no Ne*Nv whole
+        # determinants (issue #1082).
+        dm = c["mesh_state"]["dm"]
+        det_ratio_c = jnp.concatenate([dm["ratio_up"], dm["ratio_dn"]], 0).reshape(Ne, Nv)  # HOLOMORPHIC
+    else:
+        det_ratio_c = _whole_det_ratio(c, ru0, rd0)  # HOLOMORPHIC (derivative chain)
     det_ratio = jnp.real(det_ratio_c)  # fixed-phase amplitude (mask + real angular geometry)
     if c["fast"]:
         # Jastrow ratio J(R') - J(R) in the fp64 jastrow_ratio zone: the rank-one mesh state's
@@ -565,8 +589,9 @@ def _dltmove_delta(
 
         delta = sum_g max(V^det_g, 0) (1 - jr_g),  V^det_g = ang_g det_ratio_g,  jr_g = exp(J_mesh - J_ref)
 
-    Here ``jr`` is formed from whole Jastrow values on every route (:func:`_whole_value_jastrow_ratio`),
-    the definition this verification value is differentiated with (autodiff oracles in the tests, also
+    Here ``det_ratio`` and ``jr`` are formed from whole determinants and whole Jastrow values on every
+    route (:func:`_whole_det_ratio`, :func:`_whole_value_jastrow_ratio`), the definition this
+    verification value is differentiated with (autodiff oracles in the tests, also
     through DTN, whose one-move mesh kernel is not autodiff-safe).  Both whole values are evaluated in
     the fp64 ``jastrow_ratio`` zone (issue #781), like the mesh log-ratio of the production gradient
     :func:`grad_V_ecp_nl_dltmove` (issue #720).
@@ -578,8 +603,12 @@ def _dltmove_delta(
     a closed-form value for verification / debugging; the production path uses the closed-form
     gradient :func:`grad_V_ecp_nl_dltmove`.
     """
-    c, det_ratio, _, ang, _, _, _, _ = _dltmove_delta_terms(hamiltonian_data, r_up, r_dn, RT, Nv)
-    jr = _whole_value_jastrow_ratio(c, jnp.asarray(r_up, jnp.float64), jnp.asarray(r_dn, jnp.float64))
+    c = _ecp_nl_common(hamiltonian_data, r_up, r_dn, RT, Nv)
+    ru0 = jnp.asarray(r_up, jnp.float64)
+    rd0 = jnp.asarray(r_dn, jnp.float64)
+    det_ratio = jnp.real(_whole_det_ratio(c, ru0, rd0))
+    ang = jnp.einsum("etg->eg", c["Vgrid_nr"])  # angular sum (no ratio)
+    jr = _whole_value_jastrow_ratio(c, ru0, rd0)
     v_det = ang * det_ratio
     return jnp.sum(jnp.maximum(v_det, 0.0) * (1.0 - jr))
 
@@ -592,6 +621,7 @@ def grad_V_ecp_nl_dltmove(
     Nv: int | None = None,
     *,
     wrt: Literal["r", "R", "eps"],
+    geminal_inv: jax.Array | None = None,
 ) -> jax.Array:
     """Closed-form derivative of the MOLECULAR ``dltmove`` ECP non-local correction ``delta`` (see
     :func:`_dltmove_delta`) w.r.t. ``wrt in {"r", "R", "eps"}``.
@@ -604,10 +634,16 @@ def grad_V_ecp_nl_dltmove(
     The SP-mask step function is measure-zero-differentiable (matching ``jnp.maximum``'s subgradient);
     the angular geometry (Jastrow-independent) is weighted by ``ratio_P1 - ratio_P2 = det_ratio(1-jr)``.
     Returns the SAME axes as ``grad_V_ecp_wrt_{r,R,strain}`` -- (Ne,3)/(n_atom,3)/(3,3).
+
+    ``geminal_inv``: the base-position ``G^{-1}`` threaded by the caller (the walk's carried
+    inverse), used by the mesh setup and every base field, as in ``grad_V_ecp_wrt_{r,R,strain}``.
+    ``None`` builds the base inverse inside this function.
     """
     from .assemble import _force_lnPsi, _stress_lnPsi
 
-    c, det_ratio, jr, ang, m, W1, W2, rat_ang = _dltmove_delta_terms(hamiltonian_data, r_up, r_dn, RT, Nv)
+    c, det_ratio, jr, ang, m, W1, W2, rat_ang = _dltmove_delta_terms(
+        hamiltonian_data, r_up, r_dn, RT, Nv, geminal_inv=geminal_inv
+    )
     gd, jd = c["gd"], c["jd"]
     Ne, n_atom = c["Ne"], c["n_atom"]
     Nv = c["ratio"].shape[1]
@@ -620,12 +656,21 @@ def grad_V_ecp_nl_dltmove(
     # Streamed route: the full drift ``c["Oee"]`` rides the value-only per-config inverses of
     # ``det_ratio``'s table, so every streamed det-only / full field and its base use the same
     # inverses (``one_move_mesh.ratio_table_geminal_inv``).  The rank-one route keeps its own
-    # no-inverse fields (``base_inv`` stays the caller's, ``None``).
+    # no-inverse fields (``base_inv`` stays the caller's, ``None``); a per-config field there
+    # takes the ratio-weighted inverse ``N' = R G'^{-1}`` off the mesh state's base inverse and is
+    # therefore ``R`` times the field (its numerator, issue #1332 D3), never a fresh inverse of
+    # the possibly near-singular ``G'``.
     base_inv = c["geminal_inv"]
     if c["fast"]:
+        from . import one_move_mesh
+
+        rwi_ginv, rwi_cfg = one_move_mesh.ratio_weighted_inverse_aux(c["mesh_state"]["base"], c["mesh_state"]["dm"])
 
         def _per_config(field: Callable[[jax.Array, jax.Array, jax.Array | None], jax.Array]) -> jax.Array:
-            return _mesh_map(lambda ru, rd: field(ru, rd, None), (RU, RD))
+            return _mesh_map(
+                lambda ru, rd, *f: field(ru, rd, one_move_mesh.ratio_weighted_inverse_one(rwi_ginv, *f)),
+                (RU, RD, *rwi_cfg),
+            )
 
     else:
         from . import one_move_mesh
@@ -695,12 +740,8 @@ def grad_V_ecp_nl_dltmove(
         return jnp.real(dr)
 
     if wrt == "R":
-        OR_det_mesh = _per_config(lambda ru, rd, gi: _force_lndet(gd, ru, rd, geminal_inv=gi)).reshape(Ne, Nv, n_atom, 3)
         # take_real=False: holomorphic Pulay, matching `_force_lndet` -- `Re` is taken once on
         # the assembled product below (`jnp.real(dVdR_nl + term_wf)`).
-        OR_full_mesh = _per_config(
-            lambda ru, rd, gi: _force_lnPsi(hamiltonian_data, ru, rd, take_real=False, geminal_inv=gi)
-        ).reshape(Ne, Nv, n_atom, 3)
         OR_det_base = _force_lndet(gd, ru0, rd0, geminal_inv=base_inv)
         OR_full_base = jnp.asarray(_force_lnPsi(hamiltonian_data, r_up, r_dn, take_real=False, geminal_inv=base_inv))
         proj_e = -(
@@ -711,12 +752,32 @@ def grad_V_ecp_nl_dltmove(
         def _mesh_e(W: jax.Array, Oee: jax.Array, vg: jax.Array) -> jax.Array:
             return jnp.einsum("eg,egc->ec", W, Oee) - jnp.einsum("eg,eg,ec->ec", W, vg, u_e)
 
-        def _wf_R(W: jax.Array, OR_mesh: jax.Array, OR_base: jax.Array) -> jax.Array:
-            return jnp.einsum("eg,egac->ac", W, OR_mesh) - jnp.sum(W) * OR_base
+        if c["fast"]:
+            # Rank-one route: the config weights are contracted into the rank-one Pulay factors
+            # (``one_move_mesh.mesh_force_weighted``, as the tmove force does), the det-only
+            # sum on the SAME mesh state as the determinant rows of the full sum; no
+            # all-electron Pulay force per mesh configuration (issue #1082).
+            def _wf_R_det(W: jax.Array) -> jax.Array:
+                return one_move_mesh.mesh_force_weighted(hamiltonian_data, ms, W, geminal_inv=base_inv, det_only=True)
+
+            def _wf_R_full(W: jax.Array) -> jax.Array:
+                return one_move_mesh.mesh_force_weighted(hamiltonian_data, ms, W, geminal_inv=base_inv)
+
+        else:
+            OR_det_mesh = _per_config(lambda ru, rd, gi: _force_lndet(gd, ru, rd, geminal_inv=gi)).reshape(Ne, Nv, n_atom, 3)
+            OR_full_mesh = _per_config(
+                lambda ru, rd, gi: _force_lnPsi(hamiltonian_data, ru, rd, take_real=False, geminal_inv=gi)
+            ).reshape(Ne, Nv, n_atom, 3)
+
+            def _wf_R_det(W: jax.Array) -> jax.Array:
+                return jnp.einsum("eg,egac->ac", W, OR_det_mesh)
+
+            def _wf_R_full(W: jax.Array) -> jax.Array:
+                return jnp.einsum("eg,egac->ac", W, OR_full_mesh)
 
         mesh_e = _mesh_e(W1, Oee_det, vg_det) - _mesh_e(W2, Oee_full, vg_full)
         dVdR_nl = jax.ops.segment_sum(proj_e + mesh_e, i_atom_e, num_segments=n_atom)
-        term_wf = _wf_R(W1, OR_det_mesh, OR_det_base) - _wf_R(W2, OR_full_mesh, OR_full_base)
+        term_wf = (_wf_R_det(W1) - jnp.sum(W1) * OR_det_base) - (_wf_R_full(W2) - jnp.sum(W2) * OR_full_base)
         return jnp.real(dVdR_nl + term_wf)
 
     if wrt == "eps":
@@ -739,17 +800,30 @@ def grad_V_ecp_nl_dltmove(
         S_full_mesh = _per_config(lambda ru, rd, gi: _stress_lnPsi(hamiltonian_data, ru, rd, geminal_inv=gi)).reshape(
             Ne, Nv, 3, 3
         )
+        if c["fast"]:
+            # Numerators: ``S_det_mesh`` is ``R`` times the det-only stress and ``S_full_mesh`` is ``R``
+            # times its determinant part plus its (inverse-free) Jastrow part, so ``R`` times the full
+            # stress is ``S_det_mesh + R (S_full_mesh - S_det_mesh)``.  The per-config ``rho = R``
+            # multiplies the base and the rank-one moved-drift terms; the weights drop ``R``.
+            rho = rwi_cfg[2].reshape(Ne, Nv)
+            S_full_mesh = S_det_mesh + rho[:, :, None, None] * (S_full_mesh - S_det_mesh)
+            w_det = m * ang
+            w_full = w_det * jr
+        else:
+            rho = jnp.ones((Ne, Nv), dtype=S_det_mesh.dtype)
+            w_det, w_full = W1, W2
+        rho4 = rho[:, :, None, None]
         # Fixed directions: the moved electron sits at F R + |F rel| v_g = F r'_g - r_eI eps v_g, so the
         # affine config stress S(cfg) is corrected by -r_eI O(r'_g)[e] (x) v_g.
         dln_det = (
-            (S_det_mesh - S_det_base[None, None])
-            + drel[:, None, :, :] * vg_det[:, :, None, None]
-            - jnp.einsum("e,egc,gd->egcd", r_eI, Oee_det, grid)
+            (S_det_mesh - rho4 * S_det_base[None, None])
+            + rho4 * (drel[:, None, :, :] * vg_det[:, :, None, None])
+            - rho4 * jnp.einsum("e,egc,gd->egcd", r_eI, Oee_det, grid)
         )
         dln_full = (
-            (S_full_mesh - S_full_base[None, None])
-            + drel[:, None, :, :] * vg_full[:, :, None, None]
-            - jnp.einsum("e,egc,gd->egcd", r_eI, Oee_full, grid)
+            (S_full_mesh - rho4 * S_full_base[None, None])
+            + rho4 * (drel[:, None, :, :] * vg_full[:, :, None, None])
+            - rho4 * jnp.einsum("e,egc,gd->egcd", r_eI, Oee_full, grid)
         )
 
         coef_tg = twol1[:, :, None] * weights[None, None, :]
@@ -758,7 +832,7 @@ def grad_V_ecp_nl_dltmove(
             + (Vl_t[:, :, None] * dPl)[..., None, None] * dcth_s[:, None, :, :, :]
         )  # (Ne,T,Nv,3,3)
         term1 = jnp.einsum("etgab,eg->ab", dVgrid, rat_ang)  # ANG geometry, delta-ratio-weighted
-        term2 = jnp.einsum("eg,egab->ab", W1, dln_det) - jnp.einsum("eg,egab->ab", W2, dln_full)  # wf-ratio
+        term2 = jnp.einsum("eg,egab->ab", w_det, dln_det) - jnp.einsum("eg,egab->ab", w_full, dln_full)  # wf-ratio
         return jnp.real(term1 + term2)
 
     raise ValueError(f"grad_V_ecp_nl_dltmove: unknown wrt={wrt!r}")

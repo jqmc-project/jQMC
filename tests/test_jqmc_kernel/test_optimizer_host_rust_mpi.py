@@ -66,6 +66,10 @@ pytestmark = [
     pytest.mark.heavy,
     pytest.mark.without_chdir,
     pytest.mark.skip_serial(reason="two-rank Rust/XLA SR contract; launch via mpirun -np 2"),
+    pytest.mark.skip_mixed_precision(
+        reason="the Rust route computes in fp64 only; mixed precision on it is refused",
+        alternative_guarantee_ref="IMPL-DRVH-RUST-ROUTE-MIXED-REFUSAL-001",
+    ),
 ]
 
 _ZONES = ("wf_eval", "local_energy")

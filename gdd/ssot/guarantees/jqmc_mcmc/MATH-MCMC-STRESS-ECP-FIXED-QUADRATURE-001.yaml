@@ -24,7 +24,10 @@ required_evidence:
   - pytest_node: tests/test_jqmc_kernel/test_integration_mcmc_stress.py::test_mcmc_stress_hf_matches_fixed_quadrature_strain_ad
     required_precision_modes: [full, mixed]
     required_parameter_cases:
-    - {stem: lithium.h5, backend: xla}
-    - {stem: lithium.h5, backend: rust}
-    - {stem: lithium_k025.h5, backend: xla}
-    - {stem: lithium_k025.h5, backend: rust}
+    - {stem: lithium.h5}
+    - {stem: lithium_k025.h5}
+  - pytest_node: tests/test_jqmc_kernel/test_integration_mcmc_stress.py::test_mcmc_stress_hf_matches_fixed_quadrature_strain_ad_rust
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {stem: lithium.h5}
+    - {stem: lithium_k025.h5}

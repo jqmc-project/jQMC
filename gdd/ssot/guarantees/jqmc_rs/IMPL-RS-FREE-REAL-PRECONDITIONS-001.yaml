@@ -15,7 +15,7 @@ required_evidence:
 - verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_free_wrapper_preconditions.py::test_free_real_wrapper_unsupported_input_is_value_error
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {wrapper: grad_eL_wrt_lambda, invalid_input: sd, message: undefined for occupied-only SD}
     - {wrapper: grad_eL_ecp_wrt_lambda, invalid_input: sd, message: undefined for occupied-only SD}

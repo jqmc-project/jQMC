@@ -1,0 +1,135 @@
+id: IMPL-WF-MO-ORTHONORMAL-PRODUCERS-001
+kind: implementation
+name: Every route that produces a geminal MO set stores it orthonormal in its AO overlap and keeps the state
+plain_language: >-
+  Every MO set used by a geminal (SD, AGPn, MO-basis AGP; dense, implicit-identity or tiled) that a jQMC route
+  produces satisfies max|conj(C) S C^T - I| <= mo_orthonormality_atol() and passes the production refusal check,
+  which records one evaluation per spin channel (no skip). Compared with the same route with its orthonormalization
+  step replaced by the identity, an SD changes by one constant factor (modulus and phase) at seeded configurations
+  and an AGP / AGPn geminal matrix is unchanged; after an optimizer step an open-shell AGPn is also in the
+  open-shell canonical form (MATH-DET-OPEN-SHELL-CANONICAL-FORM-001), so its determinant changes by one constant
+  factor instead. Covered routes: the TREXIO reader (molecular closed and open shell,
+  molecular ECP, periodic Gamma Cartesian and spherical, a complex twist), the TREXIO twist-average writer read back
+  by load_twist (8 twists), tiled TREXIO sectors (restricted Li, unrestricted O; every k block orthonormal in its
+  primitive overlap), the tiled QE converter for pw, bspline, pgto, pgto+pw and pgto+bspline with independent LSDA
+  down sources, the tiled B-spline builder (implicit identity bands, per-k tables), the geminal conversions (SD to
+  AGPn, AO-basis AGP to AGPn for closed shell, open shell with an unpaired block and a complex twist, AGPn to MO-basis
+  AGP, AO to MO factorization, AO-basis AGP to AGPn on a real Gamma plane-wave basis whose cell volume rounds to
+  float32 with a relative error of 5e-8), the Cartesian to spherical conversion of an AGPn and of an MO-basis AGP
+  whose projection leaves the MO rows non-orthonormal and the exact spherical to Cartesian conversion of both (a real
+  closed shell and a complex twist each: the type is kept, an AGPn stays an AGPn, the result passes
+  Hamiltonian_data.sanity_check and an HDF5 save and reload, and its AO pairing matrix and unpaired columns equal those
+  of the converted source coefficients up to one scalar; for a rank-rich open shell with unpaired columns, whose AO
+  blocks the open-shell canonical form changes, the determinant equals that of the projected source up to one constant
+  factor at seeded configurations; a geminal already over spherical AOs, dense or implicit identity, is kept as it is;
+  with one spherical implicit-identity channel and one Cartesian channel each channel is converted on its own, the
+  identity written out exactly and the Cartesian channel projected, for an AGP and an AGPn read back from HDF5;
+  a projected MO set that is linearly dependent in the spherical basis raises ValueError naming the row and function
+  counts), and an optimizer MO step for SD (closed and open shell with time reversal,
+  independent-spin open shell, complex twist, real Gamma plane waves) and AGPn (closed shell with time reversal, independent-spin open shell,
+  complex twist). The block Gram of a tiled set equals the dense Gram of its explicit supercell expansion (block
+  diagonal in primitive k, 1/sqrt(N_k) normalization), and the molecular composite overlap has the children's
+  overlaps and T S_cart as its blocks. A k block with linearly dependent rows raises. The single-k QE kinds are
+  MATH-QE-MO-ORTHONORMALIZATION-001; the optimizer basis and combined steps and the dumped checkpoints are
+  IMPL-DET-MO-GEMINAL-BASIS-STEP-001 and IMPL-WF-CANONICAL-FORM-001 (the AGPn basis step is refused); average-wf is
+  MATH-TOOL-OPT-STEP-AVERAGE-INVARIANTS-001; the refusal on load is IMPL-HAM-MO-ORTHONORMALITY-REFUSAL-001. Full and
+  mixed are judged separately.
+verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001]
+required_evidence:
+- verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_mo_orthonormal_routes.py::test_trexio_reader_stores_orthonormal_occupied_rows_and_keeps_the_determinant
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {trexio_file: H2_ae_ccpvdz_sphe.h5}
+    - {trexio_file: N_ae_ccpvdz_cart.h5}
+    - {trexio_file: water_ccecp_ccpvqz.h5}
+    - {trexio_file: H4_pbc_ae_cart.h5}
+    - {trexio_file: Li_pbc_ae_ccpvdz_sphe.h5}
+    - {trexio_file: H4_pbc_ae_k025_cart.h5}
+  - pytest_node: tests/test_jqmc_kernel/test_mo_orthonormal_routes.py::test_trexio_twist_average_stores_orthonormal_rows_for_every_twist
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]
+  - pytest_node: tests/test_jqmc_kernel/test_mo_orthonormal_routes.py::test_tiled_trexio_sector_stores_orthonormal_k_blocks
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {fixture: lithium_tiling_sectors.h5}
+    - {fixture: oxygen_tiling_sectors_cart.h5}
+  - pytest_node: tests/test_jqmc_kernel/test_mo_orthonormal_routes.py::test_tiled_qe_converter_orthonormalizes_every_k_block
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {kind: pw}
+    - {kind: bspline}
+    - {kind: pgto}
+    - {kind: pgto+pw}
+    - {kind: pgto+bspline}
+  - pytest_node: tests/test_jqmc_kernel/test_mo_orthonormal_routes.py::test_tiled_gram_blocks_equal_the_dense_supercell_gram
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]
+  - pytest_node: tests/test_jqmc_kernel/test_mo_orthonormal_routes.py::test_tiled_bspline_builder_stores_orthonormal_identity_bands
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]
+  - pytest_node: tests/test_jqmc_kernel/test_mo_orthonormal_routes.py::test_geminal_conversions_keep_orthonormal_mos_and_the_geminal
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {case: sd-to-agpn-closed}
+    - {case: sd-to-agpn-twist}
+    - {case: ao-agp-to-agpn-closed}
+    - {case: ao-agp-to-agpn-open}
+    - {case: ao-agp-to-agpn-twist}
+    - {case: agpn-to-mo-agp-open}
+    - {case: ao-agp-to-mo-agp-twist}
+    - {case: ao-agp-to-agpn-real-pw}
+  - pytest_node: tests/test_jqmc_kernel/test_mo_orthonormal_routes.py::test_to_spherical_of_mo_geminals_keeps_the_type_orthonormal_mos_and_the_geminal
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {case: agpn-closed}
+    - {case: mo-agp-closed}
+    - {case: agpn-twist}
+    - {case: mo-agp-twist}
+  - pytest_node: tests/test_jqmc_kernel/test_mo_orthonormal_routes.py::test_to_spherical_of_an_open_shell_mo_geminal_keeps_the_state
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {case: agpn-open}
+    - {case: mo-agp-open}
+  - pytest_node: tests/test_jqmc_kernel/test_mo_orthonormal_routes.py::test_to_spherical_of_a_spherical_mo_geminal_keeps_it
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {case: identity-mo-agp}
+    - {case: dense-agpn}
+  - pytest_node: tests/test_jqmc_kernel/test_mo_orthonormal_routes.py::test_to_spherical_converts_each_spin_channel_on_its_own
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {case: agp-identity-up-cartesian-dn}
+    - {case: agp-cartesian-up-identity-dn}
+    - {case: agpn-identity-up-cartesian-dn}
+    - {case: agpn-cartesian-up-identity-dn}
+  - pytest_node: tests/test_jqmc_kernel/test_mo_orthonormal_routes.py::test_to_cartesian_of_mo_geminals_keeps_the_type_orthonormal_mos_and_the_geminal
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {case: agpn-closed}
+    - {case: mo-agp-closed}
+    - {case: agpn-twist}
+    - {case: mo-agp-twist}
+  - pytest_node: tests/test_jqmc_kernel/test_mo_orthonormal_routes.py::test_to_spherical_refuses_a_linearly_dependent_projected_mo_set
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {case: agpn}
+    - {case: mo-agp}
+  - pytest_node: tests/test_jqmc_kernel/test_mo_orthonormal_routes.py::test_optimizer_mo_step_ends_orthonormal_and_keeps_the_stepped_state
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {case: sd-closed-time-reversal}
+    - {case: sd-open-time-reversal}
+    - {case: sd-open-independent}
+    - {case: sd-complex-twist}
+    - {case: agpn-closed-time-reversal}
+    - {case: agpn-open-independent}
+    - {case: agpn-complex-twist}
+    - {case: sd-real-pw}
+  - pytest_node: tests/test_jqmc_kernel/test_mo_orthonormal_routes.py::test_orthonormalized_block_refuses_linearly_dependent_rows
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]
+  - pytest_node: tests/test_jqmc_kernel/test_mo_orthonormal_routes.py::test_molecular_composite_overlap_is_built_from_the_child_overlaps
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]

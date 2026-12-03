@@ -18,7 +18,7 @@ required_evidence:
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_mcmc_debug_agpn_param_deriv.py::test_mcmc_debug_agpn_parameter_derivatives_match_production
     executable_checks:
-      d8-n-198:
+      pair-n-198:
         site: tests/test_jqmc_kernel/test_mcmc_debug_agpn_param_deriv.py::test_mcmc_debug_agpn_parameter_derivatives_match_production#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -34,7 +34,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-MEDIUM-ZERO-001
-      d8-n-199:
+      pair-n-199:
         site: tests/test_jqmc_kernel/test_mcmc_debug_agpn_param_deriv.py::test_mcmc_debug_agpn_parameter_derivatives_match_production#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:

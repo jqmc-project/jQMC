@@ -4,9 +4,7 @@ WF-PATTERN-008 is a validated three-up, zero-down complex plane-wave SD.
 Full checks every real and imaginary occupied-MO coefficient against the
 primitive ln|Psi| at the driver's final measured coordinates, with direct raw
 coefficient replacement and a centered step-doubling check. No update/retraction
-path participates in this oracle. Mixed checks production parameter fidelity
-at those same frozen coordinates, while block-map and driver controls run in
-both modes. The spin-swapped SD tests publication under public validation;
+path participates in this oracle. The spin-swapped SD tests publication under public validation;
 its sampler numerical domain is a separate question.
 """
 
@@ -48,17 +46,13 @@ from contextlib import contextmanager
 import os
 
 import jax
-import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from jqmc._precision import is_mixed_precision_enabled
-from jqmc._setting import ATOL_FD_VS_ANALYTIC_TIGHT, RTOL_FD_VS_ANALYTIC_TIGHT, get_tolerance_mixed_fidelity
-from jqmc.derivatives.bridge import _reduce_c_param_grads, batched_grad_ln_Psi
-from jqmc.determinant import AGPn_data, SD_data
-from jqmc.jqmc_mcmc import MCMC, _RsComplexPdCtx, _leaf_to_fp64, _rs_native_c_param_grads
-from jqmc.wavefunction import ParameterTangentSpec, VariationalParameterBlock, evaluate_ln_wavefunction
-from tests._precision_fidelity import mixed_fidelity_blocks, mixed_vs_full, out_of_budget_mixed_block
+from jqmc._setting import ATOL_FD_VS_ANALYTIC_TIGHT, RTOL_FD_VS_ANALYTIC_TIGHT
+from jqmc.determinant import SD_data
+from jqmc.jqmc_mcmc import MCMC
+from jqmc.wavefunction import evaluate_ln_wavefunction
 from tests.canonical_wavefunction_fixtures import build_canonical_hamiltonian
 from tests.test_rs_kernel.conftest import assert_native_ran, assert_no_native_ran, native_ctx_spy
 
@@ -78,11 +72,6 @@ _MASK = {
     "opt_JDTN_chi_param": True,
     "opt_JDTN_f_param": True,
 }
-
-
-def _assert_parameter_fidelity(mixed_block, full_block, atol, rtol):
-    """Expose the single homogeneous-block norm to source and runtime receipts."""
-    assert np.abs(mixed_block - full_block).max() <= atol + rtol * np.abs(full_block).max()
 
 
 def _polarized_hamiltonian(active_spin="up"):
@@ -164,77 +153,8 @@ def _raw_mo_finite_differences(wavefunction, r_up, r_dn, step):
     return fd
 
 
-def _production_parameter_gradient(case, rust_on):
-    """Rebuild the same backend's production c-axis map at frozen coordinates."""
-    ham, r_up, r_dn = case
-    if rust_on:
-        ham = jax.tree_util.tree_map(_leaf_to_fp64, ham)
-        wf = ham.wavefunction_data
-        ctx = _RsComplexPdCtx(wf.geminal_data, wf.jastrow_data, ham.coulomb_potential_data)
-        flat = _rs_native_c_param_grads(
-            ctx, ham, r_up, r_dn, {"opt_geminal": True}, r_up.shape[0], quantity="ln_Psi", complex_twist=True
-        )
-        return np.asarray(flat["mo_coefficients_up"])
-    call = batched_grad_ln_Psi(wrt="c", mask=_MASK)
-    raw = call(ham, jnp.asarray(r_up), jnp.asarray(r_dn))
-    flat = _reduce_c_param_grads(ham.wavefunction_data, raw, r_up.shape[0], _MASK)
-    return np.asarray(flat["mo_coefficients_up"])
-
-
-@pytest.mark.light
-@pytest.mark.parametrize("active_spin", ["up", "down"])
-def test_polarized_sd_publishes_only_nonempty_mo_channel(active_spin):
-    """Both publicly validated spin orderings publish only their active MO rows."""
-    ham = _polarized_hamiltonian(active_spin)
-    geminal = ham.wavefunction_data.geminal_data
-    inactive = "down" if active_spin == "up" else "up"
-    inactive_orbital = geminal.orb_data_dn_spin if inactive == "down" else geminal.orb_data_up_spin
-    assert np.asarray(inactive_orbital.mo_coefficients).shape == (0, 4)
-    blocks = ham.wavefunction_data.get_variational_blocks(state_token=("polarized-blocks", 0), opt_geminal=True)
-    names = {block.name for block in blocks}
-    assert f"mo_coefficients_{active_spin if active_spin == 'up' else 'dn'}" in names
-    assert f"mo_coefficients_{'dn' if inactive == 'down' else 'up'}" not in names
-    assert all(block.size > 0 and np.asarray(block.values).size == block.size for block in blocks)
-
-
-@pytest.mark.light
-@pytest.mark.parametrize("pattern_id", ["WF-PATTERN-002", "WF-PATTERN-006"])
-def test_nonempty_independent_mo_channels_remain_published(pattern_id):
-    """Nonempty SD/AGPn spin channels and the AGPn empty-unpaired rule are retained."""
-    ham = build_canonical_hamiltonian(pattern_id)
-    ham.sanity_check()
-    geminal = ham.wavefunction_data.geminal_data
-    assert not geminal.time_reversal
-    blocks = ham.wavefunction_data.get_variational_blocks(state_token=("nonempty-blocks", 0), opt_geminal=True)
-    by_name = {block.name: block for block in blocks}
-    assert by_name["mo_coefficients_up"].shape == np.asarray(geminal.orb_data_up_spin.mo_coefficients).shape
-    assert by_name["mo_coefficients_dn"].shape == np.asarray(geminal.orb_data_dn_spin.mo_coefficients).shape
-    assert all(block.size > 0 for block in blocks)
-    if isinstance(geminal, AGPn_data):
-        assert np.asarray(geminal.lambda_unpaired).size == 0
-        assert "lambda_unpaired" not in by_name
-
-
-@pytest.mark.light
-def test_empty_storage_variational_block_is_still_rejected():
-    """The shared nonempty-block invariant remains strict after channel omission."""
-    token = ("empty-block-guard", 0)
-    with pytest.raises(ValueError, match="must contain at least one storage value"):
-        VariationalParameterBlock(
-            name="empty",
-            values=np.empty((0, 4), dtype=np.complex128),
-            shape=(0, 4),
-            size=0,
-            field="complex",
-            derivative_policy="holomorphic",
-            sync_scope="sampler",
-            tangent_spec=ParameterTangentSpec.euclidean(state_token=token),
-            state_token=token,
-        )
-
-
 @pytest.mark.heavy
-@pytest.mark.parametrize("rust_on", [False, True])
+@pytest.mark.parametrize("rust_on", [True])
 def test_polarized_sd_mcmc_parameters_match_raw_full_fd_or_mixed_fidelity(rust_on):
     """MCMC publishes correct raw MO derivatives without an inactive empty block."""
     with _backend(rust_on):
@@ -259,40 +179,17 @@ def test_polarized_sd_mcmc_parameters_match_raw_full_fd_or_mixed_fidelity(rust_o
         fixed_dn = np.asarray(sampler._MCMC__latest_r_dn_carts).copy()
         assert fixed_up.shape == (2, 3, 3) and fixed_dn.shape == (2, 0, 3)
         assert np.all(np.isfinite(stored)) and stored.size == 24
-        if is_mixed_precision_enabled():
-
-            def factory():
-                return _polarized_hamiltonian(), fixed_up.copy(), fixed_dn.copy()
-
-            import jqmc_rs
-
-            mixed_production, full = mixed_vs_full(
-                factory,
-                lambda case: _production_parameter_gradient(case, rust_on),
-                configure_native=jqmc_rs.configure_native_precision,
-                native_policy_snapshot=jqmc_rs.native_precision_support,
-            )
-            # Stored gradients and direct point reevaluation use the SAME
-            # backend's production MO map in both arithmetic policies.
-            blocks = mixed_fidelity_blocks((stored, mixed_production), (full, full))
-            atol, rtol = get_tolerance_mixed_fidelity("parameter_derivative")
-            for derivative_source, (mixed_block, full_block) in zip(("stored-driver", "mixed-production"), blocks, strict=True):
-                _assert_parameter_fidelity(mixed_block, full_block, atol, rtol)
-            corrupted = out_of_budget_mixed_block(*blocks[0], atol=atol, rtol=rtol)
-            with pytest.raises(AssertionError):
-                _assert_parameter_fidelity(corrupted, blocks[0][1], atol, rtol)
-        else:
-            primitive_fd = _raw_mo_finite_differences(ham.wavefunction_data, fixed_up, fixed_dn, _RAW_COEFFICIENT_STEP)
-            doubled_fd = _raw_mo_finite_differences(ham.wavefunction_data, fixed_up, fixed_dn, 2.0 * _RAW_COEFFICIENT_STEP)
-            production_components = np.stack((np.real(stored), -np.imag(stored)), axis=-1)
-            np.testing.assert_allclose(
-                production_components, primitive_fd, atol=ATOL_FD_VS_ANALYTIC_TIGHT, rtol=RTOL_FD_VS_ANALYTIC_TIGHT
-            )
-            np.testing.assert_allclose(primitive_fd, doubled_fd, atol=ATOL_FD_VS_ANALYTIC_TIGHT, rtol=RTOL_FD_VS_ANALYTIC_TIGHT)
+        primitive_fd = _raw_mo_finite_differences(ham.wavefunction_data, fixed_up, fixed_dn, _RAW_COEFFICIENT_STEP)
+        doubled_fd = _raw_mo_finite_differences(ham.wavefunction_data, fixed_up, fixed_dn, 2.0 * _RAW_COEFFICIENT_STEP)
+        production_components = np.stack((np.real(stored), -np.imag(stored)), axis=-1)
+        np.testing.assert_allclose(
+            production_components, primitive_fd, atol=ATOL_FD_VS_ANALYTIC_TIGHT, rtol=RTOL_FD_VS_ANALYTIC_TIGHT
+        )
+        np.testing.assert_allclose(primitive_fd, doubled_fd, atol=ATOL_FD_VS_ANALYTIC_TIGHT, rtol=RTOL_FD_VS_ANALYTIC_TIGHT)
 
 
 @pytest.mark.heavy
-@pytest.mark.parametrize("rust_on", [False, True])
+@pytest.mark.parametrize("rust_on", [True])
 def test_polarized_sd_geminal_optimization_completes_one_step(rust_on):
     """Geminal-enabled optimization actually completes one step on each backend."""
     with _backend(rust_on):

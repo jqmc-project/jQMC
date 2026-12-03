@@ -55,7 +55,6 @@ from __future__ import annotations
 from functools import partial
 
 import jqmc_rs
-from jqmc._precision import precision_policy_snapshot
 import numpy as np
 import pytest
 
@@ -272,7 +271,6 @@ def _assert_c_param_grad_parity(ham, quantity, ecp_flag, seed=1, nw=2):
         want_force=False,
         want_gfmc=False,
         want_param_deriv=True,
-        precision_policy=precision_policy_snapshot(),
     )
     rts = np.stack([np.eye(3)] * nw)
     native = _rs_native_c_param_grads(

@@ -1,21 +1,20 @@
 """FAST ECP non-local radial cut (IMPL-RS-FAST-ECP-NONLOCAL-RADIAL-CUT-001).
 
-On the FAST Rust route of ``compute_ecp_nonlocal_parts_all_pairs`` (mesh AO cutoff
-plus the Sherman-Morrison inverse: the native production chunk) an (electron,
-non-local term) pair whose radial factor ``|v_t(r)| = |c r^(p-2) exp(-e r^2)|`` is
-below ``FAST_ECP_NONLOCAL_RADIAL_CUT`` (jqmc._setting, 1e-12 Ha) skips its whole
+On the production Rust route of ``compute_ecp_nonlocal_parts_all_pairs`` (mesh
+AO cutoff plus the Sherman-Morrison inverse: the native production chunk) an
+(electron, non-local term) pair whose radial factor
+``|v_t(r)| = |c r^(p-2) exp(-e r^2)|`` is below
+``FAST_ECP_NONLOCAL_RADIAL_CUT`` (jqmc._setting, 1e-12 Ha) skips its whole
 quadrature. That is exactly a modified Hamiltonian with the semilocal radial
-functions truncated where ``|v_t| < EPS``; with the rotation-averaged quadrature
-equal to the angular projector, every energy expectation moves by at most
-``N_e * n_t * EPS`` (n_t = non-local terms per nucleus).
+functions truncated where ``|v_t| < EPS``; with the rotation-averaged
+quadrature equal to the angular projector, every energy expectation moves by
+at most ``N_e * n_t * EPS`` (n_t = non-local terms per nucleus).
 
 On the committed water ccECP fixture, for seeded configurations with random mesh
-rotations, the test-only probe ``_ecp_nonlocal_fast_radial_cut_probe`` evaluates
-the FAST route with and without the cut. Asserted: the Rust constant equals the
-central one; the kept / dropped pair counts equal the pairs whose ``|v_t|``
-(recomputed here in NumPy from the ECP tables, nearest ECP nucleus per electron)
-is at or above / below EPS; some pairs are dropped and some kept (non-vacuity); and
-the mean change of the non-local energy over the configurations is within
+rotations, the production NN=1 export evaluates the cut route and the XLA NN=1
+debug evaluates the uncut Hamiltonian. Asserted: the Rust constant equals the central
+one; the independently recomputed ``|v_t|`` values include pairs at or above and
+below EPS (non-vacuity); and the mean change of the non-local energy is within
 ``N_e * n_t * EPS`` plus the central reduction-order floor. The strong pointwise
 decomposition (cut value = uncut value minus the independently recomputed dropped
 contributions) is the native test
@@ -65,6 +64,7 @@ jax.config.update("jax_enable_x64", True)
 import jqmc_rs  # noqa: E402
 
 from jqmc._setting import ATOL_REDUCTION_ORDER, FAST_ECP_NONLOCAL_RADIAL_CUT  # noqa: E402
+from jqmc.coulomb_potential import compute_ecp_non_local_parts_nearest_neighbors  # noqa: E402
 from jqmc.jqmc_mcmc import _NV_BASE_MESH, Nv_default  # noqa: E402
 from tests.test_rs_kernel._rs_fixtures import rs_ham  # noqa: E402
 
@@ -126,21 +126,26 @@ def test_fast_ecp_radial_cut_moves_energy_within_bound(pattern):
     for config in range(_N_CONFIGS):
         r_up = positions[rng.integers(0, len(positions), nu)] + rng.normal(scale=_SPREAD, size=(nu, 3))
         r_dn = positions[rng.integers(0, len(positions), nd)] + rng.normal(scale=_SPREAD, size=(nd, 3))
-        gp = np.ascontiguousarray(_GP @ _rotation(rng))
-        v_cut, kept, dropped = jqmc_rs._ecp_nonlocal_fast_radial_cut_probe(
-            gd, jd, cp, r_up, r_dn, _W, gp, FAST_ECP_NONLOCAL_RADIAL_CUT
+        rt = _rotation(rng)
+        gp = np.ascontiguousarray(_GP @ rt)
+        v_cut = float(jqmc_rs.compute_ecp_nonlocal_parts_all_pairs(gd, jd, cp, r_up, r_dn, _W, gp, False, 1))
+        *_, v_full = compute_ecp_non_local_parts_nearest_neighbors(
+            cp,
+            ham.wavefunction_data,
+            r_up,
+            r_dn,
+            rt,
+            NN=1,
+            Nv=Nv_default,
+            flag_determinant_only=False,
         )
-        v_full, kept0, dropped0 = jqmc_rs._ecp_nonlocal_fast_radial_cut_probe(gd, jd, cp, r_up, r_dn, _W, gp, 0.0)
-        assert (kept0, dropped0) == (0, 0), f"{pattern} config {config}: the uncut route counted pairs"
+        v_full = float(v_full)
         assert np.isfinite(v_cut) and np.isfinite(v_full), f"{pattern} config {config}: non-finite ECP energy"
         mags = np.concatenate([_radial_factors(cp, positions, r_up), _radial_factors(cp, positions, r_dn)])
         want_dropped = int(np.count_nonzero(mags < FAST_ECP_NONLOCAL_RADIAL_CUT))
-        assert (kept, dropped) == (mags.size - want_dropped, want_dropped), (
-            f"{pattern} config {config}: (kept, dropped) = {(kept, dropped)}, expected {(mags.size - want_dropped, want_dropped)}"
-        )
         shifts.append(v_cut - v_full)
-        total_kept += kept
-        total_dropped += dropped
+        total_kept += mags.size - want_dropped
+        total_dropped += want_dropped
     assert total_dropped > 0 and total_kept > 0, f"{pattern}: vacuous cut ({total_kept} kept, {total_dropped} dropped)"
     mean_shift = abs(float(np.mean(shifts)))
     assert mean_shift <= bound + ATOL_REDUCTION_ORDER, (

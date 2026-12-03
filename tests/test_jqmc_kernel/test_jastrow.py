@@ -76,7 +76,6 @@ from jqmc.jastrow_factor import (
     compute_Jastrow_three_body,
     compute_Jastrow_two_body,
 )
-from jqmc.molecular_orbital import MOs_data
 from jqmc.structure import Structure_data
 from jqmc.trexio_wrapper import read_trexio_file
 from tests.test_jqmc_kernel.optimizer_metadata_helpers import make_test_block
@@ -86,6 +85,10 @@ from tests.conftest import CELL_FIXTURES, make_pbc_structure
 from jqmc._precision import is_mixed_precision_enabled
 from jqmc._setting import get_tolerance_mixed_fidelity
 from tests._precision_fidelity import mixed_fidelity_blocks, mixed_vs_full, out_of_budget_mixed_block
+
+# Synthetic J3 couplings: a symmetric matrix of small entries with mixed signs, the
+# scale of an optimized J3 (a dense all-positive matrix gives unphysically large J3).
+_J3_COUPLING_SIGMA = 0.02
 
 
 def _assert_parameter_derivative_mixed_fidelity(mixed, full, atol, rtol):
@@ -838,7 +841,7 @@ class TestJastrowThreeBody:
                 magnetic_quantum_numbers=magnetic_quantum_numbers,
             )
 
-            j_matrix = fixture_rng.rand(aos_data.num_ao, aos_data.num_ao + 1)
+            j_matrix = fixture_rng.normal(scale=_J3_COUPLING_SIGMA, size=(aos_data.num_ao, aos_data.num_ao + 1))
             j_matrix[:, :-1] = 0.5 * (j_matrix[:, :-1] + j_matrix[:, :-1].T)  # symmetric J3 (bosonic)
 
             jastrow_three_body_data = Jastrow_three_body_data(orb_data=aos_data, j_matrix=j_matrix)
@@ -897,7 +900,7 @@ class TestJastrowThreeBody:
 
             # ``j_matrix`` is sized by the molecular AO count; the public AO wrapper
             # collapses the image axis back to the molecular rank before contraction.
-            j_matrix = fixture_rng.rand(aos_pbc_mol.num_ao, aos_pbc_mol.num_ao + 1)
+            j_matrix = fixture_rng.normal(scale=_J3_COUPLING_SIGMA, size=(aos_pbc_mol.num_ao, aos_pbc_mol.num_ao + 1))
             j_matrix[:, :-1] = 0.5 * (j_matrix[:, :-1] + j_matrix[:, :-1].T)  # symmetric J3 (bosonic)
 
             expanded_aos = _apply_image_expansion(aos_pbc_mol, structure_data, tol=AO_IMAGE_TRUNCATION_ATOL)
@@ -963,7 +966,7 @@ class TestJastrowThreeBody:
                     magnetic_quantum_numbers=tuple(magnetic_quantum_numbers),
                 )
 
-                j_matrix = fixture_rng.rand(aos_data.num_ao, aos_data.num_ao + 1)
+                j_matrix = fixture_rng.normal(scale=_J3_COUPLING_SIGMA, size=(aos_data.num_ao, aos_data.num_ao + 1))
                 j_matrix[:, :-1] = 0.5 * (j_matrix[:, :-1] + j_matrix[:, :-1].T)  # symmetric J3 (bosonic)
                 jastrow_three_body_data = Jastrow_three_body_data(orb_data=aos_data, j_matrix=j_matrix)
 
@@ -1050,399 +1053,12 @@ class TestJastrowThreeBody:
                     magnetic_quantum_numbers=magnetic_quantum_numbers,
                 )
 
-                j_matrix = fixture_rng.rand(aos_pbc_mol.num_ao, aos_pbc_mol.num_ao + 1)
+                j_matrix = fixture_rng.normal(scale=_J3_COUPLING_SIGMA, size=(aos_pbc_mol.num_ao, aos_pbc_mol.num_ao + 1))
                 j_matrix[:, :-1] = 0.5 * (j_matrix[:, :-1] + j_matrix[:, :-1].T)  # symmetric J3 (bosonic)
 
                 expanded_aos = _apply_image_expansion(aos_pbc_mol, structure_data, tol=AO_IMAGE_TRUNCATION_ATOL)
 
                 jastrow_three_body_data = Jastrow_three_body_data(orb_data=expanded_aos, j_matrix=j_matrix)
-
-                return (jastrow_three_body_data, r_up_carts, r_dn_carts)
-
-            def analytical(case):
-                jastrow_three_body_data, r_up_carts, r_dn_carts = case
-                return compute_grads_and_laplacian_Jastrow_three_body(jastrow_three_body_data, r_up_carts, r_dn_carts)
-
-            if is_mixed_precision_enabled():
-                mixed, full = mixed_vs_full(case_factory, analytical)
-                blocks = mixed_fidelity_blocks(mixed, full)
-                mixed_atol, mixed_rtol = get_tolerance_mixed_fidelity("parameter_derivative")
-                for mixed_block, full_block in blocks:
-                    _assert_parameter_derivative_mixed_fidelity(mixed_block, full_block, mixed_atol, mixed_rtol)
-                mutated = out_of_budget_mixed_block(*blocks[0], atol=mixed_atol, rtol=mixed_rtol)
-                with pytest.raises(AssertionError):
-                    _assert_parameter_derivative_mixed_fidelity(mutated, blocks[0][1], mixed_atol, mixed_rtol)
-                jax.clear_caches()
-                return
-
-            jastrow_three_body_data, r_up_carts, r_dn_carts = case_factory()
-            grad_up_an, grad_dn_an, lap_up_an, lap_dn_an = compute_grads_and_laplacian_Jastrow_three_body(
-                jastrow_three_body_data,
-                r_up_carts,
-                r_dn_carts,
-            )
-
-            grad_up_auto, grad_dn_auto, lap_up_auto, lap_dn_auto = _compute_grads_and_laplacian_Jastrow_three_body_auto(
-                jastrow_three_body_data,
-                r_up_carts,
-                r_dn_carts,
-            )
-
-            assert not np.any(np.isnan(np.asarray(np.asarray(grad_up_an)))), "NaN detected in first argument"
-            assert not np.any(np.isnan(np.asarray(np.asarray(grad_up_auto)))), "NaN detected in second argument"
-            np.testing.assert_allclose(np.asarray(grad_up_an), np.asarray(grad_up_auto), atol=atol, rtol=rtol)
-            assert not np.any(np.isnan(np.asarray(np.asarray(grad_dn_an)))), "NaN detected in first argument"
-            assert not np.any(np.isnan(np.asarray(np.asarray(grad_dn_auto)))), "NaN detected in second argument"
-            np.testing.assert_allclose(np.asarray(grad_dn_an), np.asarray(grad_dn_auto), atol=atol, rtol=rtol)
-            assert not np.any(np.isnan(np.asarray(np.asarray(lap_up_an)))), "NaN detected in first argument"
-            assert not np.any(np.isnan(np.asarray(np.asarray(lap_up_auto)))), "NaN detected in second argument"
-            np.testing.assert_allclose(np.asarray(lap_up_an), np.asarray(lap_up_auto), atol=atol, rtol=rtol)
-            assert not np.any(np.isnan(np.asarray(np.asarray(lap_dn_an)))), "NaN detected in first argument"
-            assert not np.any(np.isnan(np.asarray(np.asarray(lap_dn_auto)))), "NaN detected in second argument"
-            np.testing.assert_allclose(np.asarray(lap_dn_an), np.asarray(lap_dn_auto), atol=atol, rtol=rtol)
-
-            jax.clear_caches()
-
-    class TestMOBasis:
-        @pytest.mark.light
-        def test_Jastrow_threebody_part_with_MOs_data_molecular(self):
-            """Test the three-body Jastrow factor, comparing the debug and JAX implementations, using MOs data."""
-            fixture_rng = np.random.RandomState(20260923)
-            atol, rtol = get_tolerance("jastrow_eval", "strict")
-            num_el = 10
-            num_mo = 5
-            num_ao = 3
-            num_ao_prim = 4
-            orbital_indices = [0, 0, 1, 2]
-            exponents = [50.0, 20.0, 10.0, 5.0]
-            coefficients = [1.0, 1.0, 1.0, 0.5]
-            angular_momentums = [1, 1, 1]
-            magnetic_quantum_numbers = [0, 0, -1]
-
-            orbital_indices = tuple(orbital_indices)
-            exponents = np.array(exponents, dtype=np.float64)
-            coefficients = np.array(coefficients, dtype=np.float64)
-            angular_momentums = tuple(angular_momentums)
-            magnetic_quantum_numbers = tuple(magnetic_quantum_numbers)
-
-            num_r_up_cart_samples = num_r_dn_cart_samples = num_el
-            num_R_cart_samples = num_ao
-            r_cart_min, r_cart_max = -5.0, 5.0
-            R_cart_min, R_cart_max = 10.0, 10.0
-            r_up_carts = (r_cart_max - r_cart_min) * fixture_rng.rand(num_r_up_cart_samples, 3) + r_cart_min
-            r_dn_carts = (r_cart_max - r_cart_min) * fixture_rng.rand(num_r_dn_cart_samples, 3) + r_cart_min
-            R_carts = (R_cart_max - R_cart_min) * fixture_rng.rand(num_R_cart_samples, 3) + R_cart_min
-
-            mo_coefficients = fixture_rng.rand(num_mo, num_ao)
-
-            structure_data = _make_structure(R_carts)
-
-            aos_data = AOs_sphe_gto_data._from_full_basis(
-                structure_data=structure_data,
-                nucleus_index=tuple(list(range(num_R_cart_samples))),
-                num_ao=num_ao,
-                num_ao_prim=num_ao_prim,
-                orbital_indices=orbital_indices,
-                exponents=exponents,
-                coefficients=coefficients,
-                angular_momentums=angular_momentums,
-                magnetic_quantum_numbers=magnetic_quantum_numbers,
-            )
-
-            mos_data = MOs_data(num_mo=num_mo, aos_data=aos_data, mo_coefficients=mo_coefficients)
-
-            j_matrix = fixture_rng.rand(mos_data.num_mo, mos_data.num_mo + 1)
-            j_matrix[:, :-1] = 0.5 * (j_matrix[:, :-1] + j_matrix[:, :-1].T)  # symmetric J3 (bosonic)
-
-            jastrow_three_body_data = Jastrow_three_body_data(orb_data=mos_data, j_matrix=j_matrix)
-
-            J3_debug = _compute_Jastrow_three_body_debug(
-                jastrow_three_body_data=jastrow_three_body_data,
-                r_up_carts=r_up_carts,
-                r_dn_carts=r_dn_carts,
-            )
-
-            J3_jax = compute_Jastrow_three_body(
-                jastrow_three_body_data=jastrow_three_body_data,
-                r_up_carts=r_up_carts,
-                r_dn_carts=r_dn_carts,
-            )
-
-            assert not np.any(np.isnan(np.asarray(J3_debug))), "NaN detected in first argument"
-            assert not np.any(np.isnan(np.asarray(J3_jax))), "NaN detected in second argument"
-            np.testing.assert_allclose(J3_debug, J3_jax, atol=atol, rtol=rtol)
-
-            jax.clear_caches()
-
-        @pytest.mark.light
-        def test_Jastrow_threebody_part_with_MOs_data_periodic(self):
-            """PBC sibling of ``..._with_MOs_data_molecular`` (periodic GTO image expansion)."""
-            # Seed: the random atom geometry drives the per-shell RAGGED image
-            # count; left unseeded this was flaky under pytest-xdist (a geometry
-            # whose kernel-rank num_ao_prim is not a multiple of _n_image crashed
-            # the prim->AO reduction -- now fixed). See the ``_ragged_nonuniform``
-            # sibling for the explicit non-uniform regression.
-            np.random.seed(0)
-            atol, rtol = get_tolerance("jastrow_eval", "strict")
-            num_el = 10
-            num_mo = 5
-            num_ao = 3
-            num_ao_prim = 4
-            orbital_indices = tuple([0, 0, 1, 2])
-            exponents = np.array([1.5, 1.0, 0.8, 0.6], dtype=np.float64)
-            coefficients = np.array([1.0, 1.0, 1.0, 0.5], dtype=np.float64)
-            angular_momentums = tuple([1, 1, 1])
-            magnetic_quantum_numbers = tuple([0, 0, -1])
-
-            num_r_up_cart_samples = num_r_dn_cart_samples = num_el
-            num_R_cart_samples = num_ao
-            r_up_carts = 10.0 * np.random.rand(num_r_up_cart_samples, 3)
-            r_dn_carts = 10.0 * np.random.rand(num_r_dn_cart_samples, 3)
-            R_carts = 2.0 + 6.0 * np.random.rand(num_R_cart_samples, 3)
-
-            mo_coefficients = np.random.rand(num_mo, num_ao)
-
-            structure_data = _make_pbc_structure(R_carts, atomic_number=1)
-
-            aos_pbc_mol = AOs_sphe_gto_data._from_full_basis(
-                structure_data=structure_data,
-                nucleus_index=tuple(list(range(num_R_cart_samples))),
-                num_ao=num_ao,
-                num_ao_prim=num_ao_prim,
-                orbital_indices=orbital_indices,
-                exponents=exponents,
-                coefficients=coefficients,
-                angular_momentums=angular_momentums,
-                magnetic_quantum_numbers=magnetic_quantum_numbers,
-            )
-
-            expanded_aos = _apply_image_expansion(aos_pbc_mol, structure_data, tol=AO_IMAGE_TRUNCATION_ATOL)
-
-            # ``mo_coefficients`` is sized by the molecular AO count (post-image view).
-            mos_data = MOs_data(num_mo=num_mo, aos_data=expanded_aos, mo_coefficients=mo_coefficients)
-
-            j_matrix = np.random.rand(mos_data.num_mo, mos_data.num_mo + 1)
-            j_matrix[:, :-1] = 0.5 * (j_matrix[:, :-1] + j_matrix[:, :-1].T)  # symmetric J3 (bosonic)
-
-            jastrow_three_body_data = Jastrow_three_body_data(orb_data=mos_data, j_matrix=j_matrix)
-
-            J3_debug = _compute_Jastrow_three_body_debug(
-                jastrow_three_body_data=jastrow_three_body_data,
-                r_up_carts=r_up_carts,
-                r_dn_carts=r_dn_carts,
-            )
-
-            J3_jax = compute_Jastrow_three_body(
-                jastrow_three_body_data=jastrow_three_body_data,
-                r_up_carts=r_up_carts,
-                r_dn_carts=r_dn_carts,
-            )
-
-            assert not np.any(np.isnan(np.asarray(J3_debug))), "NaN detected in first argument"
-            assert not np.any(np.isnan(np.asarray(J3_jax))), "NaN detected in second argument"
-            np.testing.assert_allclose(J3_debug, J3_jax, atol=atol, rtol=rtol)
-
-            jax.clear_caches()
-
-        @pytest.mark.light
-        def test_Jastrow_threebody_part_with_MOs_data_periodic_ragged_nonuniform(self):
-            """Regression: J3 (MO basis) over a periodic leaf whose per-shell RAGGED
-            image expansion is NON-UNIFORM (kernel-rank ``num_ao_prim`` is NOT a
-            multiple of ``_n_image``).
-
-            A uniform ``values.reshape((_n_image, num_ao_prim // _n_image), ...)`` in
-            the image-tiled fast path of ``_reduce_primitives_to_aos`` raises
-            ``cannot reshape ...`` for such geometries. ``seed=39`` deterministically produces a non-uniform leaf
-            (``_n_image=14``, kernel ``num_ao_prim=22``), pinning the gather fallback.
-            """
-            atol, rtol = get_tolerance("jastrow_eval", "strict")
-            np.random.seed(39)
-            num_el, num_mo, num_ao, num_ao_prim = 10, 5, 3, 4
-            orbital_indices = (0, 0, 1, 2)
-            exponents = np.array([1.5, 1.0, 0.8, 0.6], dtype=np.float64)
-            coefficients = np.array([1.0, 1.0, 1.0, 0.5], dtype=np.float64)
-            angular_momentums = (1, 1, 1)
-            magnetic_quantum_numbers = (0, 0, -1)
-
-            r_up_carts = 10.0 * np.random.rand(num_el, 3)
-            r_dn_carts = 10.0 * np.random.rand(num_el, 3)
-            R_carts = 2.0 + 6.0 * np.random.rand(num_ao, 3)
-            mo_coefficients = np.random.rand(num_mo, num_ao)
-
-            structure_data = _make_pbc_structure(R_carts, atomic_number=1)
-            aos_pbc_mol = AOs_sphe_gto_data._from_full_basis(
-                structure_data=structure_data,
-                nucleus_index=tuple(range(num_ao)),
-                num_ao=num_ao,
-                num_ao_prim=num_ao_prim,
-                orbital_indices=orbital_indices,
-                exponents=exponents,
-                coefficients=coefficients,
-                angular_momentums=angular_momentums,
-                magnetic_quantum_numbers=magnetic_quantum_numbers,
-            )
-            expanded_aos = _apply_image_expansion(aos_pbc_mol, structure_data, tol=AO_IMAGE_TRUNCATION_ATOL)
-            # Guard the premise: this geometry MUST be non-uniform, else the
-            # regression would silently exercise only the uniform fast path.
-            assert expanded_aos.num_ao_prim % expanded_aos._n_image != 0, (
-                f"expected non-uniform ragged leaf; got num_ao_prim={expanded_aos.num_ao_prim}, "
-                f"_n_image={expanded_aos._n_image}"
-            )
-
-            mos_data = MOs_data(num_mo=num_mo, aos_data=expanded_aos, mo_coefficients=mo_coefficients)
-            j_matrix = np.random.rand(mos_data.num_mo, mos_data.num_mo + 1)
-            j_matrix[:, :-1] = 0.5 * (j_matrix[:, :-1] + j_matrix[:, :-1].T)
-            jastrow_three_body_data = Jastrow_three_body_data(orb_data=mos_data, j_matrix=j_matrix)
-
-            J3_debug = _compute_Jastrow_three_body_debug(
-                jastrow_three_body_data=jastrow_three_body_data, r_up_carts=r_up_carts, r_dn_carts=r_dn_carts
-            )
-            J3_jax = compute_Jastrow_three_body(
-                jastrow_three_body_data=jastrow_three_body_data, r_up_carts=r_up_carts, r_dn_carts=r_dn_carts
-            )
-            assert not np.any(np.isnan(np.asarray(J3_jax))), "NaN in production J3"
-            np.testing.assert_allclose(J3_debug, J3_jax, atol=atol, rtol=rtol)
-            jax.clear_caches()
-
-        @pytest.mark.heavy
-        def test_analytical_and_auto_grads_and_laplacian_Jastrow_threebody_part_with_MOs_data_molecular(self):
-            """Analytic vs auto-diff gradients/laplacian for three-body Jastrow (MOs)."""
-
-            # J3-with-MOs crosses jastrow_grad_lap (fp32 mixed) + ao_grad_lap + mo_grad + mo_lap.
-            # All non-jastrow zones are fp64; jastrow_grad_lap dominates as the loosest.
-            atol, rtol = get_tolerance_min(["jastrow_grad_lap", "ao_grad_lap", "mo_grad", "mo_lap"], "strict")
-
-            def case_factory():
-                fixture_rng = np.random.RandomState(20260923)
-                num_el = 8
-                num_mo = 4
-                num_ao = 3
-                num_ao_prim = 4
-                orbital_indices = [0, 0, 1, 2]
-                exponents = [10.0, 6.0, 3.0, 1.5]
-                coefficients = [1.0, 1.0, 0.8, 0.7]
-                angular_momentums = [1, 1, 1]
-                magnetic_quantum_numbers = [0, 1, -1]
-
-                r_cart_min, r_cart_max = -2.0, 2.0
-                R_cart_min, R_cart_max = -1.0, 1.0
-                r_up_carts = (r_cart_max - r_cart_min) * fixture_rng.rand(num_el, 3) + r_cart_min
-                r_dn_carts = (r_cart_max - r_cart_min) * fixture_rng.rand(num_el, 3) + r_cart_min
-                R_carts = (R_cart_max - R_cart_min) * fixture_rng.rand(num_ao, 3) + R_cart_min
-
-                mo_coefficients = fixture_rng.rand(num_mo, num_ao)
-
-                structure_data = _make_structure(R_carts)
-
-                aos_data = AOs_sphe_gto_data._from_full_basis(
-                    structure_data=structure_data,
-                    nucleus_index=tuple(list(range(num_ao))),
-                    num_ao=num_ao,
-                    num_ao_prim=num_ao_prim,
-                    orbital_indices=tuple(orbital_indices),
-                    exponents=np.array(exponents, dtype=np.float64),
-                    coefficients=np.array(coefficients, dtype=np.float64),
-                    angular_momentums=tuple(angular_momentums),
-                    magnetic_quantum_numbers=tuple(magnetic_quantum_numbers),
-                )
-
-                mos_data = MOs_data(num_mo=num_mo, aos_data=aos_data, mo_coefficients=mo_coefficients)
-
-                j_matrix = fixture_rng.rand(mos_data.num_mo, mos_data.num_mo + 1)
-                j_matrix[:, :-1] = 0.5 * (j_matrix[:, :-1] + j_matrix[:, :-1].T)  # symmetric J3 (bosonic)
-                jastrow_three_body_data = Jastrow_three_body_data(orb_data=mos_data, j_matrix=j_matrix)
-
-                return (jastrow_three_body_data, r_up_carts, r_dn_carts)
-
-            def analytical(case):
-                jastrow_three_body_data, r_up_carts, r_dn_carts = case
-                return compute_grads_and_laplacian_Jastrow_three_body(jastrow_three_body_data, r_up_carts, r_dn_carts)
-
-            if is_mixed_precision_enabled():
-                mixed, full = mixed_vs_full(case_factory, analytical)
-                blocks = mixed_fidelity_blocks(mixed, full)
-                mixed_atol, mixed_rtol = get_tolerance_mixed_fidelity("parameter_derivative")
-                for mixed_block, full_block in blocks:
-                    _assert_parameter_derivative_mixed_fidelity(mixed_block, full_block, mixed_atol, mixed_rtol)
-                mutated = out_of_budget_mixed_block(*blocks[0], atol=mixed_atol, rtol=mixed_rtol)
-                with pytest.raises(AssertionError):
-                    _assert_parameter_derivative_mixed_fidelity(mutated, blocks[0][1], mixed_atol, mixed_rtol)
-                jax.clear_caches()
-                return
-
-            jastrow_three_body_data, r_up_carts, r_dn_carts = case_factory()
-            grad_up_an, grad_dn_an, lap_up_an, lap_dn_an = compute_grads_and_laplacian_Jastrow_three_body(
-                jastrow_three_body_data,
-                r_up_carts,
-                r_dn_carts,
-            )
-
-            grad_up_auto, grad_dn_auto, lap_up_auto, lap_dn_auto = _compute_grads_and_laplacian_Jastrow_three_body_auto(
-                jastrow_three_body_data,
-                r_up_carts,
-                r_dn_carts,
-            )
-
-            assert not np.any(np.isnan(np.asarray(np.asarray(grad_up_an)))), "NaN detected in first argument"
-            assert not np.any(np.isnan(np.asarray(np.asarray(grad_up_auto)))), "NaN detected in second argument"
-            np.testing.assert_allclose(np.asarray(grad_up_an), np.asarray(grad_up_auto), atol=atol, rtol=rtol)
-            assert not np.any(np.isnan(np.asarray(np.asarray(grad_dn_an)))), "NaN detected in first argument"
-            assert not np.any(np.isnan(np.asarray(np.asarray(grad_dn_auto)))), "NaN detected in second argument"
-            np.testing.assert_allclose(np.asarray(grad_dn_an), np.asarray(grad_dn_auto), atol=atol, rtol=rtol)
-            assert not np.any(np.isnan(np.asarray(np.asarray(lap_up_an)))), "NaN detected in first argument"
-            assert not np.any(np.isnan(np.asarray(np.asarray(lap_up_auto)))), "NaN detected in second argument"
-            np.testing.assert_allclose(np.asarray(lap_up_an), np.asarray(lap_up_auto), atol=atol, rtol=rtol)
-            assert not np.any(np.isnan(np.asarray(np.asarray(lap_dn_an)))), "NaN detected in first argument"
-            assert not np.any(np.isnan(np.asarray(np.asarray(lap_dn_auto)))), "NaN detected in second argument"
-            np.testing.assert_allclose(np.asarray(lap_dn_an), np.asarray(lap_dn_auto), atol=atol, rtol=rtol)
-
-            jax.clear_caches()
-
-        @pytest.mark.heavy
-        def test_analytical_and_auto_grads_and_laplacian_Jastrow_threebody_part_with_MOs_data_periodic(self):
-            """PBC sibling of ``..._threebody_part_with_MOs_data_molecular`` (analytical vs auto)."""
-
-            atol, rtol = get_tolerance_min(["jastrow_grad_lap", "ao_grad_lap", "mo_grad", "mo_lap"], "strict")
-
-            def case_factory():
-                fixture_rng = np.random.RandomState(20260923)
-                num_el = 8
-                num_mo = 4
-                num_ao = 3
-                num_ao_prim = 4
-                orbital_indices = tuple([0, 0, 1, 2])
-                exponents = np.array([1.5, 1.0, 0.8, 0.6], dtype=np.float64)
-                coefficients = np.array([1.0, 1.0, 0.8, 0.7], dtype=np.float64)
-                angular_momentums = tuple([1, 1, 1])
-                magnetic_quantum_numbers = tuple([0, 1, -1])
-
-                r_up_carts = 10.0 * fixture_rng.rand(num_el, 3)
-                r_dn_carts = 10.0 * fixture_rng.rand(num_el, 3)
-                R_carts = 2.0 + 6.0 * fixture_rng.rand(num_ao, 3)
-
-                mo_coefficients = fixture_rng.rand(num_mo, num_ao)
-
-                structure_data = _make_pbc_structure(R_carts, atomic_number=1)
-
-                aos_pbc_mol = AOs_sphe_gto_data._from_full_basis(
-                    structure_data=structure_data,
-                    nucleus_index=tuple(list(range(num_ao))),
-                    num_ao=num_ao,
-                    num_ao_prim=num_ao_prim,
-                    orbital_indices=orbital_indices,
-                    exponents=exponents,
-                    coefficients=coefficients,
-                    angular_momentums=angular_momentums,
-                    magnetic_quantum_numbers=magnetic_quantum_numbers,
-                )
-
-                expanded_aos = _apply_image_expansion(aos_pbc_mol, structure_data, tol=AO_IMAGE_TRUNCATION_ATOL)
-
-                mos_data = MOs_data(num_mo=num_mo, aos_data=expanded_aos, mo_coefficients=mo_coefficients)
-
-                j_matrix = fixture_rng.rand(mos_data.num_mo, mos_data.num_mo + 1)
-                j_matrix[:, :-1] = 0.5 * (j_matrix[:, :-1] + j_matrix[:, :-1].T)  # symmetric J3 (bosonic)
-                jastrow_three_body_data = Jastrow_three_body_data(orb_data=mos_data, j_matrix=j_matrix)
 
                 return (jastrow_three_body_data, r_up_carts, r_dn_carts)
 
@@ -1548,7 +1164,9 @@ class TestJastrowThreeBody:
             aos_sphe = _make_shell_aos(rng)
 
             j_matrix = rng.uniform(-0.3, 0.3, size=(aos_sphe.num_ao, aos_sphe.num_ao + 1))
+            j_matrix[:, :-1] = 0.5 * (j_matrix[:, :-1] + j_matrix[:, :-1].T)  # symmetric J3 (bosonic)
             j3_sph = Jastrow_three_body_data(orb_data=aos_sphe, j_matrix=j_matrix)
+            j3_sph.sanity_check()
             j3_cart = j3_sph.to_cartesian()
 
             r_up_carts = rng.uniform(-1.0, 1.0, size=(4, 3))
@@ -1579,85 +1197,14 @@ class TestJastrowThreeBody:
             aos_sphe = _make_shell_aos(rng)
 
             j_matrix = rng.uniform(-0.3, 0.3, size=(aos_sphe.num_ao, aos_sphe.num_ao + 1))
-            j3_cart = Jastrow_three_body_data(orb_data=aos_sphe, j_matrix=j_matrix).to_cartesian()
-            j3_cart_to_sph = j3_cart.to_spherical()
-
-            r_up_carts = rng.uniform(-1.0, 1.0, size=(5, 3))
-            r_dn_carts = rng.uniform(-1.0, 1.0, size=(4, 3))
-
-            J_cart = compute_Jastrow_three_body(j3_cart, r_up_carts, r_dn_carts)
-            J_sph = compute_Jastrow_three_body(j3_cart_to_sph, r_up_carts, r_dn_carts)
-
-            grads_cart = compute_grads_and_laplacian_Jastrow_three_body(j3_cart, r_up_carts, r_dn_carts)
-            grads_sph = compute_grads_and_laplacian_Jastrow_three_body(j3_cart_to_sph, r_up_carts, r_dn_carts)
-
-            assert not np.any(np.isnan(np.asarray(np.asarray(J_cart)))), "NaN detected in first argument"
-            assert not np.any(np.isnan(np.asarray(np.asarray(J_sph)))), "NaN detected in second argument"
-            np.testing.assert_allclose(np.asarray(J_cart), np.asarray(J_sph), atol=atol, rtol=rtol)
-            for channel, cart, sph in zip(("grad_up", "grad_dn", "lap_up", "lap_dn"), grads_cart, grads_sph, strict=True):
-                assert not np.any(np.isnan(np.asarray(np.asarray(cart)))), "NaN detected in first argument"
-                assert not np.any(np.isnan(np.asarray(np.asarray(sph)))), "NaN detected in second argument"
-                np.testing.assert_allclose(np.asarray(cart), np.asarray(sph), atol=atol, rtol=rtol)
-
-            jax.clear_caches()
-
-        @pytest.mark.heavy
-        def test_Jastrow_threebody_part_sphe_to_cart_MOs_data(self):
-            """Round-trip MOs built on l<=6 AOs: spherical->Cartesian keeps J3 values/grads."""
-            atol, rtol = get_tolerance("jastrow_eval", "strict")
-            rng = np.random.default_rng(777)
-
-            aos_sphe = _make_shell_aos(rng)
-            num_ao = aos_sphe.num_ao
-            num_mo = max(8, num_ao // 2)
-
-            mo_coefficients = rng.uniform(-0.5, 0.5, size=(num_mo, num_ao))
-            mos_sphe = MOs_data(num_mo=num_mo, aos_data=aos_sphe, mo_coefficients=mo_coefficients)
-            mos_sphe.sanity_check()
-
-            j_matrix = rng.uniform(-0.2, 0.2, size=(mos_sphe.num_mo, mos_sphe.num_mo + 1))
-            j3_sph = Jastrow_three_body_data(orb_data=mos_sphe, j_matrix=j_matrix)
+            j_matrix[:, :-1] = 0.5 * (j_matrix[:, :-1] + j_matrix[:, :-1].T)  # symmetric J3 (bosonic)
+            j3_sph = Jastrow_three_body_data(orb_data=aos_sphe, j_matrix=j_matrix)
+            j3_sph.sanity_check()
             j3_cart = j3_sph.to_cartesian()
+            j3_cart_to_sph = j3_cart.to_spherical()
 
             r_up_carts = rng.uniform(-1.0, 1.0, size=(5, 3))
             r_dn_carts = rng.uniform(-1.0, 1.0, size=(4, 3))
-
-            J_sph = compute_Jastrow_three_body(j3_sph, r_up_carts, r_dn_carts)
-            J_cart = compute_Jastrow_three_body(j3_cart, r_up_carts, r_dn_carts)
-
-            grads_sph = compute_grads_and_laplacian_Jastrow_three_body(j3_sph, r_up_carts, r_dn_carts)
-            grads_cart = compute_grads_and_laplacian_Jastrow_three_body(j3_cart, r_up_carts, r_dn_carts)
-
-            assert not np.any(np.isnan(np.asarray(np.asarray(J_sph)))), "NaN detected in first argument"
-            assert not np.any(np.isnan(np.asarray(np.asarray(J_cart)))), "NaN detected in second argument"
-            np.testing.assert_allclose(np.asarray(J_sph), np.asarray(J_cart), atol=atol, rtol=rtol)
-            for channel, sph, cart in zip(("grad_up", "grad_dn", "lap_up", "lap_dn"), grads_sph, grads_cart, strict=True):
-                assert not np.any(np.isnan(np.asarray(np.asarray(sph)))), "NaN detected in first argument"
-                assert not np.any(np.isnan(np.asarray(np.asarray(cart)))), "NaN detected in second argument"
-                np.testing.assert_allclose(np.asarray(sph), np.asarray(cart), atol=atol, rtol=rtol)
-
-            jax.clear_caches()
-
-        @pytest.mark.heavy
-        def test_Jastrow_threebody_part_cart_to_sphe_MOs_data(self):
-            """Round-trip MOs l<=6: Cartesian->spherical keeps J3 values/grads."""
-            atol, rtol = get_tolerance("jastrow_eval", "strict")
-            rng = np.random.default_rng(888)
-
-            aos_sphe = _make_shell_aos(rng)
-            num_ao = aos_sphe.num_ao
-            num_mo = max(8, num_ao // 2)
-
-            mo_coefficients = rng.uniform(-0.5, 0.5, size=(num_mo, num_ao))
-            mos_sphe = MOs_data(num_mo=num_mo, aos_data=aos_sphe, mo_coefficients=mo_coefficients)
-            mos_sphe.sanity_check()
-
-            j_matrix = rng.uniform(-0.2, 0.2, size=(mos_sphe.num_mo, mos_sphe.num_mo + 1))
-            j3_cart = Jastrow_three_body_data(orb_data=mos_sphe, j_matrix=j_matrix).to_cartesian()
-            j3_cart_to_sph = j3_cart.to_spherical()
-
-            r_up_carts = rng.uniform(-1.0, 1.0, size=(6, 3))
-            r_dn_carts = rng.uniform(-1.0, 1.0, size=(5, 3))
 
             J_cart = compute_Jastrow_three_body(j3_cart, r_up_carts, r_dn_carts)
             J_sph = compute_Jastrow_three_body(j3_cart_to_sph, r_up_carts, r_dn_carts)
@@ -1732,7 +1279,7 @@ def _build_jastrow_data_for_part_tests(j1b_type: str = "exp", j2b_type: str = "p
         magnetic_quantum_numbers=magnetic_quantum_numbers,
     )
 
-    j_matrix = fixture_rng.rand(aos_data.num_ao, aos_data.num_ao + 1)
+    j_matrix = fixture_rng.normal(scale=_J3_COUPLING_SIGMA, size=(aos_data.num_ao, aos_data.num_ao + 1))
     j_matrix[:, :-1] = 0.5 * (j_matrix[:, :-1] + j_matrix[:, :-1].T)  # symmetric J3 (bosonic)
     jastrow_three_body_data = Jastrow_three_body_data(orb_data=aos_data, j_matrix=j_matrix)
 
@@ -1785,7 +1332,7 @@ def _build_jastrow_data_for_part_tests_periodic(j1b_type: str = "exp", j2b_type:
         magnetic_quantum_numbers=magnetic_quantum_numbers,
     )
 
-    j_matrix = fixture_rng.rand(aos_pbc_mol.num_ao, aos_pbc_mol.num_ao + 1)
+    j_matrix = fixture_rng.normal(scale=_J3_COUPLING_SIGMA, size=(aos_pbc_mol.num_ao, aos_pbc_mol.num_ao + 1))
     j_matrix[:, :-1] = 0.5 * (j_matrix[:, :-1] + j_matrix[:, :-1].T)  # symmetric J3 (bosonic)
     expanded_aos = _apply_image_expansion(aos_pbc_mol, structure_data, tol=AO_IMAGE_TRUNCATION_ATOL)
     jastrow_three_body_data = Jastrow_three_body_data(orb_data=expanded_aos, j_matrix=j_matrix)
@@ -2718,7 +2265,10 @@ class TestStreamingJastrowState:
             # collapses the image axis back to the molecular rank before contraction.
             rng_j = np.random.default_rng(0)
             j_matrix = rng_j.uniform(0.0, 1.0e-3, size=(aos_pbc_mol.num_ao, aos_pbc_mol.num_ao + 1))
+            # The streaming kernel uses the symmetry of the J3 block (bosonic Jastrow).
+            j_matrix[:, :-1] = 0.5 * (j_matrix[:, :-1] + j_matrix[:, :-1].T)
             jastrow_threebody_data = Jastrow_three_body_data(orb_data=expanded_aos, j_matrix=j_matrix)
+            jastrow_threebody_data.sanity_check()
 
             n_up = 4
             n_dn = 3
@@ -2916,3 +2466,20 @@ if __name__ == "__main__":
     handler_format = Formatter("%(name)s - %(levelname)s - %(lineno)d - %(message)s")
     stream_handler.setFormatter(handler_format)
     logger.addHandler(stream_handler)
+
+
+@pytest.mark.light
+def test_three_body_jastrow_refuses_mo_basis_at_construction():
+    """The J3 basis is a GTO/pGTO AO basis: an MO set is refused by direct construction and by ``build``."""
+    from jqmc.molecular_orbital import MOs_data
+
+    _, aos_data, _, _, _, _ = read_trexio_file(
+        trexio_file=os.path.join(os.path.dirname(os.path.dirname(__file__)), "trexio_example_files", "H2_ae_ccpvdz_cart.h5"),
+        store_tuple=True,
+    )
+    mo_basis = MOs_data(num_mo=aos_data.num_ao, aos_data=aos_data, mo_coefficients=np.eye(aos_data.num_ao))
+    j_matrix = np.zeros((aos_data.num_ao, aos_data.num_ao + 1))
+    with pytest.raises(ValueError, match=r"J3 requires a GTO .* got MOs_data"):
+        Jastrow_three_body_data(orb_data=mo_basis, j_matrix=j_matrix)
+    with pytest.raises(ValueError, match=r"J3 requires a GTO .* got MOs_data"):
+        Jastrow_three_body_data.build(orb_data=mo_basis)

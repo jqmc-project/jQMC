@@ -161,6 +161,10 @@
       "kind": "external-oracle"
     },
     {
+      "id": "jqmc/rs/src/ao_cart_deriv.rs::periodic_derivative_tables_take_the_derivative_screen",
+      "kind": "external-oracle"
+    },
+    {
       "id": "jqmc/rs/src/ao_cart_deriv.rs::fast_cut_bundle_is_derivative_of_fast_kinetic_tables",
       "kind": "external-oracle"
     },
@@ -245,36 +249,12 @@
       "kind": "route-twin"
     },
     {
-      "id": "jqmc/rs/src/atomic_orbital.rs::cart_f32_shell_reuse_is_bitwise_per_ao",
-      "kind": "route-twin"
-    },
-    {
-      "id": "jqmc/rs/src/atomic_orbital.rs::fold_image_axis_f32_rows_is_bitwise_per_element_tree",
-      "kind": "route-twin"
-    },
-    {
-      "id": "jqmc/rs/src/atomic_orbital.rs::single_f32_fast_screen_drops_only_bounded_values",
-      "kind": "route-twin"
-    },
-    {
-      "id": "jqmc/rs/src/atomic_orbital.rs::single_f32_value_is_bitwise_one_point_batch",
-      "kind": "route-twin"
-    },
-    {
-      "id": "jqmc/rs/src/complex_ao.rs::fold_complex_f32_rows_is_bitwise_per_element",
-      "kind": "route-twin"
-    },
-    {
-      "id": "jqmc/rs/src/fastmath.rs::exp_f32_and_sincos_f32_match_libm_to_fp32_ulps",
-      "kind": "external-oracle"
-    },
-    {
-      "id": "jqmc/rs/src/atomic_orbital.rs::wdot_family_matches_shell_kernel",
-      "kind": "route-twin"
-    },
-    {
       "id": "jqmc/rs/src/atomic_orbital.rs::wdot_sphe_soa_matches_generic_bitwise",
       "kind": "route-twin"
+    },
+    {
+      "id": "jqmc/rs/src/param_grad_ecp.rs::sm_ratio_ok_splits_at_the_conditioning_upper_guard",
+      "kind": "property"
     },
     {
       "id": "jqmc/rs/src/atomic_orbital.rs::kernel_sphe_soa_matches_shell_eval_bitwise",
@@ -341,15 +321,7 @@
       "kind": "route-twin"
     },
     {
-      "id": "jqmc/rs/src/dtn.rs::grad_row_f32_matches_full_kernel_row_bitwise",
-      "kind": "route-twin"
-    },
-    {
-      "id": "jqmc/rs/src/dtn.rs::grad_terms_f32_move_delta_matches_full_kernel_bitwise",
-      "kind": "route-twin"
-    },
-    {
-      "id": "jqmc/rs/src/complex_stress.rs::pure_bspline_moved_group_matches_per_point_reference_in_both_modes",
+      "id": "jqmc/rs/src/complex_stress.rs::pure_bspline_moved_group_matches_per_point_reference",
       "kind": "route-twin"
     },
     {
@@ -378,18 +350,6 @@
     }
   ],
   "python_exports": [
-    {
-      "name": "NativeConstructionPrecision",
-      "status": "tested"
-    },
-    {
-      "name": "NativeConstructionPrecision.new",
-      "status": "unused"
-    },
-    {
-      "name": "NativeConstructionPrecision.precision_policy",
-      "status": "tested"
-    },
     {
       "name": "NativeObsCtx",
       "status": "unused"
@@ -811,14 +771,6 @@
       "status": "production-only"
     },
     {
-      "name": "NativeObsCtx.precision_dispatch_support",
-      "status": "test-only"
-    },
-    {
-      "name": "NativeObsCtx.precision_policy",
-      "status": "tested"
-    },
-    {
       "name": "NativeObsCtx.run_energy_chunk",
       "status": "test-only"
     },
@@ -895,6 +847,14 @@
       "status": "test-only"
     },
     {
+      "name": "_det_moved_candidate_drift_numerator",
+      "status": "test-only"
+    },
+    {
+      "name": "_det_moved_candidate_drift_numerator_complex",
+      "status": "test-only"
+    },
+    {
       "name": "_det_sm_update",
       "status": "test-only"
     },
@@ -912,14 +872,6 @@
     },
     {
       "name": "_dtn_value_strain",
-      "status": "test-only"
-    },
-    {
-      "name": "_e_L_fast_screened",
-      "status": "test-only"
-    },
-    {
-      "name": "_ecp_nonlocal_fast_radial_cut_probe",
       "status": "test-only"
     },
     {
@@ -1047,10 +999,6 @@
       "status": "test-only"
     },
     {
-      "name": "_jastrow_kstress_debug",
-      "status": "unused"
-    },
-    {
       "name": "_kato_f_l",
       "status": "test-only"
     },
@@ -1097,14 +1045,6 @@
     {
       "name": "_single_move",
       "status": "test-only"
-    },
-    {
-      "name": "_smooth_dist_debug",
-      "status": "unused"
-    },
-    {
-      "name": "_smooth_dist_hess_debug",
-      "status": "unused"
     },
     {
       "name": "_structure_data_from_py_roundtrip",
@@ -1351,10 +1291,6 @@
       "status": "test-only"
     },
     {
-      "name": "configure_native_precision",
-      "status": "test-only"
-    },
-    {
       "name": "configure_threads",
       "status": "tested"
     },
@@ -1385,10 +1321,6 @@
     {
       "name": "gfmc_route_counters_reset",
       "status": "test-only"
-    },
-    {
-      "name": "gfmc_take_j3_slow_fallback_seen",
-      "status": "tested"
     },
     {
       "name": "grad_Eee_wrt_r",
@@ -1764,14 +1696,6 @@
     },
     {
       "name": "native_normals",
-      "status": "test-only"
-    },
-    {
-      "name": "native_precision_support",
-      "status": "test-only"
-    },
-    {
-      "name": "native_precision_zones",
       "status": "test-only"
     },
     {

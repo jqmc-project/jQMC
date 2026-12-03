@@ -60,7 +60,6 @@ independent ordinary periodic GTO basis on every supercell atom. J3 shares
 the physical supercell but does not use Slater k blocks. Its initially zero
 coupling matrix can be optimized with `opt_J3_param = true`; it includes
 cross-cell couplings and retains the usual quadratic matrix storage.
-`-j3 mo` is unavailable for tiled conversion.
 
 For `N = |det(S)|` primitive cells, the tiled spline coefficient storage grows
 as `O(N)`: `N` k blocks on one primitive grid.  An explicit same-density
@@ -87,9 +86,11 @@ The snippet above supplies optimization settings for a complete VMC input.
 
 ## 4. Select a general supertwist or an ensemble
 
-The same tiling option works with `--kind pw`, `--kind pgto` or
-`--kind pgto+pw`. The composite keeps both primitive basis components inside
-each k block and preserves their joint projection coefficients. A single
+The same tiling option works with `--kind pw`, `--kind pgto`,
+`--kind pgto+pw` or `--kind pgto+bspline`. A composite keeps both primitive
+basis components inside each k block and preserves their joint projection
+coefficients; the `pgto+bspline` spline child is the residual after the pGTO
+part at that k. A single
 complete source coset automatically determines the fractional supercell twist.
 To select one sector from a larger complete mesh, add
 `--supertwist "0.2 -0.1 0"` (the requested coset must exist in the input).
@@ -138,9 +139,7 @@ The small Li and O sources of the test suite contain Gamma and
 (0.22,0.13,0.09) supercell sectors with weights 0.2/0.8
 for `--tiling "2 1 1"`. Li is restricted and O has independent spin orbitals.
 These are small deterministic verification inputs, not converged production
-energy or force examples. Force/stress comparisons use identical electron
-positions, finite Jastrow parameters and the same ECP quadrature in tiled and
-ordinary explicit-supercell representations.
+energy or force examples.
 
 ## 6. Reproduce conversion with the small Li sources
 
@@ -182,8 +181,7 @@ jqmc-tool trexio convert-to ../../tests/trexio_example_files/lithium_tiling_sect
 Replace `--twist-average` by `--supertwist "0 0 0"` or
 `--supertwist "0.22 0.13 0.09"` to select one of the two complete sectors.
 The output contains four physical Li atoms and four valence electrons.
-The converter initializes J3 M to zero; the tests that use these sources
-set nonzero cross-cell M entries before comparing energies and derivatives.
+The converter initializes J3 M to zero.
 These inputs demonstrate conversion and consistency, not converged bulk Li
 predictions. Keep Slater optimization disabled when running their QMC inputs.
 

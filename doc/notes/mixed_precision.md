@@ -8,8 +8,11 @@ Benchmark the representative production workload and verify the reported
 observables against full precision before adopting it for a study (see
 {ref}`sec:mixed_precision_validation`).
 
-CPU Rust and CPU/GPU XLA all support this policy. Precision does not select
-the sampling backend; see {doc}`../execution` for backend and thread controls.
+Production CPU runs use the Rust kernels, which compute in fp64 only and do
+not support mixed precision. A mixed run on this route is refused before it
+starts. Mixed precision remains available through the JAX/XLA APIs;
+production GPU runs use JAX/XLA and support it. See {doc}`../execution` for
+backend and thread controls.
 
 ## Quick start
 
@@ -20,7 +23,7 @@ Add a `[precision]` section to your TOML input file:
 mode = "mixed"
 ```
 
-Or keep the default (all float64, the behavior of earlier jQMC versions):
+Or keep the default (all float64):
 
 ```toml
 # [precision] section omitted -> mode="full"
@@ -97,12 +100,12 @@ forward values (J and ln|Psi|) do not enter the E_L formula directly
 does not bias E_L.
 
 [^carry]: `jastrow_grad_lap_carry` is the carried DTN gradient/Laplacian of the
-GFMC/LRDMC projection (seed, per-hop moved-electron delta and accumulator),
-on both XLA and Rust. A fresh `jastrow_grad_lap` evaluation re-draws its fp32
+GFMC/LRDMC projection (seed, per-hop moved-electron delta and accumulator).
+A fresh `jastrow_grad_lap` evaluation re-draws its fp32
 rounding at every call, but a carried seed would keep the same rounding for the
 whole branching step or projection interval, so the carry is fp64 in both
 modes; the per-hop delta is small, so fp64 costs little. Its DTN coefficients
-are held at fp64 in the carry zone on both backends.
+are held at fp64 in the carry zone.
 
 [^ratio]: `det_ratio` and `jastrow_ratio` affect E_L **indirectly** through the
 ECP non-local potential, which evaluates `Psi(R')/Psi(R)` on a
@@ -127,7 +130,7 @@ its lost precision. Determinant and local-energy paths remain complex128.
 
 The common tiled provider uses `tiling_eval`, `tiling_grad` and `tiling_lap`
 for local coefficient contractions and supercell normalization. Primitive
-backend evaluation retains its own AO zones. See [orbital tiling](orbital_tiling.md) for the common block model and
+AO evaluation retains its own AO zones. See [orbital tiling](orbital_tiling.md) for the common block model and
 its physical-coordinate derivatives.
 
 If numerical evidence requires a kernel to use complex128, its owning zone must
@@ -173,10 +176,6 @@ complex data):
   below the statistical error; the derivative arithmetic itself is never done
   in float32.
 
-The zone assignment follows design rules for contributors (each zone is owned
-by one module, and the function doing the arithmetic performs the cast); they
-are documented in the module docstring of `jqmc/_precision.py`.
-
 (sec:mixed_precision_validation)=
 
 ## Validating mixed precision for your system
@@ -207,26 +206,13 @@ The programmatic API is in the module `jqmc._precision`:
 * `is_mixed_precision_enabled()` -- `True` when at least one zone is float32.
 * `mode_label()` -- a short label of the active mode, e.g.
   `"Mixed Precision (FP32 + FP64)"`.
-* `zone_detail()` -- a multi-line string listing the dtype of every zone.
 * `get_dtype_jnp(zone)` / `get_dtype_np(zone)` -- return the JAX / NumPy
   dtype currently assigned to *zone*.
 * `get_complex_dtype_jnp(zone)` / `get_complex_dtype_np(zone)` -- return the
   complex dtype with the zone's component width.
 * `cast_to_zone(value, zone, *extra_dtypes)` -- cast arithmetic data without
   dropping an upstream complex component.
-* `precision_policy_snapshot()` -- copy the complete 23-zone policy for a
-  native run context.
-
-The following helpers are test utilities:
-
-* `get_tolerance(zone, level)` -- return `(atol, rtol)` for tests, scaled
-  by the zone's current dtype (`level` = `"strict"` or `"medium"`). The
-  medium tier is reserved for explicitly reviewed numerically amplified
-  comparisons; ordinary same-quantity parity uses strict.
-* `get_tolerance_min(zones, level)` -- return the loosest `(atol, rtol)`
-  across the given zones.  Use this when a test compares two paths whose
-  combined dtype span crosses multiple zones; the achievable agreement
-  is bounded by the weakest zone on the path.
+* `precision_policy_snapshot()` -- copy the complete 23-zone policy.
 
 `get_eps(name, dtype)` lives in the module `jqmc._setting`, not
 `jqmc._precision`; it returns dtype-aware numerical-stability constants such
@@ -234,19 +220,19 @@ as `"rcond_svd"` and `"machine_precision"`.
 
 ## HDF5 save/load round-trip semantics
 
-`Hamiltonian_data.save_to_hdf5` / `load_from_hdf5` does **not** guarantee
-bit-exact dtype preservation across precision modes. On load, six hooks fire
-in order:
+`Hamiltonian_data.save_to_hdf5` / `load_from_hdf5` preserve model storage
+separately from the precision used to evaluate that model. Stored fields are
+aligned to their model dtypes on load. Six post-load hooks run in order:
 
 1. `_apply_image_expansion_post_load` (re-tiles periodic AO bases);
 2. `_apply_ewald_rebuild_post_load` (recomputes the heavy Ewald arrays from
    the persisted `eta` / `r_real_cut` / `g_max`);
-3. `_apply_jastrow_structure_backfill_post_load` (back-fills missing
-   structure-data references in legacy checkpoints);
+3. `_apply_jastrow_structure_backfill_post_load` (fills missing
+   periodic J2 structure-data references);
 4. `_apply_ao_basis_dtype_alignment_post_load`,
    `_apply_geminal_dtype_alignment_post_load`, and
    `_apply_dtn_dtype_alignment_post_load` align Gaussian model storage,
-   geminal storage and DTN parameter dtypes respectively.
+   dense AGP `lambda_matrix` storage and DTN parameter dtypes respectively.
 
 Gaussian radial exponents and coefficients remain float64 in both modes,
 including after HDF5 load and basis updates. The value kernels own their
@@ -254,20 +240,19 @@ including after HDF5 load and basis updates. The value kernels own their
 Gaussian model data. Geminal alignment targets `det_eval`, which remains
 float64/complex128. Jastrow parameters (J1 / J2 parameters, the J3 `j_matrix`
 and the DTN independent coefficients) are float64 in both modes at
-construction, optimizer update and load; DTN alignment lifts a
-float32 checkpoint written by an older mixed run to float64.
-Older checkpoints that already contain float32 Gaussian parameters are lifted
-to float64 on load, but the precision lost when those old files were written
-cannot be recovered. New mixed-mode files preserve float64 Gaussian storage.
+construction, optimizer update and load. A file that stores float32 Gaussian
+parameters or DTN coefficients is lifted to float64 on load; the precision
+lost when the file was written cannot be recovered. Saving in mixed mode
+preserves float64 Gaussian storage.
 
-The round-trip identity is therefore:
+**Implication for callers.** Gaussian and DTN model parameters already stored
+as float64 retain their values and dtype in both modes. Mixed evaluation
+does not make these stored-field comparisons inexact. Dtype alignment
+can change a field's dtype while preserving the values present in the file.
 
-| Mode | Equality |
-|---|---|
-| `full` | bit-exact (all zones `float64`) |
-| `mixed` | equal up to the loosest zone tolerance among `(ao_eval, jastrow_eval, det_eval)` |
-
-**Implication for callers.** If you call `Hamiltonian_data.load_from_hdf5`
-and compare the loaded values to the in-memory originals, use the tolerance
-helper `get_tol_hdf5_roundtrip(level)` from `jqmc._setting` rather than an
-exact comparison. Bit-exact equality is only available in full mode.
+For numerical comparisons of evaluated wavefunctions or observables after
+reload, `get_tol_hdf5_roundtrip(kind)` from `jqmc._setting` returns the
+loosest active-mode tolerance among `(ao_eval, jastrow_eval, det_eval)`;
+`kind` is `"strict"` or `"medium"`. This tolerance does not replace exact
+checks of preserved model fields. Changing the evaluation mode can change
+computed values even when the stored model is unchanged.

@@ -46,14 +46,15 @@
 //! * optionally the folded value table `vtab[home][v] = Sum_{kap -> home} phi_kap(r_v)`.
 //!
 //! The AO model is the one of the derivative kernel `ao_cart_deriv::ao_deriv_kernel_multi_screened`
-//! under the same [`AoScreen`]: `ShellValue` drops a shell image at a point where
-//! `pz_val r^2 > LEPSBAS`, `MeshValue` additionally drops primitive `q` where
-//! `prim_val[q] r^2 > LEPSBAS`, `None` keeps everything. The gradient is the analytic
-//! derivative of that screened value. Only the summation order differs from the
-//! table kernels (the value and gradient of every AO are formed from the same primitive
-//! sums `Sum_q c_q exp(-z_q r^2)` and `Sum_q c_q z_q exp(-z_q r^2)`).
+//! under the same [`DerivScreens`]: the value outputs (`val`, `vtab`) follow `value`, the
+//! derivative outputs (`grad`, `atom`, `strain`) follow `deriv`. `ShellValue` drops a shell
+//! image at a point where `pz_val r^2 > LEPSBAS`, `MeshValue` additionally drops primitive
+//! `q` from the value where `prim_val[q] r^2 > LEPSBAS`, `Deriv` drops a shell image where
+//! `pz_deriv r^2 > LEPSBAS`, `None` keeps everything. Only the summation order differs from
+//! the table kernels (the value and gradient of every AO are formed from the primitive sums
+//! `Sum_q c_q exp(-z_q r^2)` and `Sum_q c_q z_q exp(-z_q r^2)`).
 
-use crate::ao_cart_deriv::AoScreen;
+use crate::ao_cart_deriv::{AoScreen, DerivScreens};
 use crate::atomic_orbital::{AosGtoData, LEPSBAS};
 
 const NP: usize = 32;
@@ -184,7 +185,7 @@ pub(crate) fn mesh_vgs(
     aos: &AosGtoData,
     pts: &[[f64; 3]],
     w: Weights<'_>,
-    screen: AoScreen,
+    scr: DerivScreens,
     geom: Option<&ShellGeom>,
     out: &mut MeshVgs,
 ) {
@@ -193,7 +194,7 @@ pub(crate) fn mesh_vgs(
         pts,
         &[w],
         &[None],
-        screen,
+        scr,
         geom,
         std::slice::from_mut(out),
     );
@@ -210,10 +211,14 @@ pub(crate) fn mesh_vgs_multi(
     pts: &[[f64; 3]],
     ws: &[Weights<'_>],
     vscale: &[Option<&[f64]>],
-    screen: AoScreen,
+    scr: DerivScreens,
     geom: Option<&ShellGeom>,
     outs: &mut [MeshVgs],
 ) {
+    assert!(
+        !matches!(scr.deriv, AoScreen::ShellValue | AoScreen::MeshValue),
+        "mesh_vgs: a value screen on the derivative outputs"
+    );
     let np = pts.len();
     let ns = ws.len();
     assert!(
@@ -230,7 +235,7 @@ pub(crate) fn mesh_vgs_multi(
     let mut v0 = 0;
     while v0 < np {
         let n = (np - v0).min(NP);
-        chunk(aos, &pts[v0..v0 + n], v0, ws, vscale, screen, geom, outs);
+        chunk(aos, &pts[v0..v0 + n], v0, ws, vscale, scr, geom, outs);
         v0 += n;
     }
 }
@@ -245,14 +250,21 @@ fn chunk(
     v0: usize,
     ws: &[Weights<'_>],
     vscale: &[Option<&[f64]>],
-    screen: AoScreen,
+    scr: DerivScreens,
     geom: Option<&ShellGeom>,
     outs: &mut [MeshVgs],
 ) {
     let nv = pts.len();
     let ns = ws.len();
-    let shell_screen = screen != AoScreen::None;
-    let prim_screen = screen == AoScreen::MeshValue;
+    // Shell exponent of a screen (`None`: unscreened).
+    let shell_pz = |sc: AoScreen, sh: &crate::atomic_orbital::Shell| -> Option<f64> {
+        match sc {
+            AoScreen::None => None,
+            AoScreen::ShellValue | AoScreen::MeshValue => Some(sh.pz_val),
+            AoScreen::Deriv => Some(sh.pz_deriv),
+        }
+    };
+    let prim_screen = scr.value == AoScreen::MeshValue;
     let any_vtab = outs.iter().any(|o| !o.vtab.is_empty());
     let (mut px, mut py, mut pz) = ([0.0_f64; NP], [0.0_f64; NP], [0.0_f64; NP]);
     for (v, p) in pts.iter().enumerate() {
@@ -265,14 +277,18 @@ fn chunk(
     let mut yp = [[1.0_f64; NP]; NPOW];
     let mut zp = [[1.0_f64; NP]; NPOW];
     let mut r2 = [0.0_f64; NP];
-    let mut mask = [0.0_f64; NP];
-    let mut wv = [0.0_f64; NP];
+    // per point: value / derivative screen masks of the shell image
+    let mut mask_v = [0.0_f64; NP];
+    let mut mask_d = [0.0_f64; NP];
     // per set and AO: w * angular value and w * its three axis derivatives (without the radial part)
     let mut a0 = [[[0.0_f64; NP]; NA]; NS];
     let mut ax = [[[0.0_f64; NP]; NA]; NS];
     let mut ay = [[[0.0_f64; NP]; NA]; NS];
     let mut az = [[[0.0_f64; NP]; NA]; NS];
+    // per point: `exp(-z_q r^2)` of the derivative outputs and of the value (0 where the
+    // mesh value screen drops the primitive)
     let mut ev = [0.0_f64; NP];
+    let mut evv = [0.0_f64; NP];
     let (mut ca, mut cx, mut cy, mut cz) =
         ([0.0_f64; NP], [0.0_f64; NP], [0.0_f64; NP], [0.0_f64; NP]);
     let mut p0 = [[0.0_f64; NP]; NS];
@@ -287,12 +303,15 @@ fn chunk(
             continue;
         }
         let [cxs, cys, czs] = sh.center;
-        if shell_screen && dead_on_mesh(sh.center, sh.pz_val, bm, brad) {
-            continue;
-        }
-        // Unscreened: a shell whose slowest primitive underflows `exp_neg` at every point
-        // contributes exact zeros.
-        if !shell_screen && dead_exact(sh.center, sh.pz_min, bm, brad) {
+        let (pz_v, pz_d) = (shell_pz(scr.value, sh), shell_pz(scr.deriv, sh));
+        // A screen drops the shell image at every point of the bounding sphere; unscreened, a
+        // shell whose slowest primitive underflows `exp_neg` at every point contributes exact
+        // zeros.
+        let dead = |pz: Option<f64>| match pz {
+            Some(p) => dead_on_mesh(sh.center, p, bm, brad),
+            None => dead_exact(sh.center, sh.pz_min, bm, brad),
+        };
+        if dead(pz_v) && dead(pz_d) {
             continue;
         }
         let mut r2min = f64::INFINITY;
@@ -305,15 +324,20 @@ fn chunk(
             r2[v] = rr;
             r2min = if rr < r2min { rr } else { r2min };
         }
-        if shell_screen && sh.pz_val * r2min > LEPSBAS {
+        let gone = |pz: Option<f64>| pz.is_some_and(|p| p * r2min > LEPSBAS);
+        if gone(pz_v) && gone(pz_d) {
             continue;
         }
-        for v in 0..nv {
-            mask[v] = if !shell_screen || sh.pz_val * r2[v] <= LEPSBAS {
+        let on = |pz: Option<f64>, r2v: f64| -> f64 {
+            if pz.is_none_or(|p| p * r2v <= LEPSBAS) {
                 1.0
             } else {
                 0.0
-            };
+            }
+        };
+        for v in 0..nv {
+            mask_v[v] = on(pz_v, r2[v]);
+            mask_d[v] = on(pz_d, r2[v]);
         }
         let lsh = sh
             .aos
@@ -349,14 +373,11 @@ fn chunk(
                     Weights::Kernel(wk) => wk[ao],
                 };
                 for v in 0..nv {
-                    wv[v] = wj * mask[v];
-                }
-                for v in 0..nv {
                     let yz = ya[v] * za[v];
-                    a0[s][j][v] = xa[v] * yz * wv[v];
-                    ax[s][j][v] = fx * xd[v] * yz * wv[v];
-                    ay[s][j][v] = fy * xa[v] * yd[v] * za[v] * wv[v];
-                    az[s][j][v] = fz * xa[v] * ya[v] * zd[v] * wv[v];
+                    a0[s][j][v] = xa[v] * yz * wj;
+                    ax[s][j][v] = fx * xd[v] * yz * wj;
+                    ay[s][j][v] = fy * xa[v] * yd[v] * za[v] * wj;
+                    az[s][j][v] = fz * xa[v] * ya[v] * zd[v] * wj;
                 }
             }
             if any_vtab {
@@ -374,15 +395,13 @@ fn chunk(
         }
         for (q, &zq) in sh.prim_z.iter().enumerate() {
             let pv = sh.prim_val.get(q).copied().unwrap_or(0.0);
-            if prim_screen && pv * r2min > LEPSBAS {
-                continue;
-            }
             if zq * r2min > -crate::fastmath::EXP_NEG_MIN_ARG {
                 continue; // exp_neg underflows to exactly 0 at every point
             }
             for v in 0..nv {
                 let e = crate::fastmath::exp_neg(-zq * r2[v]);
-                ev[v] = if !prim_screen || pv * r2[v] <= LEPSBAS {
+                ev[v] = e;
+                evv[v] = if !prim_screen || pv * r2[v] <= LEPSBAS {
                     e
                 } else {
                     0.0
@@ -392,7 +411,7 @@ fn chunk(
                 for (j, &ao) in sh.aos.iter().enumerate().take(na) {
                     let c = aos.flat_nc[aos.ao_prim_offset[ao] + q];
                     for v in 0..nv {
-                        rv[j][v] += c * ev[v];
+                        rv[j][v] += c * evv[v];
                     }
                 }
             }
@@ -414,7 +433,7 @@ fn chunk(
                 }
                 for v in 0..nv {
                     let e = ev[v];
-                    p0[s][v] += e * ca[v];
+                    p0[s][v] += evv[v] * ca[v];
                     p1[s][v] += zq * e * ca[v];
                     qx[s][v] += e * cx[v];
                     qy[s][v] += e * cy[v];
@@ -428,11 +447,12 @@ fn chunk(
             let want_atom = !out.atom.is_empty();
             let want_strain = !out.strain.is_empty();
             for v in 0..nv {
-                let gx = qx[s][v] - 2.0 * xp[1][v] * p1[s][v];
-                let gy = qy[s][v] - 2.0 * yp[1][v] * p1[s][v];
-                let gz = qz[s][v] - 2.0 * zp[1][v] * p1[s][v];
+                let md = mask_d[v];
+                let gx = (qx[s][v] - 2.0 * xp[1][v] * p1[s][v]) * md;
+                let gy = (qy[s][v] - 2.0 * yp[1][v] * p1[s][v]) * md;
+                let gz = (qz[s][v] - 2.0 * zp[1][v] * p1[s][v]) * md;
                 let vo = v0 + v;
-                out.val[vo] += p0[s][v];
+                out.val[vo] += p0[s][v] * mask_v[v];
                 out.grad[vo][0] += gx;
                 out.grad[vo][1] += gy;
                 out.grad[vo][2] += gz;
@@ -467,14 +487,14 @@ fn chunk(
                     match vscale[s] {
                         None => {
                             for v in 0..nv {
-                                row[v] += xp[nx][v] * yp[ny][v] * zp[nz][v] * mask[v] * rv[j][v];
+                                row[v] += xp[nx][v] * yp[ny][v] * zp[nz][v] * mask_v[v] * rv[j][v];
                             }
                         }
                         Some(f) => {
                             let fk = f[ao];
                             for v in 0..nv {
                                 row[v] +=
-                                    xp[nx][v] * yp[ny][v] * zp[nz][v] * mask[v] * rv[j][v] * fk;
+                                    xp[nx][v] * yp[ny][v] * zp[nz][v] * mask_v[v] * rv[j][v] * fk;
                             }
                         }
                     }
@@ -562,16 +582,14 @@ pub(crate) struct KinOut {
 /// are formed in registers from the shell radial moments `Sum_q c_q z_q^m exp(-z_q r^2)`
 /// (`m <= 3`) and the per-axis Hermite factors, and contracted at once with the per-electron
 /// weights `w` -- the kernel-rank / folded derivative tables of
-/// `ao_cart_deriv::ao_deriv_kernel_multi_screened` are never formed. The gradient (`orb`
-/// term) follows `scr_val`, the Hessian / gradient-of-Laplacian (`gou`, `lap` terms) follow
-/// `scr_high` (the e_L screens of the value and of its derivatives, as the table kernel).
-#[allow(clippy::too_many_arguments)]
+/// `ao_cart_deriv::ao_deriv_kernel_multi_screened` are never formed. Every term (gradient
+/// `orb`, Hessian `gou`, gradient-of-Laplacian `lap`) is a derivative, so all follow the one
+/// derivative screen `scr` (`Deriv`, the e_L's kinetic screen, or `None`).
 pub(crate) fn kin_contract(
     aos: &AosGtoData,
     pts: &[[f64; 3]],
     w: &KinWeights<'_>,
-    scr_val: AoScreen,
-    scr_high: AoScreen,
+    scr: AoScreen,
     geom: Option<&ShellGeom>,
     out: &mut KinOut,
 ) {
@@ -579,8 +597,7 @@ pub(crate) fn kin_contract(
         aos,
         pts,
         std::slice::from_ref(w),
-        scr_val,
-        scr_high,
+        scr,
         geom,
         std::slice::from_mut(out),
     );
@@ -589,16 +606,18 @@ pub(crate) fn kin_contract(
 /// [`kin_contract`] for several weight sets at once (`outs[s]` from `ws[s]`): the AO
 /// derivatives of each (shell image, electron) are formed once and contracted with every set
 /// (e.g. the real and imaginary parts of Bloch-phased complex weights).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn kin_contract_multi(
     aos: &AosGtoData,
     pts: &[[f64; 3]],
     ws: &[KinWeights<'_>],
-    scr_val: AoScreen,
-    scr_high: AoScreen,
+    scr: AoScreen,
     geom: Option<&ShellGeom>,
     outs: &mut [KinOut],
 ) {
+    assert!(
+        matches!(scr, AoScreen::Deriv | AoScreen::None),
+        "kin_contract: a value screen on AO derivatives"
+    );
     let np = pts.len();
     let ns = ws.len();
     assert_eq!(outs.len(), ns);
@@ -623,12 +642,8 @@ pub(crate) fn kin_contract_multi(
     let mut ez = [0.0_f64; 64];
     // h[axis][n][k][m]
     let mut h = [[[[0.0_f64; 4]; 4]; NPOW]; 3];
-    let alive = |sc: AoScreen, sh: &crate::atomic_orbital::Shell, r2: f64| -> bool {
-        match sc {
-            AoScreen::None => true,
-            AoScreen::ShellValue | AoScreen::MeshValue => sh.pz_val * r2 <= LEPSBAS,
-            AoScreen::Deriv => sh.pz_deriv * r2 <= LEPSBAS,
-        }
+    let alive = |sh: &crate::atomic_orbital::Shell, r2: f64| -> bool {
+        scr == AoScreen::None || sh.pz_deriv * r2 <= LEPSBAS
     };
     let want_lap = ws.iter().any(|w| w.lap.is_some());
     let want_gou = ws.iter().any(|w| w.gou.is_some());
@@ -660,9 +675,7 @@ pub(crate) fn kin_contract_multi(
             if sh.pz_min * r2 > -crate::fastmath::EXP_NEG_MIN_ARG {
                 continue; // every primitive underflows to exactly 0
             }
-            let on_v = alive(scr_val, sh, r2);
-            let on_h = alive(scr_high, sh, r2);
-            if !on_v && (!on_h || mmax == 1) {
+            if !alive(sh, r2) {
                 continue;
             }
             let mut any = false;
@@ -710,14 +723,14 @@ pub(crate) fn kin_contract_multi(
                 let mut live = false;
                 for (s, w) in ws.iter().enumerate() {
                     let f = w.kscale.map_or(1.0, |ks| ks[ao]);
-                    let wo = if on_v { w.orb[wi] * f } else { 0.0 };
+                    let wo = w.orb[wi] * f;
                     let wl = match w.lap {
-                        Some(l) if on_h => l[wi] * f,
-                        _ => 0.0,
+                        Some(l) => l[wi] * f,
+                        None => 0.0,
                     };
                     let wg = match w.gou {
-                        Some(g) if on_h => [g[0][wi] * f, g[1][wi] * f, g[2][wi] * f],
-                        _ => [0.0; 3],
+                        Some(g) => [g[0][wi] * f, g[1][wi] * f, g[2][wi] * f],
+                        None => [0.0; 3],
                     };
                     wset[s] = [wo, wl, wg[0], wg[1], wg[2]];
                     live |= wset[s] != [0.0; 5];
@@ -753,12 +766,8 @@ pub(crate) fn kin_contract_multi(
                     }
                     acc
                 };
-                let g = if on_v {
-                    [d(1, 0, 0), d(0, 1, 0), d(0, 0, 1)]
-                } else {
-                    [0.0; 3]
-                };
-                let hs = if on_h && want_gou {
+                let g = [d(1, 0, 0), d(0, 1, 0), d(0, 0, 1)];
+                let hs = if want_gou {
                     [
                         d(2, 0, 0),
                         d(0, 2, 0),
@@ -770,7 +779,7 @@ pub(crate) fn kin_contract_multi(
                 } else {
                     [0.0; 6]
                 };
-                let gl = if on_h && want_lap {
+                let gl = if want_lap {
                     [
                         d(3, 0, 0) + d(1, 2, 0) + d(1, 0, 2),
                         d(2, 1, 0) + d(0, 3, 0) + d(0, 1, 2),
@@ -830,7 +839,8 @@ mod tests {
     use numpy::ndarray::Array2;
 
     /// Reference: the derivative kernel's kernel-rank value / gradient tables (a separate
-    /// Hermite-moment implementation), contracted by hand, for every screen, both weight
+    /// Hermite-moment implementation) under the same value / derivative screens, contracted
+    /// by hand, for every screen pair the callers use, both weight
     /// forms (home-rank and kernel-rank), the atom-resolved gradient, the strain virial and the folded value table.
     /// Points span radii where tight shells and primitives switch off.
     #[test]
@@ -863,8 +873,9 @@ mod tests {
             .map(|i| ((i * 13 % 17) as f64 - 8.0) / 9.0)
             .collect();
         let orders = [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1)];
-        for screen in [AoScreen::None, AoScreen::ShellValue, AoScreen::MeshValue] {
-            let t = ao_deriv_kernel_multi_screened(&aos, &pm.view(), &orders, &[screen; 4], false);
+        for screen in [DerivScreens::EXACT, DerivScreens::FAST, DerivScreens::MESH] {
+            let scr4 = [screen.value, screen.deriv, screen.deriv, screen.deriv];
+            let t = ao_deriv_kernel_multi_screened(&aos, &pm.view(), &orders, &scr4, false);
             for kernel_w in [false, true] {
                 let wts = if kernel_w {
                     Weights::Kernel(&wk)
@@ -941,8 +952,9 @@ mod tests {
         let w2: Vec<f64> = (0..nk).map(|i| ((i * 7 % 11) as f64 - 5.0) / 6.0).collect();
         let f2: Vec<f64> = (0..nk).map(|i| (0.3 * i as f64).cos()).collect();
         let orders = [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1)];
-        for screen in [AoScreen::None, AoScreen::MeshValue] {
-            let t = ao_deriv_kernel_multi_screened(&aos, &pm.view(), &orders, &[screen; 4], false);
+        for screen in [DerivScreens::EXACT, DerivScreens::MESH] {
+            let scr4 = [screen.value, screen.deriv, screen.deriv, screen.deriv];
+            let t = ao_deriv_kernel_multi_screened(&aos, &pm.view(), &orders, &scr4, false);
             let mut outs = [
                 MeshVgs::new(np, Some(2), true, Some(aos.num_ao)),
                 MeshVgs::new(np, Some(2), true, Some(aos.num_ao)),
@@ -1004,7 +1016,7 @@ mod tests {
 
     /// Reference for [`kin_contract`]: the derivative kernel's kernel-rank gradient, Hessian
     /// and gradient-of-Laplacian tables contracted by hand with the per-electron weights, for
-    /// the value / derivative screen pairs the callers use.
+    /// the derivative screens the callers use.
     #[test]
     fn kin_contract_matches_derivative_kernel_tables() {
         let atol = crate::central_setting_f64("ATOL_REDUCTION_ORDER");
@@ -1053,13 +1065,8 @@ mod tests {
             (0, 2, 1),
             (0, 0, 3),
         ];
-        for (sv, sh) in [
-            (AoScreen::None, AoScreen::None),
-            (AoScreen::ShellValue, AoScreen::Deriv),
-        ] {
-            let mut scr = vec![sv; 3];
-            scr.extend(vec![sh; 15]);
-            let t = ao_deriv_kernel_multi_screened(&aos, &pm.view(), &orders, &scr, false);
+        for sv in [AoScreen::None, AoScreen::Deriv] {
+            let t = ao_deriv_kernel_multi_screened(&aos, &pm.view(), &orders, &[sv; 18], false);
             let w = KinWeights {
                 orb: &wo,
                 lap: Some(&wl),
@@ -1071,7 +1078,7 @@ mod tests {
                 atom: vec![[0.0; 3]; 2],
                 strain: Some([[0.0; 3]; 3]),
             };
-            kin_contract(&aos, &pts, &w, sv, sh, Some(&geom), &mut out);
+            kin_contract(&aos, &pts, &w, sv, Some(&geom), &mut out);
             let (mut atom, mut strain) = ([[0.0; 3]; 2], [[0.0; 3]; 3]);
             for k in 0..np {
                 let mut o = [0.0; 3];

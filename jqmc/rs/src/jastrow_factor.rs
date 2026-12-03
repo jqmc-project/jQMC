@@ -68,37 +68,10 @@ fn neg_expm1_neg_cold(y: f64) -> f64 {
     -(-y).exp_m1()
 }
 
-/// f32 counterpart of [`one_minus_exp_neg`] for the mixed-precision kernels.
-///
-/// No `exp_m1` call, so the f32 loops keep their cost: below `|y| = 1/4` the
-/// degree-6 Taylor series `y (1 - y/2 (1 - y/3 (... (1 - y/6))))` (first
-/// omitted term `y^6 / 7! < 5e-8` relative, below half an f32 ulp), above it
-/// `1 - exp(-y)` (a few ulp at most, since `exp(-1/4) < 0.78`).
+/// Multiply independently evaluated Jastrow ratio components.
 #[inline]
-fn one_minus_exp_neg_f32(y: f32) -> f32 {
-    if y.abs() < 0.25 {
-        y * (1.0
-            - y * (1.0 / 2.0)
-                * (1.0
-                    - y * (1.0 / 3.0)
-                        * (1.0
-                            - y * (1.0 / 4.0) * (1.0 - y * (1.0 / 5.0) * (1.0 - y * (1.0 / 6.0))))))
-    } else {
-        1.0 - (-y).exp()
-    }
-}
-
-/// Multiply independently evaluated Jastrow ratio components at the
-/// `jastrow_ratio` zone boundary.  The Python/XLA route combines J1/J2, J3 and
-/// DTN after converting each component to the zone dtype, so mixed precision
-/// requires this product itself to be rounded in f32 as well.
-#[inline]
-pub(crate) fn multiply_ratio_components(data: &JastrowData, a: f64, b: f64) -> f64 {
-    if data.precision_policy.is_f32("jastrow_ratio") {
-        ((a as f32) * (b as f32)) as f64
-    } else {
-        a * b
-    }
+pub(crate) fn multiply_ratio_components(a: f64, b: f64) -> f64 {
+    a * b
 }
 
 /// `compute_grads_and_laplacian_Jastrow_three_body` (jastrow_factor.py),
@@ -212,8 +185,10 @@ pub fn init_j3_grad_lap_cache(
     r_up: &ArrayView2<f64>,
     r_dn: &ArrayView2<f64>,
 ) -> J3GradLapCache {
-    let eval =
-        |r: &ArrayView2<f64>| crate::atomic_orbital::compute_aos_grad_lap_fast_cut(&j3_orb.aos, r);
+    let aos = j3_orb
+        .sole_gto()
+        .expect("J3 requires one Gaussian AO child");
+    let eval = |r: &ArrayView2<f64>| crate::atomic_orbital::compute_aos_grad_lap_fast_cut(aos, r);
     let (up_x, up_y, up_z, up_lap) = eval(r_up);
     let (dn_x, dn_y, dn_z, dn_lap) = eval(r_dn);
     J3GradLapCache {
@@ -238,8 +213,11 @@ pub fn update_j3_grad_lap_cache(
     pos: [f64; 3],
 ) {
     let point = Array2::from_shape_vec((1, 3), pos.to_vec()).expect("one J3 derivative point");
+    let aos = j3_orb
+        .sole_gto()
+        .expect("J3 requires one Gaussian AO child");
     let (gx, gy, gz, lap) =
-        crate::atomic_orbital::compute_aos_grad_lap_fast_cut(&j3_orb.aos, &point.view());
+        crate::atomic_orbital::compute_aos_grad_lap_fast_cut(aos, &point.view());
     let assign = |dst: &mut Array2<f64>, src: &Array2<f64>| {
         for a in 0..dst.ncols() {
             dst[[electron, a]] = src[[a, 0]];
@@ -498,9 +476,6 @@ fn compute_grads_and_laplacian_jastrow_three_body_impl(
     r_dn: &ArrayView2<f64>,
     fast_cut: bool,
 ) -> (Array2<f64>, Array2<f64>, Array1<f64>, Array1<f64>) {
-    if j3_orb.precision_policy.is_f32("jastrow_grad_lap") {
-        return compute_grads_and_laplacian_jastrow_three_body_f32(j3_orb, j_matrix, r_up, r_dn);
-    }
     let ruw = j3_orb
         .wrap_electrons(r_up)
         .unwrap_or_else(|| r_up.to_owned());
@@ -509,24 +484,12 @@ fn compute_grads_and_laplacian_jastrow_three_body_impl(
         .unwrap_or_else(|| r_dn.to_owned());
     let (r_up, r_dn) = (&ruw.view(), &rdw.view());
     let eval = |r: &ArrayView2<f64>| {
-        if fast_cut
-            && j3_orb.pw.is_none()
-            && j3_orb.bspline.is_none()
-            && !j3_orb.aos.shells.is_empty()
-        {
-            let av = crate::atomic_orbital::compute_aos(&j3_orb.aos, r);
-            let (gx, gy, gz, lap) =
-                crate::atomic_orbital::compute_aos_grad_lap_fast_cut(&j3_orb.aos, r);
-            match &j3_orb.mo_coefficients {
-                None => (av, gx, gy, gz, lap),
-                Some(c) => (
-                    matmul(&c.view(), &av.view()),
-                    matmul(&c.view(), &gx.view()),
-                    matmul(&c.view(), &gy.view()),
-                    matmul(&c.view(), &gz.view()),
-                    matmul(&c.view(), &lap.view()),
-                ),
-            }
+        let aos = j3_orb.sole_gto();
+        if fast_cut && aos.is_some_and(|aos| !aos.shells.is_empty()) {
+            let aos = aos.expect("checked above");
+            let av = crate::atomic_orbital::compute_aos(aos, r);
+            let (gx, gy, gz, lap) = crate::atomic_orbital::compute_aos_grad_lap_fast_cut(aos, r);
+            (av, gx, gy, gz, lap)
         } else {
             orb_value_grad_lap(j3_orb, r)
         }
@@ -607,97 +570,6 @@ fn compute_grads_and_laplacian_jastrow_three_body_impl(
     (grad_up, grad_dn, lap_up, lap_dn)
 }
 
-fn compute_grads_and_laplacian_jastrow_three_body_f32(
-    j3_orb: &OrbData,
-    j_matrix: &ArrayView2<f64>,
-    r_up: &ArrayView2<f64>,
-    r_dn: &ArrayView2<f64>,
-) -> (Array2<f64>, Array2<f64>, Array1<f64>, Array1<f64>) {
-    let ruw = j3_orb
-        .wrap_electrons(r_up)
-        .unwrap_or_else(|| r_up.to_owned());
-    let rdw = j3_orb
-        .wrap_electrons(r_dn)
-        .unwrap_or_else(|| r_dn.to_owned());
-    let (au, aux, auy, auz, aul) = orb_value_grad_lap(j3_orb, &ruw.view());
-    let (ad, adx, ady, adz, adl) = orb_value_grad_lap(j3_orb, &rdw.view());
-    let (norb, nu, nd) = (au.nrows(), au.ncols(), ad.ncols());
-    let mul = |aos: &Array2<f64>| -> Array2<f32> {
-        // out[a, e] = sum_b (J[a,b] as f32) * (A[b,e] as f32), b ascending, fp32;
-        // A is cast once and each row update runs over contiguous electrons (the
-        // same per-element operation sequence as an indexed triple loop).
-        let ne = aos.ncols();
-        let a32 = aos.mapv(|v| v as f32).as_standard_layout().to_owned();
-        let a32 = a32.as_slice().expect("fp32 AO table contiguous");
-        let mut out = Array2::<f32>::zeros((norb, ne));
-        for a in 0..norb {
-            let mut orow = out.row_mut(a);
-            let orow = orow.as_slice_mut().expect("fp32 J*A row contiguous");
-            for b in 0..norb {
-                let jab = j_matrix[[a, b]] as f32;
-                for (o, &v) in orow.iter_mut().zip(&a32[b * ne..(b + 1) * ne]) {
-                    *o += jab * v;
-                }
-            }
-        }
-        out
-    };
-    let wu = mul(&au);
-    let wd = mul(&ad);
-    let build_g = |w: &Array2<f32>, cross: &Array2<f32>| -> Array2<f32> {
-        let ne = w.ncols();
-        let mut g = Array2::<f32>::zeros((norb, ne));
-        for o in 0..norb {
-            let mut cross_sum = 0.0_f32;
-            for e in 0..cross.ncols() {
-                cross_sum += cross[[o, e]];
-            }
-            let mut suffix = vec![0.0_f32; ne];
-            let mut s = 0.0_f32;
-            for e in (0..ne).rev() {
-                suffix[e] = s;
-                s += w[[o, e]];
-            }
-            let mut prefix = 0.0_f32;
-            for e in 0..ne {
-                g[[o, e]] = j_matrix[[o, norb]] as f32 + suffix[e] + prefix + cross_sum;
-                prefix += w[[o, e]];
-            }
-        }
-        g
-    };
-    let gu = build_g(&wu, &wd);
-    let gd = build_g(&wd, &wu);
-    let contract =
-        |g: &Array2<f32>, gx: &Array2<f64>, gy: &Array2<f64>, gz: &Array2<f64>, l: &Array2<f64>| {
-            let mut grad = Array2::<f64>::zeros((g.ncols(), 3));
-            let mut lap = Array1::<f64>::zeros(g.ncols());
-            for e in 0..g.ncols() {
-                // XLA promotes g(fp32) * AO-gradient(fp64) to fp64.  The AO
-                // Laplacian is explicitly cast into jastrow_grad_lap, so only the
-                // Laplacian contraction remains fp32.
-                let (mut x, mut y, mut z) = (0.0_f64, 0.0_f64, 0.0_f64);
-                let mut lp = 0.0_f32;
-                for o in 0..norb {
-                    let q = g[[o, e]];
-                    x += q as f64 * gx[[o, e]];
-                    y += q as f64 * gy[[o, e]];
-                    z += q as f64 * gz[[o, e]];
-                    lp += q * l[[o, e]] as f32;
-                }
-                grad[[e, 0]] = x;
-                grad[[e, 1]] = y;
-                grad[[e, 2]] = z;
-                lap[e] = lp as f64;
-            }
-            (grad, lap)
-        };
-    let (gup, lup) = contract(&gu, &aux, &auy, &auz, &aul);
-    let (gdn, ldn) = contract(&gd, &adx, &ady, &adz, &adl);
-    let _ = (nu, nd);
-    (gup, gdn, lup, ldn)
-}
-
 /// J3-advance matvec: `d_j[b] = Sum_c j3[b,c]*delta[c]` (row dot per row of the
 /// dense nxn j_matrix, row-major, read once). By symmetry, the coupling
 /// block is symmetric, so `j3^T*delta == j3*delta` -- the advance's second output
@@ -756,16 +628,6 @@ fn distance(a: &ArrayView2<f64>, i: usize, b: &ArrayView2<f64>, j: usize) -> f64
     let mut acc = 0.0_f64;
     for k in 0..a.ncols() {
         let d = a[[i, k]] - b[[j, k]];
-        acc += d * d;
-    }
-    acc.sqrt()
-}
-
-#[inline]
-fn distance_f32(a: &ArrayView2<f64>, i: usize, b: &ArrayView2<f64>, j: usize) -> f32 {
-    let mut acc = 0.0_f32;
-    for k in 0..a.ncols() {
-        let d = (a[[i, k]] - b[[j, k]]) as f32;
         acc += d * d;
     }
     acc.sqrt()
@@ -920,20 +782,14 @@ pub(crate) use crate::setting_consts::EPS_safe_distance as EPS_SAFE_DISTANCE;
 /// Precomputed full-Gram geometry for conventional J1/J2. The DTN branch keeps
 /// its separate Euclidean minimum-image law and only uses `cell`, `inv` and
 /// `mic_half_widths`.
-/// Mixed derivative factors are formed AFTER the cell/inverse casts, matching
-/// the XLA zone boundary, not by casting already contracted fp64 Gram entries.
 pub(crate) struct CellInfo {
     pub(crate) inv: [[f64; 3]; 3],
     pub(crate) cell: [[f64; 3]; 3],
     pub(crate) gram: [[f64; 3]; 3],
     pub(crate) inverse_gram: [[f64; 3]; 3],
-    inv_f32: [[f32; 3]; 3],
-    cell_f32: [[f32; 3]; 3],
-    gram_f32: [[f32; 3]; 3],
     // Diagonal, upper and lower triangles respectively hold the coefficients
     // of z_i, z_i*z_j and h_i*h_j in the trace polynomial.
     trace_coeff: [[f64; 3]; 3],
-    trace_coeff_f32: [[f32; 3]; 3],
     // DTN minimum-image shell `(N_a, N_b, N_c)` searched after the
     // parallelepiped wrap in [`min_image_disp`] (issue #68). Same rule as
     // `jqmc.structure._minimum_image_shell_half_widths(cell)`: with
@@ -958,43 +814,30 @@ impl CellInfo {
         Self::from_parts(cm, inv)
     }
 
-    // Expose unused precision/derivative fields to dead-code elimination in
+    // Expose unused derivative fields to dead-code elimination in
     // value-only callers; this changes no arithmetic in the retained fields.
     #[inline(always)]
     pub(crate) fn from_parts(cell: [[f64; 3]; 3], inv: [[f64; 3]; 3]) -> Self {
-        let cell_f32 = cell.map(|row| row.map(|value| value as f32));
-        let inv_f32 = inv.map(|row| row.map(|value| value as f32));
         let mut gram = [[0.0; 3]; 3];
         let mut inverse_gram = [[0.0; 3]; 3];
-        let mut gram_f32 = [[0.0; 3]; 3];
-        let mut inverse_gram_f32 = [[0.0; 3]; 3];
         for i in 0..3 {
             for j in i..3 {
                 for k in 0..3 {
                     gram[i][j] += cell[i][k] * cell[j][k];
                     inverse_gram[i][j] += inv[k][i] * inv[k][j];
-                    gram_f32[i][j] += cell_f32[i][k] * cell_f32[j][k];
-                    inverse_gram_f32[i][j] += inv_f32[k][i] * inv_f32[k][j];
                 }
                 // Both Gram matrices are symmetric. Mirror each dot product
-                // without changing its k-ordered accumulation in either dtype.
+                // without changing its k-ordered accumulation.
                 gram[j][i] = gram[i][j];
                 inverse_gram[j][i] = inverse_gram[i][j];
-                gram_f32[j][i] = gram_f32[i][j];
-                inverse_gram_f32[j][i] = inverse_gram_f32[i][j];
             }
         }
         let mut trace_coeff = [[0.0; 3]; 3];
-        let mut trace_coeff_f32 = [[0.0; 3]; 3];
         for i in 0..3 {
             trace_coeff[i][i] = 2.0 * gram[i][i] * inverse_gram[i][i] - 4.0;
-            trace_coeff_f32[i][i] = 2.0 * gram_f32[i][i] * inverse_gram_f32[i][i] - 4.0;
             for j in (i + 1)..3 {
                 trace_coeff[i][j] = 8.0 * gram[i][j] * inverse_gram[i][j];
                 trace_coeff[j][i] = 4.0 * gram[i][j] * (inverse_gram[i][i] + inverse_gram[j][j]);
-                trace_coeff_f32[i][j] = 8.0 * gram_f32[i][j] * inverse_gram_f32[i][j];
-                trace_coeff_f32[j][i] =
-                    4.0 * gram_f32[i][j] * (inverse_gram_f32[i][i] + inverse_gram_f32[j][j]);
             }
         }
         let mic_half_widths = dtn_mic_half_widths(&gram, &inverse_gram);
@@ -1003,11 +846,7 @@ impl CellInfo {
             cell,
             gram,
             inverse_gram,
-            inv_f32,
-            cell_f32,
-            gram_f32,
             trace_coeff,
-            trace_coeff_f32,
             mic_half_widths,
         }
     }
@@ -1099,9 +938,7 @@ pub(crate) fn min_image_disp(x: [f64; 3], ci: &CellInfo) -> [f64; 3] {
     best
 }
 
-/// Positive periodic pair geometry of [`positive_geometry_kernel`], generic over the
-/// precision route (`PositiveGeometry` f64, `PositiveGeometryF32` f32). The value-only
-/// f32 route reads only `square` / `numerator` / `trace`.
+/// Positive periodic pair geometry of [`positive_geometry_kernel`] (`PositiveGeometry`, f64).
 pub(crate) struct PositiveGeometryOf<T> {
     pub(crate) square: T,
     pub(crate) numerator: [T; 3],
@@ -1111,10 +948,9 @@ pub(crate) struct PositiveGeometryOf<T> {
     pub(crate) h: [T; 3],
 }
 pub(crate) type PositiveGeometry = PositiveGeometryOf<f64>;
-pub(crate) type PositiveGeometryF32 = PositiveGeometryOf<f32>;
 
-// Both precision routes use the same closed algebra, specialized at compile
-// time. No per-pair inversion or context allocation occurs in this helper.
+// The closed algebra is specialized at compile time. No per-pair inversion or
+// context allocation occurs in this helper.
 macro_rules! positive_geometry_kernel {
     ($name:ident, $state:ident, $real:ty, $pi:expr) => {
         // Value-only callers must erase derivative fields before entering the
@@ -1207,12 +1043,6 @@ positive_geometry_kernel!(
     f64,
     std::f64::consts::PI
 );
-positive_geometry_kernel!(
-    positive_geometry_f32,
-    PositiveGeometryF32,
-    f32,
-    std::f32::consts::PI
-);
 
 #[inline(always)]
 pub(crate) fn positive_geometry(x: [f64; 3], ci: &CellInfo) -> PositiveGeometry {
@@ -1226,30 +1056,6 @@ pub(crate) fn smooth_dist(x: [f64; 3], ci: &CellInfo) -> (f64, [f64; 3], f64, f6
     let d = raw.square.sqrt().max(EPS_SAFE_DISTANCE);
     let grad = raw.numerator.map(|value| value / d);
     let q = grad.iter().map(|value| value * value).sum::<f64>();
-    (d, grad, q, (raw.trace - q) / d)
-}
-
-#[inline(always)]
-fn smooth_dist_value_f32(x: [f64; 3], ci: &CellInfo) -> f32 {
-    // Reconstruct value geometry in fp64 before crossing jastrow_eval.
-    positive_geometry(x, ci)
-        .square
-        .sqrt()
-        .max(EPS_SAFE_DISTANCE) as f32
-}
-
-#[inline(always)]
-fn smooth_dist_f32(x: [f64; 3], ci: &CellInfo) -> (f32, [f32; 3], f32, f32) {
-    let raw = positive_geometry_f32(
-        x.map(|v| v as f32),
-        &ci.cell_f32,
-        &ci.inv_f32,
-        &ci.gram_f32,
-        &ci.trace_coeff_f32,
-    );
-    let d = raw.square.sqrt().max(EPS_SAFE_DISTANCE as f32);
-    let grad = raw.numerator.map(|value| value / d);
-    let q = grad.iter().map(|value| value * value).sum::<f32>();
     (d, grad, q, (raw.trace - q) / d)
 }
 
@@ -1336,9 +1142,6 @@ pub(crate) fn j1_grad_lap_one_spin(
     data: &JastrowOneBodyData,
     r: &ArrayView2<f64>,
 ) -> (Array2<f64>, Array1<f64>) {
-    if data.precision_policy.is_f32("jastrow_grad_lap") {
-        return j1_grad_lap_one_spin_f32(data, r);
-    }
     let n = r.nrows();
     let pos = &data.structure_data.positions;
     let zn = &data.structure_data.atomic_numbers;
@@ -1411,85 +1214,6 @@ pub(crate) fn j1_grad_lap_one_spin(
     (grad, lap)
 }
 
-fn j1_grad_lap_one_spin_f32(
-    data: &JastrowOneBodyData,
-    r: &ArrayView2<f64>,
-) -> (Array2<f64>, Array1<f64>) {
-    let mut grad = Array2::<f64>::zeros((r.nrows(), 3));
-    let mut lap = Array1::<f64>::zeros(r.nrows());
-    let pos = &data.structure_data.positions;
-    let ci = data
-        .structure_data
-        .cell
-        .as_ref()
-        .map(|c| CellInfo::new(&c.view()));
-    let a = data.jastrow_1b_param as f32;
-    let is_exp = data.jastrow_1b_type == "exp";
-    let radial: Vec<_> = (0..pos.nrows())
-        .map(|i| {
-            let z = (data.structure_data.atomic_numbers[i] - data.core_electrons[i]) as f32;
-            (
-                (2.0 * z).powf(0.25),
-                if is_exp {
-                    (2.0 * z).powf(0.75)
-                } else {
-                    2.0 * z
-                },
-            )
-        })
-        .collect();
-    for e in 0..r.nrows() {
-        let (mut gx, mut gy, mut gz, mut lp) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
-        for i in 0..pos.nrows() {
-            // Form r - R from the fp64 walker and nuclear coordinates, then
-            // downcast (XLA `compute_grads_and_laplacian_Jastrow_one_body`):
-            // rounding the absolute coordinates to f32 first shifts a small
-            // e-N separation by up to half an f32 ulp of |R|.
-            let diff64 = [
-                r[[e, 0]] - pos[[i, 0]],
-                r[[e, 1]] - pos[[i, 1]],
-                r[[e, 2]] - pos[[i, 2]],
-            ];
-            let diff = [diff64[0] as f32, diff64[1] as f32, diff64[2] as f32];
-            let (d, g, q, ld) = match &ci {
-                Some(ci) => smooth_dist_f32(diff64, ci),
-                None => {
-                    let d = (diff[0] * diff[0] + diff[1] * diff[1] + diff[2] * diff[2])
-                        .sqrt()
-                        .max(EPS_SAFE_DISTANCE as f32);
-                    (d, [diff[0] / d, diff[1] / d, diff[2] / d], 1.0, 2.0 / d)
-                }
-            };
-            let (c, aa) = radial[i];
-            let (fp, fs) = if is_exp {
-                let ex = (-a * c * d).exp();
-                (-aa * (c / 2.0) * ex, aa * (a * c * c / 2.0) * ex)
-            } else {
-                let den = 1.0 + a * c * d;
-                (-aa / (2.0 * den * den), aa * a * c / (den * den * den))
-            };
-            if ci.is_none() {
-                // Match the molecular XLA expression tree exactly:
-                // (fp * diff) / r and fs + (2 * fp) / r.
-                gx += (fp * diff[0]) / d;
-                gy += (fp * diff[1]) / d;
-                gz += (fp * diff[2]) / d;
-                lp += fs + (2.0 * fp) / d;
-            } else {
-                gx += fp * g[0];
-                gy += fp * g[1];
-                gz += fp * g[2];
-                lp += fs * q + fp * ld;
-            }
-        }
-        grad[[e, 0]] = gx as f64;
-        grad[[e, 1]] = gy as f64;
-        grad[[e, 2]] = gz as f64;
-        lap[e] = lp as f64;
-    }
-    (grad, lap)
-}
-
 /// Two-body pair gradient vector + laplacian for displacement `(dx,dy,dz)`
 /// (pade/exp). Molecular when `ci` is `None`; Williamson smooth distance when
 /// periodic. Returns `(grad_i J [3], grad^2_i J)` for the kernel `u`:
@@ -1533,9 +1257,6 @@ pub(crate) fn j2_grad_lap(
     r_up: &ArrayView2<f64>,
     r_dn: &ArrayView2<f64>,
 ) -> (Array2<f64>, Array2<f64>, Array1<f64>, Array1<f64>) {
-    if data.precision_policy.is_f32("jastrow_grad_lap") {
-        return j2_grad_lap_f32(data, r_up, r_dn);
-    }
     let nu = r_up.nrows();
     let nd = r_dn.nrows();
     let a = data.jastrow_2b_param;
@@ -1609,112 +1330,6 @@ pub(crate) fn j2_grad_lap(
     (gu, gd, lu, ld)
 }
 
-fn j2_pair_f32(is_exp: bool, a: f32, diff64: [f64; 3], ci: Option<&CellInfo>) -> ([f32; 3], f32) {
-    let diff = [diff64[0] as f32, diff64[1] as f32, diff64[2] as f32];
-    let (d, g, q, ld) = match ci {
-        Some(ci) => smooth_dist_f32(diff64, ci),
-        None => {
-            let d = (diff[0] * diff[0] + diff[1] * diff[1] + diff[2] * diff[2])
-                .sqrt()
-                .max(EPS_SAFE_DISTANCE as f32);
-            (d, [diff[0] / d, diff[1] / d, diff[2] / d], 1.0, 2.0 / d)
-        }
-    };
-    let (up, upp) = if is_exp {
-        let ex = (-a * d).exp();
-        (0.5 * ex, -(a / 2.0) * ex)
-    } else {
-        let den = 1.0 + a * d;
-        (0.5 / (den * den), -a / (den * den * den))
-    };
-    if ci.is_none() {
-        let coeff = up / d;
-        (
-            [coeff * diff[0], coeff * diff[1], coeff * diff[2]],
-            upp + (2.0 * up) / d,
-        )
-    } else {
-        ([up * g[0], up * g[1], up * g[2]], upp * q + up * ld)
-    }
-}
-
-fn j2_grad_lap_f32(
-    data: &JastrowTwoBodyData,
-    r_up: &ArrayView2<f64>,
-    r_dn: &ArrayView2<f64>,
-) -> (Array2<f64>, Array2<f64>, Array1<f64>, Array1<f64>) {
-    let (nu, nd) = (r_up.nrows(), r_dn.nrows());
-    let mut gu = Array2::<f32>::zeros((nu, 3));
-    let mut gd = Array2::<f32>::zeros((nd, 3));
-    let mut lu = Array1::<f32>::zeros(nu);
-    let mut ld = Array1::<f32>::zeros(nd);
-    let ci = data.cell.as_ref().map(|c| CellInfo::new(&c.view()));
-    let a = data.jastrow_2b_param as f32;
-    let exp = data.jastrow_2b_type == "exp";
-    // Pair displacement formed in fp64 and downcast afterwards, as the XLA
-    // `compute_grads_and_laplacian_Jastrow_two_body` does.
-    let diff = |x: &ArrayView2<f64>, i: usize, y: &ArrayView2<f64>, j: usize| {
-        [
-            x[[i, 0]] - y[[j, 0]],
-            x[[i, 1]] - y[[j, 1]],
-            x[[i, 2]] - y[[j, 2]],
-        ]
-    };
-    for i in 0..nu {
-        for j in (if ci.is_some() { i + 1 } else { 0 })..nu {
-            if i == j {
-                continue;
-            }
-            let (g, l) = j2_pair_f32(exp, a, diff(r_up, i, r_up, j), ci.as_ref());
-            for c in 0..3 {
-                gu[[i, c]] += g[c];
-                if ci.is_some() {
-                    gu[[j, c]] -= g[c];
-                }
-            }
-            lu[i] += l;
-            if ci.is_some() {
-                lu[j] += l;
-            }
-        }
-    }
-    for i in 0..nd {
-        for j in (if ci.is_some() { i + 1 } else { 0 })..nd {
-            if i == j {
-                continue;
-            }
-            let (g, l) = j2_pair_f32(exp, a, diff(r_dn, i, r_dn, j), ci.as_ref());
-            for c in 0..3 {
-                gd[[i, c]] += g[c];
-                if ci.is_some() {
-                    gd[[j, c]] -= g[c];
-                }
-            }
-            ld[i] += l;
-            if ci.is_some() {
-                ld[j] += l;
-            }
-        }
-    }
-    for i in 0..nu {
-        for j in 0..nd {
-            let (g, l) = j2_pair_f32(exp, a, diff(r_up, i, r_dn, j), ci.as_ref());
-            for c in 0..3 {
-                gu[[i, c]] += g[c];
-                gd[[j, c]] -= g[c];
-            }
-            lu[i] += l;
-            ld[j] += l;
-        }
-    }
-    (
-        gu.mapv(f64::from),
-        gd.mapv(f64::from),
-        lu.mapv(f64::from),
-        ld.mapv(f64::from),
-    )
-}
-
 /// `compute_grads_and_laplacian_Jastrow_part` (J1+J2; molecular analytic).
 /// J3, NN-J3, and DTN are evaluated by their dedicated kernels.
 pub fn compute_grads_and_laplacian_jastrow_part(
@@ -1722,22 +1337,9 @@ pub fn compute_grads_and_laplacian_jastrow_part(
     r_up: &ArrayView2<f64>,
     r_dn: &ArrayView2<f64>,
 ) -> (Array2<f64>, Array2<f64>, Array1<f64>, Array1<f64>) {
-    let f32_arithmetic = jdata.precision_policy.is_f32("jastrow_grad_lap");
     let (mut gu, mut gd, mut lu, mut ld) = compute_grads_and_laplacian_j12_part(jdata, r_up, r_dn);
-    let add2 = |a: Array2<f64>, b: Array2<f64>| {
-        if f32_arithmetic {
-            (a.mapv(|x| x as f32) + b.mapv(|x| x as f32)).mapv(f64::from)
-        } else {
-            a + b
-        }
-    };
-    let add1 = |a: Array1<f64>, b: Array1<f64>| {
-        if f32_arithmetic {
-            (a.mapv(|x| x as f32) + b.mapv(|x| x as f32)).mapv(f64::from)
-        } else {
-            a + b
-        }
-    };
+    let add2 = |a: Array2<f64>, b: Array2<f64>| a + b;
+    let add1 = |a: Array1<f64>, b: Array1<f64>| a + b;
     if let Some(dtn) = &jdata.dtn {
         let (dgu, dgd, dlu, dld) = crate::dtn::compute_grads_and_laplacian_dtn(dtn, r_up, r_dn);
         gu = add2(gu, dgu);
@@ -1765,21 +1367,8 @@ pub(crate) fn compute_grads_and_laplacian_j12_part(
     let mut gd = Array2::<f64>::zeros((nd, 3));
     let mut lu = Array1::<f64>::zeros(nu);
     let mut ld = Array1::<f64>::zeros(nd);
-    let f32_arithmetic = jdata.precision_policy.is_f32("jastrow_grad_lap");
-    let add2 = |a: Array2<f64>, b: Array2<f64>| {
-        if f32_arithmetic {
-            (a.mapv(|x| x as f32) + b.mapv(|x| x as f32)).mapv(f64::from)
-        } else {
-            a + b
-        }
-    };
-    let add1 = |a: Array1<f64>, b: Array1<f64>| {
-        if f32_arithmetic {
-            (a.mapv(|x| x as f32) + b.mapv(|x| x as f32)).mapv(f64::from)
-        } else {
-            a + b
-        }
-    };
+    let add2 = |a: Array2<f64>, b: Array2<f64>| a + b;
+    let add1 = |a: Array1<f64>, b: Array1<f64>| a + b;
     if let Some(ob) = &jdata.one_body {
         let (g_up, l_up) = j1_grad_lap_one_spin(ob, r_up);
         let (g_dn, l_dn) = j1_grad_lap_one_spin(ob, r_dn);
@@ -1808,20 +1397,6 @@ pub fn compute_jastrow_one_body(
     r_up_carts: &ArrayView2<f64>,
     r_dn_carts: &ArrayView2<f64>,
 ) -> f64 {
-    compute_jastrow_one_body_in_zone(data, "jastrow_eval", r_up_carts, r_dn_carts)
-}
-
-/// [`compute_jastrow_one_body`] in the precision of `zone`. The whole-value ratio
-/// routes pass `"jastrow_ratio"` (issue #781).
-pub(crate) fn compute_jastrow_one_body_in_zone(
-    data: &JastrowOneBodyData,
-    zone: &str,
-    r_up_carts: &ArrayView2<f64>,
-    r_dn_carts: &ArrayView2<f64>,
-) -> f64 {
-    if data.precision_policy.is_f32(zone) {
-        return compute_jastrow_one_body_f32(data, r_up_carts, r_dn_carts) as f64;
-    }
     let a = data.jastrow_1b_param;
     let r_atoms = data.structure_data.positions.view();
     let n_atoms = data.structure_data.n_atoms();
@@ -1884,100 +1459,6 @@ pub(crate) fn compute_jastrow_one_body_in_zone(
     spin_sum(r_up_carts) + spin_sum(r_dn_carts)
 }
 
-fn compute_jastrow_one_body_f32(
-    data: &JastrowOneBodyData,
-    r_up: &ArrayView2<f64>,
-    r_dn: &ArrayView2<f64>,
-) -> f32 {
-    let a = data.jastrow_1b_param as f32;
-    // Resolve the functional form once, not per electron-nucleus pair.
-    let is_exp = data.jastrow_1b_type == "exp";
-    let atoms = data.structure_data.positions.view();
-    let radial: Vec<_> = (0..atoms.nrows())
-        .map(|at| {
-            let z_eff = (data.structure_data.atomic_numbers[at] - data.core_electrons[at]) as f32;
-            (
-                (2.0 * z_eff).powf(0.25),
-                if is_exp {
-                    -(2.0 * z_eff).powf(0.75)
-                } else {
-                    -2.0 * z_eff
-                },
-            )
-        })
-        .collect();
-    let ci = data
-        .structure_data
-        .cell
-        .as_ref()
-        .map(|c| CellInfo::new(&c.view()));
-    let spin_sum = |r: &ArrayView2<f64>| -> f32 {
-        // Match the existing XLA short-molecular reduction boundaries: first
-        // atoms per electron, then electrons per spin. Flattening these sums
-        // loses different fp32 bits in J(r') - J(r), amplified by exp(delta J)
-        // in the full-recompute ECP path. Full/PBC/long reductions stay below.
-        if ci.is_none() && atoms.nrows() <= 8 && r.nrows() <= 8 {
-            // Eight is the XLA _sum_contributions short-axis boundary, not
-            // a fixture size. Unroll that fixed tree without a reduction loop.
-            let reduce = |v: [f32; 8], len: usize| -> f32 {
-                match len {
-                    0 => 0.0,
-                    1 => v[0],
-                    2 => v[0] + v[1],
-                    3 | 4 => (v[0] + v[1]) + (v[2] + v[3]),
-                    _ => ((v[0] + v[1]) + (v[2] + v[3])) + ((v[4] + v[5]) + (v[6] + v[7])),
-                }
-            };
-            let mut electrons = [0.0_f32; 8];
-            for e in 0..r.nrows() {
-                let mut terms = [0.0_f32; 8];
-                for at in 0..atoms.nrows() {
-                    let x = (r[[e, 0]] - atoms[[at, 0]]) as f32;
-                    let y = (r[[e, 1]] - atoms[[at, 1]]) as f32;
-                    let z = (r[[e, 2]] - atoms[[at, 2]]) as f32;
-                    let dist = (x * x + y * y + z * z).sqrt();
-                    let (coeff, prefac) = radial[at];
-                    let kernel = if is_exp {
-                        (1.0 / (2.0 * a)) * one_minus_exp_neg_f32(a * coeff * dist)
-                    } else {
-                        dist / (2.0 * (1.0 + a * coeff * dist))
-                    };
-                    terms[at] = prefac * kernel;
-                }
-                electrons[e] = reduce(terms, atoms.nrows());
-            }
-            return reduce(electrons, r.nrows());
-        }
-        let mut sum = 0.0_f32;
-        for e in 0..r.nrows() {
-            for at in 0..atoms.nrows() {
-                // r - R in fp64, downcast afterwards (XLA `compute_Jastrow_one_body`).
-                let diff = [
-                    r[[e, 0]] - atoms[[at, 0]],
-                    r[[e, 1]] - atoms[[at, 1]],
-                    r[[e, 2]] - atoms[[at, 2]],
-                ];
-                let dist = match &ci {
-                    Some(ci) => smooth_dist_value_f32(diff, ci),
-                    None => {
-                        let (x, y, z) = (diff[0] as f32, diff[1] as f32, diff[2] as f32);
-                        (x * x + y * y + z * z).sqrt()
-                    }
-                };
-                let (coeff, prefac) = radial[at];
-                let kernel = if is_exp {
-                    (1.0 / (2.0 * a)) * one_minus_exp_neg_f32(a * coeff * dist)
-                } else {
-                    dist / (2.0 * (1.0 + a * coeff * dist))
-                };
-                sum += prefac * kernel;
-            }
-        }
-        sum
-    };
-    spin_sum(r_up) + spin_sum(r_dn)
-}
-
 /// Two-body Jastrow J2 (molecular). Mirrors `compute_Jastrow_two_body`.
 ///
 /// `f(a, r_ee)`: pade `r/2 / (1 + a r)`, exp `1/(2a)(1 - exp(-a r))`.
@@ -1987,20 +1468,6 @@ pub fn compute_jastrow_two_body(
     r_up_carts: &ArrayView2<f64>,
     r_dn_carts: &ArrayView2<f64>,
 ) -> f64 {
-    compute_jastrow_two_body_in_zone(data, "jastrow_eval", r_up_carts, r_dn_carts)
-}
-
-/// [`compute_jastrow_two_body`] in the precision of `zone`. The whole-value ratio
-/// routes pass `"jastrow_ratio"` (issue #781).
-pub(crate) fn compute_jastrow_two_body_in_zone(
-    data: &JastrowTwoBodyData,
-    zone: &str,
-    r_up_carts: &ArrayView2<f64>,
-    r_dn_carts: &ArrayView2<f64>,
-) -> f64 {
-    if data.precision_policy.is_f32(zone) {
-        return compute_jastrow_two_body_f32(data, r_up_carts, r_dn_carts) as f64;
-    }
     let a = data.jastrow_2b_param;
     let is_exp = match data.jastrow_2b_type.as_str() {
         "exp" => true,
@@ -2054,53 +1521,6 @@ pub(crate) fn compute_jastrow_two_body_in_zone(
     acc + parallel_sum(r_up_carts) + parallel_sum(r_dn_carts)
 }
 
-fn compute_jastrow_two_body_f32(
-    data: &JastrowTwoBodyData,
-    r_up: &ArrayView2<f64>,
-    r_dn: &ArrayView2<f64>,
-) -> f32 {
-    let a = data.jastrow_2b_param as f32;
-    let ci = data.cell.as_ref().map(|c| CellInfo::new(&c.view()));
-    let dist = |x: &ArrayView2<f64>, i: usize, y: &ArrayView2<f64>, j: usize| -> f32 {
-        match &ci {
-            Some(ci) => smooth_dist_value_f32(
-                [
-                    x[[i, 0]] - y[[j, 0]],
-                    x[[i, 1]] - y[[j, 1]],
-                    x[[i, 2]] - y[[j, 2]],
-                ],
-                ci,
-            ),
-            None => distance_f32(x, i, y, j),
-        }
-    };
-    // Resolve the functional form once, not per electron pair.
-    let is_exp = data.jastrow_2b_type == "exp";
-    let value = |d: f32| -> f32 {
-        if is_exp {
-            (1.0 / (2.0 * a)) * one_minus_exp_neg_f32(a * d)
-        } else {
-            (d / 2.0) * (1.0 + a * d).recip()
-        }
-    };
-    let mut sum = 0.0_f32;
-    for i in 0..r_up.nrows() {
-        for j in 0..r_dn.nrows() {
-            sum += value(dist(r_up, i, r_dn, j));
-        }
-    }
-    let mut parallel = |spin: &ArrayView2<f64>| {
-        for i in 0..spin.nrows() {
-            for j in i + 1..spin.nrows() {
-                sum += value(dist(spin, i, spin, j));
-            }
-        }
-    };
-    parallel(r_up);
-    parallel(r_dn);
-    sum
-}
-
 /// Three-body Jastrow J3 bilinear value. Mirrors `compute_Jastrow_three_body`.
 ///
 /// `aos_*` have shape `(orb_num, n_elec)` (AO/MO value per electron, real).
@@ -2111,23 +1531,6 @@ pub fn compute_jastrow_three_body_value(
     aos_up: &ArrayView2<f64>,
     aos_dn: &ArrayView2<f64>,
 ) -> f64 {
-    compute_jastrow_three_body_value_with_policy(
-        j_matrix,
-        aos_up,
-        aos_dn,
-        crate::standalone_precision_policy().is_f32("jastrow_eval"),
-    )
-}
-
-pub(crate) fn compute_jastrow_three_body_value_with_policy(
-    j_matrix: &ArrayView2<f64>,
-    aos_up: &ArrayView2<f64>,
-    aos_dn: &ArrayView2<f64>,
-    f32_arithmetic: bool,
-) -> f64 {
-    if f32_arithmetic {
-        return compute_jastrow_three_body_value_f32(j_matrix, aos_up, aos_dn) as f64;
-    }
     let orb_num = j_matrix.nrows();
     debug_assert_eq!(j_matrix.ncols(), orb_num + 1);
     let n_up = aos_up.ncols();
@@ -2186,55 +1589,6 @@ pub(crate) fn compute_jastrow_three_body_value_with_policy(
     j3
 }
 
-fn compute_jastrow_three_body_value_f32(
-    j_matrix: &ArrayView2<f64>,
-    aos_up: &ArrayView2<f64>,
-    aos_dn: &ArrayView2<f64>,
-) -> f32 {
-    let n = j_matrix.nrows();
-    let j1_dot = |aos: &ArrayView2<f64>, i: usize| -> f32 {
-        let mut s = 0.0_f32;
-        for a in 0..n {
-            s += j_matrix[[a, n]] as f32 * aos[[a, i]] as f32;
-        }
-        s
-    };
-    let bilinear = |a: &ArrayView2<f64>, i: usize, b: &ArrayView2<f64>, j: usize| -> f32 {
-        let mut s = 0.0_f32;
-        for x in 0..n {
-            let mut row = 0.0_f32;
-            for y in 0..n {
-                row += j_matrix[[x, y]] as f32 * b[[y, j]] as f32;
-            }
-            s += a[[x, i]] as f32 * row;
-        }
-        s
-    };
-    let mut out = 0.0_f32;
-    for i in 0..aos_up.ncols() {
-        out += j1_dot(aos_up, i);
-    }
-    for i in 0..aos_dn.ncols() {
-        out += j1_dot(aos_dn, i);
-    }
-    for i in 0..aos_up.ncols() {
-        for j in i + 1..aos_up.ncols() {
-            out += bilinear(aos_up, i, aos_up, j);
-        }
-    }
-    for i in 0..aos_dn.ncols() {
-        for j in i + 1..aos_dn.ncols() {
-            out += bilinear(aos_dn, i, aos_dn, j);
-        }
-    }
-    for i in 0..aos_up.ncols() {
-        for j in 0..aos_dn.ncols() {
-            out += bilinear(aos_up, i, aos_dn, j);
-        }
-    }
-    out
-}
-
 /// J1*J2 Jastrow ratio `exp(J(r') - J(r))` for a single-electron move
 /// (molecular path). Mirrors the J1+J2 blocks of
 /// `_compute_ratio_Jastrow_part_rank1_update` (jastrow_factor.py).
@@ -2249,10 +1603,6 @@ pub fn jastrow_1b2b_ratio(
     moved_index: usize,
     new_pos: [f64; 3],
 ) -> f64 {
-    if data.precision_policy.is_f32("jastrow_ratio") {
-        return jastrow_1b2b_ratio_f32(data, r_up_carts, r_dn_carts, is_up, moved_index, new_pos)
-            as f64;
-    }
     jastrow_1b2b_delta(data, r_up_carts, r_dn_carts, is_up, moved_index, new_pos).exp()
 }
 
@@ -2313,7 +1663,7 @@ pub(crate) fn jastrow_1b2b_delta(
 /// point. The old-position terms (J1 at `r_old`, every J2 pair at `r_old`) do
 /// not depend on the new position, so they are evaluated once here instead of
 /// once per point; each point then adds the same `new - old` terms in the same
-/// order. The fp32 `jastrow_ratio` policy uses the per-point routine.
+/// order.
 pub fn jastrow_1b2b_ratio_mesh(
     data: &JastrowData,
     r_up_carts: &ArrayView2<f64>,
@@ -2324,13 +1674,6 @@ pub fn jastrow_1b2b_ratio_mesh(
     out: &mut [f64],
 ) {
     debug_assert_eq!(out.len(), mesh.nrows());
-    if data.precision_policy.is_f32("jastrow_ratio") {
-        for (v, o) in out.iter_mut().enumerate() {
-            let p = [mesh[[v, 0]], mesh[[v, 1]], mesh[[v, 2]]];
-            *o = jastrow_1b2b_ratio(data, r_up_carts, r_dn_carts, is_up, moved_index, p);
-        }
-        return;
-    }
     if is_up {
         j12_ratio_mesh_impl(data, r_up_carts, r_dn_carts, moved_index, mesh, out);
     } else {
@@ -2577,13 +1920,10 @@ pub(crate) struct J12FastPeriodic {
 }
 
 impl J12FastPeriodic {
-    /// `Some` only for an fp64 `jastrow_ratio` policy with at least one J1/J2
+    /// `Some` only with at least one J1/J2
     /// term, every present term periodic. Callers construct it only on their
     /// FAST route; `None` keeps the exact routine.
     pub(crate) fn new(data: &JastrowData) -> Option<Self> {
-        if data.precision_policy.is_f32("jastrow_ratio") {
-            return None;
-        }
         if data.one_body.is_none() && data.two_body.is_none() {
             return None;
         }
@@ -2769,11 +2109,7 @@ pub(crate) fn jastrow_1b2b_deltas_into(
 ) {
     debug_assert_eq!(new_pos.len(), out.len());
     for (dst, &pos) in out.iter_mut().zip(new_pos) {
-        *dst = if data.precision_policy.is_f32("jastrow_ratio") {
-            f64::from(jastrow_1b2b_delta_f32(data, r_up, r_dn, is_up, moved, pos))
-        } else {
-            jastrow_1b2b_delta(data, r_up, r_dn, is_up, moved, pos)
-        };
+        *dst = jastrow_1b2b_delta(data, r_up, r_dn, is_up, moved, pos);
     }
 }
 
@@ -3035,19 +2371,6 @@ fn j2_candidate_pair(data: &JastrowTwoBodyData, p: [f64; 3], q: [f64; 3]) -> f64
     j2_from_dist(data, distance)
 }
 
-#[inline]
-fn j2_candidate_pair_f32(data: &JastrowTwoBodyData, p: [f64; 3], q: [f64; 3]) -> f32 {
-    let diff = [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
-    let distance = match &data.cell {
-        Some(cell) => smooth_dist_value_f32(diff, &CellInfo::new(&cell.view())),
-        None => {
-            let (x, y, z) = (diff[0] as f32, diff[1] as f32, diff[2] as f32);
-            (x * x + y * y + z * z).sqrt()
-        }
-    };
-    j2_value_f32(data, distance)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn update_j12_candidate_spin_generic(
     data: &JastrowData,
@@ -3064,7 +2387,6 @@ fn update_j12_candidate_spin_generic(
     deltas: &mut [f64],
     live: Option<&[bool]>,
 ) {
-    let f32_ratio = data.precision_policy.is_f32("jastrow_ratio");
     for e in 0..coords.nrows() {
         // Rows of a dead electron are never read; they are rebuilt (mover
         // branch below) when that electron moves.
@@ -3087,28 +2409,13 @@ fn update_j12_candidate_spin_generic(
             continue;
         };
         let base = [coords[[e, 0]], coords[[e, 1]], coords[[e, 2]]];
-        if f32_ratio {
-            let old_base = j2_candidate_pair_f32(j2, base, old_pos);
-            let new_base = j2_candidate_pair_f32(j2, base, new_pos);
-            for (delta, &candidate) in dst.iter_mut().zip(row) {
-                // Match the XLA candidate-state correction ordering:
-                // u(c,new)-u(base,new)-u(c,old)+u(base,old), rounded in the
-                // jastrow_ratio zone before it is added to the cached log.
-                let correction = j2_candidate_pair_f32(j2, candidate, new_pos)
-                    - new_base
-                    - j2_candidate_pair_f32(j2, candidate, old_pos)
-                    + old_base;
-                *delta = f64::from((*delta as f32) + correction);
-            }
-        } else {
-            let old_base = j2_candidate_pair(j2, base, old_pos);
-            let new_base = j2_candidate_pair(j2, base, new_pos);
-            for (delta, &candidate) in dst.iter_mut().zip(row) {
-                *delta += j2_candidate_pair(j2, candidate, new_pos)
-                    - new_base
-                    - j2_candidate_pair(j2, candidate, old_pos)
-                    + old_base;
-            }
+        let old_base = j2_candidate_pair(j2, base, old_pos);
+        let new_base = j2_candidate_pair(j2, base, new_pos);
+        for (delta, &candidate) in dst.iter_mut().zip(row) {
+            *delta += j2_candidate_pair(j2, candidate, new_pos)
+                - new_base
+                - j2_candidate_pair(j2, candidate, old_pos)
+                + old_base;
         }
     }
 }
@@ -3203,128 +2510,6 @@ pub(crate) fn update_j12_candidate_deltas_after_hop_live(
     );
 }
 
-fn j1_single_electron_f32(data: &JastrowOneBodyData, r: [f64; 3]) -> f32 {
-    let atoms = data.structure_data.positions.view();
-    let ci = data
-        .structure_data
-        .cell
-        .as_ref()
-        .map(|c| CellInfo::new(&c.view()));
-    let a = data.jastrow_1b_param as f32;
-    let mut sum = 0.0_f32;
-    for at in 0..atoms.nrows() {
-        // XLA materializes the static nuclear coordinates in jastrow_eval
-        // before subtracting them from the fp64 walker position, then casts
-        // the reconstructed difference back to the zone dtype.
-        let diff = [
-            r[0] - (atoms[[at, 0]] as f32) as f64,
-            r[1] - (atoms[[at, 1]] as f32) as f64,
-            r[2] - (atoms[[at, 2]] as f32) as f64,
-        ];
-        let d = match &ci {
-            Some(ci) => smooth_dist_value_f32(diff, ci),
-            None => {
-                let (x, y, z) = (diff[0] as f32, diff[1] as f32, diff[2] as f32);
-                (x * x + y * y + z * z).sqrt()
-            }
-        };
-        let z = (data.structure_data.atomic_numbers[at] - data.core_electrons[at]) as f32;
-        let c = (2.0 * z).powf(0.25);
-        let aa = if data.jastrow_1b_type == "exp" {
-            -(2.0 * z).powf(0.75)
-        } else {
-            -2.0 * z
-        };
-        let u = if data.jastrow_1b_type == "exp" {
-            (1.0 / (2.0 * a)) * one_minus_exp_neg_f32(a * c * d)
-        } else {
-            d / (2.0 * (1.0 + a * c * d))
-        };
-        sum += aa * u;
-    }
-    sum
-}
-
-fn j2_value_f32(data: &JastrowTwoBodyData, d: f32) -> f32 {
-    let a = data.jastrow_2b_param as f32;
-    if data.jastrow_2b_type == "exp" {
-        (1.0 / (2.0 * a)) * one_minus_exp_neg_f32(a * d)
-    } else {
-        (d / 2.0) * (1.0 + a * d).recip()
-    }
-}
-
-fn jastrow_1b2b_ratio_f32(
-    data: &JastrowData,
-    r_up: &ArrayView2<f64>,
-    r_dn: &ArrayView2<f64>,
-    is_up: bool,
-    moved: usize,
-    new_pos: [f64; 3],
-) -> f32 {
-    jastrow_1b2b_delta_f32(data, r_up, r_dn, is_up, moved, new_pos).exp()
-}
-
-/// Candidate-state logarithm in the configured fp32 ratio zone.  Keeping the
-/// logarithm (instead of only the exponentiated one-shot ratio) lets the
-/// projection table apply XLA's low-rank J2 correction after every hop.
-fn jastrow_1b2b_delta_f32(
-    data: &JastrowData,
-    r_up: &ArrayView2<f64>,
-    r_dn: &ArrayView2<f64>,
-    is_up: bool,
-    moved: usize,
-    new_pos: [f64; 3],
-) -> f32 {
-    let old = if is_up {
-        [r_up[[moved, 0]], r_up[[moved, 1]], r_up[[moved, 2]]]
-    } else {
-        [r_dn[[moved, 0]], r_dn[[moved, 1]], r_dn[[moved, 2]]]
-    };
-    let mut delta = 0.0_f32;
-    if let Some(j1) = &data.one_body {
-        delta += j1_single_electron_f32(j1, new_pos) - j1_single_electron_f32(j1, old);
-    }
-    if let Some(j2) = &data.two_body {
-        let ci = j2.cell.as_ref().map(|c| CellInfo::new(&c.view()));
-        // Match XLA's rank-1 route: reduce the complete new and old partner
-        // blocks independently, then subtract the two rounded fp32 sums.
-        // Accumulating pairwise deltas changes cancellation by several ulps on
-        // triclinic cells and does not match a full fp32 recomputation.
-        let mut new_sum = 0.0_f32;
-        let mut old_sum = 0.0_f32;
-        let mut block = |partners: &ArrayView2<f64>, exclude: Option<usize>| {
-            for k in 0..partners.nrows() {
-                if exclude == Some(k) {
-                    continue;
-                }
-                let p = [partners[[k, 0]], partners[[k, 1]], partners[[k, 2]]];
-                let distance = |q: [f64; 3]| -> f32 {
-                    let d = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
-                    match &ci {
-                        Some(ci) => smooth_dist_value_f32(d, ci),
-                        None => {
-                            let (x, y, z) = (d[0] as f32, d[1] as f32, d[2] as f32);
-                            (x * x + y * y + z * z).sqrt()
-                        }
-                    }
-                };
-                new_sum += j2_value_f32(j2, distance(new_pos));
-                old_sum += j2_value_f32(j2, distance(old));
-            }
-        };
-        if is_up {
-            block(r_up, Some(moved));
-            block(r_dn, None);
-        } else {
-            block(r_dn, Some(moved));
-            block(r_up, None);
-        }
-        delta += new_sum - old_sum;
-    }
-    delta
-}
-
 /// DeltaJ2 contribution from one partner-spin block (free fn -> higher-ranked over
 /// the `partners` borrow, so callers pass r_up/r_dn with independent lifetimes).
 /// `ci = Some` => periodic (Williamson smooth distance); `None` => molecular.
@@ -3378,7 +2563,6 @@ fn j2_delta_block(
 /// `w_up` / `w_dn` serve as both the suffix (m>k) and prefix (m<k) operand, and each
 /// cross vector is that table's rowsum.
 pub struct J3RatioState {
-    pub f32_arithmetic: bool,
     pub aos_up: Array2<f64>,   // (n_orb, N_up)
     pub aos_dn: Array2<f64>,   // (n_orb, N_dn)
     pub w_up: Array2<f64>,     // j3 * aos_up  (== j3^T * aos_up under symmetry)
@@ -3420,26 +2604,6 @@ pub fn assert_j3_block_symmetric(
         ));
     }
     Ok(())
-}
-
-/// `out[a,m] = Sum_b j3[a,b] aos[b,m]`  (j3 * aos).
-#[allow(dead_code)] // scalar reference for j3_mul_faer (kept for cross-checks)
-fn j3_mul(j3: &ArrayView2<f64>, aos: &ArrayView2<f64>) -> Array2<f64> {
-    let n_orb = j3.nrows();
-    let n = aos.ncols();
-    let mut out = Array2::<f64>::zeros((n_orb, n));
-    for a in 0..n_orb {
-        for b in 0..n_orb {
-            let jab = j3[[a, b]];
-            if jab == 0.0 {
-                continue;
-            }
-            for m in 0..n {
-                out[[a, m]] += jab * aos[[b, m]];
-            }
-        }
-    }
-    out
 }
 
 /// faer GEMM `out (n_orb, n) = j3 (n_orb,n_orb) * aos (n_orb, n)`. `j3c` is the
@@ -3494,54 +2658,13 @@ pub fn init_j3_ratio_state(
     aos_up: &ArrayView2<f64>,
     aos_dn: &ArrayView2<f64>,
 ) -> J3RatioState {
-    init_j3_ratio_state_with_policy(
-        j_matrix,
-        aos_up,
-        aos_dn,
-        crate::standalone_precision_policy().is_f32("jastrow_ratio"),
-    )
-}
-
-pub fn init_j3_ratio_state_with_policy(
-    j_matrix: &ArrayView2<f64>,
-    aos_up: &ArrayView2<f64>,
-    aos_dn: &ArrayView2<f64>,
-    f32_arithmetic: bool,
-) -> J3RatioState {
     let (j3, _j1) = j3_block(j_matrix);
     // Materialize the j3 block contiguous ONCE (the slice has row stride n_orb+1);
     // both GEMMs reuse it via faer.
     let n_orb = j_matrix.nrows();
     let j3c = j3.to_owned();
     let j3cs = j3c.as_slice().expect("j3c contiguous");
-    let (w_up, w_dn, cross_up, cross_dn) = if f32_arithmetic {
-        let mul = |aos: &ArrayView2<f64>| {
-            let mut out = Array2::<f32>::zeros((n_orb, aos.ncols()));
-            for a in 0..n_orb {
-                for b in 0..n_orb {
-                    let jab = j3[[a, b]] as f32;
-                    for e in 0..aos.ncols() {
-                        out[[a, e]] += jab * aos[[b, e]] as f32;
-                    }
-                }
-            }
-            out.mapv(f64::from)
-        };
-        let wu = mul(aos_up);
-        let wd = mul(aos_dn);
-        let sum = |m: &Array2<f64>| {
-            Array1::from_iter((0..m.nrows()).map(|i| {
-                let mut s = 0.0_f32;
-                for e in 0..m.ncols() {
-                    s += m[[i, e]] as f32;
-                }
-                s as f64
-            }))
-        };
-        let cu = sum(&wu);
-        let cd = sum(&wd);
-        (wu, wd, cu, cd)
-    } else {
+    let (w_up, w_dn, cross_up, cross_dn) = {
         let wu = j3_mul_faer(j3cs, aos_up, n_orb);
         let wd = j3_mul_faer(j3cs, aos_dn, n_orb);
         let cu = row_sum(&wu);
@@ -3549,17 +2672,8 @@ pub fn init_j3_ratio_state_with_policy(
         (wu, wd, cu, cd)
     };
     J3RatioState {
-        f32_arithmetic,
-        aos_up: if f32_arithmetic {
-            aos_up.mapv(|x| (x as f32) as f64)
-        } else {
-            aos_up.to_owned()
-        },
-        aos_dn: if f32_arithmetic {
-            aos_dn.mapv(|x| (x as f32) as f64)
-        } else {
-            aos_dn.to_owned()
-        },
+        aos_up: aos_up.to_owned(),
+        aos_dn: aos_dn.to_owned(),
         w_up,
         w_dn,
         cross_up,
@@ -3608,39 +2722,6 @@ pub(crate) fn j3_ratio_with_scratch(
     aos_p_scratch: &mut [f64],
     v_scratch: &mut [f64],
 ) -> f64 {
-    if state.f32_arithmetic {
-        let n_orb = j_matrix.nrows();
-        let old = if is_up { &state.aos_up } else { &state.aos_dn };
-        let delta = &mut aos_p_scratch[..n_orb];
-        for a in 0..n_orb {
-            delta[a] = (aos_new_col[a] as f32 - old[[a, moved_index]] as f32) as f64;
-        }
-        let mut total = 0.0_f32;
-        for a in 0..n_orb {
-            total += j_matrix[[a, n_orb]] as f32 * delta[a] as f32;
-        }
-        let (w, cross) = if is_up {
-            (&state.w_up, &state.cross_dn)
-        } else {
-            (&state.w_dn, &state.cross_up)
-        };
-        let v = &mut v_scratch[..w.ncols()];
-        for m in 0..w.ncols() {
-            if m == moved_index {
-                continue;
-            }
-            let mut vm = 0.0_f32;
-            for a in 0..n_orb {
-                vm += delta[a] as f32 * w[[a, m]] as f32;
-            }
-            v[m] = vm as f64;
-            total += vm;
-        }
-        for a in 0..n_orb {
-            total += cross[a] as f32 * delta[a] as f32;
-        }
-        return total.exp() as f64;
-    }
     let (_j3, j1) = j3_block(j_matrix);
     let n_orb = j_matrix.nrows();
     let aos_old = if is_up { &state.aos_up } else { &state.aos_dn };
@@ -3695,11 +2776,7 @@ pub(crate) fn j3_ratio_fast_linear(
     aos_new_col: &[f64],
 ) -> f64 {
     let delta = j3_delta_fast_linear(j_matrix, state, is_up, moved_index, aos_new_col);
-    if state.f32_arithmetic {
-        (delta as f32).exp() as f64
-    } else {
-        delta.exp()
-    }
+    delta.exp()
 }
 
 /// Logarithm of [`j3_ratio_fast_linear`] for proposal kernels that fuse the
@@ -3717,25 +2794,13 @@ pub(crate) fn j3_delta_fast_linear(
     } else {
         (&state.aos_dn, &state.w_dn, &state.cross_dn, &state.cross_up)
     };
-    if state.f32_arithmetic {
-        let mut delta = 0.0_f32;
-        for a in 0..n_orb {
-            let aos_p = aos_new_col[a] as f32 - aos_old[[a, moved_index]] as f32;
-            let q = j_matrix[[a, n_orb]] as f32 + cross_other[a] as f32 + cross_same[a] as f32
-                - w_same[[a, moved_index]] as f32;
-            delta += aos_p * q;
-        }
-        delta as f64
-    } else {
-        let mut delta = 0.0_f64;
-        for a in 0..n_orb {
-            let aos_p = aos_new_col[a] - aos_old[[a, moved_index]];
-            let q =
-                j_matrix[[a, n_orb]] + cross_other[a] + cross_same[a] - w_same[[a, moved_index]];
-            delta += aos_p * q;
-        }
-        delta
+    let mut delta = 0.0_f64;
+    for a in 0..n_orb {
+        let aos_p = aos_new_col[a] - aos_old[[a, moved_index]];
+        let q = j_matrix[[a, n_orb]] + cross_other[a] + cross_same[a] - w_same[[a, moved_index]];
+        delta += aos_p * q;
     }
+    delta
 }
 
 /// `_advance_jastrow_ratio_state` after an accepted single-electron move.
@@ -3762,35 +2827,6 @@ pub(crate) fn advance_j3_ratio_state_with_delta(
     moved_index: usize,
     aos_new_col: &[f64],
 ) -> Vec<f64> {
-    if state.f32_arithmetic {
-        let n = j_matrix.nrows();
-        let aos = if is_up {
-            &mut state.aos_up
-        } else {
-            &mut state.aos_dn
-        };
-        let mut delta = vec![0.0_f32; n];
-        for a in 0..n {
-            delta[a] = aos_new_col[a] as f32 - aos[[a, moved_index]] as f32;
-            aos[[a, moved_index]] = aos_new_col[a] as f32 as f64;
-        }
-        let mut dj = vec![0.0_f32; n];
-        for a in 0..n {
-            for b in 0..n {
-                dj[a] += j_matrix[[a, b]] as f32 * delta[b];
-            }
-        }
-        let (w, cross) = if is_up {
-            (&mut state.w_up, &mut state.cross_up)
-        } else {
-            (&mut state.w_dn, &mut state.cross_dn)
-        };
-        for a in 0..n {
-            w[[a, moved_index]] = ((w[[a, moved_index]] as f32) + dj[a]) as f64;
-            cross[a] = ((cross[a] as f32) + dj[a]) as f64;
-        }
-        return dj.into_iter().map(f64::from).collect();
-    }
     let n_orb = j_matrix.nrows();
     let ncol = j_matrix.ncols();
     let jm = j_matrix.as_slice().expect("j_matrix contiguous");
@@ -3838,7 +2874,6 @@ mod tests {
     #[test]
     fn j2_pade_single_pair() {
         let data = JastrowTwoBodyData {
-            precision_policy: crate::PrecisionPolicy::full(),
             jastrow_2b_param: 0.5,
             jastrow_2b_type: "pade".to_string(),
             pbc_flag: false,
@@ -3857,7 +2892,6 @@ mod tests {
     #[test]
     fn j1_exp_sign_negative() {
         let data = JastrowOneBodyData {
-            precision_policy: crate::PrecisionPolicy::full(),
             jastrow_1b_param: 1.0,
             jastrow_1b_type: "exp".to_string(),
             structure_data: h_atom_structure(),
@@ -3894,23 +2928,19 @@ mod tests {
         ] {
             for (t1, t2) in [("exp", "pade"), ("pade", "exp")] {
                 let data = JastrowData {
-                    precision_policy: crate::PrecisionPolicy::full(),
                     one_body: Some(JastrowOneBodyData {
-                        precision_policy: crate::PrecisionPolicy::full(),
                         jastrow_1b_param: 0.9,
                         jastrow_1b_type: t1.to_string(),
                         structure_data: structure(cell.clone()),
                         core_electrons: vec![2.0, 0.0],
                     }),
                     two_body: Some(JastrowTwoBodyData {
-                        precision_policy: crate::PrecisionPolicy::full(),
                         jastrow_2b_param: 0.7,
                         jastrow_2b_type: t2.to_string(),
                         pbc_flag: cell.is_some(),
                         cell: cell.clone(),
                     }),
                     three_body: None,
-                    three_body_complex_only: false,
                     dtn: None,
                 };
                 for (is_up, n) in [(true, up.nrows()), (false, dn.nrows())] {
@@ -4017,103 +3047,79 @@ mod tests {
             pbc_flag: cell.is_some(),
             cell,
         };
-        let make = |cell: Option<Array2<f64>>,
-                    t1: &str,
-                    t2: &str,
-                    [a1, a2]: [f64; 2],
-                    policy: crate::PrecisionPolicy| JastrowData {
-            precision_policy: policy,
-            one_body: Some(JastrowOneBodyData {
-                precision_policy: policy,
-                jastrow_1b_param: a1,
-                jastrow_1b_type: t1.to_string(),
-                structure_data: structure(cell.clone()),
-                core_electrons: vec![2.0, 0.0, 0.0],
-            }),
-            two_body: Some(JastrowTwoBodyData {
-                precision_policy: policy,
-                jastrow_2b_param: a2,
-                jastrow_2b_type: t2.to_string(),
-                pbc_flag: cell.is_some(),
-                cell: cell.clone(),
-            }),
-            three_body: None,
-            three_body_complex_only: false,
-            dtn: None,
-        };
+        let make =
+            |cell: Option<Array2<f64>>, t1: &str, t2: &str, [a1, a2]: [f64; 2]| JastrowData {
+                one_body: Some(JastrowOneBodyData {
+                    jastrow_1b_param: a1,
+                    jastrow_1b_type: t1.to_string(),
+                    structure_data: structure(cell.clone()),
+                    core_electrons: vec![2.0, 0.0, 0.0],
+                }),
+                two_body: Some(JastrowTwoBodyData {
+                    jastrow_2b_param: a2,
+                    jastrow_2b_type: t2.to_string(),
+                    pbc_flag: cell.is_some(),
+                    cell: cell.clone(),
+                }),
+                three_body: None,
+                dtn: None,
+            };
         // Route scope: molecular J1/J2 never takes the FAST periodic twin.
-        assert!(J12FastPeriodic::new(&make(
-            None,
-            "exp",
-            "pade",
-            [0.9, 0.7],
-            crate::PrecisionPolicy::full()
-        ))
-        .is_none());
+        assert!(J12FastPeriodic::new(&make(None, "exp", "pade", [0.9, 0.7])).is_none());
         let (mut max_rel, mut max_dev, mut n_diff_bits, mut n_cmp) =
             (0.0_f64, 0.0_f64, 0usize, 0usize);
-        // Default mixed keeps jastrow_ratio in fp64 while the other
-        // supported AO/Jastrow zones use fp32.
-        let mixed = crate::PrecisionPolicy {
-            dtypes: crate::PRECISION_ZONES.map(|zone| match zone {
-                "ao_eval" | "jastrow_eval" | "jastrow_grad_lap" => crate::RealDType::F32,
-                _ => crate::RealDType::F64,
-            }),
-        };
-        for (mode, policy) in [("full", crate::PrecisionPolicy::full()), ("mixed", mixed)] {
-            for (t1, t2, parameters) in [
-                ("exp", "pade", [0.9, 0.7]),
-                ("pade", "exp", [0.9, 0.7]),
-                ("exp", "exp", [0.9, 0.7]),
-                ("exp", "pade", [1.0e-14, 0.7]),
-                ("pade", "exp", [0.9, 1.0e-14]),
-            ] {
-                let data = make(Some(cell.clone()), t1, t2, parameters, policy);
-                let mut case_max = 0.0_f64;
-                let prep =
-                    J12FastPeriodic::new(&data).expect("periodic fp64 J1/J2 engages the FAST twin");
-                for (is_up, n) in [(true, n_up), (false, n_dn)] {
-                    for i in 0..n {
-                        let centre = if is_up {
-                            up.row(i).to_owned()
-                        } else {
-                            dn.row(i).to_owned()
-                        };
-                        let mut mesh = Array2::<f64>::zeros((nv, 3));
-                        for v in 0..nv {
-                            let t = 0.6 * v as f64;
-                            mesh[[v, 0]] = centre[0] + 0.8 * t.cos();
-                            mesh[[v, 1]] = centre[1] + 0.8 * t.sin();
-                            mesh[[v, 2]] = centre[2] + 0.1 * v as f64 - 0.5;
+        for (t1, t2, parameters) in [
+            ("exp", "pade", [0.9, 0.7]),
+            ("pade", "exp", [0.9, 0.7]),
+            ("exp", "exp", [0.9, 0.7]),
+            ("exp", "pade", [1.0e-14, 0.7]),
+            ("pade", "exp", [0.9, 1.0e-14]),
+        ] {
+            let data = make(Some(cell.clone()), t1, t2, parameters);
+            let mut case_max = 0.0_f64;
+            let prep =
+                J12FastPeriodic::new(&data).expect("periodic fp64 J1/J2 engages the FAST twin");
+            for (is_up, n) in [(true, n_up), (false, n_dn)] {
+                for i in 0..n {
+                    let centre = if is_up {
+                        up.row(i).to_owned()
+                    } else {
+                        dn.row(i).to_owned()
+                    };
+                    let mut mesh = Array2::<f64>::zeros((nv, 3));
+                    for v in 0..nv {
+                        let t = 0.6 * v as f64;
+                        mesh[[v, 0]] = centre[0] + 0.8 * t.cos();
+                        mesh[[v, 1]] = centre[1] + 0.8 * t.sin();
+                        mesh[[v, 2]] = centre[2] + 0.1 * v as f64 - 0.5;
+                    }
+                    let mut exact = vec![0.0; nv];
+                    let mut fast = vec![0.0; nv];
+                    jastrow_1b2b_ratio_mesh(
+                        &data,
+                        &up.view(),
+                        &dn.view(),
+                        is_up,
+                        i,
+                        &mesh.view(),
+                        &mut exact,
+                    );
+                    prep.ratio_mesh(&up.view(), &dn.view(), is_up, i, &mesh.view(), &mut fast);
+                    for v in 0..nv {
+                        let p = [mesh[[v, 0]], mesh[[v, 1]], mesh[[v, 2]]];
+                        let single = prep.delta(&up.view(), &dn.view(), is_up, i, p).exp();
+                        for got in [fast[v], single] {
+                            let rel = (got / exact[v] - 1.0).abs();
+                            case_max = case_max.max(rel);
+                            n_diff_bits += usize::from(got.to_bits() != exact[v].to_bits());
+                            n_cmp += 1;
                         }
-                        let mut exact = vec![0.0; nv];
-                        let mut fast = vec![0.0; nv];
-                        jastrow_1b2b_ratio_mesh(
-                            &data,
-                            &up.view(),
-                            &dn.view(),
-                            is_up,
-                            i,
-                            &mesh.view(),
-                            &mut exact,
-                        );
-                        prep.ratio_mesh(&up.view(), &dn.view(), is_up, i, &mesh.view(), &mut fast);
-                        for v in 0..nv {
-                            let p = [mesh[[v, 0]], mesh[[v, 1]], mesh[[v, 2]]];
-                            let single = prep.delta(&up.view(), &dn.view(), is_up, i, p).exp();
-                            for got in [fast[v], single] {
-                                let rel = (got / exact[v] - 1.0).abs();
-                                case_max = case_max.max(rel);
-                                n_diff_bits += usize::from(got.to_bits() != exact[v].to_bits());
-                                n_cmp += 1;
-                            }
-                            max_dev = max_dev.max((exact[v] - 1.0).abs());
-                        }
+                        max_dev = max_dev.max((exact[v] - 1.0).abs());
                     }
                 }
-                eprintln!("fast_periodic_j12: {mode} {t1}/{t2} {parameters:?} relative error {case_max:e}");
-                max_rel = max_rel.max(case_max);
             }
+            eprintln!("fast_periodic_j12: {t1}/{t2} {parameters:?} relative error {case_max:e}");
+            max_rel = max_rel.max(case_max);
         }
         eprintln!("fast_periodic_j12: max |R_fast/R_exact - 1| = {max_rel:e} over {n_cmp} ratios ({n_diff_bits} not bitwise equal)");
         assert!(max_rel <= rtol_r, "ratio: {max_rel:e} > {rtol_r:e}");

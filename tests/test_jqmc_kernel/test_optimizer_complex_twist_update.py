@@ -84,6 +84,7 @@ from jqmc.jqmc_optimizer import OptimizationCoordinateMap
 from jqmc.trexio_wrapper import read_trexio_file
 from jqmc.wavefunction import Wavefunction_data
 
+from tests._pairing_matrix_norm import normalized_pairing, orbital_gram
 from tests.test_jqmc_kernel._optimizer_step_reference import (
     LN_PSI_ZONES,
     LOCAL_ENERGY_ZONES,
@@ -117,6 +118,25 @@ _JASTROW_COORDINATES = [0, 1]
 # change equals the fp64 step up to fp64 round-off on the same data.
 _PARAMETER_TOLERANCE = (ATOL_PYTHON_FP64_LOOSE, RTOL_PYTHON_FP64_LOOSE)
 _CASES = ("sr", "lm")
+# SR step that optimizes the geminal Gaussian basis (exponents and contraction
+# coefficients, up and dn tied) with J1/J2 instead of the MO block: the Bloch AO
+# makes d ln Psi / d(radial) complex although the radial parameters are real.
+_BASIS_CASE = "sr-geminal-basis"
+_BASIS_BLOCK_NAMES = ["j1_param", "j2_param", "lambda_basis_exp", "lambda_basis_coeff"]
+# Short step: the batch, not the update, is checked here, and the accepted update
+# must keep every Gaussian exponent of the fixture positive.
+_BASIS_DELTA = 1.0e-3
+_SELECTIONS = {
+    "mo": {"opt_J1_param": True, "opt_J2_param": True, "opt_J3_param": False, "opt_geminal": True},
+    "basis": {
+        "opt_J1_param": True,
+        "opt_J2_param": True,
+        "opt_J3_param": False,
+        "opt_geminal": False,
+        "opt_lambda_basis_exp": True,
+        "opt_lambda_basis_coeff": True,
+    },
+}
 _CAPTURE_CACHE: dict[tuple[str, bool], StepCapture] = {}
 
 
@@ -144,8 +164,9 @@ def _build_hamiltonian() -> Hamiltonian_data:
 
 
 def _optimizer_kwargs(case: str) -> dict:
-    kwargs = {"method": "sr", "delta": _DELTA, "epsilon": _EPSILON, "cg_flag": False}
-    if case == "lm":
+    delta = _BASIS_DELTA if case == _BASIS_CASE else _DELTA
+    kwargs = {"method": "sr", "delta": delta, "epsilon": _EPSILON, "cg_flag": False}
+    if case.startswith("lm"):
         kwargs.update(use_lm=True, lm_subspace_dim=-1)
     return kwargs
 
@@ -154,8 +175,8 @@ def _record(case: str) -> StepCapture:
     return record_one_optimize_step(
         _build_hamiltonian(),
         optimizer_kwargs=_optimizer_kwargs(case),
-        selection={"opt_J1_param": True, "opt_J2_param": True, "opt_J3_param": False, "opt_geminal": True},
-        use_lm=case == "lm",
+        selection=_SELECTIONS["basis" if case == _BASIS_CASE else "mo"],
+        use_lm=case.startswith("lm"),
         seed=_SEED,
         num_walkers=_NUM_WALKERS,
         num_steps=_NUM_STEPS,
@@ -260,10 +281,24 @@ def _mo_source(capture: StepCapture):
 
 
 @pytest.mark.light
-@pytest.mark.parametrize("case", _CASES)
+@pytest.mark.parametrize("case", _CASES + (_BASIS_CASE,))
 def test_complex_twist_batch_matches_independent_coordinate_derivatives(case):
-    """Consumed complex e_L, d ln Psi / dq (and d e_L / dq) equal the independent coordinate derivatives."""
+    """Consumed complex e_L, d ln Psi / dq (and d e_L / dq) equal the independent coordinate derivatives.
+
+    The geminal-basis case selects the Gaussian exponents and contraction coefficients of
+    the geminal AOs: their d ln Psi / dq columns must keep the imaginary part of the
+    complex logarithm.
+    """
     capture = _capture(case)
+    if case == _BASIS_CASE:
+        assert [block.name for block in capture.coordinate_map.blocks] == _BASIS_BLOCK_NAMES
+        atol, _rtol = get_tolerance_min(LN_PSI_ZONES, "strict")
+        assert np.max(np.abs(np.imag(capture.local_energies))) > atol
+        reference = coordinate_columns(capture.hamiltonian_before, capture.coordinate_map, capture.r_up, capture.r_dn, "ln_psi")
+        for name, block_slice in zip(_BASIS_BLOCK_NAMES[2:], capture.coordinate_map.block_coordinate_slices[2:], strict=True):
+            assert np.max(np.abs(np.imag(reference[:, block_slice]))) > atol, f"inactive imaginary {name} block"
+        _assert_sources_match_independent(capture, capture.log_derivatives)
+        return
     assert [block.name for block in capture.coordinate_map.blocks] == _BLOCK_NAMES
     assert capture.coordinate_map.blocks[2].derivative_policy == "wirtinger_pair"
     assert np.all(capture.weights > 0.0)
@@ -342,6 +377,11 @@ def test_complex_twist_agp_lambda_step_preserves_the_whole_hermitian_manifold(us
     size = lam0.shape[0]
     perturbation = np.random.default_rng(7).standard_normal(lam0.shape)
     lam0 = lam0 + 0.05j * (perturbation - perturbation.T)
+    # The perturbed (still Hermitian) pairing matrix is constructed normalized again,
+    # <G|G> = N_dn in the fixture's own orbital Gram (a real scale keeps it Hermitian).
+    lam0 = normalized_pairing(
+        lam0, size, int(agp.num_electron_dn), orbital_gram(agp.orb_data_up_spin), orbital_gram(agp.orb_data_dn_spin)
+    )
     agp = agp.replace(lambda_matrix=jnp.asarray(lam0))
     wf = ham.wavefunction_data.replace(geminal_data=agp)
     ham = ham.replace(wavefunction_data=wf)
@@ -400,7 +440,18 @@ def test_complex_twist_agp_lambda_step_preserves_the_whole_hermitian_manifold(us
     expected_storage = _DELTA * np.einsum("k,kij->ij", q_reference[2:], basis)
     lam1 = np.asarray(capture.hamiltonian_after.wavefunction_data.geminal_data.lambda_matrix)
     assert np.max(np.abs(np.imag(expected_storage))) > atol
-    np.testing.assert_allclose(lam1 - lam0, expected_storage, atol=ATOL_PYTHON_FP64_LOOSE, rtol=RTOL_PYTHON_FP64_LOOSE)
+    # The optimizer stores the stepped pairing matrix in its canonical form, normalized to
+    # <G|G> = N_dn (a positive real scale); the reference normalizes lam0 + step independently.
+    # With time reversal the step carries no global phase-continuity factor.
+    assert agp.time_reversal
+    expected_lam1 = normalized_pairing(
+        lam0 + expected_storage,
+        size,
+        int(agp.num_electron_dn),
+        orbital_gram(agp.orb_data_up_spin),
+        orbital_gram(agp.orb_data_dn_spin),
+    )
+    np.testing.assert_allclose(lam1, expected_lam1, atol=ATOL_PYTHON_FP64_LOOSE, rtol=RTOL_PYTHON_FP64_LOOSE)
     assert coordinate_map.block_coordinate_slices[2].stop - coordinate_map.block_coordinate_slices[2].start == size * size
     np.testing.assert_allclose(actual_columns, reference_columns, atol=atol, rtol=rtol)
     _assert_update_matches_reference(capture.target.q, q_reference, "Hermitian AGP SR")

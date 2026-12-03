@@ -333,11 +333,11 @@ class TestQEMultiTwist:
 
     @pytest.mark.light
     def test_twist_average_rejects_mo_j3_before_conversion(self, tmp_path):
-        """``j3_basis_type='mo'`` fails with the twist-dependence reason and writes nothing."""
+        """``j3_basis_type='mo'`` fails as an invalid (non-AO) J3 basis and writes nothing."""
         from jqmc.jqmc_qe import run_qe2jqmc
 
         out_path = tmp_path / "rejected.h5"
-        with pytest.raises(ValueError, match="twist-dependent"):
+        with pytest.raises(ValueError, match="Invalid J3 basis type 'mo'"):
             run_qe2jqmc(
                 {"qe_save_dir": str(_FIXTURE_DIR), "kind": "pw", "twist_average": True},
                 {"j2_parameter": 1.0, "j3_basis_type": "mo"},

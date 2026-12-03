@@ -1,0 +1,19 @@
+id: IMPL-GFMC-RESTART-SIZE-REFUSAL-001
+kind: implementation
+name: LRDMC refuses a run whose restart checkpoint would exceed the size limit
+plain_language: >-
+  Both LRDMC drivers take the restart-checkpoint size limit as a constructor and loader argument. Before sampling
+  they predict the array bytes of the checkpoint at the end of the run (the stored history, the requested steps, and
+  the fixed part: Hamiltonian, walker and random-number state, summed over the ranks) and refuse a run that would
+  exceed the limit, naming a sufficient limit; that limit, given back, is accepted. The history keeps one row per
+  step, nothing is merged, and there is no warmup condition. A limit that is not a positive number is refused at
+  construction.
+verdict_methods: [VM-ERROR-DISPOSITION-001]
+required_evidence:
+- verdict_method: VM-ERROR-DISPOSITION-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_mcmc_block_history.py::test_lrdmc_refuses_a_run_whose_checkpoint_would_exceed_the_limit
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {driver_kind: GFMC_t}
+    - {driver_kind: GFMC_n}

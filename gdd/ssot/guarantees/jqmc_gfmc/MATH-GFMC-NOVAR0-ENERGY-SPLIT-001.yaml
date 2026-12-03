@@ -11,12 +11,15 @@ required_evidence:
 - verdict_method: VM-MATH-REFERENCE-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_gfmc_projection.py::test_novar0_propagation_and_measurement_energies_are_routed_separately
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {algorithm: conventional, backend: rust}
+    - {algorithm: load-balanced, backend: rust}
+  - pytest_node: tests/test_jqmc_kernel/test_gfmc_projection_xla.py::test_novar0_propagation_and_measurement_energies_are_routed_separately
     required_precision_modes: [full, mixed]
     required_parameter_cases:
     - {algorithm: conventional, backend: xla}
     - {algorithm: load-balanced, backend: xla}
-    - {algorithm: conventional, backend: rust}
-    - {algorithm: load-balanced, backend: rust}
   - pytest_node: tests/test_jqmc_kernel/test_gfmc_propagation_reference.py::test_novar0_propagation_matches_independent_leaf_assembly
     required_precision_modes: [full, mixed]
     required_parameter_cases:

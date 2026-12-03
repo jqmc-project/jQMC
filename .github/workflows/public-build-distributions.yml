@@ -82,13 +82,18 @@ jobs:
       fail-fast: false
       matrix:
         # Platforms with jaxlib wheels for the supported jax range. Each target
-        # overrides the Cargo configs' target-cpu=native with that platform's
-        # baseline, so the wheel runs on every CPU of the platform.
+        # overrides the Cargo configs' target-cpu=native with a fixed CPU
+        # level. x86_64 uses x86-64-v3 (AVX2, FMA, BMI1/2): the hand-written
+        # kernels need hardware FMA, which the x86-64 baseline lacks (every
+        # mul_add becomes a function call), and their VEX encoding avoids the
+        # SSE/AVX transition stalls after faer's AVX-512 GEMM on AVX-512 CPUs.
+        # The x86_64 wheel therefore requires an x86-64-v3 CPU. aarch64
+        # (generic) and Apple M1 have FMA in their baseline.
         include:
           - platform: linux-x86_64
             runner: ubuntu-latest
             build: cp311-manylinux_x86_64
-            rustflags: -C target-cpu=x86-64
+            rustflags: -C target-cpu=x86-64-v3
             tag: manylinux
           - platform: linux-aarch64
             runner: ubuntu-24.04-arm

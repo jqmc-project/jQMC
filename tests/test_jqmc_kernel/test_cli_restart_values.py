@@ -41,7 +41,7 @@ import numpy as np
 import pytest
 import toml
 
-from jqmc import jqmc_cli
+from jqmc import _output_json, jqmc_cli
 from jqmc._checkpoint import load_hamiltonian_from_checkpoint, load_rank_checkpoint, merge_rank_checkpoints
 from jqmc._precision import get_tolerance_min, is_mixed_precision_enabled
 from jqmc._setting import (
@@ -55,9 +55,9 @@ from jqmc.hamiltonians import Hamiltonian_data
 from jqmc.jastrow_factor import Jastrow_data, Jastrow_two_body_data
 from jqmc.jqmc_gfmc import GFMC_n, GFMC_t
 from jqmc.jqmc_mcmc import MCMC
-from jqmc.output_parser import parse_force_table, parse_pressure_table, parse_stress_table
 from jqmc.trexio_wrapper import read_trexio_file
 from jqmc.wavefunction import Wavefunction_data
+from tests.test_jqmc_kernel._printed_output import assert_run_output, capture_printed
 
 pytestmark = [pytest.mark.heavy, pytest.mark.without_chdir]
 
@@ -472,6 +472,7 @@ def test_cli_restart_preserves_mpc_history_and_reporting(tmp_path, monkeypatch, 
     from tests.test_jqmc_kernel.test_cli_driver_equivalence import _write_hamiltonian as _write_equivalence_hamiltonian
 
     _write_equivalence_hamiltonian(tmp_path, "periodic")
+    captures = capture_printed(monkeypatch)
     cutoff = 11.0
     fresh = {"coulomb": {"mpc": True, "mpc_cutoff": cutoff}}
     continuous = tmp_path / "continuous"
@@ -488,6 +489,13 @@ def test_cli_restart_preserves_mpc_history_and_reporting(tmp_path, monkeypatch, 
         assert len(expected_summary) == 1
         assert observed_summary == expected_summary
     assert any("MPC correction: " in line and f"(cutoff = {cutoff} Ha)" in line for line in restart_log)
+    # jqmc_output.jsonl holds the values of every line of each log, the MPC values included; the restart appends
+    # its run.
+    for directory, events, num_runs in ((continuous, captures[0], 1), (resumed, captures[2], 2)):
+        runs = _output_json.read_runs(str(directory / _output_json.OUTPUT_FILENAME))
+        assert [[record["record"] for record in records] for records in runs] == [["run", "end"]] * num_runs
+        run = assert_run_output(events, runs[-1], f"{job_type} MPC {directory.name}")
+        assert run["mpc_setup"] is not None and None not in (run["dE_mpc"], run["energy_mpc"])
 
     checkpoint = resumed / "restart.h5"
     reference = load_rank_checkpoint(str(continuous / "restart.h5"), rank=0)
@@ -509,14 +517,22 @@ def test_cli_restart_preserves_mpc_history_and_reporting(tmp_path, monkeypatch, 
         assert checkpoint.read_bytes() == checkpoint_bytes
 
 
-def _force_stress_values(messages):
-    final_output = "\n".join(messages[messages.index("Final output(s):") :])
-    forces = parse_force_table(final_output)
-    stress = parse_stress_table(final_output)
-    pressure = parse_pressure_table(final_output)
+def _force_stress_values(root):
+    """The final force, stress and pressure rows of the last run of ``root``, from jqmc_output.jsonl.
+
+    Each row is formatted as the run prints it from the recorded values, so two runs compare as their printed tables.
+    """
+    run = _output_json.merge_run(_output_json.read_runs(str(root / _output_json.OUTPUT_FILENAME))[-1])
+    forces, stress, pressure = run["atomic_forces"], run["stress_tensor"], run["pressure"]
     assert forces is not None, "missing final atomic force table"
-    assert stress is not None, "missing or incomplete final stress table"
-    assert pressure is not None, "missing or incomplete final pressure table"
+    stress_labels = ("sigma_xx", "sigma_yy", "sigma_zz", "sigma_xy", "sigma_xz", "sigma_yz")
+    pressure_keys = {"P_x": "Px", "P_y": "Py", "P_z": "Pz", "P_hydro": "P_hydro"}
+    assert stress is not None and list(stress) == [f"{c}{e}" for c in stress_labels for e in ("", "_err")], (
+        "missing or incomplete final stress table"
+    )
+    assert pressure is not None and list(pressure) == [f"{c}{e}" for c in pressure_keys.values() for e in ("", "_err")], (
+        "missing or incomplete final pressure table"
+    )
     assert [row["label"] for row in forces] == ["Li", "Li"]
     values = np.asarray(
         [value for row in forces for key, value in row.items() if key != "label"]
@@ -525,7 +541,11 @@ def _force_stress_values(messages):
         dtype=float,
     )
     assert np.isfinite(values).all(), "non-finite final force, stress or pressure output"
-    return values
+    return (
+        [str(_output_json.FORCE_ROW(**row)) for row in forces]
+        + [str(_output_json.STRESS_ROWS[label](**stress)) for label in stress_labels]
+        + [str(_output_json.PRESSURE_ROWS[label](**pressure)) for label in pressure_keys]
+    )
 
 
 @pytest.mark.parametrize("job_type", ["mcmc", "lrdmc-bra", "lrdmc-tau"])
@@ -544,6 +564,6 @@ def test_cli_restart_preserves_force_stress_reporting(tmp_path, monkeypatch, job
     for key in enabled:
         assert f"The value of {key} = True (restored from the checkpoint)." in actual_log
 
-    expected_values = _force_stress_values(expected_log)
-    actual_values = _force_stress_values(actual_log)
+    expected_values = _force_stress_values(continuous)
+    actual_values = _force_stress_values(resumed)
     np.testing.assert_array_equal(actual_values, expected_values)

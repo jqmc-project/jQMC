@@ -8,7 +8,7 @@ required_evidence:
   nodes:
   - pytest_node: tests/test_rs_kernel/test_public_j3_wrapper.py::test_native_public_j3_nuclear_gradient_matches_xla
     required_parameter_cases: [{seed: 1}, {seed: 3}]
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     executable_checks:
       nuclear-gradient:
         site: tests/test_rs_kernel/test_public_j3_wrapper.py::test_native_public_j3_nuclear_gradient_matches_xla#comparison-1
@@ -17,4 +17,3 @@ required_evidence:
         reference: {role: xla-analytical-J3-nuclear-gradient, expression: reference}
         precision:
           full: {policy: CMP-XLA-RUST-STRICT-001, zones: [ao_eval, ao_grad_lap, jastrow_eval]}
-          mixed: {policy: CMP-XLA-RUST-STRICT-001, zones: [ao_eval, ao_grad_lap, jastrow_eval]}

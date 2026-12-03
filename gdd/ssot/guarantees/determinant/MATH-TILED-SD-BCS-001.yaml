@@ -2,7 +2,7 @@ id: MATH-TILED-SD-BCS-001
 kind: mathematical
 name: Frozen tiled SD consumes final primitive-block orbitals in BCS spin sectors
 plain_language: >-
-  PW+pGTO composite blocks are also required, with both Cartesian and spherical
+  PW+pGTO and B-spline+pGTO composite blocks are also required, with both Cartesian and spherical
   GTO children where parameterized; independent supercell J3 remains separate.
   The Python/JAX SD route consumes final tiled orbitals without global coefficients.
   Restricted construction explicitly shares a source; independent LSDA input keeps its
@@ -33,6 +33,8 @@ required_evidence:
     - {backend: composite_cart, restricted: false}
     - {backend: composite_sphe, restricted: true}
     - {backend: composite_sphe, restricted: false}
+    - {backend: composite_bspline, restricted: true}
+    - {backend: composite_bspline, restricted: false}
 
 - verdict_method: VM-ERROR-DISPOSITION-001
   nodes:

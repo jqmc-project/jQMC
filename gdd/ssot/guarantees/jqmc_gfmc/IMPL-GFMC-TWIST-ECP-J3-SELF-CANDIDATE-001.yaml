@@ -18,7 +18,7 @@ required_evidence:
 - verdict_method: VM-IMPL-BACKEND-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_gfmc_twist_ecp_j3_self_candidate.py::test_xla_gfmc_twist_ecp_j3_multi_electron_matches_native
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {driver: t, non_local_move: tmove, seed: 3}
     - {driver: n, non_local_move: tmove, seed: 2}

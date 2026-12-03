@@ -1,0 +1,18 @@
+id: IMPL-TOOL-MCMC-BLOCK-HISTORY-001
+kind: implementation
+name: MCMC analysis commands read the stored history block length
+plain_language: >-
+  mcmc compute-energy and mcmc compute-force (single file and twist directory) read the history block length stored
+  with each MCMC checkpoint: a row holds the weight sum and the weighted means of that many measurement steps. The
+  warmup is given in steps and must be a multiple of the block length; bins are groups of whole blocks and cannot
+  outnumber the blocks after the warmup; a violation is a usage error that names the block length and the valid
+  values and prints no estimate. On a checkpoint written by the real driver with block length 2, energy and atomic
+  force with their errors equal the driver's estimators for an aligned warmup, at the same-mode strict policy. A
+  checkpoint without the block attributes is not read.
+verdict_methods: [VM-IMPL-ROUTE-PARITY-001, VM-ERROR-DISPOSITION-001]
+required_evidence:
+- verdict_method: VM-IMPL-ROUTE-PARITY-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_tool_force_driver_values.py::test_mcmc_tool_reads_the_stored_history_block_length
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]

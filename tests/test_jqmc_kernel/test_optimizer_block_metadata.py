@@ -34,14 +34,18 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 
 from jqmc._setting import (
     ATOL_PYTHON_FP64_LOOSE,
     RTOL_PYTHON_FP64_ZERO,
+    S_STIEFEL_METRIC_MIN_EIGENVALUE_RCOND,
     get_s_stiefel_backward_error_limit,
 )
+from jqmc.atomic_orbital import compute_overlap_matrix
 from jqmc.jqmc_optimizer import OptimizationCoordinateMap
 from jqmc.wavefunction import (
     LinearTieSpec,
@@ -53,9 +57,21 @@ from jqmc.wavefunction import (
     _symmetric_paired_linear_tie,
     _symmetric_real_linear_tie,
 )
+from jqmc.trexio_wrapper import read_trexio_file
 
 TOKEN = ("metadata-test-lineage", 3)
 pytestmark = pytest.mark.without_chdir
+
+_TREXIO = Path(__file__).resolve().parents[1] / "trexio_example_files"
+
+
+@pytest.fixture(scope="module")
+def near_singular_overlap() -> np.ndarray:
+    """AO overlap of the periodic Li cc-pVDZ (spherical) fixture, cond(S) ~ 1e15."""
+    _, aos_data, *_ = read_trexio_file(str(_TREXIO / "Li_pbc_ae_ccpvdz_sphe.h5"), store_tuple=True)
+    overlap = np.asarray(compute_overlap_matrix(aos_data))
+    assert np.linalg.cond(overlap) > 1.0e14
+    return overlap
 
 
 def _euclidean_block(
@@ -378,6 +394,44 @@ def test_tangent_spec_rejects_invalid_payload_and_mutable_input():
         )
 
 
+@pytest.mark.light
+def test_horizontal_row_stages_are_refused_unless_increasing_to_the_row_count():
+    """``s_horizontal_rows`` row stages must be positive, strictly increasing and end at the row count."""
+
+    def spec(row_stages):
+        return ParameterTangentSpec.s_horizontal_rows(
+            metric_sqrt=np.eye(3), metric_inv_sqrt=np.eye(3), row_stages=row_stages, state_token=TOKEN
+        )
+
+    def block(row_stages):
+        return VariationalParameterBlock.build(
+            name="mo_coefficients_up",
+            values=np.ones((2, 3), dtype=np.float64),
+            field="real",
+            derivative_policy="direct_real",
+            sync_scope="sampler",
+            tangent_spec=spec(row_stages),
+            state_token=TOKEN,
+        )
+
+    assert block((2,)).tangent_spec.row_stages == (2,)
+    assert block((1, 2)).tangent_spec.row_stages == (1, 2)
+    for row_stages in ((), (0, 2), (2, 1), (1, 1)):
+        with pytest.raises(ValueError, match="strictly increasing"):
+            spec(row_stages)
+    with pytest.raises(ValueError, match="must end at the row count"):
+        block((1,))
+    with pytest.raises(ValueError, match="row_stages belong"):
+        ParameterTangentSpec.build(
+            kind="s_stiefel_rows",
+            metric_sqrt=np.eye(3),
+            metric_inv_sqrt=np.eye(3),
+            linear_tie=None,
+            state_token=TOKEN,
+            row_stages=(2,),
+        )
+
+
 @pytest.mark.parametrize("complex_", [False, True])
 @pytest.mark.light
 def test_stiefel_metric_validation_uses_scaled_backward_error(complex_):
@@ -443,3 +497,41 @@ def test_stiefel_metric_builder_accepts_roundoff_negative_overlap(complex_):
         metric_inv_sqrt=inv_sqrt,
         state_token=TOKEN,
     )
+
+
+@pytest.mark.light
+def test_stiefel_metric_pair_of_near_singular_overlap_is_accepted_under_roundoff(near_singular_overlap):
+    """A valid overlap at cond(S) ~ 1e15 yields an accepted metric pair, whatever its round-off.
+
+    The overlap and symmetric few-ulp perturbations of it (round-off of a
+    different but equally valid overlap assembly) must all pass: through the
+    builder, and as the eigh pair over the full spectrum the metric admits
+    (floor ``S_STIEFEL_METRIC_MIN_EIGENVALUE_RCOND * lambda_max``), which does
+    not depend on the precision mode.
+    """
+    overlap = near_singular_overlap
+    eps = np.finfo(np.float64).eps
+    rng = np.random.default_rng(1283)
+    for trial in range(8):
+        noise = rng.standard_normal(overlap.shape)
+        perturbed = overlap + (trial > 0) * 2.0 * eps * np.abs(overlap) * (noise + noise.T)
+        sqrt, inv_sqrt = _build_s_stiefel_metric_factors(perturbed)
+        ParameterTangentSpec.s_stiefel_rows(metric_sqrt=sqrt, metric_inv_sqrt=inv_sqrt, state_token=TOKEN)
+
+        eigenvalues, eigenvectors = np.linalg.eigh(perturbed)
+        eigenvalues = np.maximum(eigenvalues, S_STIEFEL_METRIC_MIN_EIGENVALUE_RCOND * eigenvalues[-1])
+        ParameterTangentSpec.s_stiefel_rows(
+            metric_sqrt=(eigenvectors * np.sqrt(eigenvalues)) @ eigenvectors.T,
+            metric_inv_sqrt=(eigenvectors / np.sqrt(eigenvalues)) @ eigenvectors.T,
+            state_token=TOKEN,
+        )
+
+
+@pytest.mark.light
+def test_stiefel_metric_builder_rejects_non_positive_definite_near_singular_overlap(near_singular_overlap):
+    """A near-singular overlap with a materially negative eigenvalue is refused, not regularized."""
+    eigenvalues, eigenvectors = np.linalg.eigh(near_singular_overlap)
+    eigenvalues[0] = -1.0e-2 * eigenvalues[-1]
+    overlap = (eigenvectors * eigenvalues) @ eigenvectors.T
+    with pytest.raises(ValueError, match="positive semidefinite"):
+        _build_s_stiefel_metric_factors(overlap)

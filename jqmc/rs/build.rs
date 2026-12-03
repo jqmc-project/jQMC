@@ -94,7 +94,7 @@ fn main() {
     }
     let python = std::env::var_os("PYO3_PYTHON")
         .or_else(|| std::env::var_os("PYTHON_SYS_EXECUTABLE"))
-        .or_else(|| pyo3_build_config::get().executable.as_ref().map(Into::into))
+        .or_else(|| pyo3_build_config::get().executable().map(Into::into))
         .unwrap_or_else(|| "python3".into());
     let output = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
     let generated = Command::new(&python)

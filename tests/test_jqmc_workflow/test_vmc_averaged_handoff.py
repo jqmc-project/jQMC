@@ -264,10 +264,15 @@ def test_auto_mode_defers_early_stop_until_the_average_has_its_dumps(
     work_dir.mkdir()
     (work_dir / "restart.h5").write_bytes(b"")
     monkeypatch.setattr(vmc_mod, "validate_completion", lambda *a, **k: (CompletionStatus.OK, ""))
-    monkeypatch.setattr(vmc_mod, "get_estimation", lambda _wd: {"estimated_mcmc_steps": 10})
     workflow = VMC_Workflow(
         num_opt_steps=15, num_mcmc_per_measurement=4, max_continuation=2, target_snr=4.0, handoff_mode=handoff_mode
     )
+
+    async def fetched_pilot(_work_dir):
+        # The pilot job is already fetched; its estimate is 10 MCMC steps per opt step.
+        return 10
+
+    monkeypatch.setattr(workflow, "_estimate_mcmc_steps_from_pilot", fetched_pilot)
     monkeypatch.setattr(workflow, "_check_convergence", lambda *a, **k: (True, True, True))
     runs = iter([range(1, 16), range(16, 31)])
     submitted = []

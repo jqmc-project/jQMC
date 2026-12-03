@@ -55,7 +55,6 @@ import re
 
 import numpy as np
 import pytest
-import scipy.special
 
 from jqmc.atomic_orbital import AOs_cart_gto_data, AOs_cart_pgto_data, AOs_sphe_gto_data, compute_AOs
 from jqmc.structure import Structure_data
@@ -72,25 +71,18 @@ def _cart_components(l):
     return [(o.count("x"), o.count("y"), o.count("z")) for o in orders]
 
 
-def _component_factor(nx, ny, nz):
-    fact = scipy.special.factorial
-    return fact(nx) * fact(ny) * fact(nz) / (fact(2 * nx) * fact(2 * ny) * fact(2 * nz))
-
-
 def _cart_kwargs(structure, shells):
     """Build Cartesian GTO kwargs the way the TREXIO loader stores them.
 
     ``shells`` is a list of ``(atom, l, exponents, coefficients)``. Every
-    component stores ``coefficient / sqrt(f(nx, ny, nz))`` up to a factor
-    common to the shell; here the common factor is chosen so that the
-    ``x^l`` component stores exactly ``coefficient``.
+    primitive is normalized per Cartesian component, so every component of a
+    shell stores the same contraction ``coefficient``.
     """
     kw = dict(nucleus_index=[], angular_momentums=[], orbital_indices=[], exponents=[], coefficients=[])
     px, py, pz = [], [], []
     ao = 0
     for atom, l, exps, coefs in shells:
         for nx, ny, nz in _cart_components(l):
-            scale = np.sqrt(_component_factor(l, 0, 0) / _component_factor(nx, ny, nz))
             kw["nucleus_index"].append(atom)
             kw["angular_momentums"].append(l)
             px.append(nx)
@@ -99,7 +91,7 @@ def _cart_kwargs(structure, shells):
             for z, c in zip(exps, coefs, strict=True):
                 kw["orbital_indices"].append(ao)
                 kw["exponents"].append(z)
-                kw["coefficients"].append(c * scale)
+                kw["coefficients"].append(c)
             ao += 1
     return dict(
         structure_data=structure,

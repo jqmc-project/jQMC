@@ -1,0 +1,23 @@
+id: IMPL-TREXIO-AO-NORMALIZATION-001
+kind: implementation
+name: TREXIO import keeps every MO for any normalization distribution
+plain_language: >-
+  Importing a TREXIO file stores unit-norm AOs and multiplies every MO coefficient by the norm of its source AO:
+  Cartesian MOs with d and f shells equal the MOs evaluated independently from the raw TREXIO records, and moving the
+  normalization between prim_factor, shell_factor, ao.normalization and the MO columns leaves every imported MO and
+  contraction unchanged (molecular Cartesian and spherical, periodic complex twist).
+verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001]
+required_evidence:
+- verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_ao_unit_norm.py::test_trexio_cartesian_import_keeps_every_mo
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {fixture: N_ae_ccpvdz_cart.h5}
+    - {fixture: Cl2_ecp_ccpvtz_cart.h5}
+  - pytest_node: tests/test_jqmc_kernel/test_ao_unit_norm.py::test_trexio_import_accepts_any_normalization_distribution
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {fixture: N_ae_ccpvdz_cart.h5}
+    - {fixture: Ar_ae_ccpvdz_sphe.h5}
+    - {fixture: H2_pbc_ae_k025_sphe.h5}

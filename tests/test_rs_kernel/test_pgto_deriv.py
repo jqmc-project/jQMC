@@ -10,7 +10,7 @@ in both precision modes, so every XLA reference it is judged against is fp64 as
 well. The ``compute_AOs*`` references are evaluated with every precision zone at
 fp64 (``_fp64_reference_policy``; a no-op in full mode, so the full-mode
 references are numerically unchanged), and the AO value is additionally checked
-against the fp64-by-construction XLA twin ``jqmc.derivatives.pgto_deriv.pgto_value``.
+against the fp64-by-construction XLA twin ``jqmc.derivatives.ao_deriv.ao_deriv`` (order 0).
 No fp32 ``ao_eval`` output enters these comparisons.
 """
 
@@ -63,7 +63,7 @@ from jqmc.atomic_orbital import (
 import jqmc_rs
 
 from jqmc._precision import configure, get_tolerance_xla_rust_consistency, is_mixed_precision_enabled
-from jqmc.derivatives.pgto_deriv import pgto_value
+from jqmc.derivatives.ao_deriv import ao_deriv
 from jqmc._setting import ATOL_RELATIVE_COMPARISON_SCALE_FLOOR
 
 from tests.test_rs_kernel._rs_fixtures import rs_ham
@@ -126,7 +126,7 @@ def test_pgto_deriv():
         ao_ref = np.asarray(compute_AOs(cart, r))
         grad_ref = np.stack([np.asarray(x) for x in compute_AOs_grad(cart, r)], 0)
         lap_ref = np.asarray(compute_AOs_laplacian(cart, r))
-    value_twin = np.asarray(pgto_value(cart, r))
+    value_twin = np.asarray(ao_deriv(cart, r, (0, 0, 0)))
     assert ao_ref.dtype == np.float64 and value_twin.dtype == np.float64
 
     assert _close(D(0, 0, 0), ao_ref)

@@ -148,11 +148,13 @@ def tiled_field_vjp(orbitals, r, bar_value, bar_grad=None, bar_lap=None, *, wrt)
                     view = physical_pgto_view(orbitals, leaf, position, displacement)
                     wrapped = _wrap_into_cell_if_pbc(view.structure_data, position[None, :])
                     phase = jnp.asarray(view._image_phase_factors) * view._restore_phase(position[None, :], "ao_grad_lap")[0]
-                    field = G.ao_grad(view, wrapped)[:, :, 0] * cv[home, electron][None, :]
+                    field = G.ao_grad(view, wrapped, kernel_rank=True)[:, :, 0] * cv[home, electron][None, :]
                     if cl is not None:
-                        field = field + G.ao_gradlap(view, wrapped)[:, :, 0] * cl[home, electron][None, :]
+                        field = field + G.ao_gradlap(view, wrapped, kernel_rank=True)[:, :, 0] * cl[home, electron][None, :]
                     if cg is not None:
-                        field = field + jnp.einsum("cdk,dk->ck", G.ao_hessian(view, wrapped)[:, :, :, 0], cg[:, home, electron])
+                        field = field + jnp.einsum(
+                            "cdk,dk->ck", G.ao_hessian(view, wrapped, kernel_rank=True)[:, :, :, 0], cg[:, home, electron]
+                        )
                     field = field * (phase * term_weights)[None, :]
                     if wrt == "r":
                         return field.sum(axis=1)

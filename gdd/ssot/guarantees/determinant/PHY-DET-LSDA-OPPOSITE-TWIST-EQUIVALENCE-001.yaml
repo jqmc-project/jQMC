@@ -22,5 +22,5 @@ required_evidence:
     required_precision_modes: [full, mixed]
     required_parameter_cases: [{kind: pgto}, {kind: pw}, {kind: pgto+pw}, {kind: bspline}, {kind: pgto+bspline}]
   - pytest_node: tests/test_rs_kernel/test_lsda_opposite_spin_twist_native.py::test_native_down_conjugation_preserves_real_fixed_phase_terms
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases: [{kind: pgto}, {kind: pw}, {kind: pgto+pw}, {kind: bspline}, {kind: pgto+bspline}]

@@ -104,6 +104,7 @@ from tests.test_jqmc_kernel.test_coulomb_potential import (
     _make_nacl_slab_structure,
     _make_water_lih_structure,
 )
+from jqmc.coulomb_potential import _ewald_cartesian_tables  # noqa: E402
 
 # ``without_chdir``: every fixture builds in-memory from imported helpers and no
 # path is relative, so this module manages its own CWD (opting out of the autouse
@@ -290,9 +291,7 @@ SLAB_FIXTURES = ["nacl_slab", "water_lih_far", "water_lih_ads", "h4_slab"]
 def _tables(structure, ed):
     return (
         float(ed.eta),
-        np.asarray(ed.real_image_list, dtype=np.float64),
-        np.asarray(ed.g_vectors, dtype=np.float64),
-        np.asarray(ed.g_factors, dtype=np.float64),
+        *_ewald_cartesian_tables(ed),
         np.asarray(structure.cell, dtype=np.float64),
         int(structure._n_max),
     )

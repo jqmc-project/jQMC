@@ -69,7 +69,7 @@ run_pipeline.py
 | `LRDMC_Ext_Workflow` | Runs multiple `LRDMC_Workflow` instances at different lattice spacings and performs $a^2 \to 0$ extrapolation. |
 | `ScientificPhase` | Enum defining the scientific phases of a workflow session (INIT -> SCF -> WF_BUILD -> VMC -> MCMC -> LRDMC -> COMPLETED). See [Phase management](#phase-management). |
 | `WorkflowStatus` / `JobStatus` | Enums for workflow-level and per-job status values. See [Status enums](#status-enums). |
-| `parse_vmc_output`, `parse_mcmc_output`, `parse_lrdmc_output`, `parse_lrdmc_ext_output`, `parse_input_params` | Parse the output of finished workflow directories into the result types `VMC_Diagnostic_Data` (with `VMC_Step_Data`), `MCMC_Diagnostic_Data`, `LRDMC_Diagnostic_Data`, `LRDMC_Ext_Diagnostic_Data` and `Input_Parameters`. |
+| `parse_vmc_output`, `parse_mcmc_output`, `parse_lrdmc_output`, `parse_lrdmc_ext_output`, `parse_input_params` | Read the results of finished workflow directories (see [Results and completion](#results-and-completion)) into the result types `VMC_Diagnostic_Data` (with `VMC_Step_Data`), `MCMC_Diagnostic_Data`, `LRDMC_Diagnostic_Data`, `LRDMC_Ext_Diagnostic_Data` and `Input_Parameters`. |
 
 
 ### Inter-workflow data passing (`FileFrom` / `ValueFrom`)
@@ -237,6 +237,27 @@ modes:
 A separate queue may be used for the pilot via `pilot_queue_label`
 (defaults to `queue_label`).
 
+The pilot estimate (and, for `LRDMC_Workflow`, the calibrated
+`num_projection_per_measurement`) is recomputed on every launch, including a
+re-run of an interrupted or completed workflow, from the pilot runs and the
+current `target_error`, warm-up, bin blocks and queues. It is not stored in
+`workflow_state.toml`, so a re-run with a changed `target_error` sizes its
+first production run for the new target. Pilot jobs already fetched are not
+submitted again (see [Restart behavior](#restart-behavior)); their outputs
+are evaluated again, with the step count and walkers per process of their own
+input file and the MPI processes stored in their job record (`num_mpi`), so a
+changed `pilot_steps`, pilot queue or `number_of_walkers` does not apply to a
+pilot that already ran; the production walkers and queue are the current ones.
+For `MCMC_Workflow` and `LRDMC_Workflow` the pilot measurement steps of the
+estimate are those of the pilot checkpoint, as for a production continuation:
+its step counter minus the warm-up steps and, for LRDMC, the
+weight-collection steps. A pilot that stopped at `max_time` before its
+planned steps therefore counts only the steps it completed. A pilot job whose
+record has no `num_mpi` (written by an earlier version), or whose checkpoint
+step counter cannot be read, is not reused: a new pilot runs with the current
+settings. An `[estimation]`
+table in a state file written by an earlier version is ignored.
+
 `VMC_Workflow` and `MCMC_Workflow` also accept `Dt="auto"`. Before either
 mode, a calibration stage (`_pilot_a/`) then runs one short MCMC job per trial
 `Dt` on the pilot queue, fits the measured acceptance ratio against `1/Dt`,
@@ -359,6 +380,10 @@ $$
 
 where $W$ is `snr_avg_window`.
 
+A NaN or infinite S/N in an optimization step of a run that the check
+reads means that the optimization diverged: the workflow stops with an
+error that names the step and the run.
+
 ##### Energy-slope check
 
 Enabled when `energy_slope_sigma_threshold` is set (not `None`).
@@ -449,9 +474,16 @@ than the number of bin blocks (`num_mcmc_bin_blocks` or
 `num_gfmc_bin_blocks`).  The total production steps are then
 $N_{\text{prod}} = N_{\text{eff,prod}} + N_{\text{warmup}}$.
 
+A long MCMC production run stores its history in blocks of $L$ measurement
+steps (see {ref}`sec:restart_size_limit`), and `num_mcmc_warmup_steps` must
+then be a multiple of $L$.  The workflow passes the warm-up unchanged; a
+production run with an incompatible value stops before sampling and names
+the valid values.  A warm-up that is a multiple of 100 or 1000 stays valid
+for long runs.
+
 The estimated production wall time is based on the **net** computation
-time parsed from the pilot output (``Net GFMC time`` for LRDMC,
-``Net total time for MCMC`` for MCMC/VMC).  Only this net portion
+time of the pilot run, its `net_time_sec` in `jqmc_output.jsonl` (for VMC,
+the sum over the optimization steps).  Only this net portion
 scales with the step count; overhead (JIT compilation, file I/O,
 queue wait) is treated as a constant:
 
@@ -493,7 +525,11 @@ pilot checkpoint, which lives in the ``_pilot_b/`` subdirectory).
 After each production run, the error bar is re-evaluated.
 If it exceeds the target, additional steps are estimated and a
 continuation run is launched automatically, up to `max_continuation`
-times.
+times.  The target counts as met when the error is within 5 % of
+`target_error` for `MCMC_Workflow` (`error <= 1.05 * target_error`) and
+within 20 % for `LRDMC_Workflow` and `LRDMC_Ext_Workflow`
+(`error <= 1.20 * target_error`); "exceeds the target" in this section
+means exceeds this tolerance.
 
 #### Target error not met
 
@@ -506,10 +542,10 @@ the error-bar criterion was not fully met.  This applies to both
 #### Continuation with tighter target error
 
 When re-running a pipeline with a stricter `target_error` (e.g.
-lowering from `1e-3` to `5e-4`), the workflow detects that the
-cached error from previous runs exceeds the new target and
-automatically re-estimates additional steps from the accumulated
-data.  Continuation runs are launched from where the previous
+lowering from `1e-3` to `5e-4`), the workflow computes the error of
+the accumulated data from the restart checkpoint, detects that it
+exceeds the new target and automatically re-estimates additional
+steps from the accumulated data.  Continuation runs are launched from where the previous
 execution left off, up to `max_continuation`.
 
 
@@ -524,7 +560,7 @@ optimization steps, the same hand-off as the command-line tutorials
 
 | Argument | Default | Meaning |
 |---|---|---|
-| `handoff_mode` | `"average"` | `"average"`: average the last `handoff_average_steps` dumps into `hamiltonian_data_opt_averaged.h5`. `"last"`: publish the dump with the largest step number itself (the hand-off before averaging became the default). |
+| `handoff_mode` | `"average"` | `"average"`: average the last `handoff_average_steps` dumps into `hamiltonian_data_opt_averaged.h5`. `"last"`: publish the dump with the largest step number itself. |
 | `handoff_average_steps` | `20` | Number of last optimization steps to average. |
 | `handoff_allow_fewer` | `False` | Average all available dumps when fewer than `handoff_average_steps` exist, instead of refusing. |
 
@@ -641,7 +677,7 @@ Because the checkpoint pins the keys that are *frozen on restart*
 original run used; otherwise the `jqmc` restart guard rejects the
 generated TOML with a `ValueError`.
 
-Without `external_restart_chk` the behavior is unchanged: production run 1
+Without `external_restart_chk`, production run 1
 always starts from scratch and only runs 2..`max_continuation` restart.
 
 
@@ -686,6 +722,44 @@ clean up (the extrapolation still needs every alat's `restart.h5`);
 the patterns are applied once, recursively from the `LRDMC_Ext_Workflow`
 directory, after the extrapolation has finished.
 `workflow_state.toml` is never deleted, even if a pattern matches it.
+
+
+### Results and completion
+
+The workflows read no value from the standard output of `jqmc` or
+`jqmc-tool`. The results of `jqmc` are read from `jqmc_output.jsonl`, and
+those of `jqmc-tool` from `jqmc_tool_output.jsonl`, at full precision (see
+{ref}`output_json`).
+
+- **The run of a job.** `jqmc_output.jsonl` is fetched with every job. The
+  run of a `[[jobs]]` record is the last run of `jqmc_output.jsonl` in the
+  job's directory whose `input_parameters.input_file` is the job's
+  `input_file`.
+- **Normal termination.** A `fetched` or `completed` job terminated
+  normally when its run ends with an `end` record. An `error` record, a
+  run without an `end` record (for example a wall-time kill or a crash),
+  or no run at all is an abnormal termination: the stage fails and the
+  message names the job's input file. A run without an `end` record is
+  never used, since a restart repeats its step numbers. Every job
+  submitted through the workflow job machinery is a `jqmc` run and is
+  judged this way.
+- **Results.** The energies, signal-to-noise ratios, sampling diagnostics,
+  times, forces, stress and pressure of a stage are those of the runs of
+  its `fetched` or `completed` jobs that terminated normally, in step
+  order. A non-finite signal-to-noise ratio of a VMC step stops the S/N
+  check with an error (see "Signal-to-noise (S/N) check" above).
+- **`jqmc-tool`.** After each `jqmc-tool` command (`compute-energy`,
+  `compute-force`, `extrapolate-energy`), the workflow reads the record
+  that the command appended to `jqmc_tool_output.jsonl` in the directory
+  where it ran. The file must have grown by exactly one `result` record of
+  that command; otherwise the stage fails. `parse_lrdmc_ext_output` reads
+  the extrapolated energy from the last `lrdmc extrapolate-energy` record
+  of the extrapolation directory.
+- **Verbosity.** `VMC_Workflow`, `MCMC_Workflow`, `LRDMC_Workflow` and
+  `LRDMC_Ext_Workflow` refuse `verbosity = "mpi-low"`, `"mpi-high"` and
+  `"mpi-devel"` with a `ValueError`: these per-rank verbosities print only
+  per-rank log files, which the workflows do not fetch; they are meant for
+  running `jqmc` by hand.
 
 
 ### Restart behavior
@@ -820,26 +894,33 @@ artifacts.
 
 ### Input staleness detection
 
-When a `Container` completes successfully, it records the **SHA-256
-content hash** of each input file in the `[input_fingerprints]`
-section of `workflow_state.toml`.  On subsequent runs, if the container
-is already `completed` or `running`, the engine compares the current
-input files against the recorded fingerprints.
+Before executing a workflow, its `Container` records **SHA-256
+content hashes** in the `[input_fingerprints]` section of
+`workflow_state.toml`, after validating the staged inputs. Interrupted
+runs therefore retain a baseline too. The hashes describe the source
+paths in `input_files`, keyed by their staged basenames after renaming.
+For a directory input, the hash includes nested files' relative paths
+and contents.
 
-If any input has changed (e.g. an upstream VMC produced a new optimized
-wavefunction), the engine logs a warning:
+On subsequent launches, if the container is already `completed` or
+`running`, the engine compares the current source inputs against the
+recorded fingerprints. If an input has changed (e.g. an upstream VMC
+produced a new optimized wavefunction), it logs a warning:
 
 ```text
 [mcmc-prod] Inputs have changed since the previous run. Delete 'mcmc_prod/' to re-run with the updated inputs.
 ```
 
-The container is **not** automatically re-run -- the user must
-manually delete the stale directory.  This conservative approach
-avoids the risk of mixing old and new job data on the remote server.
+The warning does not refresh the staged inputs or force a new calculation.
+A completed workflow remains completed unless its own continuation criteria
+allow it to resume. Use a fresh workflow directory to calculate with changed
+inputs; existing staged files are kept during resume. Fingerprints are
+refreshed on each launch that proceeds past validation, and also when a
+completed workflow returns without running again, so they are not an
+immutable record of the inputs used by the original calculation.
 
-Staleness is tracked per-file by SHA-256 content hashing.  If an
-upstream workflow re-runs but produces a byte-identical output file,
-no warning is triggered.
+If an upstream workflow produces a byte-identical file, its fingerprint
+does not change and no staleness warning is triggered.
 
 
 ### Error recording
@@ -1063,7 +1144,7 @@ queue labels as table keys.
 | Key | Type | Required | Description |
 |---|---|---|---|
 | `submit_template` | String | Yes | Name of the job submission script template file placed in the same directory (e.g. `"submit_mpi.sh"`, `"submit_gpu.sh"`). |
-| `max_job_submit` | Integer | Yes | Maximum number of jobs this driver keeps in this scheduler queue at once (see below). A submission that would exceed it waits and retries every `poll_interval` seconds of the workflow until a slot frees; it does not fail the workflow. |
+| `max_job_submit` | Integer | No (default `1000`) | Maximum number of jobs this driver keeps in this scheduler queue at once (see below). A submission that would exceed it waits and retries every `poll_interval` seconds of the workflow until a slot frees; it does not fail the workflow. |
 | `max_job_submit_scope` | `"driver"` or `"user"` | No (default `"driver"`) | What `max_job_submit` counts. `"driver"`: the jobs submitted (or resumed) by this driver process for this machine and `queue` that are still listed by `jobcheck`; jobs of other drivers or of manual submissions on the same account are not counted. `"user"`: every `jobcheck` line that shows both your login name and the `queue` value, i.e. all of the account's jobs in the queue; needs a `jobcheck` whose output contains the user name. |
 | *custom keys* | Any | No | Any additional key-value pairs. These are substituted into job script templates as `_KEY_` (upper-case). Common keys: `num_cores`, `omp_num_threads`, `nodes`, `mpi_per_node`, `max_time`, `queue`, `account`, `partition`. |
 
@@ -1103,7 +1184,7 @@ You can name the file anything you like (e.g. `submit_gpu.sh`).
 | Variable | Description | Default |
 |---|---|---|
 | `_COMMAND_` | Executable + args, uniformly `jqmc <input>.toml` for the workflow types that go through the queue template (MCMC / VMC / LRDMC, `job_type = "mcmc" / "vmc" / "lrdmc-bra" / "lrdmc-tau"`). Constructed by the Workflow subclass's `_get_command(input_file)` hook. | (set by workflow) |
-| `_INPUT_` | Path to the jqmc input TOML file. Retained for backward compatibility with custom templates; new templates should use `_COMMAND_` instead, which already embeds the input filename for the jqmc-based workflows. | (set by workflow) |
+| `_INPUT_` | Path to the jqmc input TOML file. Prefer `_COMMAND_`, which already embeds the input filename for the jqmc-based workflows. | (set by workflow) |
 | `_OUTPUT_` | Path to the jqmc stdout+stderr capture file | `"out.o"` |
 | `_JOBNAME_` | Job name | `"jqmc-wf"` |
 | `_JOB_STDOUT_` | Path for the **scheduler** stdout file (e.g. PBS `-o`, Slurm `--output`) | `"job_{jobname}_{run_id}.o"` |
@@ -1136,7 +1217,7 @@ The TOML schema for each `job_type` is in `jqmc.jqmc_miscs.cli_parameters`.
 `_JOB_STDOUT_` and `_JOB_STDERR_` allow the engine to track where the
 scheduler writes its output, which is useful for failure diagnosis.
 If these placeholders are not present in the template the scheduler's
-default naming convention is used (backward-compatible).
+default naming convention is used.
 The file paths are recorded per-job in the `[[jobs]]` records of
 `workflow_state.toml` (as `job_stdout` and `job_stderr`).
 
@@ -1144,8 +1225,11 @@ The file paths are recorded per-job in the `[[jobs]]` records of
 > during fetch.  If the files do not exist on the remote server (e.g.
 > the job script template does not include `#SBATCH --output` /
 > `#SBATCH --error` directives), the engine logs a warning and
-> continues instead of raising an error.  All other output files
-> remain mandatory.
+> continues instead of raising an error.  `jqmc_output.jsonl` is
+> optional in the transfer too: a job whose `jqmc` run wrote none is
+> reported by the completion check (see
+> [Results and completion](#results-and-completion)).  All other output
+> files remain mandatory.
 
 #### Custom variables
 
@@ -1239,6 +1323,13 @@ k-point of the save directory (`wfc1.hdf5`, or `wfcup1.hdf5` / `wfcdw1.hdf5`
 for a spin-polarized save). Neither `QE_Workflow` nor `jqmc-tool qe` has an
 option to select another k-point; to convert a different single twist, run
 the QE calculation with only that k-point.
+
+`QE_Workflow(..., orbital_selection="occupation")` and
+`WF_Workflow(..., orbital_selection="occupation")` pass `--orbital-selection
+occupation` to the converter, which then accepts smeared occupations and builds
+a canonical fixed-N trial state; the default `"integer"` refuses them. See
+{ref}`sec:orbital_selection` for the rule, its warnings and the spin-population
+check.
 
 The core `jqmc` command determines dispatch from the Hamiltonian file itself.
 A combined HDF5 file with the combined `/twists` schema always dispatches MCMC, VMC
@@ -1372,7 +1463,7 @@ the current directory and displays a summary tree.
 | Command | Description |
 |---|---|
 | `show`  | Print the workflow tree.  Add `--id N` to display full detail for one job. |
-| `check` | Print the tree **and** query the scheduler on the remote machine for live job status.  Use `--id N` to target a specific job. |
+| `check` | Print the workflow tree from stored state. Add `--id N` to check live status for that job; without `--id`, no scheduler query is made. |
 | `del`   | Cancel a queued/running job and mark the workflow as `cancelled`.  Requires `--id N`. |
 
 ### Common options

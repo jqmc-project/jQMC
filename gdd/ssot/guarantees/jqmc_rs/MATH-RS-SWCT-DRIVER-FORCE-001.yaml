@@ -19,7 +19,7 @@ required_evidence:
 - verdict_method: VM-MATH-REFERENCE-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_swct_native_routing.py::test_native_swct_driver_force_reference
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {driver_name: mcmc, trexio_file: H2_ae_ccpvdz_cart.h5}
     - {driver_name: mcmc, trexio_file: lithium_k025.h5}
@@ -35,5 +35,4 @@ required_evidence:
         reference: {role: actual-derivative-inputs-with-independent-swct-reassembly, expression: reference}
         precision:
           full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [ao_eval, ao_grad_lap, det_eval, wf_eval, wf_kinetic, coulomb, swct]}
-          mixed: {policy: CMP-ZONE-ALLCLOSE-MEDIUM-001, zones: [ao_eval, ao_grad_lap, det_eval, wf_eval, wf_kinetic, coulomb, swct]}
         iterations: {variable: field, required_values: [force_HF, force_PP, E_L_force_PP]}

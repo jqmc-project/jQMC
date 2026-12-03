@@ -2,7 +2,7 @@ id: MATH-TILING-SIX-SOURCE-ROUTES-001
 kind: mathematical
 name: Six real-source supercell routes agree in energy force and stress
 plain_language: >-
-  PW+pGTO composite blocks are also required, with both Cartesian and spherical
+  PW+pGTO and B-spline+pGTO composite blocks are also required, with both Cartesian and spherical
   GTO children where parameterized; independent supercell J3 remains separate.
   QE and PySCF TREXIO each support physical-supercell Gamma, one general k and
   a nonuniform weighted twist ensemble from complete primitive k cosets. For
@@ -94,6 +94,21 @@ required_evidence:
     - {source: qe, backend: pgto+pw, mode: average, family: j123, independent: true}
     - {source: qe, backend: pgto+pw, mode: average, family: dtn, independent: false}
     - {source: qe, backend: pgto+pw, mode: average, family: dtn, independent: true}
+  - pytest_node: tests/test_rs_kernel/test_orbital_tiling_pgto_bspline.py::test_native_pgto_bspline_source_route_energy_force_stress
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {mode: gamma, family: j123, independent: false}
+    - {mode: gamma, family: j123, independent: true}
+    - {mode: gamma, family: dtn, independent: false}
+    - {mode: gamma, family: dtn, independent: true}
+    - {mode: general, family: j123, independent: false}
+    - {mode: general, family: j123, independent: true}
+    - {mode: general, family: dtn, independent: false}
+    - {mode: general, family: dtn, independent: true}
+    - {mode: average, family: j123, independent: false}
+    - {mode: average, family: j123, independent: true}
+    - {mode: average, family: dtn, independent: false}
+    - {mode: average, family: dtn, independent: true}
   - pytest_node: tests/test_jqmc_kernel/test_streamed_ecp_mesh_ratio_table.py::test_tiled_streamed_ecp_strain_matches_supercell_rank_one_route
     required_precision_modes: [full, mixed]
     required_parameter_cases: [{}]

@@ -1,0 +1,20 @@
+id: IMPL-MO-PLANE-WAVE-ROW-STREAMING-001
+kind: implementation
+name: Plane-wave orbitals contracted over chunks of basis rows equal the dense contraction
+plain_language: >-
+  The MO value, gradient, Laplacian and fused evaluators contract a plane-wave AO block (a complex twist leaf, a real
+  Gamma cos/sin leaf, or the plane-wave child of a pGTO composite) over chunks of plane-wave rows whose width is the
+  measured per-walker row budget, and tiled complex plane-wave k blocks do the same with their local coefficients. With a
+  budget that forces several chunks (a scan over rows) and with one that holds every row (no scan), the outputs equal the
+  dense coefficient-times-AO contraction in each output's zone at the strict level, in full and mixed precision; every chunk is
+  evaluated by the leaf's own AO evaluators on a view of its rows. Reverse-mode derivatives through the streamed contraction,
+  with respect to the coefficients and the coordinates, equal the single-chunk ones at the strict level of the (ao_eval,
+  mo_eval) zone pair. Chunking changes only the order of the row sum.
+verdict_methods:
+- VM-IMPL-ROUTE-PARITY-001
+required_evidence:
+- verdict_method: VM-IMPL-ROUTE-PARITY-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_plane_wave_row_streaming.py::test_row_streamed_mos_match_dense_contraction
+  - pytest_node: tests/test_jqmc_kernel/test_plane_wave_row_streaming.py::test_row_streamed_tiled_pw_blocks_match_one_chunk
+  - pytest_node: tests/test_jqmc_kernel/test_plane_wave_row_streaming.py::test_row_streamed_mo_reverse_mode_matches_one_chunk

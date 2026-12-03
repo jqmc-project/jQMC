@@ -70,8 +70,14 @@ from jqmc._precision import get_tolerance_xla_rust_consistency  # noqa: E402
 from jqmc._setting import ATOL_FLOOR_MEDIUM, RTOL_FLOOR_MEDIUM  # noqa: E402
 from jqmc.derivatives import assemble  # noqa: E402
 from jqmc.jqmc_mcmc import _geminal_inv_batched, _NV_BASE_MESH, Nv_default  # noqa: E402
-from tests.test_rs_kernel._rs_fixtures import build_twist_mo_j3_ham, rs_ham  # noqa: E402
-from tests.test_rs_kernel.test_gfmc_forces import _pbc_cfg, _rand_j3  # noqa: E402  (numpy-leaf, symmetrized)
+from tests.test_rs_kernel._rs_fixtures import rs_ham  # noqa: E402
+from tests.test_rs_kernel.test_gfmc_forces import (  # noqa: E402  (numpy-leaf, symmetrized)
+    _TRICLINIC_PLACEMENTS,
+    _pbc_cfg,
+    _rand_j3,
+    _skewed_twist_local_ecp_case,
+    _triclinic_ecp_case,
+)
 
 pytestmark = [pytest.mark.with_chdir]
 
@@ -183,33 +189,18 @@ def test_vmc_stress_pbc_real(pattern, seed, far, scatter):
     np.testing.assert_allclose(pp_n, pp_j, atol=_ATOL_PBC, rtol=_RTOL_PBC, err_msg=f"{pattern} Pulay stress")
 
 
-# The AE controls have no ECP mesh. The ECP J3+DTN cases require the slow mesh
-# Jastrow path: a PW-containing J3 cannot use MeshJasFastPbc's cached pGTO path.
+# The AE controls have no ECP mesh.
 @pytest.mark.heavy
-@pytest.mark.parametrize(
-    "pattern",
-    ["pbc_composite_jnone", "pbc_composite_j12", "QEPROJ:pw:Li_gamma:ECP", "QE:Li_gamma_pgto+pw"],
-)
+@pytest.mark.parametrize("pattern", ["pbc_composite_jnone", "pbc_composite_j12"])
 def test_vmc_stress_pbc_composite(pattern):
-    """HF and Pulay stress include active DTN beside a non-cached PW/composite J3."""
-    slow_mesh = pattern in ("QEPROJ:pw:Li_gamma:ECP", "QE:Li_gamma_pgto+pw")
-    if slow_mesh:
-        from tests.test_jqmc_kernel._generated_matrix_base import _build_ham_for_cell
-
-        ham = _build_ham_for_cell(pattern, True, {"j3": "mo", "dtn": True}, "SD")
-        jd = ham.wavefunction_data.jastrow_data
-        dtn = jd.jastrow_dtn_data
-        assert dtn is not None
-        assert any(np.any(np.asarray(getattr(dtn, name))) for name in ("alpha_indep", "beta_indep", "gamma_indep"))
-        assert np.any(np.asarray(jd.jastrow_three_body_data.j_matrix))
-    else:
-        ham = rs_ham(pattern)
+    """HF and Pulay stress on the pGTO(+)PW composite determinant."""
+    ham = rs_ham(pattern)
     wf = ham.wavefunction_data
     gd, jd, cp = wf.geminal_data, wf.jastrow_data, ham.coulomb_potential_data
-    for seed in (0, 3) if slow_mesh else (0,):
+    for seed in (0,):
         ru, rd = _pbc_cfg(ham, seed)
         ginv = _pbc_geminv(ham, ru, rd, False)
-        RT = np.linalg.qr(np.random.default_rng(seed + 11).standard_normal((3, 3)))[0] if slow_mesh else np.eye(3)
+        RT = np.eye(3)
         hf_j, pp_j = _jax_stress(ham, ru, rd, RT, ginv)
         hf_n = np.asarray(jqmc_rs.vmc_grad_e_L_eps_pbc(gd, jd, cp, ru, rd, _W, _GP @ RT, ginv))
         pp_n = np.asarray(jqmc_rs.vmc_grad_ln_psi_eps_pbc(gd, jd, ru, rd, ginv))
@@ -355,34 +346,6 @@ def test_vmc_stress_mesh_fast_vs_ref_bspline(seed, far, scatter):
     np.testing.assert_allclose(fast, ref, atol=_ATOL_PBC, rtol=_RTOL_PBC, err_msg="bspline fast-vs-ref HF stress")
 
 
-# Periodic real-Gamma genuinely-MO-wrapped J3 STRESS. Production periodic J3
-# wraps the geminal MOs (num_mo != num_ao); ``j3_stress_ctx_owned`` must lower MO -> AO
-# (``lower_j3_to_ao``, exactly as the force ctx ``j3_pbc_ctx_owned``), else
-# ``pgto_j3_stress_pieces`` reads ``MOs_data.num_ao`` (AttributeError) on the lithium MCMC
-# stress. The committed periodic J3 fixtures are raw-AO, so this builds the production
-# MO-wrapped J3 explicitly (as the force MO-J3 row does) and pins the HF + Pulay stress ctx.
-@pytest.mark.heavy
-def test_vmc_stress_pbc_mo_wrapped_j3():
-    """Vmc stress PBC MO wrapped j3."""
-    from tests.test_rs_kernel.test_vmc_forces import _build_pbc_mo_j3_ham
-
-    ham = _build_pbc_mo_j3_ham("lithium.h5")
-    j3o = ham.wavefunction_data.jastrow_data.jastrow_three_body_data.orb_data
-    j3mc = np.asarray(j3o.mo_coefficients)
-    assert j3mc.ndim == 2 and j3mc.shape[0] != j3mc.shape[1]  # genuinely MO-wrapped
-    wf = ham.wavefunction_data
-    gd, jd, cp = wf.geminal_data, wf.jastrow_data, ham.coulomb_potential_data
-    ru, rd = _pbc_cfg(ham, 0)
-    ginv = _pbc_geminv(ham, ru, rd, False)
-    rng = np.random.default_rng(11)
-    RT = np.linalg.qr(rng.standard_normal((3, 3)))[0]  # random orthogonal ECP mesh rotation
-    hf_j, pp_j = _jax_stress(ham, ru, rd, RT, ginv)
-    hf_n = np.asarray(jqmc_rs.vmc_grad_e_L_eps_pbc(gd, jd, cp, ru, rd, _W, _GP @ RT, ginv))
-    pp_n = np.asarray(jqmc_rs.vmc_grad_ln_psi_eps_pbc(gd, jd, ru, rd, ginv))
-    np.testing.assert_allclose(hf_n, hf_j, atol=_ATOL_PBC, rtol=_RTOL_PBC, err_msg="MO-J3 HF stress")
-    np.testing.assert_allclose(pp_n, pp_j, atol=_ATOL_PBC, rtol=_RTOL_PBC, err_msg="MO-J3 Pulay stress")
-
-
 # --------------------------------------------------------------------------- #
 # COMPLEX-twist (sphe-pGTO ECP) HF + Pulay stress (real, Re-projected), near + far.
 # --------------------------------------------------------------------------- #
@@ -447,33 +410,6 @@ def test_vmc_stress_pbc_complex_j123_home_cell(seed, far, scatter):
     np.testing.assert_allclose(pp_n, pp_j, atol=_ATOL_PBC, rtol=_RTOL_PBC, err_msg="twist_sphepgto_j123 Pulay stress")
 
 
-@pytest.mark.heavy
-@pytest.mark.parametrize(
-    "seed,far,scatter",
-    [(0, False, False), (3, True, True)],
-    ids=["near", "farscatter3"],
-)
-def test_vmc_stress_pbc_complex_mo_wrapped_j3(seed, far, scatter):
-    """Genuine complex ``num_mo != num_ao`` J3: HF/Pulay stress Rust == XLA."""
-    ham = build_twist_mo_j3_ham()
-    wf = ham.wavefunction_data
-    gd, jd, cp = wf.geminal_data, wf.jastrow_data, ham.coulomb_potential_data
-    j3_orb = jd.jastrow_three_body_data.orb_data
-    mo = np.asarray(j3_orb.mo_coefficients)
-    assert mo.shape[0] != mo.shape[1] and np.iscomplexobj(mo)
-
-    ru, rd = _pbc_cfg_far(ham, seed, scatter=scatter) if far else _pbc_cfg(ham, seed)
-    ginv = _pbc_geminv(ham, ru, rd, True)
-    rng = np.random.default_rng(seed + 11)
-    RT = np.linalg.qr(rng.standard_normal((3, 3)))[0]
-
-    hf_x, pp_x = _jax_stress(ham, ru, rd, RT, ginv)
-    hf_r = np.asarray(jqmc_rs.vmc_grad_e_L_eps_pbc_complex(gd, jd, cp, ru, rd, _W, _GP @ RT, ginv))
-    pp_r = np.asarray(jqmc_rs.vmc_grad_ln_psi_eps_pbc_complex(gd, jd, ru, rd, ginv))
-    np.testing.assert_allclose(hf_r, hf_x, atol=_ATOL_PBC, rtol=_RTOL_PBC, err_msg="complex MO-J3 HF stress")
-    np.testing.assert_allclose(pp_r, pp_x, atol=_ATOL_PBC, rtol=_RTOL_PBC, err_msg="complex MO-J3 Pulay stress")
-
-
 # --------------------------------------------------------------------------- #
 # Periodic MULTI-ELECTRON J2-own-metric stress coverage: H2_pbc AE cart.
 # jqmc keys the J2 stress metric on the J2's OWN structure_data;
@@ -502,6 +438,171 @@ def test_vmc_stress_pbc_h2_periodic_j2():
     pp_n = np.asarray(jqmc_rs.vmc_grad_ln_psi_eps_pbc(gd, jd, ru, rd, ginv))
     np.testing.assert_allclose(hf_n, hf_j, atol=_ATOL_PBC, rtol=_RTOL_PBC, err_msg="H2 periodic-J2 HF stress")
     np.testing.assert_allclose(pp_n, pp_j, atol=_ATOL_PBC, rtol=_RTOL_PBC, err_msg="H2 periodic-J2 Pulay stress")
+
+
+# --------------------------------------------------------------------------- #
+# Non-orthogonal cells (#1055): every committed periodic fixture above has a
+# diagonal cell, where inv(cell) == inv(cell).T, so the orientation of the cell
+# inverse in the minimum-image fold of the local-ECP strain term
+# (forces_ecp.rs grad_vlocal_strain) is unobservable there. Same oracle as the
+# rows above, on the triclinic Li ccECP J1+J2 Gamma cells of
+# tests/_triclinic_li_ecp.py and on the skewed complex-twist H4 with an ECP.
+# --------------------------------------------------------------------------- #
+@pytest.mark.light
+@pytest.mark.parametrize("cell", ["mild", "skew"])
+def test_vmc_stress_pbc_real_triclinic(cell):
+    """Periodic real-Gamma VMC HF and Pulay stress on a triclinic cell, native == the XLA analytic oracle.
+
+    Li ccECP J1+J2 Gamma Hamiltonian on the non-orthogonal ``mild`` / ``skew`` cell of
+    tests/_triclinic_li_ecp.py, one well-conditioned configuration (cond(G) < 15) in the home
+    cell and the same configuration translated by whole lattice vectors, a random orthogonal ECP
+    mesh rotation. Native ``vmc_grad_e_L_eps_pbc`` / ``vmc_grad_ln_psi_eps_pbc`` against
+    ``assemble.compute_grad_e_L`` / ``compute_grad_ln_Psi`` (wrt eps), all nine entries, each
+    precision mode at the tolerance of the diagonal-cell rows.
+    """
+    RT = np.linalg.qr(np.random.default_rng(11).standard_normal((3, 3)))[0]
+    for placement in _TRICLINIC_PLACEMENTS:
+        ham, ru, rd = _triclinic_ecp_case(cell, placement)
+        wf = ham.wavefunction_data
+        gd, jd, cp = wf.geminal_data, wf.jastrow_data, ham.coulomb_potential_data
+        ginv = _pbc_geminv(ham, ru, rd, False)
+        hf_j, pp_j = _jax_stress(ham, ru, rd, RT, ginv)
+        hf_n = np.asarray(jqmc_rs.vmc_grad_e_L_eps_pbc(gd, jd, cp, ru, rd, _W, _GP @ RT, ginv))
+        pp_n = np.asarray(jqmc_rs.vmc_grad_ln_psi_eps_pbc(gd, jd, ru, rd, ginv))
+        assert np.all(np.isfinite(hf_j)) and np.any(hf_j != 0.0), f"vacuous HF reference {placement}"
+        np.testing.assert_allclose(
+            hf_n, hf_j, atol=_ATOL_PBC, rtol=_RTOL_PBC, err_msg=f"triclinic {cell} {placement} HF stress"
+        )
+        np.testing.assert_allclose(
+            pp_n, pp_j, atol=_ATOL_PBC, rtol=_RTOL_PBC, err_msg=f"triclinic {cell} {placement} Pulay stress"
+        )
+
+
+@pytest.mark.heavy
+def test_vmc_stress_pbc_complex_skewed_twist_ecp():
+    """Complex-twist periodic VMC HF and Pulay stress on a skewed cell with an ECP, native == the XLA analytic oracle.
+
+    Twisted (k = (0.25, 0, 0)) periodic H4 J1+J2 on the strongly skewed triclinic basis with a
+    synthetic local + non-local ECP (``test_gfmc_forces._skewed_twist_local_ecp_case``), a
+    random orthogonal ECP mesh rotation. Native ``vmc_grad_e_L_eps_pbc_complex`` /
+    ``vmc_grad_ln_psi_eps_pbc_complex`` against ``assemble.compute_grad_e_L`` /
+    ``compute_grad_ln_Psi`` (wrt eps), all nine entries, each precision mode at the strict
+    backend-consistency tolerance.
+    """
+    ham, ru, rd = _skewed_twist_local_ecp_case()
+    wf = ham.wavefunction_data
+    gd, jd, cp = wf.geminal_data, wf.jastrow_data, ham.coulomb_potential_data
+    ginv = _pbc_geminv(ham, ru, rd, True)
+    RT = np.linalg.qr(np.random.default_rng(11).standard_normal((3, 3)))[0]
+    hf_j, pp_j = _jax_stress(ham, ru, rd, RT, ginv)
+    hf_n = np.asarray(jqmc_rs.vmc_grad_e_L_eps_pbc_complex(gd, jd, cp, ru, rd, _W, _GP @ RT))
+    pp_n = np.asarray(jqmc_rs.vmc_grad_ln_psi_eps_pbc_complex(gd, jd, ru, rd))
+    atol, rtol = get_tolerance_xla_rust_consistency(_ZONES + ("ewald",), level="strict")
+    assert np.all(np.isfinite(hf_j)) and np.any(hf_j != 0.0), "vacuous HF reference"
+    np.testing.assert_allclose(hf_n, hf_j, atol=atol, rtol=rtol, err_msg="skewed twist HF stress")
+    np.testing.assert_allclose(pp_n, pp_j, atol=atol, rtol=rtol, err_msg="skewed twist Pulay stress")
+
+
+# --------------------------------------------------------------------------- #
+# Two DTN species on a periodic cell. Every other periodic DTN fixture has a
+# single chemical element, so species_index is constant and each per-species
+# lookup of the native periodic strain/force kernels (beta[sp], gamma[sp],
+# L_chi[sp], L_f[sp]) selects the same row whatever atom index it uses.
+# --------------------------------------------------------------------------- #
+def _pbc_two_species_dtn_ham():
+    """Periodic all-electron Gamma H4 with J1 + J2 and a DTN on two species (0, 0, 1, 1).
+
+    The DTN is rebuilt on the committed H4 structure with atoms 2 and 3
+    labelled as a second element; the determinant, J1, J2 and Ewald data are
+    the committed ones, so both backends read the identical Hamiltonian.
+    """
+    from jqmc.jastrow_factor import Jastrow_DTN_data, _dtn_inflate_beta, _dtn_inflate_gamma
+    from tests.test_jqmc_kernel._generated_matrix_base import _build_ham_for_cell
+
+    ham = _build_ham_for_cell("H4_pbc_ae_cart.h5", True, {"dtn": True}, "SD")
+    labelled = ham.structure_data.replace(atomic_numbers=(1, 1, 2, 2), element_symbols=("H", "H", "He", "He"))
+    dtn = Jastrow_DTN_data.build(
+        structure_data=labelled,
+        z_eff_per_species=(1.0, 2.0),
+        pseudized_per_species=(False, False),
+        use_u=True,
+        use_chi=True,
+        use_f=True,
+        cutoff_smoothness=4,
+        n_order_u=2,
+        n_order_chi=2,
+        n_order_eN=2,
+        n_order_ee=2,
+        random_init=True,
+        seed=13,
+    )
+    jastrow = ham.wavefunction_data.jastrow_data.replace(jastrow_dtn_data=dtn)
+    ham = ham.replace(wavefunction_data=ham.wavefunction_data.replace(jastrow_data=jastrow))
+    ham.sanity_check()
+
+    # The fixture must keep the properties that make a species-index error visible.
+    assert ham.structure_data.pbc_flag
+    assert dtn.use_u and dtn.use_chi and dtn.use_f
+    assert tuple(int(s) for s in dtn.species_index) == (0, 0, 1, 1)
+    beta = np.asarray(_dtn_inflate_beta(dtn, jnp.float64))
+    gamma = np.asarray(_dtn_inflate_gamma(dtn, jnp.float64))
+    assert beta.shape[0] == gamma.shape[0] == 2
+    assert np.max(np.abs(beta[0] - beta[1])) > 0.0, "the two species must carry different chi coefficients"
+    assert np.max(np.abs(gamma[0] - gamma[1])) > 0.0, "the two species must carry different f coefficients"
+    return ham
+
+
+@pytest.mark.heavy
+def test_vmc_stress_force_pbc_two_species_dtn():
+    """Periodic VMC HF and Pulay stress and force with a two-species DTN, native == the XLA analytic oracle.
+
+    Real-Gamma periodic all-electron H4 with J1 + J2 and a u/chi/f DTN whose
+    atoms carry two species with different chi and f coefficients. Electrons
+    are drawn within 0.6 bohr of randomly chosen nuclei (seed 2), with a random
+    orthogonal mesh rotation (seed 11). Native ``vmc_grad_e_L_eps_pbc`` /
+    ``vmc_grad_ln_psi_eps_pbc`` (stress) and ``vmc_grad_e_L_pbc`` /
+    ``vmc_grad_ln_psi_pbc`` (force) are compared, every entry, with
+    ``assemble.compute_grad_e_L`` / ``compute_grad_ln_Psi`` (wrt eps, R and r).
+    The stress is held to the strict backend-consistency tolerance of each
+    precision mode; the force uses the periodic force/stress band of the
+    other periodic rows (the mixed-mode HF electron force sits at about
+    three quarters of the strict band on this cell).
+    """
+    ham = _pbc_two_species_dtn_ham()
+    wf = ham.wavefunction_data
+    gd, jd, cp = wf.geminal_data, wf.jastrow_data, ham.coulomb_potential_data
+    nu, nd = int(gd.num_electron_up), int(gd.num_electron_dn)
+    R = np.asarray(ham.structure_data.positions, float)
+    rng = np.random.default_rng(2)
+    ru = np.ascontiguousarray(R[rng.integers(0, len(R), nu)] + rng.normal(scale=0.6, size=(nu, 3)))
+    rd = np.ascontiguousarray(R[rng.integers(0, len(R), nd)] + rng.normal(scale=0.6, size=(nd, 3)))
+    ginv = _pbc_geminv(ham, ru, rd, False)
+    RT = np.linalg.qr(np.random.default_rng(11).standard_normal((3, 3)))[0]
+    atol, rtol = get_tolerance_xla_rust_consistency(_ZONES + ("ewald",), level="strict")
+
+    hf_j, pp_j = _jax_stress(ham, ru, rd, RT, ginv)
+    hf_n = np.asarray(jqmc_rs.vmc_grad_e_L_eps_pbc(gd, jd, cp, ru, rd, _W, _GP @ RT, ginv))
+    pp_n = np.asarray(jqmc_rs.vmc_grad_ln_psi_eps_pbc(gd, jd, ru, rd, ginv))
+    assert np.all(np.isfinite(hf_j)) and np.any(hf_j != 0.0), "vacuous HF stress reference"
+    assert np.all(np.isfinite(pp_j)) and np.any(pp_j != 0.0), "vacuous Pulay stress reference"
+    np.testing.assert_allclose(hf_n, hf_j, atol=atol, rtol=rtol, err_msg="two-species DTN HF stress")
+    np.testing.assert_allclose(pp_n, pp_j, atol=atol, rtol=rtol, err_msg="two-species DTN Pulay stress")
+
+    r_up, r_dn, g_inv, rot = jnp.asarray(ru), jnp.asarray(rd), jnp.asarray(ginv), jnp.asarray(RT)
+    hf_force_j = (
+        np.asarray(assemble.compute_grad_e_L(ham, r_up, r_dn, rot, wrt="R", geminal_inv=g_inv)),
+        *(np.asarray(g) for g in assemble.compute_grad_e_L(ham, r_up, r_dn, rot, wrt="r", geminal_inv=g_inv)),
+    )
+    pp_force_j = (
+        np.asarray(assemble.compute_grad_ln_Psi(ham, r_up, r_dn, wrt="R", geminal_inv=g_inv)),
+        *(np.asarray(g) for g in assemble.compute_grad_ln_Psi(ham, r_up, r_dn, wrt="r", geminal_inv=g_inv)),
+    )
+    hf_force_n = tuple(np.asarray(g) for g in jqmc_rs.vmc_grad_e_L_pbc(gd, jd, cp, ru, rd, _W, _GP @ RT, ginv))
+    pp_force_n = tuple(np.asarray(g) for g in jqmc_rs.vmc_grad_ln_psi_pbc(gd, jd, ru, rd, ginv))
+    for label, native, reference in zip(("dR", "dr_up", "dr_dn"), hf_force_n, hf_force_j, strict=True):
+        np.testing.assert_allclose(native, reference, atol=_ATOL_PBC, rtol=_RTOL_PBC, err_msg=f"two-species DTN HF {label}")
+    for label, native, reference in zip(("dR", "dr_up", "dr_dn"), pp_force_n, pp_force_j, strict=True):
+        np.testing.assert_allclose(native, reference, atol=_ATOL_PBC, rtol=_RTOL_PBC, err_msg=f"two-species DTN Pulay {label}")
 
 
 # --------------------------------------------------------------------------- #

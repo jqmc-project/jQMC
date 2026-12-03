@@ -20,18 +20,13 @@ jobs:
     permissions:
       pull-requests: write
     steps:
-      - name: Post the policy notice once unless the PR author is exempt
+      - name: Post the policy notice once
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          # Repository variable: the GitHub logins (separated by commas or
-          # whitespace, optionally with @) whose pull requests get no notice.
-          # Unset or empty, every PR author gets it.
-          PR_POLICY_EXEMPT_USERS: ${{ vars.PR_POLICY_EXEMPT_USERS }}
         run: |
           python3 - <<'PY'
           import json
           import os
-          import re
           import urllib.request
 
           def main() -> None:
@@ -45,16 +40,6 @@ jobs:
               if pr["state"] != "open":
                   return
 
-              # Match the PR author, not the user who reopens the PR. Usernames
-              # are case-insensitive; commas, whitespace, and optional @ work.
-              exempt_users = {
-                  name.removeprefix("@").lower()
-                  for name in re.split(r"[,\s]+", os.environ.get("PR_POLICY_EXEMPT_USERS", ""))
-                  if name
-              }
-              if pr["user"]["login"].lower() in exempt_users:
-                  print("The PR author is exempt from the policy notice")
-                  return
               marker = "<!-- jqmc-public-pr-policy:v1 -->"
               endpoint = f"https://api.github.com/repos/{repository}/issues/{int(pr['number'])}/comments"
               headers = {
@@ -89,7 +74,7 @@ jobs:
                   "even when their CI checks pass. Development takes place in the private "
                   "jQMC-forge repository: the developers investigate the issue, implement and "
                   "test the changes there, and then bring validated changes into public jQMC "
-                  "through maintainer-managed promotion pull requests.",
+                  "through maintainer-managed promotion.",
                   "Your PR remains useful as a reference and a place for discussion; this "
                   "automated notice does not close it. Please see our "
                   "[contribution policy](https://github.com/jqmc-project/jQMC/blob/main/"

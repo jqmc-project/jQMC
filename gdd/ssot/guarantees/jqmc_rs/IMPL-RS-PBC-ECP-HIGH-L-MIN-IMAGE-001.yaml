@@ -1,0 +1,54 @@
+id: IMPL-RS-PBC-ECP-HIGH-L-MIN-IMAGE-001
+kind: implementation
+name: Native periodic non-local ECP with live l >= 1 channels equals XLA at electrons away from the minimum image
+plain_language: >-
+  The committed QE Li ccECP periodic cell with J1+J2, real Gamma and complex k=(1/4,1/4,1/4), with p and d
+  non-local channels added on every nucleus (each reusing that nucleus' committed s radial, coefficient
+  c_s/(l+1); local channel relabelled to l = 3), is evaluated with electrons near their nucleus and with the
+  same electrons moved by whole lattice vectors, so that the raw electron-nucleus vector is not the minimum
+  image. At fixed configurations the native real FAST e_L and the native complex FAST e_L (supplied geminal
+  inverse) equal the XLA fast local energy at the strict XLA-Rust pair applied to the sum of the absolute
+  kinetic, Coulomb plus local ECP, and non-local terms; the native real nearest-nucleus non-local ECP energy
+  and the native complex all-pairs non-local ECP energy equal the XLA production non-local energy and the
+  brute-force numpy quadrature (full wavefunction re-evaluated at every mesh point) at the strict pair. The
+  production native MCMC energy chunk (real and complex twist, two walkers, fixed mesh) started from
+  lattice-shifted walkers returns, after each of three calls, a last e_L equal to the XLA local energy
+  recomputed from scratch at the returned walkers within the MCMC driver policy; for the complex twist the
+  stored e_L must be complex and its full complex value (real and imaginary parts) is compared with the full
+  complex XLA value, so a real-only stored energy fails. Production GFMC_t (one
+  walker, fixed mesh, T-move, real and complex twist) from the same lattice-shifted walker on both backends
+  keeps keys and walkers identical, and stored w_L, e_L, e_L^2 and the public energy agree within the
+  periodic GFMC driver policy. Every row asserts its non-vacuity: a non-zero non-local l >= 1 coefficient on
+  every nucleus and an XLA non-local energy that changes by more than the comparison envelope when the l >= 1
+  coefficients are set to zero. The brute-force nearest-image search gives every electron a zero lattice
+  offset in the near fixed-configuration controls, a non-zero offset for every electron in the shifted fixed
+  configurations and in the GFMC_t start, and a non-zero offset for at least one electron in each walker set
+  returned by an MCMC call. Full and mixed are judged separately.
+verdict_methods: [VM-IMPL-BACKEND-PARITY-001]
+required_evidence:
+- verdict_method: VM-IMPL-BACKEND-PARITY-001
+  nodes:
+  - pytest_node: tests/test_rs_kernel/test_periodic_ecp_high_l_min_image_parity.py::test_real_gamma_high_l_ecp_e_L_and_nonlocal_match_xla_at_unwrapped_electrons
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {seed: 1, placement: near}
+    - {seed: 1, placement: shifted}
+    - {seed: 2, placement: near}
+    - {seed: 2, placement: shifted}
+  - pytest_node: tests/test_rs_kernel/test_periodic_ecp_high_l_min_image_parity.py::test_complex_twist_high_l_ecp_e_L_and_nonlocal_match_xla_at_unwrapped_electrons
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {seed: 1, placement: near}
+    - {seed: 1, placement: shifted}
+    - {seed: 2, placement: near}
+    - {seed: 2, placement: shifted}
+  - pytest_node: tests/test_rs_kernel/test_periodic_ecp_high_l_min_image_parity.py::test_periodic_high_l_mcmc_chunk_energy_matches_xla_at_unwrapped_walkers
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {kind: real}
+    - {kind: twist}
+  - pytest_node: tests/test_rs_kernel/test_periodic_ecp_high_l_min_image_parity.py::test_periodic_high_l_gfmc_t_matches_xla_from_unwrapped_walkers
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {kind: real}
+    - {kind: twist}

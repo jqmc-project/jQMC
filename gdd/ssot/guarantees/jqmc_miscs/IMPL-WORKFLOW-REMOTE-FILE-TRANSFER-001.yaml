@@ -1,0 +1,29 @@
+id: IMPL-WORKFLOW-REMOTE-FILE-TRANSFER-001
+kind: implementation
+name: A single file put to or fetched from a remote machine arrives intact at the requested path
+plain_language: >-
+  On a machine with machine_type remote, Machines_handler.put copies one local file to the
+  remote target path and Machines_handler.get copies one remote file to the local target path,
+  over the machine's SSH session (remote mkdir -p by an exec request, bytes by the shared SFTP
+  client). The file arrives byte-identical and the source is left unchanged, both when the
+  target directory exists and when it is a nested directory that does not exist yet: the
+  target directory is created on the receiving side, and each single-file helper creates it
+  also when called on its own. A file whose basename matches one of the exclude patterns
+  (re.match) is not transferred, while a file whose basename matches none of them is; the
+  target directory is created before the patterns are checked, so it exists even for an
+  excluded file. A missing source raises FileNotFoundError in both directions, and a failed
+  put leaves no file at the remote target. The reference is the file system: the bytes written
+  at the source and read back at the target, with the remote side served by an in-process
+  paramiko SSH/SFTP server on a socket pair (no network). This is a precision-independent
+  Python workflow contract, judged in full and mixed precision.
+verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001]
+required_evidence:
+- verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
+  nodes:
+  - pytest_node: tests/test_jqmc_workflow/test_machine_remote_transfer.py::test_put_single_file_arrives_with_its_content
+  - pytest_node: tests/test_jqmc_workflow/test_machine_remote_transfer.py::test_put_helper_creates_its_remote_target_directory
+  - pytest_node: tests/test_jqmc_workflow/test_machine_remote_transfer.py::test_get_single_file_arrives_with_its_content
+  - pytest_node: tests/test_jqmc_workflow/test_machine_remote_transfer.py::test_get_helper_creates_its_local_target_directory
+  - pytest_node: tests/test_jqmc_workflow/test_machine_remote_transfer.py::test_excluded_basename_is_not_transferred
+  - pytest_node: tests/test_jqmc_workflow/test_machine_remote_transfer.py::test_put_of_missing_local_source_raises_and_writes_nothing
+  - pytest_node: tests/test_jqmc_workflow/test_machine_remote_transfer.py::test_get_of_missing_remote_source_raises

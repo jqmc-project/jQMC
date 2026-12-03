@@ -10,8 +10,9 @@ required_evidence:
 - verdict_method: VM-MATH-REFERENCE-001
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_twist_normalization.py::test_twist_driver_produces_the_unequally_weighted_gradient
+    required_execution_profiles: [{name: mpi, world_size: 2}]
     executable_checks:
-      d8-n-004:
+      pair-n-004:
         site: tests/test_jqmc_kernel/test_optimizer_twist_normalization.py::test_twist_driver_produces_the_unequally_weighted_gradient#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:

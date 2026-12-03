@@ -4,7 +4,10 @@ name: Both geminal radial blocks are live on the committed Li twist-grid corners
 plain_language: >-
   On committed Li_k_twist ccECP pGTO plus PW at ik=1/8, J1/J2, seed=ik coordinates
   and the original joint MO/basis flags, both exponent/coefficient lambda blocks
-  remain finite and above the original strict nonzero floor. Full retains its
+  remain finite, the exponent block above the original strict nonzero floor and, the
+  pGTO child having one-primitive shells only and every AO unit norm, the coefficient
+  block zero. With that child contracted over three primitives per shell (ik=1) both
+  blocks are above the floor and match. Full retains its
   strict same-mode AD comparison. Mixed compares independently rebuilt analytical
   full/mixed routes in NUM-ORBITAL-ELEMENTARY-DERIVATIVE-MIXED-FIDELITY-001 and
   retains the same nonzero floors on both operands. The synthetic comparator
@@ -50,3 +53,29 @@ required_evidence:
   - pytest_node: tests/test_jqmc_kernel/test_qe_twist_grid_composite.py::test_twist_composite_basis_liveness_rejects_both_sides_zero
     required_precision_modes: [full, mixed]
     required_parameter_cases: [{dead_block: lambda_basis_exp}, {dead_block: lambda_basis_coeff}]
+  - pytest_node: tests/test_jqmc_kernel/test_qe_twist_grid_composite.py::test_twist_grid_composite_contracted_basis_is_live
+    required_precision_modes:
+    - full
+    required_parameter_cases:
+    - quantity: ln_Psi
+    - quantity: e_L
+    executable_checks:
+      full-parameter-ad-and-liveness:
+        site: tests/test_jqmc_kernel/test_qe_twist_grid_composite.py::_assert_param_blocks_allclose#comparison-1
+        comparator: numpy.testing.assert_allclose
+        actual:
+          role: full-analytical-output-or-control-fault
+          expression: actual
+        reference:
+          role: full-same-forward-value-autodiff-reference
+          expression: expected
+        precision:
+          full:
+            policy: CMP-ZONE-ALLCLOSE-STRICT-001
+            zones:
+            - ao_eval
+            - jastrow_eval
+            - jastrow_grad_lap
+            - det_eval
+            - coulomb
+            - wf_kinetic

@@ -1,0 +1,81 @@
+id: IMPL-RS-ECP-NONLOCAL-RADIAL-POWER-DERIV-PARITY-001
+kind: implementation
+name: Native ECP force, stress and DTN parameter-derivative kernels equal XLA at non-local radial powers other than 2
+plain_language: >-
+  For a non-local ECP term (l, c, a, n) the radial factor c r^(n-2) exp(-a r^2) has the radial derivative
+  c [(n-2) r^(n-3) - 2 a r^(n-1)] exp(-a r^2); its first term vanishes only at n = 2, the power stored by every
+  committed ECP fixture, so the native derivative parity rows on those fixtures cannot tell a kernel that drops it
+  (or that weights a mesh candidate with a fixed power) from the correct one. On committed ccECP wavefunctions whose
+  non-local term powers are replaced by n = 1 and n = 3 (local terms unchanged), the native derivative kernels equal
+  the same-mode XLA references at fixed configurations: (a) water ccECP SD + J1 + J2 with every electron drawn near
+  the oxygen ECP centre (geminal condition number below 1e3), the molecular VMC HF force dE_L/d(R, r_up, r_dn)
+  (vmc_grad_e_L_ecp) against assemble.compute_grad_e_L, and the molecular LRDMC force (_gfmc_grad_e_L_ecp, T-move
+  and DLA) against jax.grad of the XLA measurement local energy; (b) bcc Li ccECP real Gamma with J1 + J2 + DTN and
+  electrons near the ECP centres, the periodic VMC HF force and stress (vmc_grad_e_L_pbc, vmc_grad_e_L_eps_pbc)
+  against assemble.compute_grad_e_L, the periodic LRDMC force (_gfmc_grad_e_L_ecp_pbc, T-move and DLA) against
+  jax.grad of the XLA measurement local energy, and the periodic LRDMC stress (_gfmc_stress_ecp_pbc_withj,
+  production rank-1 mesh, T-move and DLA) against jax.jacrev of the strained XLA measurement local energy; (c) Li
+  ccECP at a twist without Jastrow, with its spherical determinant
+  (per-candidate mesh force) and with the determinant converted to Cartesian AOs (grouped mesh force), the
+  complex-twist LRDMC force and stress (_gfmc_grad_e_L_ecp_pbc_complex, _gfmc_stress_ecp_pbc_complex, T-move and
+  DLA) against the XLA grad_e_L_t_wrt_positions / grad_e_L_t_wrt_strain and the complex-twist VMC force and stress
+  (vmc_grad_e_L_pbc_complex, vmc_grad_e_L_eps_pbc_complex) against assemble.compute_grad_e_L; (d) the open-shell
+  water ccECP + DTN fixture of IMPL-RS-OPEN-SHELL-ECP-DTN-DERIV-PARITY-001, the DTN u/chi/f ECP dE_L/dc
+  (grad_eL_ecp_dtn_params) against jax.grad of the XLA non-local ECP energy; (e) water ccECP without Jastrow and
+  electrons near the oxygen ECP centre, the molecular ECP strain binding grad_eL_wrt_strain_ecp (assembled from
+  the native ECP nuclear force and electron gradient kernels of forces_ecp) against jax.grad of the strained XLA
+  local energy. The molecular and real-Gamma force and stress rows (a, b) use the medium tier, equal to strict in
+  full precision (in mixed precision the fp32 cancellation of these aggregates exceeds the strict fp32 pair on
+  the unmodified code); the complex-twist rows (float64 in both modes), the parameter-derivative rows and the
+  molecular strain rows use the strict tier. Full and mixed are judged separately.
+verdict_methods: [VM-IMPL-BACKEND-PARITY-001]
+required_evidence:
+- verdict_method: VM-IMPL-BACKEND-PARITY-001
+  nodes:
+  - pytest_node: tests/test_rs_kernel/test_vmc_forces.py::test_vmc_grad_e_l_ecp_nonlocal_radial_power
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {power: 1}
+    - {power: 3}
+  - pytest_node: tests/test_rs_kernel/test_vmc_forces.py::test_vmc_force_stress_pbc_nonlocal_radial_power
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {power: 1}
+    - {power: 3}
+  - pytest_node: tests/test_rs_kernel/test_gfmc_forces.py::test_gfmc_grad_e_l_ecp_nonlocal_radial_power
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {power: 1, dltmove: false}
+    - {power: 1, dltmove: true}
+    - {power: 3, dltmove: false}
+    - {power: 3, dltmove: true}
+  - pytest_node: tests/test_rs_kernel/test_gfmc_forces.py::test_gfmc_ecp_pbc_force_stress_nonlocal_radial_power
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {power: 1, dltmove: false}
+    - {power: 1, dltmove: true}
+    - {power: 3, dltmove: false}
+    - {power: 3, dltmove: true}
+  - pytest_node: tests/test_rs_kernel/test_gfmc_complex_force_stress.py::test_complex_ecp_force_stress_nonlocal_radial_power
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {power: 1, route: gfmc_tmove, determinant: sphe}
+    - {power: 1, route: gfmc_dltmove, determinant: sphe}
+    - {power: 1, route: vmc, determinant: sphe}
+    - {power: 1, route: gfmc_dltmove, determinant: cart}
+    - {power: 1, route: vmc, determinant: cart}
+    - {power: 3, route: gfmc_tmove, determinant: sphe}
+    - {power: 3, route: gfmc_dltmove, determinant: sphe}
+    - {power: 3, route: vmc, determinant: sphe}
+    - {power: 3, route: gfmc_dltmove, determinant: cart}
+    - {power: 3, route: vmc, determinant: cart}
+  - pytest_node: tests/test_rs_kernel/test_open_shell_ecp_dtn_parity.py::test_ecp_dtn_param_grads_nonlocal_radial_power
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {power: 1}
+    - {power: 3}
+  - pytest_node: tests/test_rs_kernel/test_stress.py::test_grad_el_strain_ecp_nonlocal_radial_power
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {power: 1}
+    - {power: 3}

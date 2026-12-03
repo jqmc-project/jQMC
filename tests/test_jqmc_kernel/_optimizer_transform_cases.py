@@ -48,6 +48,7 @@ import os
 
 import numpy as np
 
+from jqmc.determinant import SD_data
 from jqmc.jastrow_factor import Jastrow_data, Jastrow_three_body_data, Jastrow_two_body_data
 from jqmc.jqmc_optimizer import (
     BlockDerivativeSource,
@@ -66,6 +67,7 @@ from jqmc.wavefunction import (
     ParameterTangentSpec,
     VariationalParameterBlock,
     Wavefunction_data,
+    with_orbital_tangent_metrics,
     _hermitian_paired_linear_tie,
     _symmetric_real_linear_tie,
 )
@@ -81,25 +83,45 @@ TRANSFORM_CASES = (
     "j3-frozen-j2-sd-active",
     "agpn-open-shell",
     "complex-tied-lambda-stiefel",
+    "sd-open-shell-time-reversal",
 )
 
 
-def _actual_blocks(trexio_file: str, *, opt_J3: bool, agpn: bool) -> list[VariationalParameterBlock]:
+def _actual_blocks(
+    trexio_file: str, *, opt_J3: bool, agpn: bool, time_reversal_open_shell: bool = False
+) -> list[VariationalParameterBlock]:
     _structure, aos, _mos_up, _mos_dn, geminal, _coulomb = read_trexio_file(
         trexio_file=os.path.join(_FIXTURES, trexio_file), store_tuple=True
     )
     if agpn:
         geminal = build_explicit_common_rank_agpn_from_sd(geminal)
+    if time_reversal_open_shell:
+        # Restricted open shell: the dn rows are the first N_dn up rows, so the
+        # up block has two row stages (paired, unpaired). The up rows are mixed
+        # by an orthogonal matrix so the stages are not the source's orbitals.
+        rotation, _ = np.linalg.qr(np.random.default_rng(5).normal(size=(geminal.num_electron_up,) * 2))
+        mos_up = geminal.orb_data_up_spin.replace(
+            mo_coefficients=np.ascontiguousarray(rotation @ np.asarray(geminal.orb_data_up_spin.mo_coefficients))
+        )
+        geminal = SD_data.build(
+            num_electron_up=geminal.num_electron_up,
+            num_electron_dn=geminal.num_electron_dn,
+            mos_up=mos_up,
+            time_reversal=True,
+        )
     j2 = Jastrow_two_body_data.init_jastrow_two_body_data(jastrow_2b_param=1.0, jastrow_2b_type="pade")
     j3 = Jastrow_three_body_data.init_jastrow_three_body_data(orb_data=aos, random_init=True, random_scale=1.0e-2, seed=17)
     jastrow = Jastrow_data(jastrow_one_body_data=None, jastrow_two_body_data=j2, jastrow_three_body_data=j3)
     wavefunction = Wavefunction_data(geminal_data=geminal, jastrow_data=jastrow)
-    return wavefunction.get_variational_blocks(
-        state_token=TEST_STATE_TOKEN,
-        opt_J1_param=False,
-        opt_J2_param=True,
-        opt_J3_param=opt_J3,
-        opt_geminal=True,
+    return with_orbital_tangent_metrics(
+        wavefunction,
+        wavefunction.get_variational_blocks(
+            state_token=TEST_STATE_TOKEN,
+            opt_J1_param=False,
+            opt_J2_param=True,
+            opt_J3_param=opt_J3,
+            opt_geminal=True,
+        ),
     )
 
 
@@ -179,6 +201,8 @@ def case_blocks(case: str) -> list[VariationalParameterBlock]:
         return _actual_blocks("N_ae_ccpvdz_cart.h5", opt_J3=True, agpn=True)
     if case == "complex-tied-lambda-stiefel":
         return _complex_blocks()
+    if case == "sd-open-shell-time-reversal":
+        return _actual_blocks("N_ae_ccpvdz_cart.h5", opt_J3=True, agpn=False, time_reversal_open_shell=True)
     raise ValueError(f"unknown transform parity case {case!r}")
 
 

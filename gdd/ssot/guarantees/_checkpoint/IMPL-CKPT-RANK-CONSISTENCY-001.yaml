@@ -17,12 +17,15 @@ required_evidence:
 - verdict_method: VM-ERROR-DISPOSITION-001
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_integration_checkpoint_nonfinite_mpi.py::test_restart_optimizer_state_presence_is_decided_collectively
+    required_execution_profiles: [{name: mpi, world_size: 2}]
     required_precision_modes: [full, mixed]
     required_parameter_cases: [{missing_on: rank_1}, {missing_on: all}]
   - pytest_node: tests/test_jqmc_kernel/test_integration_checkpoint_nonfinite_mpi.py::test_lrdmc_restart_without_rank_counter_fails_on_every_rank
+    required_execution_profiles: [{name: mpi, world_size: 2}]
     required_precision_modes: [full, mixed]
     required_parameter_cases: [{}]
   - pytest_node: tests/test_jqmc_kernel/test_integration_checkpoint_nonfinite_mpi.py::test_ecp_lrdmc_restart_without_rank_non_local_move_fails_on_every_rank
+    required_execution_profiles: [{name: mpi, world_size: 2}]
     required_precision_modes: [full, mixed]
     required_parameter_cases: [{}]
 - verdict_method: VM-IMPL-REVIEWED-CONTRACT-001

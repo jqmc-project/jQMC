@@ -295,7 +295,7 @@ def build_pipeline() -> tuple[list[Container], dict[float, Container], dict[floa
                 wf_dump_freq=WF_DUMP_FREQ,
                 Dt=Dt,
                 num_opt_steps=NUM_OPT_STEPS,
-                # Code minimums: 30 warmup measurements and 10 bins.
+                # Recommended minimums (not enforced): 30 warmup measurements and 10 bins.
                 num_mcmc_warmup_steps=30,
                 num_mcmc_bin_blocks=10,
                 pilot_mcmc_steps=50,

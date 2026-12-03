@@ -15,7 +15,7 @@ required_evidence:
   - pytest_node: tests/test_jqmc_kernel/test_mixed_precision.py::test_configure_clears_cache_only_for_an_effective_policy_change
   - pytest_node: tests/test_jqmc_kernel/test_mixed_precision.py::test_medium_tolerance_uses_strict_fp32_to_fp64_scale
     executable_checks:
-      d8-n-001:
+      pair-n-001:
         site: tests/test_jqmc_kernel/test_mixed_precision.py::test_medium_tolerance_uses_strict_fp32_to_fp64_scale#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -27,7 +27,7 @@ required_evidence:
         precision:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-BIT-EXACT-R-PYTHON-FP64-TIGHT-001
+            pair: TOL-PAIR-BIT-EXACT-R-PYTHON-FP64-TIGHT-001
   - pytest_node: tests/test_jqmc_kernel/test_gfmc_dltmove_jastrow_ratio_zone.py::test_one_move_mesh_j1_log_ratio_values_use_the_jastrow_ratio_zone
     required_precision_modes: [full, mixed]
     required_parameter_cases:

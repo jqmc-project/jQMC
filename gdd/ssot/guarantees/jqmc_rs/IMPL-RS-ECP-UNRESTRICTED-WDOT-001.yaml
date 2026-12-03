@@ -14,7 +14,7 @@ required_evidence:
 - verdict_method: VM-IMPL-BACKEND-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_ecp_unrestricted_wdot.py::test_unrestricted_ecp_wdot_uses_down_spin_orbitals
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases: [{n_down: 4}, {n_down: 3}]
     executable_checks:
       unrestricted-full-determinant-reference:
@@ -24,7 +24,6 @@ required_evidence:
         reference: {role: full-determinant-nonlocal-energy, expression: v_full_det}
         precision:
           full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [coulomb, jastrow_eval, jastrow_ratio, det_eval, det_ratio]}
-          mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [coulomb, jastrow_eval, jastrow_ratio, det_eval, det_ratio]}
       unrestricted-chunk-energy:
         site: tests/test_rs_kernel/test_chain_modes.py::_assert_value_parity#comparison-1
         comparator: numpy.testing.assert_allclose
@@ -32,4 +31,25 @@ required_evidence:
         reference: {role: xla-same-precision, expression: xla_value}
         precision:
           full: {policy: CMP-XLA-RUST-MEDIUM-001, zones: [ao_eval, jastrow_eval, det_eval, coulomb, wf_kinetic, swct]}
-          mixed: {policy: CMP-XLA-RUST-MEDIUM-001, zones: [ao_eval, jastrow_eval, det_eval, coulomb, wf_kinetic, swct]}
+  - pytest_node: tests/test_rs_kernel/test_ecp_wdot_multi_unpaired.py::test_ecp_wdot_multi_unpaired_chunk_energy_matches_xla
+    required_precision_modes: [full]
+    required_parameter_cases:
+    - {kind: sd, n_up: 6, n_dn: 4}
+    - {kind: sd, n_up: 7, n_dn: 4}
+    - {kind: sd, n_up: 4, n_dn: 0}
+    - {kind: agp_mo, n_up: 6, n_dn: 3}
+    executable_checks:
+      multi-unpaired-full-determinant-reference:
+        site: tests/test_rs_kernel/test_ecp_wdot_multi_unpaired.py::test_ecp_wdot_multi_unpaired_chunk_energy_matches_xla#comparison-1
+        comparator: numpy.testing.assert_allclose
+        actual: {role: xla-fast-update-nonlocal-energy, expression: v_fast}
+        reference: {role: full-determinant-nonlocal-energy, expression: v_full_det}
+        precision:
+          full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [coulomb, jastrow_eval, jastrow_ratio, det_eval, det_ratio]}
+      multi-unpaired-chunk-energy:
+        site: tests/test_rs_kernel/test_chain_modes.py::_assert_value_parity#comparison-1
+        comparator: numpy.testing.assert_allclose
+        actual: {role: native-same-input, expression: rust_value}
+        reference: {role: xla-same-precision, expression: xla_value}
+        precision:
+          full: {policy: CMP-XLA-RUST-MEDIUM-001, zones: [ao_eval, jastrow_eval, det_eval, coulomb, wf_kinetic, swct]}

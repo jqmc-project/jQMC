@@ -54,6 +54,7 @@ import pytest
 
 from jqmc_workflow.lrdmc_workflow import LRDMC_Workflow
 from jqmc_workflow.workflow import Container, FileFrom, ValueFrom
+from tests.test_jqmc_workflow._jqmc_output_records import write_tool_record
 
 pytestmark = [pytest.mark.with_chdir]
 
@@ -212,7 +213,8 @@ class TestLRDMCPostprocessCommand:
         def fake_run(cmd, **kwargs):
             captured["cmd"] = cmd
             captured["kwargs"] = kwargs
-            return SimpleNamespace(stdout="E = -6.0 +- 0.002 Ha.\n")
+            write_tool_record(kwargs["cwd"], "lrdmc compute-energy", energy=-6.0, energy_error=0.002)
+            return SimpleNamespace(stdout="")
 
         monkeypatch.setattr("jqmc_workflow.lrdmc_workflow.subprocess.run", fake_run)
         workflow = LRDMC_Workflow(hamiltonian_file="hamiltonian_data.h5", **_LRDMC_OK)

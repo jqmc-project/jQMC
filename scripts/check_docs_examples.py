@@ -444,22 +444,22 @@ def check_feature_tutorials(errors: list[str]) -> None:
     """Keep the flagship feature examples enabled rather than comment-only."""
 
     expected = {
-        "examples/jqmc-example07/05mcmc_JSD_mixed_mpc/mcmc.toml": {
+        "examples/jqmc-example07/05mcmc_JSD_mpc/mcmc.toml": {
             ("control", "job_type"): "mcmc",
             ("coulomb", "mpc"): True,
-            ("precision", "mode"): "mixed",
+            ("precision", "mode"): "full",
         },
         "examples/jqmc-example09/02mcmc_twist_stress/mcmc.toml": {
             ("control", "job_type"): "mcmc",
             ("mcmc", "compute_stress"): True,
             ("coulomb", "mpc"): True,
-            ("precision", "mode"): "mixed",
+            ("precision", "mode"): "full",
         },
         "examples/jqmc-example09/03lrdmc_twist_stress/lrdmc_tau.toml": {
             ("control", "job_type"): "lrdmc-tau",
             ("lrdmc-tau", "compute_stress"): True,
             ("coulomb", "mpc"): True,
-            ("precision", "mode"): "mixed",
+            ("precision", "mode"): "full",
         },
         "examples/jqmc-example10/02vmc_open_shell/vmc.toml": {
             ("control", "job_type"): "vmc",
@@ -467,11 +467,11 @@ def check_feature_tutorials(errors: list[str]) -> None:
         },
         "examples/jqmc-example10/03mcmc_open_shell/mcmc.toml": {
             ("control", "job_type"): "mcmc",
-            ("precision", "mode"): "mixed",
+            ("precision", "mode"): "full",
         },
         "examples/jqmc-example10/04QE_LSDA/mcmc.toml": {
             ("control", "job_type"): "mcmc",
-            ("precision", "mode"): "mixed",
+            ("precision", "mode"): "full",
         },
     }
     for rel_text, fields in expected.items():
@@ -488,7 +488,7 @@ def check_feature_tutorials(errors: list[str]) -> None:
                 )
 
     mpc_paths = (
-        ROOT / "examples/jqmc-example07/05mcmc_JSD_mixed_mpc/mcmc.toml",
+        ROOT / "examples/jqmc-example07/05mcmc_JSD_mpc/mcmc.toml",
         ROOT / "examples/jqmc-example09/02mcmc_twist_stress/mcmc.toml",
         ROOT / "examples/jqmc-example09/03lrdmc_twist_stress/lrdmc_tau.toml",
     )
@@ -525,7 +525,7 @@ def check_feature_tutorials(errors: list[str]) -> None:
         for needle in (
             "twist_average=True",
             "opt_geminal=True",
-            'PRECISION_MODE = "mixed"',
+            'PRECISION_MODE = "full"',
             'FileFrom("vmc", ValueFrom("vmc", "optimized_hamiltonian"))',
             "if n_twist_published != N_TWIST:",
         ):

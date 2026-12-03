@@ -1,8 +1,9 @@
 id: NUM-OPT-E2E-SMOKE-001
 kind: numerical
 name: Full-loop optimization smoke runs
-plain_language: One full optimization step completes on the reviewed wavefunction variants (Gamma AGP with time-reversal
-  AGPn retraction, non-Gamma mixed and rank-manifold, open shell); this is a smoke check, never a correctness oracle.
+plain_language: One full optimization step completes on the reviewed SD variants (non-Gamma rank manifold, open shell),
+  and the geminal optimization of the AGPn variants (non-Gamma mixed, an AGP converted by fix_geminal_rank, open shell) is
+  refused before any step; this is a smoke check, never a correctness oracle.
 verdict_methods:
 - VM-NUM-SMOKE-001
 required_evidence:

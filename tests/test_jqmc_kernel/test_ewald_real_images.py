@@ -133,9 +133,9 @@ def test_ewald_opposite_corner_oracles_match_wide_table():
     """
     cell, structure, potential = _fixture()
     data = cp.build_ewald_data(structure, potential, eta_override=0.5, n_electron=2)
-    assert len(data.real_image_list) == 7
+    assert len(data.real_image_indices) // 3 == 7
     wide_indices = _integer_box(6)
-    wide = data.replace(real_image_list=jnp.asarray(wide_indices @ cell))
+    wide = data.replace(real_image_indices=tuple(int(x) for x in np.asarray(wide_indices).reshape(-1)))
     up = jnp.asarray([[0.05, 0.05, 0.05]]) @ jnp.asarray(cell)
     dn = jnp.asarray([[0.95, 0.95, 0.95]]) @ jnp.asarray(cell)
     atol, rtol = get_tolerance("ewald", "strict")
@@ -179,10 +179,11 @@ def test_ewald_custom_cutoff_and_saved_scalars_preserve_tables():
             g_max_override=data.g_max,
         )
         np.testing.assert_array_equal(restored.real_image_indices, data.real_image_indices)
-        np.testing.assert_array_equal(restored.real_image_list, data.real_image_list)
-        np.testing.assert_array_equal(restored.g_vectors, data.g_vectors)
-        np.testing.assert_array_equal(restored.g_factors, data.g_factors)
-        assert restored.ii_energy == data.ii_energy
+        np.testing.assert_array_equal(restored.g_indices, data.g_indices)
+        for restored_table, table in zip(cp._ewald_cartesian_tables(restored), cp._ewald_cartesian_tables(data), strict=True):
+            np.testing.assert_array_equal(restored_table, table)
+        charges = potential._effective_charges
+        assert cp._ewald_ii_energy_np(charges, restored) == cp._ewald_ii_energy_np(charges, data)
         if cutoff is not None:
             radius = cutoff + sum(np.linalg.norm(row) for row in cell)
             assert 7 * np.linalg.svd(cell, compute_uv=False)[-1] > radius
@@ -222,5 +223,6 @@ def test_ewald_hdf5_preserves_legacy_real_indices(tmp_path):
         original.save_to_hdf5(str(path))
         restored = Hamiltonian_data.load_from_hdf5(str(path)).coulomb_potential_data.ewald_data
         np.testing.assert_array_equal(restored.real_image_indices, old.real_image_indices)
-        np.testing.assert_array_equal(restored.real_image_list, old.real_image_list)
-        assert restored.ii_energy == old.ii_energy
+        np.testing.assert_array_equal(cp._ewald_cartesian_tables(restored)[0], cp._ewald_cartesian_tables(old)[0])
+        charges = ham.coulomb_potential_data._effective_charges
+        assert cp._ewald_ii_energy_np(charges, restored) == cp._ewald_ii_energy_np(charges, old)

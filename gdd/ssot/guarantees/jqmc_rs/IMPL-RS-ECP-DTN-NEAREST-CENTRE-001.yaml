@@ -13,7 +13,7 @@ required_evidence:
 - verdict_method: VM-IMPL-BACKEND-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_dtn_uses_nearest_projectors
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {}
     executable_checks:
@@ -24,7 +24,6 @@ required_evidence:
         reference: {role: xla-same-precision, expression: reference.alpha_indep}
         precision:
           full: {policy: CMP-XLA-RUST-MEDIUM-001, zones: [coulomb, ao_eval, mo_eval, det_eval, jastrow_eval]}
-          mixed: {policy: CMP-XLA-RUST-MEDIUM-001, zones: [coulomb, ao_eval, mo_eval, det_eval, jastrow_eval]}
       chi-parameters:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_dtn_uses_nearest_projectors#comparison-2
         comparator: numpy.testing.assert_allclose
@@ -32,7 +31,6 @@ required_evidence:
         reference: {role: xla-same-precision, expression: reference.beta_indep}
         precision:
           full: {policy: CMP-XLA-RUST-MEDIUM-001, zones: [coulomb, ao_eval, mo_eval, det_eval, jastrow_eval]}
-          mixed: {policy: CMP-XLA-RUST-MEDIUM-001, zones: [coulomb, ao_eval, mo_eval, det_eval, jastrow_eval]}
       f-parameters:
         site: tests/test_rs_kernel/test_param_grad_el.py::test_grad_ecp_dtn_uses_nearest_projectors#comparison-3
         comparator: numpy.testing.assert_allclose
@@ -40,4 +38,3 @@ required_evidence:
         reference: {role: xla-same-precision, expression: reference.gamma_indep}
         precision:
           full: {policy: CMP-XLA-RUST-MEDIUM-001, zones: [coulomb, ao_eval, mo_eval, det_eval, jastrow_eval]}
-          mixed: {policy: CMP-XLA-RUST-MEDIUM-001, zones: [coulomb, ao_eval, mo_eval, det_eval, jastrow_eval]}

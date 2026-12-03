@@ -43,11 +43,20 @@ See :mod:`jqmc._precision` for details.
 import itertools
 from logging import getLogger
 
+from collections.abc import Sequence
+from typing import NamedTuple
+
 import numpy as np
 import numpy.typing as npt
 import scipy
 import trexio
 
+from ._setting import (
+    ATOL_PYTHON_FP64_LOOSE,
+    GTO_CONTRACTION_UNIT_NORM_ROUNDOFF,
+    OCCUPATION_INTEGER_TOL,
+    RTOL_PYTHON_FP64_AGGREGATOR_INVARIANT,
+)
 from .atomic_orbital import (
     AO_radial_shell_data,
     AOs_cart_gto_data,
@@ -56,21 +65,26 @@ from .atomic_orbital import (
     AOs_sphe_gto_data,
     AOs_sphe_pgto_complex_data,
     AOs_sphe_pgto_data,
-    build_AOs_cart_pgto_complex_data,
-    build_AOs_sphe_pgto_complex_data,
+    _apply_image_expansion,
+    _normalized_primitive_overlap,
+    _promote_pgto_to_complex,
 )
 from .coulomb_potential import Coulomb_potential_data, build_ewald_data
 from .determinant import SD_data
 from .molecular_orbital import MOs_data
+from .orbital_selection import (
+    OrbitalSelectionRecord,
+    TwistOrbitalSelection,
+    check_orbital_selection,
+    clip_occupations,
+    select_by_occupation,
+    twist_selection_from_spins,
+    write_orbital_selection,
+)
 
 from .structure import Structure_data
 
 logger = getLogger("jqmc").getChild(__name__)
-
-#: QMC fixes the electron numbers, so a periodic TREXIO block is accepted only
-#: when its occupations are integers that sum to the file's electron numbers.
-#: Same contract as ``qe_to_jqmc.OCC_BINARY_TOL`` on the QE route.
-MO_OCCUPATION_INTEGER_TOL = 1.0e-6
 
 
 def _validate_trexio_kpoint_mo_mapping(file_r, n_kpts: int) -> np.ndarray | None:
@@ -132,8 +146,8 @@ def _check_periodic_occupations(
             occupations give other spin populations.
     """
     remedy = (
-        "QMC fixes the electron numbers at every twist (no grand-canonical TABC yet), "
-        "so smeared or metallic mean-field states are not accepted."
+        "QMC fixes the electron numbers at every twist, so orbital_selection='integer' does not accept "
+        "smeared or metallic mean-field states; convert them with orbital_selection='occupation'."
     )
     occ = np.asarray(mo_occupation, dtype=np.float64)
     spin = np.asarray(mo_spin)
@@ -149,16 +163,12 @@ def _check_periodic_occupations(
         max_occupation = 2
     for label, block, expected in channels:
         nearest = np.rint(block)
-        if (
-            np.any(np.abs(block - nearest) > MO_OCCUPATION_INTEGER_TOL)
-            or np.any(nearest < 0)
-            or np.any(nearest > max_occupation)
-        ):
+        if np.any(np.abs(block - nearest) > OCCUPATION_INTEGER_TOL) or np.any(nearest < 0) or np.any(nearest > max_occupation):
             raise ValueError(
                 f"TREXIO k-point {twist_ik}: {label} occupations must be integers in [0, {max_occupation}]. {remedy}"
             )
         total = float(block.sum())
-        if abs(total - expected) > MO_OCCUPATION_INTEGER_TOL:
+        if abs(total - expected) > OCCUPATION_INTEGER_TOL:
             raise ValueError(f"TREXIO k-point {twist_ik}: {label} occupations sum to {total:g}, expected {expected}. {remedy}")
     if not spin_dependent:
         # Restricted rows: 2 = up + dn and 1 = up only, as read_trexio_file
@@ -175,10 +185,305 @@ def _check_periodic_occupations(
             )
 
 
+def _integer_trexio_rows(
+    mo_occupation: npt.NDArray[np.float64],
+    mo_spin: npt.NDArray[np.int64],
+    num_ele_up: int,
+    num_ele_dn: int,
+) -> tuple[list[int], list[int]]:
+    """Rows of the ``integer`` selection, as positions in the up / dn MO lists of one k block.
+
+    The rows are in determinant order. A restricted block takes the first
+    ``num_ele_up`` occupied orbitals ordered by decreasing occupation (paired
+    block first) and the first ``num_ele_dn`` of them for the down spin; an
+    unrestricted block takes the first occupied orbitals of each spin.
+    """
+    threshold_mo_occ = 1.0e-6
+    if all(x == 0 for x in mo_spin):
+        mo_occ = mo_occupation[[i for (i, v) in enumerate(mo_spin) if v == 0]]
+        occupied = [i for (i, v) in enumerate(mo_occ) if v >= threshold_mo_occ]
+        if len(occupied) < num_ele_up:
+            raise ValueError(
+                f"TREXIO SD requires {num_ele_up} occupied up-spin orbitals; occupation data supplies {len(occupied)}."
+            )
+        # Restricted open shell (ROHF / ROKS): TREXIO ``mo_occupation`` counts
+        # electrons per spatial orbital (2 = alpha + beta, 1 = alpha only), so
+        # the dn determinant is the doubly occupied MOs, NOT the first N_dn
+        # stored rows: a non-aufbau file (e.g. occupations [2, 1, 2, 2, 2] from
+        # Delta-SCF / MOM or a user-set mo_occ) stores a singly occupied MO
+        # before doubly occupied ones. The up rows are therefore ordered by
+        # decreasing occupation (paired block first, as SD_data with
+        # time_reversal=True requires dn == conj(up[:N_dn])); reordering up
+        # rows only flips the global sign of det_up. The sort is stable, so
+        # closed-shell and aufbau-ordered files keep their storage order
+        # byte-identically.
+        up_indices = sorted(occupied[:num_ele_up], key=lambda i: -float(mo_occ[i]))
+        return up_indices, up_indices[:num_ele_dn]
+    mo_occ_up = mo_occupation[[i for (i, v) in enumerate(mo_spin) if v == 0]]
+    mo_occ_dn = mo_occupation[[i for (i, v) in enumerate(mo_spin) if v == 1]]
+    mo_considered_indices_up = [i for (i, v) in enumerate(mo_occ_up) if v >= threshold_mo_occ]
+    mo_considered_indices_dn = [i for (i, v) in enumerate(mo_occ_dn) if v >= threshold_mo_occ]
+    if len(mo_considered_indices_up) < len(mo_considered_indices_dn):
+        raise ValueError(
+            f"The number of occ. orbitals for up spins = {len(mo_considered_indices_up)} should be larger than those of down spins = {len(mo_considered_indices_dn)}."
+        )
+    if len(mo_considered_indices_up) < num_ele_up or len(mo_considered_indices_dn) < num_ele_dn:
+        raise ValueError(
+            "TREXIO occupation data does not supply the requested occupied rows: "
+            f"up={len(mo_considered_indices_up)}/{num_ele_up}, dn={len(mo_considered_indices_dn)}/{num_ele_dn}."
+        )
+    return mo_considered_indices_up[:num_ele_up], mo_considered_indices_dn[:num_ele_dn]
+
+
+def _determinant_rows(up: Sequence[int], dn: Sequence[int], *, restricted: bool) -> tuple[list[int], list[int]]:
+    """Order selected row sets for the determinant: a restricted block lists its paired (down) rows first."""
+    up, dn = sorted(int(i) for i in up), sorted(int(i) for i in dn)
+    if restricted:
+        if not set(dn) <= set(up):
+            raise ValueError("a restricted TREXIO block needs its down-spin orbitals among the up-spin ones.")
+        return dn + [i for i in up if i not in set(dn)], dn
+    return up, dn
+
+
+def _complete_absent_ecp_local_channel(
+    max_ang_mom_plus_1: npt.NDArray,
+    ang_mom: npt.NDArray,
+    nucleus_index: npt.NDArray,
+    exponent: npt.NDArray,
+    coefficient: npt.NDArray,
+    power: npt.NDArray,
+) -> tuple[npt.NDArray, npt.NDArray, npt.NDArray, npt.NDArray, npt.NDArray]:
+    """Write an absent ECP local channel as one explicit zero term.
+
+    A TREXIO ECP atom whose terms carry no tag ``max_ang_mom_plus_1`` has no
+    local channel, i.e. V_loc = 0 (issue #1237). Examples are the Stuttgart
+    ECP10MDF of Cu, whose zero local part PySCF drops when writing TREXIO, and
+    PySCF's "vanishing ECP" for an all-electron atom (one ``ang_mom = 0`` term,
+    ``max_ang_mom_plus_1 = 1``). jQMC keeps every ECP atom's local channel
+    explicit, so each such atom gets one term ``ang_mom = max_ang_mom_plus_1``,
+    coefficient 0.0, exponent 1.0, TREXIO power 0, placed first in the atom's
+    terms like the local channel PySCF writes. Atoms without any term are left
+    as they are.
+
+    Returns:
+        ``(ang_mom, nucleus_index, exponent, coefficient, power)`` with the
+        zero terms inserted.
+    """
+    insert_at = []
+    insert_atom = []
+    for i_atom, lmax_p1 in enumerate(np.asarray(max_ang_mom_plus_1).tolist()):
+        terms = np.flatnonzero(np.asarray(nucleus_index) == i_atom)
+        if terms.size == 0 or np.any(np.asarray(ang_mom)[terms] == lmax_p1):
+            continue
+        insert_at.append(int(terms[0]))
+        insert_atom.append(i_atom)
+    if insert_at:
+        logger.info(f"ECP atoms {insert_atom} have no local channel; adding an explicit zero local term (V_loc = 0).")
+    lmax_p1_added = np.asarray(max_ang_mom_plus_1)[insert_atom]
+    return (
+        np.insert(ang_mom, insert_at, lmax_p1_added),
+        np.insert(nucleus_index, insert_at, insert_atom),
+        np.insert(exponent, insert_at, 1.0),
+        np.insert(coefficient, insert_at, 0.0),
+        np.insert(power, insert_at, 0),
+    )
+
+
+def _strip_placeholder_ecp_atoms(
+    max_ang_mom_plus_1: npt.NDArray,
+    z_core: npt.NDArray,
+    ang_mom: npt.NDArray,
+    nucleus_index: npt.NDArray,
+    exponent: npt.NDArray,
+    coefficient: npt.NDArray,
+    power: npt.NDArray,
+) -> tuple[npt.NDArray, npt.NDArray, npt.NDArray, npt.NDArray, npt.NDArray, npt.NDArray]:
+    """Read an ECP placeholder atom as an all-electron atom.
+
+    PySCF writes an all-electron atom of a molecule that has ECP atoms as a
+    "vanishing ECP": ``z_core = 0`` and terms whose coefficients are all 0.0.
+    Such an atom removes no core and projects nothing, so it is all-electron.
+    Its terms are removed and its ``max_ang_mom_plus_1`` is set to 0, so every
+    downstream decision (non-local nearest-ECP ranking, ``pseudized_per_atom``,
+    the J_DTN cusp convention) sees an all-electron atom. An atom with a
+    nonzero core or any nonzero coefficient (e.g. an H ccECP) is kept.
+
+    Returns:
+        ``(max_ang_mom_plus_1, ang_mom, nucleus_index, exponent, coefficient,
+        power)`` without the placeholder atoms' terms.
+    """
+    max_ang_mom_plus_1 = np.array(max_ang_mom_plus_1, copy=True)
+    nucleus_index = np.asarray(nucleus_index)
+    coefficient = np.asarray(coefficient)
+    keep = np.ones(nucleus_index.shape, dtype=bool)
+    placeholder_atoms = []
+    for i_atom in range(len(max_ang_mom_plus_1)):
+        terms = nucleus_index == i_atom
+        if np.any(terms) and float(z_core[i_atom]) == 0.0 and np.all(coefficient[terms] == 0.0):
+            keep &= ~terms
+            max_ang_mom_plus_1[i_atom] = 0
+            placeholder_atoms.append(i_atom)
+    if placeholder_atoms:
+        logger.info(f"ECP atoms {placeholder_atoms} carry only zero terms and no core; reading them as all-electron atoms.")
+    return (
+        max_ang_mom_plus_1,
+        np.asarray(ang_mom)[keep],
+        nucleus_index[keep],
+        np.asarray(exponent)[keep],
+        coefficient[keep],
+        np.asarray(power)[keep],
+    )
+
+
+def _trexio_selection_source(trexio_file: str):
+    """Occupations, spins, k map, electron counts and normalized k weights of a TREXIO file."""
+    f = trexio.File(trexio_file, mode="r", back_end=trexio.TREXIO_HDF5)
+    try:
+        try:
+            periodic = bool(trexio.read_pbc_periodic(f))
+        except trexio.Error:
+            periodic = False
+        occupation = np.asarray(trexio.read_mo_occupation(f), dtype=np.float64)
+        spin = np.asarray(trexio.read_mo_spin(f))
+        k_of_row = (
+            np.asarray(trexio.read_mo_k_point(f)) if trexio.has_mo_k_point(f) else np.zeros(occupation.size, dtype=np.int64)
+        )
+        num_up = int(trexio.read_electron_up_num(f))
+        num_dn = int(trexio.read_electron_dn_num(f))
+    finally:
+        del f
+    if not periodic:
+        return False, occupation, spin, k_of_row, num_up, num_dn, None
+    weights = np.asarray([w for _, w in read_trexio_kpoint_list(trexio_file)], dtype=np.float64)
+    return True, occupation, spin, k_of_row, num_up, num_dn, weights / weights.sum()
+
+
+def trexio_orbital_selection(
+    trexio_file: str,
+    k_indices: Sequence[int],
+    *,
+    orbital_selection: str,
+    twist: str,
+    log_warnings: bool = True,
+) -> TwistOrbitalSelection:
+    """Select the determinant orbitals of one (supercell) twist of a TREXIO file.
+
+    Args:
+        trexio_file: TREXIO HDF5 file.
+        k_indices: Zero-based k indices of the twist: one for an untiled twist,
+            the complete coset for a tiled supercell twist.
+        orbital_selection: ``"integer"`` or ``"occupation"`` (see
+            :mod:`jqmc.orbital_selection`).
+        twist: Twist label of the warning messages.
+        log_warnings: Log warnings (a), (b) and (c).
+
+    Returns:
+        The selected orbitals; their band index is the position of the MO
+        among the MOs of its k point and spin, in file order.
+
+    ``"integer"`` reproduces the reader's selection of every k block (the
+    file's electron numbers per k point). ``"occupation"`` applies the rule
+    once to all the k points: ``N_up`` and ``N_dn`` are the file's electron
+    numbers times ``len(k_indices)``. A spin-dependent block clips each spin's
+    occupations to ``[0, 1]``; a restricted block, whose occupation ``f``
+    counts both spins (2 = up + down, 1 = up only), orders its orbitals by
+    ``min(max(f, 0), 2)`` and gives the up spin ``min(f, 1)`` and the down
+    spin the rest, so the down orbitals are the leading up orbitals. The
+    spin populations must be integers: the k-weighted occupation sum of each
+    spin (of the total for a restricted file) must equal the file's electron
+    number within ``OCCUPATION_INTEGER_TOL``; otherwise ``ValueError``.
+    """
+    check_orbital_selection(orbital_selection)
+    periodic, occupation, spin, k_of_row, num_up, num_dn, weights = _trexio_selection_source(trexio_file)
+    ks = sorted(int(k) for k in k_indices)
+    if len(set(ks)) != len(ks):
+        raise ValueError("trexio_orbital_selection: k indices must be distinct.")
+    restricted = not bool(np.any(spin != 0))
+    blocks = []
+    for k in ks:
+        rows = k_of_row == k
+        if not np.any(rows):
+            raise ValueError(f"TREXIO file has no MOs with mo_k_point == {k}.")
+        blocks.append((occupation[rows], spin[rows]))
+    if orbital_selection == "integer":
+        up_sets, dn_sets = [], []
+        for occ_k, spin_k in blocks:
+            up_rows, dn_rows = _integer_trexio_rows(occ_k, spin_k, num_up, num_dn)
+            up_sets.append(tuple(sorted(int(i) for i in up_rows)))
+            dn_sets.append(tuple(sorted(int(i) for i in dn_rows)))
+        return TwistOrbitalSelection(source_k_indices=tuple(ks), up_band_indices=tuple(up_sets), dn_band_indices=tuple(dn_sets))
+
+    if not periodic:
+        raise ValueError("orbital_selection='occupation' applies to periodic TREXIO sources; this file is molecular.")
+    remedy = (
+        "QMC fixes the number of electrons of each spin, so non-integer spin populations are refused; "
+        "write the mean-field state with fixed spin populations."
+    )
+    n_k = int(weights.size)
+    channels = (("total", None, num_up + num_dn),) if restricted else (("up", 0, num_up), ("down", 1, num_dn))
+    for label, spin_value, expected in channels:
+        mask = np.ones(occupation.size, dtype=bool) if spin_value is None else spin == spin_value
+        population = float(sum(weights[k] * occupation[mask & (k_of_row == k)].sum() for k in range(n_k)))
+        if abs(population - expected) > OCCUPATION_INTEGER_TOL:
+            raise ValueError(
+                f"TREXIO: the k-weighted {label} occupation is {population:.10g}, but the file declares {expected} "
+                f"electrons. {remedy}"
+            )
+    count = len(ks)
+    options = dict(source_k_indices=ks, twist=twist)
+    if restricted:
+        keys = [clip_occupations(occ_k, upper=2.0) for occ_k, _ in blocks]
+        up_occ = [np.minimum(key, 1.0) for key in keys]
+        dn_occ = [key - u for key, u in zip(keys, up_occ, strict=True)]
+        up = select_by_occupation(keys, up_occ, count * num_up, spin="up", **options)
+        dn = select_by_occupation(keys, dn_occ, count * num_dn, spin="down", **options)
+    else:
+        f_up = [occ_k[spin_k == 0] for occ_k, spin_k in blocks]
+        f_dn = [occ_k[spin_k == 1] for occ_k, spin_k in blocks]
+        up = select_by_occupation([clip_occupations(f) for f in f_up], f_up, count * num_up, spin="up", **options)
+        dn = select_by_occupation([clip_occupations(f) for f in f_dn], f_dn, count * num_dn, spin="down", **options)
+    return twist_selection_from_spins(ks, up, dn, log=log_warnings)
+
+
+def _unit_norm_shell_contraction(
+    exponents: Sequence[float],
+    l: int,
+    per_ao_coefficients: Sequence[Sequence[float]],
+    *,
+    shell: int,
+) -> tuple[npt.NDArray[np.float64], list[float]]:
+    """Unit-norm radial contraction of one source shell and the norm of each of its AOs.
+
+    ``per_ao_coefficients[mu]`` are the coefficients of AO ``mu`` of the shell on
+    jQMC's normalized primitives. Every AO of a TREXIO shell shares the radial
+    contraction (only a scalar per AO may differ), so all AOs normalize to one
+    contraction; a file where they do not is refused.
+    """
+    overlap = _normalized_primitive_overlap(exponents, int(l))
+    rows = np.asarray(per_ao_coefficients, dtype=np.float64)
+    norms_sq = np.einsum("ap,pq,aq->a", rows, overlap, rows)
+    if not np.all(np.isfinite(norms_sq)) or np.any(norms_sq <= 0.0):
+        raise ValueError(f"TREXIO shell {shell} has an AO with zero or non-finite norm.")
+    # A source AO of unit norm to round-off keeps its bits (and so do its MO columns).
+    norms = np.where(np.abs(norms_sq - 1.0) <= GTO_CONTRACTION_UNIT_NORM_ROUNDOFF, 1.0, np.sqrt(norms_sq))
+    unit = rows / norms[:, None]
+    if not np.allclose(
+        unit,
+        unit[0][None, :],
+        rtol=RTOL_PYTHON_FP64_AGGREGATOR_INVARIANT,
+        atol=ATOL_PYTHON_FP64_LOOSE * float(np.max(np.abs(unit[0]))),
+    ):
+        raise ValueError(f"TREXIO shell {shell}: its AOs do not share one radial contraction.")
+    return unit[0], [float(n) for n in norms]
+
+
 def read_trexio_file(
     trexio_file: str,
     store_tuple: bool = False,
     twist_ik: int | None = None,
+    *,
+    orbital_selection: str = "integer",
+    _selected_rows: tuple[Sequence[int], Sequence[int]] | None = None,
 ) -> tuple[
     Structure_data,
     "AOs_sphe_gto_data | AOs_cart_gto_data | AOs_sphe_pgto_data | AOs_cart_pgto_data | AOs_sphe_pgto_complex_data | AOs_cart_pgto_complex_data",
@@ -199,7 +504,10 @@ def read_trexio_file(
     used and the MO matrix is consumed as-is.
 
     The returned SD is canonical at this boundary: occupation data selects
-    exactly ``num_electron_up`` and ``num_electron_dn`` rows. Virtual TREXIO
+    exactly ``num_electron_up`` and ``num_electron_dn`` rows, which are then
+    orthonormalized in the AO overlap of their leaf
+    (:meth:`jqmc.determinant.SD_data.orthonormalized`; each determinant
+    changes by a constant factor only). Virtual TREXIO
     bands are never exposed through :class:`SD_data`, including in the
     multi-twist path.
 
@@ -211,6 +519,15 @@ def read_trexio_file(
         twist_ik (int or None, optional): Zero-based k-point row to select from
             a multi-k TREXIO file. ``None`` selects the first row and preserves
             the ordinary single-twist behavior.
+        orbital_selection (str, optional): Rule choosing the determinant
+            orbitals of the selected k point: ``"integer"`` (default; every
+            periodic occupation must be an integer) or ``"occupation"`` (the
+            rule of :mod:`jqmc.orbital_selection`, periodic files only; see
+            :func:`trexio_orbital_selection`).
+        _selected_rows: Internal (tiled conversion): the up and down rows
+            to use, as positions in the k point's up / down MO lists, chosen
+            by :func:`trexio_orbital_selection` over a whole coset. The
+            determinant then holds exactly these rows.
 
     Returns:
         tuple: ``(structure_data, aos_data, mos_data_up, mos_data_dn, geminal_data, coulomb_potential_data)``
@@ -232,7 +549,8 @@ def read_trexio_file(
     Raises:
         ValueError: If a complex MO is supplied without an unambiguous
             non-Gamma Bloch context, if occupation data cannot fill the SD,
-            or if AO/cell metadata are inconsistent.
+            if the file has no ``ao/ao_shell``, or if AO/cell metadata are
+            inconsistent.
 
     Notes:
         - Periodic boundary conditions are supported at Gamma and non-Gamma
@@ -402,11 +720,25 @@ def read_trexio_file(
     # ao info
     ao_cartesian = trexio.read_ao_cartesian(file_r)
     ao_num = trexio.read_ao_num(file_r)
-    ao_shell = (
-        np.asarray(trexio.read_ao_shell(file_r)) if ao_cartesian and not pbc_flag and trexio.has_ao_shell(file_r) else None
-    )
-    if ao_shell is not None and (ao_shell.shape != (ao_num,) or np.any((ao_shell < 0) | (ao_shell >= basis_shell_num))):
-        raise ValueError("TREXIO Cartesian AO shell IDs do not match the declared basis.")
+    # ``ao_shell`` names the shell of every AO row, i.e. of every MO coefficient
+    # column. The rows of one shell are in its component order, but a file may
+    # interleave the rows of different shells (#409, #422, #1435), for
+    # Cartesian and spherical, molecular and periodic files alike. Without
+    # ``ao_shell`` the AO row order is not defined, so such a file is refused.
+    if not trexio.has_ao_shell(file_r):
+        file_r.close()
+        raise ValueError(
+            f"TREXIO file {trexio_file} has no ao/ao_shell: the shell of each AO row (MO coefficient column) "
+            "is not defined. Write ao_shell with the TREXIO producer."
+        )
+    ao_shell = np.asarray(trexio.read_ao_shell(file_r))
+    shell_sizes = [(l + 1) * (l + 2) // 2 if ao_cartesian else 2 * l + 1 for l in basis_shell_ang_mom]
+    if ao_shell.shape != (ao_num,) or np.any((ao_shell < 0) | (ao_shell >= basis_shell_num)):
+        raise ValueError("TREXIO AO shell IDs do not match the declared basis.")
+    ao_ids_of_shell = [np.flatnonzero(ao_shell == i_shell).tolist() for i_shell in range(basis_shell_num)]
+    for i_shell, (ao_ids, size) in enumerate(zip(ao_ids_of_shell, shell_sizes, strict=True)):
+        if len(ao_ids) != size:
+            raise ValueError(f"TREXIO shell {i_shell} has {len(ao_ids)} AOs; its angular momentum needs {size}.")
     ao_normalization = trexio.read_ao_normalization(file_r)
 
     # mo info
@@ -453,8 +785,21 @@ def read_trexio_file(
 
     logger.info(f"spin_dependent MOs = {spin_dependent}")
 
-    if pbc_flag:
-        _check_periodic_occupations(mo_occupation, mo_spin, num_ele_up, num_ele_dn, _twist_ik_selected)
+    check_orbital_selection(orbital_selection)
+    if _selected_rows is not None:
+        selected_rows = _determinant_rows(*_selected_rows, restricted=not spin_dependent)
+        num_ele_up, num_ele_dn = len(selected_rows[0]), len(selected_rows[1])
+    elif orbital_selection == "occupation":
+        selection = trexio_orbital_selection(
+            trexio_file, [_twist_ik_selected], orbital_selection="occupation", twist=f"twist {_twist_ik_selected}"
+        )
+        selected_rows = _determinant_rows(
+            selection.up_band_indices[0], selection.dn_band_indices[0], restricted=not spin_dependent
+        )
+    else:
+        selected_rows = None
+        if pbc_flag:
+            _check_periodic_occupations(mo_occupation, mo_spin, num_ele_up, num_ele_dn, _twist_ik_selected)
 
     # MO complex check: consume a complex MO at a non-Gamma twist; leave a
     # real MO as-is at Gamma. The TREXIO file ships the **up-spin** MO set
@@ -521,6 +866,22 @@ def read_trexio_file(
         ecp_exponent = trexio.read_ecp_exponent(file_r)
         ecp_coefficient = trexio.read_ecp_coefficient(file_r)
         ecp_power = trexio.read_ecp_power(file_r)
+        ecp_ang_mom, ecp_nucleus_index, ecp_exponent, ecp_coefficient, ecp_power = _complete_absent_ecp_local_channel(
+            ecp_max_ang_mom_plus_1, ecp_ang_mom, ecp_nucleus_index, ecp_exponent, ecp_coefficient, ecp_power
+        )
+        (
+            ecp_max_ang_mom_plus_1,
+            ecp_ang_mom,
+            ecp_nucleus_index,
+            ecp_exponent,
+            ecp_coefficient,
+            ecp_power,
+        ) = _strip_placeholder_ecp_atoms(
+            ecp_max_ang_mom_plus_1, ecp_z_core, ecp_ang_mom, ecp_nucleus_index, ecp_exponent, ecp_coefficient, ecp_power
+        )
+        ecp_num = len(ecp_ang_mom)
+        # Every atom a placeholder: the system is all-electron.
+        ecp_flag = ecp_num > 0
     else:
         ecp_flag = False
     file_r.close()
@@ -592,32 +953,58 @@ def read_trexio_file(
             _n_max=_n_max,
         )
 
-    # ao spherical part check
+    # AO normalization. TREXIO lets a producer distribute the normalization of
+    # an AO over ``prim_factor``, ``shell_factor`` and ``ao.normalization`` in any
+    # way, as long as the evaluated function is the one its integrals used.
+    # jQMC's rule is that every AO has unit norm, with primitives normalized
+    # per angular component. Each source AO is therefore written as
+    # ``chi_mu = n_mu * chi_mu^jQMC`` (``n_mu`` = its norm); the stored radial
+    # contraction is the unit-norm one, and every MO coefficient column is
+    # multiplied by ``n_mu``, so every MO is exactly the source MO.
+    ao_norms_traversal: list[float] = []
+    radial_indices: list[int] = []
+    radial_exponents: list[float] = []
+    radial_coefficients: list[float] = []
+    radial_shells: list[int] = []
+    nucleus_index = []
+    angular_momentums = []
+    orbital_indices = []
+    exponents = []
+    coefficients = []
+    ao_num_count = 0
+    ao_prim_num_count = 0
+
+    def _append_shell(
+        i_shell: int,
+        b_ang_mom: int,
+        b_prim_exponents: list[float],
+        per_ao_coefficients: list[list[float]],
+        ao_ids: list[int],
+    ) -> None:
+        """Normalize one source shell and append its unit-norm radial and AO maps."""
+        nonlocal ao_prim_num_count
+        b_prim_num = len(b_prim_exponents)
+        c_shell, norms = _unit_norm_shell_contraction(b_prim_exponents, b_ang_mom, per_ao_coefficients, shell=i_shell)
+        start = len(radial_exponents)
+        radial_exponents.extend(b_prim_exponents)
+        radial_coefficients.extend(float(c) for c in c_shell)
+        radial_shells.extend([i_shell] * b_prim_num)
+        ao_norms_traversal.extend(norms)
+        for ao_id in ao_ids:
+            orbital_indices.extend([ao_id] * b_prim_num)
+            radial_indices.extend(range(start, start + b_prim_num))
+            exponents.extend(b_prim_exponents)
+            coefficients.extend(float(c) for c in c_shell)
+        ao_prim_num_count += len(ao_ids) * b_prim_num
+
     if ao_cartesian:
         logger.info("Cartesian basis functions.")
-        # AOs_data instance
-        ao_num_count = 0
-        ao_prim_num_count = 0
-
-        # values to be stored
-        nucleus_index = []
-        atomic_center_carts = []
-        angular_momentums = []
-        orbital_indices = []
-        exponents = []
-        coefficients = []
         polynominal_order_x = []
         polynominal_order_y = []
         polynominal_order_z = []
-        radial_indices = []
-        radial_exponents = []
-        radial_coefficients = []
-        radial_shells = []
-        component_scales = []
 
         for i_shell in range(basis_shell_num):
             b_nucleus_index = basis_nucleus_index[i_shell]
-            b_coord = list(coords_r[b_nucleus_index])
             b_ang_mom = basis_shell_ang_mom[i_shell]
             poly_orders = ["".join(p) for p in itertools.combinations_with_replacement("xyz", b_ang_mom)]
             poly_x = [poly_order.count("x") for poly_order in poly_orders]
@@ -625,183 +1012,64 @@ def read_trexio_file(
             poly_z = [poly_order.count("z") for poly_order in poly_orders]
             num_ao_mag_moms = len(poly_orders)
 
-            ao_nucleus_index = [b_nucleus_index for _ in range(num_ao_mag_moms)]
-            ao_coords = [b_coord for _ in range(num_ao_mag_moms)]
-            ao_ang_moms = [b_ang_mom for _ in range(num_ao_mag_moms)]
-
             b_prim_indices = [i for i, v in enumerate(basis_shell_index) if v == i_shell]
-            b_prim_num = len(b_prim_indices)
+            b_prim_exponents = [basis_exponent[k] for k in b_prim_indices]
 
+            # jQMC's Cartesian primitive is N(alpha, n) x^nx y^ny z^nz exp(-alpha r^2) with
+            # N(alpha, n) = sqrt((2 alpha / pi)^{3/2} (8 alpha)^l nx! ny! nz! / ((2nx)! (2ny)! (2nz)!)),
+            # unit norm for every component; the source primitive is the bare monomial Gaussian.
             N_n_dup_fuctorial_part = [
                 (scipy.special.factorial(nx) * scipy.special.factorial(ny) * scipy.special.factorial(nz))
                 / (scipy.special.factorial(2 * nx) * scipy.special.factorial(2 * ny) * scipy.special.factorial(2 * nz))
                 for nx, ny, nz in zip(poly_x, poly_y, poly_z, strict=True)
             ]
-
             N_n_dup_Z_part = [
                 (2.0 * basis_exponent[k] / np.pi) ** (3.0 / 2.0) * (8.0 * basis_exponent[k]) ** b_ang_mom
                 for k in b_prim_indices
             ]
-            b_prim_exponents = [basis_exponent[k] for k in b_prim_indices]
 
-            ao_exponents = b_prim_exponents * num_ao_mag_moms
-            ao_coefficients_list = []
-            for p in range(num_ao_mag_moms):
-                ao_coefficients_list += [
+            ao_ids = ao_ids_of_shell[i_shell]
+            per_ao_coefficients = [
+                [
                     basis_shell_factor[i_shell]
                     * basis_prim_factor[k]
-                    / np.sqrt(N_n_dup_Z_part[i] * N_n_dup_fuctorial_part[p])
                     * basis_coefficient[k]
+                    * ao_normalization[ao_id]
+                    / np.sqrt(N_n_dup_Z_part[i] * N_n_dup_fuctorial_part[p])
                     for i, k in enumerate(b_prim_indices)
                 ]
-
-            if ao_shell is None:
-                ao_ids = list(range(ao_num_count, ao_num_count + num_ao_mag_moms))
-            else:
-                ao_ids = np.flatnonzero(ao_shell == i_shell).tolist()
-                if len(ao_ids) != num_ao_mag_moms:
-                    raise ValueError(f"TREXIO Cartesian shell {i_shell} has the wrong number of AOs.")
-            orbital_indices_all = [ao_id for ao_id in ao_ids for _ in range(b_prim_num)]
-
-            ao_coefficients = [
-                ao_coefficients_list[k] * ao_normalization[orbital_indices_all[k]] for k in range(len(ao_coefficients_list))
+                for p, ao_id in enumerate(ao_ids)
             ]
-            if not pbc_flag:
-                # The file's shell identity, rather than rounded component
-                # coefficients, determines the optimizer's radial coordinates.
-                start = len(radial_exponents)
-                radial_indices.extend(list(range(start, start + b_prim_num)) * num_ao_mag_moms)
-                radial_exponents.extend(b_prim_exponents)
-                radial_shells.extend([i_shell] * b_prim_num)
-                reference_norm = float(ao_normalization[ao_ids[0]]) or 1.0
-                radial_coefficients.extend(c * reference_norm for c in ao_coefficients_list[:b_prim_num])
-                component_scales.extend(
-                    np.sqrt(N_n_dup_fuctorial_part[0] / part) * (float(ao_normalization[ao_id]) / reference_norm)
-                    for ao_id, part in zip(ao_ids, N_n_dup_fuctorial_part, strict=True)
-                )
+            _append_shell(i_shell, b_ang_mom, b_prim_exponents, per_ao_coefficients, ao_ids)
             ao_num_count += num_ao_mag_moms
-            ao_prim_num_count += num_ao_mag_moms * b_prim_num
 
-            nucleus_index += ao_nucleus_index
-            atomic_center_carts += ao_coords
-            angular_momentums += ao_ang_moms
+            nucleus_index += [b_nucleus_index] * num_ao_mag_moms
+            angular_momentums += [b_ang_mom] * num_ao_mag_moms
             polynominal_order_x += poly_x
             polynominal_order_y += poly_y
             polynominal_order_z += poly_z
-            orbital_indices += orbital_indices_all
-            exponents += ao_exponents
-            coefficients += ao_coefficients
 
         if ao_num_count != ao_num:
             logger.error(f"ao_num_count = {ao_num_count} is inconsistent with the read ao_num = {ao_num}")
             raise ValueError
 
-        if ao_shell is not None:
-            # Shell traversal computes each component's angular metadata in
-            # order within its shell. Restore the file's AO row order (the MO
-            # coefficient columns) even when shell IDs are interleaved.
-            ao_order = np.argsort(ao_shell, kind="stable").argsort()
-            nucleus_index = np.asarray(nucleus_index)[ao_order].tolist()
-            angular_momentums = np.asarray(angular_momentums)[ao_order].tolist()
-            polynominal_order_x = np.asarray(polynominal_order_x)[ao_order].tolist()
-            polynominal_order_y = np.asarray(polynominal_order_y)[ao_order].tolist()
-            polynominal_order_z = np.asarray(polynominal_order_z)[ao_order].tolist()
-            component_scales = np.asarray(component_scales)[ao_order].tolist()
-            primitive_order = np.argsort(orbital_indices, kind="stable")
-            orbital_indices = np.asarray(orbital_indices)[primitive_order].tolist()
-            exponents = np.asarray(exponents)[primitive_order].tolist()
-            coefficients = np.asarray(coefficients)[primitive_order].tolist()
-            radial_indices = np.asarray(radial_indices)[primitive_order].tolist()
-
-        # Single branch over (pbc_flag, store_tuple). Periodic systems go
-        # through the pgto factory; molecular through the gto leaf.
-        if store_tuple:
-            cart_kwargs = dict(
-                structure_data=structure_data,
-                nucleus_index=tuple(nucleus_index),
-                num_ao=ao_num_count,
-                num_ao_prim=ao_prim_num_count,
-                angular_momentums=tuple(angular_momentums),
-                polynominal_order_x=tuple(polynominal_order_x),
-                polynominal_order_y=tuple(polynominal_order_y),
-                polynominal_order_z=tuple(polynominal_order_z),
-                orbital_indices=tuple(orbital_indices),
-                exponents=np.array(exponents, dtype=dtype_np),
-                coefficients=np.array(coefficients, dtype=dtype_np),
-            )
-        else:
-            cart_kwargs = dict(
-                structure_data=structure_data,
-                nucleus_index=list(nucleus_index),
-                num_ao=ao_num_count,
-                num_ao_prim=ao_prim_num_count,
-                angular_momentums=list(angular_momentums),
-                polynominal_order_x=list(polynominal_order_x),
-                polynominal_order_y=list(polynominal_order_y),
-                polynominal_order_z=list(polynominal_order_z),
-                orbital_indices=list(orbital_indices),
-                exponents=np.array(exponents, dtype=dtype_np),
-                coefficients=np.array(coefficients, dtype=dtype_np),
-            )
-        if pbc_flag:
-            # Dispatch the determinant pgto leaf on ``k_point_frac``.
-            # Non-Gamma -> complex Bloch-pGTO; Gamma / molecular -> real
-            # pgto / gto as before. The Jastrow 3-body basis stays real
-            # Gamma pGTO and is built elsewhere from a ``k_point=None``
-            # structure regardless.
-            if k_point_frac is not None:
-                aos_data = build_AOs_cart_pgto_complex_data(**cart_kwargs, k_point=tuple(float(c) for c in k_point_frac))
-                # BCS / TR-pair convention: the dn-spin geminal evaluates phi^{-k}
-                # = conj(phi^k) on a separate -k Bloch leaf so the engine's
-                # geminal kernel sees a true time-reversal pair without any
-                # spin-asymmetric conj at the orbital-evaluation level.
-                minus_k = tuple(-float(c) for c in k_point_frac)
-                aos_data_dn = build_AOs_cart_pgto_complex_data(**cart_kwargs, k_point=minus_k)
-            else:
-                aos_data = AOs_cart_pgto_data.build(**cart_kwargs)
-                aos_data_dn = aos_data  # Gamma: dn shares the +k = -k leaf
-        else:
-            aos_data = AOs_cart_gto_data._from_full_basis(
-                **cart_kwargs,
-                radial=AO_radial_shell_data(
-                    exponents=np.asarray(radial_exponents, dtype=dtype_np),
-                    coefficients=np.asarray(radial_coefficients, dtype=dtype_np),
-                    shell_prim_to_shell=tuple(int(shell) for shell in radial_shells),
-                    nucleus_index=tuple(int(atom) for atom in basis_nucleus_index),
-                    angular_momentum=tuple(int(l) for l in basis_shell_ang_mom),
-                ),
-                ao_prim_to_shell_prim=radial_indices,
-                ao_coefficient_scales=tuple(float(scale) for scale in component_scales),
-            )
-            aos_data_dn = aos_data  # molecular: no Bloch phase, dn shares the leaf
+        angular_fields = dict(
+            polynominal_order_x=polynominal_order_x,
+            polynominal_order_y=polynominal_order_y,
+            polynominal_order_z=polynominal_order_z,
+        )
+        molecular_cls = AOs_cart_gto_data
     else:
         logger.debug("Spherical basis functions.")
-        # AOs_data instance
-        ao_num_count = 0
-        ao_prim_num_count = 0
-
-        # values to be stored
-        nucleus_index = []
-        atomic_center_carts = []
-        angular_momentums = []
         magnetic_quantum_numbers = []
-        orbital_indices = []
-        exponents = []
-        coefficients = []
 
         for i_shell in range(basis_shell_num):
             b_nucleus_index = basis_nucleus_index[i_shell]
-            b_coord = list(coords_r[b_nucleus_index])
             b_ang_mom = basis_shell_ang_mom[i_shell]
             ao_mag_mom_list = [0] + [i * (-1) ** j for i in range(1, b_ang_mom + 1) for j in range(2)]
             num_ao_mag_moms = len(ao_mag_mom_list)
 
-            ao_nucleus_index = [b_nucleus_index for _ in range(num_ao_mag_moms)]
-            ao_coords = [b_coord for _ in range(num_ao_mag_moms)]
-            ao_ang_moms = [b_ang_mom for _ in range(num_ao_mag_moms)]
-
             b_prim_indices = [i for i, v in enumerate(basis_shell_index) if v == i_shell]
-            b_prim_num = len(b_prim_indices)
             b_normalizations = [
                 np.sqrt(
                     (
@@ -823,65 +1091,79 @@ def read_trexio_file(
                 * basis_coefficient[k]
                 for i, k in enumerate(b_prim_indices)
             ]
-            orbital_indices_all = [ao_num_count + j for j in range(num_ao_mag_moms) for _ in range(b_prim_num)]
-            ao_exponents = b_prim_exponents * num_ao_mag_moms
-            ao_coefficients_list = b_prim_coefficients * num_ao_mag_moms
-            ao_coefficients = [
-                ao_coefficients_list[k] * ao_normalization[orbital_indices_all[k]] for k in range(len(ao_coefficients_list))
-            ]
+            ao_ids = ao_ids_of_shell[i_shell]
+            per_ao_coefficients = [[c * ao_normalization[ao_id] for c in b_prim_coefficients] for ao_id in ao_ids]
+            _append_shell(i_shell, b_ang_mom, b_prim_exponents, per_ao_coefficients, ao_ids)
             ao_num_count += num_ao_mag_moms
-            ao_prim_num_count += num_ao_mag_moms * b_prim_num
 
-            nucleus_index += ao_nucleus_index
-            atomic_center_carts += ao_coords
-            angular_momentums += ao_ang_moms
+            nucleus_index += [b_nucleus_index] * num_ao_mag_moms
+            angular_momentums += [b_ang_mom] * num_ao_mag_moms
             magnetic_quantum_numbers += ao_mag_mom_list
-            orbital_indices += orbital_indices_all
-            exponents += ao_exponents
-            coefficients += ao_coefficients
 
         if ao_num_count != ao_num:
             logger.error(f"ao_num_count = {ao_num_count} is inconsistent with the read ao_num = {ao_num}")
             raise ValueError
+        angular_fields = dict(magnetic_quantum_numbers=magnetic_quantum_numbers)
+        molecular_cls = AOs_sphe_gto_data
 
-        if store_tuple:
-            sphe_kwargs = dict(
-                structure_data=structure_data,
-                nucleus_index=tuple(nucleus_index),
-                num_ao=ao_num_count,
-                num_ao_prim=ao_prim_num_count,
-                angular_momentums=tuple(angular_momentums),
-                magnetic_quantum_numbers=tuple(magnetic_quantum_numbers),
-                orbital_indices=tuple(orbital_indices),
-                exponents=np.array(exponents, dtype=dtype_np),
-                coefficients=np.array(coefficients, dtype=dtype_np),
-            )
+    # Shell traversal computes each component's angular metadata in order
+    # within its shell. Restore the file's AO row order (the MO coefficient
+    # columns) even when shell IDs are interleaved; for a shell-major file
+    # both orders are the identity.
+    ao_order = np.argsort(ao_shell, kind="stable").argsort()
+    nucleus_index = np.asarray(nucleus_index)[ao_order].tolist()
+    angular_momentums = np.asarray(angular_momentums)[ao_order].tolist()
+    angular_fields = {name: np.asarray(values)[ao_order].tolist() for name, values in angular_fields.items()}
+    ao_norms_traversal = np.asarray(ao_norms_traversal)[ao_order].tolist()
+    primitive_order = np.argsort(orbital_indices, kind="stable")
+    orbital_indices = np.asarray(orbital_indices)[primitive_order].tolist()
+    exponents = np.asarray(exponents)[primitive_order].tolist()
+    coefficients = np.asarray(coefficients)[primitive_order].tolist()
+    radial_indices = np.asarray(radial_indices)[primitive_order].tolist()
+
+    seq = tuple if store_tuple else list
+    molecular_aos = molecular_cls._from_full_basis(
+        structure_data=structure_data,
+        nucleus_index=seq(nucleus_index),
+        num_ao=ao_num_count,
+        num_ao_prim=ao_prim_num_count,
+        angular_momentums=seq(angular_momentums),
+        orbital_indices=seq(orbital_indices),
+        exponents=np.array(exponents, dtype=dtype_np),
+        coefficients=np.array(coefficients, dtype=dtype_np),
+        **{name: seq(values) for name, values in angular_fields.items()},
+        # The file's shell identity, rather than coincident coefficient values,
+        # determines the optimizer's radial coordinates.
+        radial=AO_radial_shell_data(
+            exponents=np.asarray(radial_exponents, dtype=dtype_np),
+            coefficients=np.asarray(radial_coefficients, dtype=dtype_np),
+            shell_prim_to_shell=tuple(int(shell) for shell in radial_shells),
+            nucleus_index=tuple(int(atom) for atom in basis_nucleus_index),
+            angular_momentum=tuple(int(l) for l in basis_shell_ang_mom),
+        ),
+        ao_prim_to_shell_prim=radial_indices,
+    )
+    if pbc_flag:
+        # Periodic: the image-expanded pgto leaf. Non-Gamma selects the complex
+        # Bloch-pGTO leaf; the dn-spin geminal evaluates phi^{-k} = conj(phi^k)
+        # on the -k Bloch leaf (BCS / TR-pair convention) so the geminal pair
+        # forms without spin-asymmetric conj at the kernel level. The Jastrow
+        # 3-body basis stays real Gamma pGTO and is built elsewhere.
+        real_aos = _apply_image_expansion(molecular_aos, structure_data)
+        if k_point_frac is not None:
+            aos_data = _promote_pgto_to_complex(real_aos, tuple(float(c) for c in k_point_frac))
+            aos_data_dn = _promote_pgto_to_complex(real_aos, tuple(-float(c) for c in k_point_frac))
         else:
-            sphe_kwargs = dict(
-                structure_data=structure_data,
-                nucleus_index=list(nucleus_index),
-                num_ao=ao_num_count,
-                num_ao_prim=ao_prim_num_count,
-                angular_momentums=list(angular_momentums),
-                magnetic_quantum_numbers=list(magnetic_quantum_numbers),
-                orbital_indices=list(orbital_indices),
-                exponents=np.array(exponents, dtype=dtype_np),
-                coefficients=np.array(coefficients, dtype=dtype_np),
-            )
-        if pbc_flag:
-            # Mirror of the cart branch -- complex Bloch-pGTO leaf at
-            # non-Gamma, real pgto at Gamma. See the cart branch above
-            # for the Jastrow-side scope note.
-            if k_point_frac is not None:
-                aos_data = build_AOs_sphe_pgto_complex_data(**sphe_kwargs, k_point=tuple(float(c) for c in k_point_frac))
-                minus_k = tuple(-float(c) for c in k_point_frac)
-                aos_data_dn = build_AOs_sphe_pgto_complex_data(**sphe_kwargs, k_point=minus_k)
-            else:
-                aos_data = AOs_sphe_pgto_data.build(**sphe_kwargs)
-                aos_data_dn = aos_data  # Gamma: dn shares the +k = -k leaf
-        else:
-            aos_data = AOs_sphe_gto_data._from_full_basis(**sphe_kwargs)
-            aos_data_dn = aos_data  # molecular: dn shares the leaf
+            aos_data = real_aos
+            aos_data_dn = aos_data  # Gamma: dn shares the +k = -k leaf
+    else:
+        aos_data = molecular_aos
+        aos_data_dn = aos_data  # molecular: no Bloch phase, dn shares the leaf
+    aos_data.sanity_check()
+
+    # Every MO coefficient column carries the source norm of its AO (file order).
+    ao_source_norms = np.asarray(ao_norms_traversal, dtype=np.float64)
+    mo_coefficient_real = mo_coefficient_real * ao_source_norms[None, :]
 
     # Periodic systems: the pgto factory above already returned an
     # image-tiled instance (``aos_data._n_image >= 1``).
@@ -893,8 +1175,6 @@ def read_trexio_file(
     # callers wanting a different value pass tol= to the factory directly.
 
     # MOs_data instance
-    threshold_mo_occ = 1.0e-6
-
     # dn channel at non-Gamma: every spin treatment uses opposite twists. The
     # dn orbital is the complex conjugate of its own channel's +k orbital,
     # conj(phi^{k}) = phi^{-k} (the channel Hamiltonian is real: no vector
@@ -930,25 +1210,12 @@ def read_trexio_file(
         # the dn-channel evaluation then reduces byte-identically to the
         # ``mo_dn = mo_up`` shared-leaf form.
         mo_coefficient_real_dn = np.conj(mo_coefficient_real_up)
-        mo_occ = mo_occupation[mo_indices]
-        occupied = [i for (i, v) in enumerate(mo_occ) if v >= threshold_mo_occ]
-        if len(occupied) < num_ele_up:
-            raise ValueError(
-                f"TREXIO SD requires {num_ele_up} occupied up-spin orbitals; occupation data supplies {len(occupied)}."
-            )
-        # Restricted open shell (ROHF / ROKS): TREXIO ``mo_occupation`` counts
-        # electrons per spatial orbital (2 = alpha + beta, 1 = alpha only), so
-        # the dn determinant is the doubly occupied MOs, NOT the first N_dn
-        # stored rows: a non-aufbau file (e.g. occupations [2, 1, 2, 2, 2] from
-        # Delta-SCF / MOM or a user-set mo_occ) stores a singly occupied MO
-        # before doubly occupied ones. The up rows are therefore ordered by
-        # decreasing occupation (paired block first, as SD_data with
-        # time_reversal=True requires dn == conj(up[:N_dn])); reordering up
-        # rows only flips the global sign of det_up. The sort is stable, so
-        # closed-shell and aufbau-ordered files keep their storage order
-        # byte-identically.
-        up_indices = sorted(occupied[:num_ele_up], key=lambda i: -float(mo_occ[i]))
-        dn_indices = up_indices[:num_ele_dn]
+        # Rows in determinant order: the paired (down) block leads, as
+        # SD_data with time_reversal=True requires dn == conj(up[:N_dn]).
+        if selected_rows is None:
+            up_indices, dn_indices = _integer_trexio_rows(mo_occupation, mo_spin, num_ele_up, num_ele_dn)
+        else:
+            up_indices, dn_indices = selected_rows
         mos_data_up = MOs_data(
             num_mo=num_ele_up,
             mo_coefficients=np.ascontiguousarray(mo_coefficient_real_up[up_indices]),
@@ -974,30 +1241,18 @@ def read_trexio_file(
         # the -k AO leaf ``aos_data_dn`` (never conj(C_alpha)). Both
         # operations are identities on the real / Gamma path.
         mo_coefficient_real_dn = np.conj(mo_coefficient_real[mo_indices_dn])
-        mo_occ_up = mo_occupation[mo_indices_up]
-        mo_occ_dn = mo_occupation[mo_indices_dn]
-
-        mo_considered_indices_up = [i for (i, v) in enumerate(mo_occ_up) if v >= threshold_mo_occ]
-        mo_considered_indices_dn = [i for (i, v) in enumerate(mo_occ_dn) if v >= threshold_mo_occ]
-
-        if len(mo_considered_indices_up) < len(mo_considered_indices_dn):
-            raise ValueError(
-                f"The number of occ. orbitals for up spins = {len(mo_considered_indices_up)} should be larger than those of down spins = {len(mo_considered_indices_dn)}."
-            )
-
-        if len(mo_considered_indices_up) < num_ele_up or len(mo_considered_indices_dn) < num_ele_dn:
-            raise ValueError(
-                "TREXIO occupation data does not supply the requested occupied rows: "
-                f"up={len(mo_considered_indices_up)}/{num_ele_up}, dn={len(mo_considered_indices_dn)}/{num_ele_dn}."
-            )
+        if selected_rows is None:
+            up_indices, dn_indices = _integer_trexio_rows(mo_occupation, mo_spin, num_ele_up, num_ele_dn)
+        else:
+            up_indices, dn_indices = selected_rows
         mos_data_up = MOs_data(
             num_mo=num_ele_up,
-            mo_coefficients=np.ascontiguousarray(mo_coefficient_real_up[mo_considered_indices_up[:num_ele_up]]),
+            mo_coefficients=np.ascontiguousarray(mo_coefficient_real_up[up_indices]),
             aos_data=aos_data,
         )
         mos_data_dn = MOs_data(
             num_mo=num_ele_dn,
-            mo_coefficients=np.ascontiguousarray(mo_coefficient_real_dn[mo_considered_indices_dn[:num_ele_dn]]),
+            mo_coefficients=np.ascontiguousarray(mo_coefficient_real_dn[dn_indices]),
             aos_data=aos_data_dn,
         )
 
@@ -1012,13 +1267,18 @@ def read_trexio_file(
     # paired-core BCS / TR-pair structure even though ``N_up > N_dn``.
     _time_reversal_flag = not spin_dependent
 
+    # The selected occupied rows are orthonormalized in the AO overlap of
+    # their own leaf (Loewdin; paired rows first for a restricted open shell),
+    # which changes each determinant by a constant factor only.
     geminal_data = SD_data.build(
         num_electron_up=num_ele_up,
         num_electron_dn=num_ele_dn,
         mos_up=mos_data_up,
         mos_dn=mos_data_dn,
         time_reversal=_time_reversal_flag,
-    )
+    ).orthonormalized()
+    mos_data_up = geminal_data.orb_data_up_spin
+    mos_data_dn = geminal_data.orb_data_dn_spin
 
     # Coulomb_potential_data instance
     if ecp_flag:
@@ -1059,11 +1319,13 @@ def read_trexio_file(
     # keep ewald_data = None and the dispatch shims fall through to the
     # bare 1/r implementations.
     if pbc_flag:
+        # A coset-selected k block of a tiled conversion need not be neutral
+        # on its own; its caller rebuilds the supercell Ewald data.
         ewald_data = build_ewald_data(
             structure_data,
             coulomb_potential_data,
             tol=1e-10,
-            n_electron=int(num_ele_up) + int(num_ele_dn),
+            n_electron=None if _selected_rows is not None else int(num_ele_up) + int(num_ele_dn),
         )
         coulomb_potential_data = coulomb_potential_data.replace(ewald_data=ewald_data)
 
@@ -1102,9 +1364,9 @@ def read_trexio_kpoint_list(trexio_file: str) -> list[tuple[tuple[float, float, 
         site).
 
     Raises:
-        ValueError: If the file is missing ``pbc_k_point``, its shape is
-            invalid, or a multi-k source lacks a complete valid
-            ``mo_k_point`` association.
+        ValueError: If the file is missing ``pbc_k_point`` or
+            ``pbc_k_point_weight``, a shape is invalid, or a multi-k source
+            lacks a complete valid ``mo_k_point`` association.
     """
     f = trexio.File(trexio_file, mode="r", back_end=trexio.TREXIO_HDF5)
     try:
@@ -1119,13 +1381,16 @@ def read_trexio_kpoint_list(trexio_file: str) -> list[tuple[tuple[float, float, 
             raise ValueError(f"{trexio_file}: pbc_k_point has unexpected shape {k_arr.shape}; expected (n_kpts, 3) or (3,).")
         n_kpts = k_arr.shape[0]
         _validate_trexio_kpoint_mo_mapping(f, n_kpts)
-        if trexio.has_pbc_k_point_weight(f):
-            w_arr = np.asarray(trexio.read_pbc_k_point_weight(f), dtype=np.float64).reshape(-1)
-            if w_arr.size != n_kpts:
-                raise ValueError(f"{trexio_file}: pbc_k_point_weight length {w_arr.size} != n_kpts {n_kpts}.")
-        else:
-            # Pre-multi-k writers may omit the weight; fall back to uniform.
-            w_arr = np.full(n_kpts, 1.0 / float(n_kpts), dtype=np.float64)
+        # The weights come from the file only: a missing slot raises, and
+        # uniform weights are used only when the file stores them.
+        if not trexio.has_pbc_k_point_weight(f):
+            raise ValueError(
+                f"{trexio_file}: missing pbc_k_point_weight; a periodic TREXIO file must store one weight per k point "
+                "in pbc_k_point_weight (write uniform weights explicitly when they are intended)."
+            )
+        w_arr = np.asarray(trexio.read_pbc_k_point_weight(f), dtype=np.float64).reshape(-1)
+        if w_arr.size != n_kpts:
+            raise ValueError(f"{trexio_file}: pbc_k_point_weight length {w_arr.size} != n_kpts {n_kpts}.")
     finally:
         del f
     return [((float(k_arr[i, 0]), float(k_arr[i, 1]), float(k_arr[i, 2])), float(w_arr[i])) for i in range(n_kpts)]
@@ -1137,6 +1402,7 @@ def convert_trexio_to_twist_average_input(
     *,
     jastrow_data: "object | None" = None,
     ewald_tol: float = 1.0e-10,
+    orbital_selection: str = "integer",
 ) -> None:
     """End-to-end multi-twist TREXIO -> combined HDF5 conversion.
 
@@ -1164,24 +1430,81 @@ def convert_trexio_to_twist_average_input(
             the optimisation is to start from a non-trivial guess).
         ewald_tol: Forwarded to :func:`build_ewald_data` for the shared
             template's Coulomb block.
+        orbital_selection: ``"integer"`` (default) or ``"occupation"``: the
+            rule choosing the orbitals of every twist (see
+            :func:`trexio_orbital_selection`). The selected orbitals of every
+            twist are recorded in the ``/orbital_selection`` group of
+            ``output_path``.
     """
-    from ._twist_average import save_twist_average_input
-    from .hamiltonians import Hamiltonian_data
-    from .jastrow_factor import Jastrow_data
-    from .wavefunction import Wavefunction_data
+    _write_trexio_twist_average_input(
+        trexio_file,
+        output_path,
+        _read_trexio_twists(trexio_file, orbital_selection=orbital_selection),
+        jastrow_data=jastrow_data,
+        orbital_selection=orbital_selection,
+    )
 
+
+class _TrexioTwists(NamedTuple):
+    """Every twist of a multi-k TREXIO save, read once.
+
+    ``twist0`` is the :func:`read_trexio_file` tuple of ``ik=0``: its
+    structure, Coulomb / ECP and AO basis are k-independent and give the
+    shared template (its geminal carries placeholder occupied MO rows that
+    the per-twist datasets override at load time).
+    """
+
+    twist0: tuple
+    k_points: list
+    weights: list
+    mo_up: list
+    mo_dn: list
+
+
+def _read_trexio_twists(trexio_file: str, *, orbital_selection: str) -> _TrexioTwists:
+    """Read the occupation-selected MO block of every twist once (one log of each twist's selection warnings)."""
+    check_orbital_selection(orbital_selection)
     kpts_meta = read_trexio_kpoint_list(trexio_file)
     n_twist = len(kpts_meta)
     if n_twist < 2:
         raise ValueError(f"{trexio_file}: stores {n_twist} k-point; a twist-average input needs at least two.")
     logger.info("TREXIO multi-twist convert: %d k-points found in %s", n_twist, trexio_file)
+    twists = _TrexioTwists(twist0=(), k_points=[], weights=[], mo_up=[], mo_dn=[])
+    for ik in range(n_twist):
+        loaded = read_trexio_file(trexio_file, store_tuple=True, twist_ik=ik, orbital_selection=orbital_selection)
+        if ik == 0:
+            twists = twists._replace(twist0=loaded)
+        gem_k = loaded[4]
+        # The per-twist fractional k lives on the AO leaf (``aos_data.k_point``);
+        # the structure carries no k. For an unfolded multi-k save the ``ik=0``
+        # entry is ``(0, 0, 0)`` rather than ``None`` (every twist of a
+        # multi-k save goes through the complex Bloch path).
+        _kp_k = gem_k.orb_data_up_spin.aos_data.k_point
+        if _kp_k is None:
+            twists.k_points.append((0.0, 0.0, 0.0))
+        else:
+            twists.k_points.append(tuple(float(x) for x in _kp_k))
+        twists.weights.append(float(kpts_meta[ik][1]))
+        twists.mo_up.append(np.asarray(gem_k.orb_data_up_spin.mo_coefficients))
+        twists.mo_dn.append(np.asarray(gem_k.orb_data_dn_spin.mo_coefficients))
+    return twists
 
-    # 1) Build the shared template from ik=0 (structure / Coulomb / ECP /
-    #    AO basis are k-independent; the geminal carries placeholder
-    #    occupied MO rows that get overridden per-twist at load time).
-    structure_data, _aos, _mos_up, _mos_dn, geminal_template, coulomb_potential_data = read_trexio_file(
-        trexio_file, store_tuple=True, twist_ik=0
-    )
+
+def _write_trexio_twist_average_input(
+    trexio_file: str,
+    output_path: str,
+    twists: _TrexioTwists,
+    *,
+    jastrow_data: "object | None",
+    orbital_selection: str,
+) -> None:
+    """Write the combined HDF5 of :func:`convert_trexio_to_twist_average_input` from its read twists."""
+    from ._twist_average import save_twist_average_input
+    from .hamiltonians import Hamiltonian_data
+    from .jastrow_factor import Jastrow_data
+    from .wavefunction import Wavefunction_data
+
+    structure_data, _aos, _mos_up, _mos_dn, geminal_template, coulomb_potential_data = twists.twist0
     if jastrow_data is None:
         jastrow_data = Jastrow_data()
     template_ham = Hamiltonian_data(
@@ -1194,44 +1517,34 @@ def convert_trexio_to_twist_average_input(
     )
     template_ham.sanity_check()
 
-    # 2) Walk every twist; capture per-k occupied MOs + (k_frac, weight).
-    k_points_per_twist: list = []
-    weights_per_twist: list[float] = []
-    mo_up_per_twist: list[np.ndarray] = []
-    mo_dn_per_twist: list[np.ndarray] = []
-    for ik in range(n_twist):
-        sd_k, _, _, _, gem_k, _ = read_trexio_file(
-            trexio_file,
-            store_tuple=True,
-            twist_ik=ik,
-        )
-        # The per-twist fractional k lives on the AO leaf (``aos_data.k_point``);
-        # the structure carries no k. For an unfolded multi-k save the ``ik=0``
-        # entry is ``(0, 0, 0)`` rather than ``None`` (every twist of a
-        # multi-k save goes through the complex Bloch path).
-        _kp_k = gem_k.orb_data_up_spin.aos_data.k_point
-        if _kp_k is None:
-            k_points_per_twist.append((0.0, 0.0, 0.0))
-        else:
-            k_points_per_twist.append(tuple(float(x) for x in _kp_k))
-        weights_per_twist.append(float(kpts_meta[ik][1]))
-        mo_up_per_twist.append(np.asarray(gem_k.orb_data_up_spin.mo_coefficients))
-        mo_dn_per_twist.append(np.asarray(gem_k.orb_data_dn_spin.mo_coefficients))
-
-    # 3) Emit the combined HDF5. ``save_twist_average_input`` writes
-    #    ``/_meta`` + ``/shared`` + ``/twists`` with /_meta + /shared + /twists/twist_*.
+    # ``save_twist_average_input`` writes ``/_meta`` + ``/shared`` + ``/twists/twist_*``.
     save_twist_average_input(
         filepath=output_path,
         template_hamiltonian=template_ham,
-        k_points=k_points_per_twist,
-        weights=weights_per_twist,
-        mo_coefficients_up_per_twist=mo_up_per_twist,
-        mo_coefficients_dn_per_twist=mo_dn_per_twist,
+        k_points=twists.k_points,
+        weights=twists.weights,
+        mo_coefficients_up_per_twist=twists.mo_up,
+        mo_coefficients_dn_per_twist=twists.mo_dn,
+    )
+    n_twist = len(twists.k_points)
+    write_orbital_selection(
+        output_path,
+        OrbitalSelectionRecord(
+            selection=orbital_selection,
+            num_electron_up=int(geminal_template.num_electron_up),
+            num_electron_dn=int(geminal_template.num_electron_dn),
+            twists=tuple(
+                trexio_orbital_selection(
+                    trexio_file, [ik], orbital_selection=orbital_selection, twist=f"twist {ik}", log_warnings=False
+                )
+                for ik in range(n_twist)
+            ),
+        ),
     )
     logger.info(
         "TREXIO multi-twist convert: wrote combined HDF5 (n_twist=%d, sum_weights=%.6f) -> %s",
         n_twist,
-        float(np.sum(weights_per_twist)),
+        float(np.sum(twists.weights)),
         output_path,
     )
 

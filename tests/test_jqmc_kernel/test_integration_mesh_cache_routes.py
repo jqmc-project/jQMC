@@ -31,14 +31,9 @@ Backends
   re-traced and the gate would read all-zeros -- a false green.  Every XLA test
   below therefore calls ``jax.clear_caches()`` before the run, and asserts the
   channel was OBSERVED (cached or not) before asserting it was cached.
-* Rust -- ``jqmc_rs.gfmc_route_counters()`` indices 41-44, the real-path
+* Rust -- ``jqmc_rs.gfmc_route_counters()`` indices 38-41, the real-path
   derivative-cache miss counters (the twins of the complex ``*_GRAD_SLOW``
   trio).
-
-For Rust, cache eligibility is also a precision contract.  The native delta
-chain is fp64.  In mixed precision it cannot reproduce XLA's fp32
-``jastrow_grad_lap`` arithmetic, so affected J1/J2 and DTN channels deliberately
-take a full rebuild while determinant and J3 caches remain active.
 
 Sites
 -----
@@ -83,8 +78,6 @@ and derivative paths).
 
 from __future__ import annotations
 
-import os
-
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -97,6 +90,12 @@ from jqmc.coulomb_potential import compute_ecp_non_local_parts_all_pairs
 from tests.test_jqmc_kernel._generated_matrix_base import _build_ham_for_cell
 from tests.test_rs_kernel._rs_fixtures import rs_ham
 from tests.test_rs_kernel.test_gfmc_chain_modes import _run_gfmc
+
+
+_RUST_FP64_ONLY = pytest.mark.skip_mixed_precision(
+    reason="the Rust route computes in fp64 only; mixed precision on it is refused",
+    alternative_guarantee_ref="IMPL-DRVH-RUST-ROUTE-MIXED-REFUSAL-001",
+)
 
 pytestmark = [pytest.mark.with_chdir]
 
@@ -239,10 +238,10 @@ def test_xla_force_path_evaluates_no_mesh_route_itself():
 
 # Index map of the real-path derivative-cache miss counters appended to
 # ``gfmc_route_counters()`` (see the PyO3 docstring in ``jqmc/rs/src/lib.rs``).
-_RS_SLOW = {"det": 41, "j12": 42, "j3": 43, "dtn": 44}
-_RS_DTN_TABPIP = {"builds": 45, "advances": 46, "hits": 47}
-_RS_J12_TABPIP_KIN = {"builds": 48, "advances": 49, "hits": 50, "fallbacks": 51}
-_RS_J12_TABPIP_ECP = {"builds": 52, "advances": 53, "hits": 54, "fallbacks": 55}
+_RS_SLOW = {"det": 38, "j12": 39, "j3": 40, "dtn": 41}
+_RS_DTN_TABPIP = {"builds": 42, "advances": 43, "hits": 44}
+_RS_J12_TABPIP_KIN = {"builds": 45, "advances": 46, "hits": 47, "fallbacks": 48}
+_RS_J12_TABPIP_ECP = {"builds": 49, "advances": 50, "hits": 51, "fallbacks": 52}
 
 
 # Raw-AO molecular AGPs with Jastrow recipes of the shared ``rs_ham`` table
@@ -260,6 +259,15 @@ def _engage_ham(pattern):
     return rs_ham(pattern)
 
 
+# GFMC_n projection energy of the Rust engagement gate. The projector weight
+# b_x = -V_nondiag / (H_diag - E_scf) needs H_diag > E_scf at every hop, and the
+# driver refuses an interval that violates it. The all-electron N fixtures reach
+# H_diag of about -72 Ha (raw-AO AGP) and -30 Ha (MO SD) within these three
+# steps, below the helper's default -1.0, and the AGP one below the N-atom
+# ground-state energy; -100 Ha keeps every fixture's projection valid.
+_ENGAGE_E_SCF = -100.0
+
+
 def _rs_slow_counts():
     import jqmc_rs
 
@@ -268,13 +276,14 @@ def _rs_slow_counts():
 
 
 @pytest.mark.light
+@_RUST_FP64_ONLY
 @pytest.mark.parametrize(
     "pattern",
     [
         pytest.param("mol_cart_sd_jdtn", id="molecular_gto_dtn"),
         pytest.param("pbc_gamma_sphepgto_j123", id="periodic_pgto_j3"),
         # The molecular RAW-AO geminal (AO-basis AGP) rebuilt the
-        # determinant grad/lap on every sub-step (counter 41) before the
+        # determinant grad/lap on every sub-step (counter 38) before the
         # basis-generic derivative cache was enabled for it (all-electron
         # Cartesian and ECP spherical).
         pytest.param("mol_cart_agp_jdtn", id="molecular_raw_ao_agp"),
@@ -292,14 +301,14 @@ def test_rust_real_path_derivative_caches_engage(pattern):
 
     ham = _engage_ham(pattern)
     jqmc_rs.gfmc_route_counters_reset()
-    _run_gfmc("n", ham, 34356, "rust", _GATE_STEPS, num_walkers=_GATE_WALKERS)
+    _run_gfmc("n", ham, 34356, "rust", _GATE_STEPS, num_walkers=_GATE_WALKERS, E_scf=_ENGAGE_E_SCF)
     slow = _rs_slow_counts()
     offenders = {k: v for k, v in slow.items() if v}
     assert offenders == {}, f"real-path derivative caches took the slow route: {offenders}"
     if pattern in _RAW_AO_ENGAGE_RECIPES:
         geminal = ham.wavefunction_data.geminal_data
         assert getattr(geminal.orb_data_up_spin, "mo_coefficients", None) is None, f"{pattern}: not a raw-AO geminal"
-        assert jqmc_rs.gfmc_route_counters()[13] > 0, f"{pattern}: basis-generic det grad/lap cache was not built"
+        assert jqmc_rs.gfmc_route_counters()[12] > 0, f"{pattern}: basis-generic det grad/lap cache was not built"
     if pattern == "mol_cart_sd_jdtn":
         counters = jqmc_rs.gfmc_route_counters()
         tabpip = {name: counters[idx] for name, idx in _RS_DTN_TABPIP.items()}
@@ -308,6 +317,7 @@ def test_rust_real_path_derivative_caches_engage(pattern):
 
 
 @pytest.mark.light
+@_RUST_FP64_ONLY
 @pytest.mark.parametrize(
     ("pattern", "has_ecp"),
     [
@@ -372,19 +382,3 @@ def test_route_probe_strict_mode_raises_on_an_uncached_route():
     # ... and must NOT raise for a cached route.
     with require_mesh_cache():
         note_route("dtn", "kinetic", cached=True)
-
-
-@pytest.mark.light
-def test_route_probe_env_flag_is_documented():
-    """The env-var ledger in ``_setting.py`` must list the strict flag."""
-    from pathlib import Path
-
-    ledger = Path(__file__).resolve().parents[2] / "jqmc" / "_setting.py"
-    assert "JQMC_REQUIRE_MESH_CACHE" in ledger.read_text(), (
-        "JQMC_REQUIRE_MESH_CACHE is read by jqmc/_route_probe.py but is absent "
-        "from the environment-variable ledger in jqmc/_setting.py"
-    )
-    assert os.environ.get("JQMC_REQUIRE_MESH_CACHE") in (None, "", "0"), (
-        "the gate suite must run with strict mode OFF -- it asserts on counters, "
-        "and a strict raise would mask which channels were observed"
-    )

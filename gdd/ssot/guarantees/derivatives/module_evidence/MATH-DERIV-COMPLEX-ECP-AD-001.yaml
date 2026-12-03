@@ -14,6 +14,7 @@ plain_language: >-
   controls must reject real projection and conjugation. Absolute ECP values
   are independently anchored by MATH-HAM-COMPLEX-ECP-ABSOLUTE-001; this source
   test does not itself establish every primitive formula or all coefficients.
+  The perturbed up and down MO rows are prepared orthonormal in their own AO overlaps.
 verdict_methods: [VM-MATH-AD-ORACLE-001]
 required_evidence:
 - verdict_method: VM-MATH-AD-ORACLE-001

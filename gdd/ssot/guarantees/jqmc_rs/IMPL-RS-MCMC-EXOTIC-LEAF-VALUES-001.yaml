@@ -16,7 +16,7 @@ required_evidence:
 - verdict_method: VM-IMPL-BACKEND-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_mcmc_exotic_leaf_value_parity.py::test_mcmc_rust_vs_xla_exotic_leaf_values
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {fixture_id: gamma_pw, kind: gamma_pw, source: qe}
     - {fixture_id: gamma_bspline, kind: gamma_bspline, source: qe}
@@ -29,7 +29,7 @@ required_evidence:
     - {fixture_id: twist_sphe_pgto, kind: lithium_k025.h5, source: trexio}
     - {fixture_id: twist_cart_pgto, kind: H2_pbc_ae_k025_cart.h5, source: trexio}
   - pytest_node: tests/test_rs_kernel/test_mcmc_exotic_leaf_value_parity.py::test_mcmc_exotic_leaf_value_parity_rejects_scaled_native_e_L
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {fixture_id: gamma_bspline, kind: gamma_bspline}
     - {fixture_id: twist_bspline, kind: twist_bspline}

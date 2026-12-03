@@ -48,8 +48,8 @@ use numpy::Complex64;
 use pyo3::prelude::*;
 
 use crate::atomic_orbital::{
-    compute_aos_gradlap_kernel_sphe, compute_aos_hessian_kernel_sphe,
-    compute_aos_kernel_with_policy, compute_aos_vgl_kernel, AosGtoData,
+    compute_aos_gradlap_kernel_sphe, compute_aos_hessian_kernel_sphe, compute_aos_kernel,
+    compute_aos_vgl_kernel, AosGtoData,
 };
 
 /// Periodic wrap+restore context for the complex pgto leaf (jqmc
@@ -121,19 +121,6 @@ pub fn apply_restore(a: &mut Array2<Complex64>, restore: &[Complex64]) {
     }
 }
 
-pub fn apply_restore_f32(a: &mut Array2<Complex64>, restore: &[Complex64]) {
-    let (m, n) = (a.nrows(), a.ncols());
-    for i in 0..m {
-        for e in 0..n {
-            let ar = a[[i, e]].re as f32;
-            let ai = a[[i, e]].im as f32;
-            let br = restore[e].re as f32;
-            let bi = restore[e].im as f32;
-            a[[i, e]] = Complex64::new((ar * br - ai * bi) as f64, (ar * bi + ai * br) as f64);
-        }
-    }
-}
-
 /// Complex plane-wave leaf of a pgto(+)pw composite at a twist k!=Gamma: `AO_k(r) =
 /// e^{i*gk_k*r}`, `gk = G + k` (`_gk_vectors_jnp`, twist already folded in). Unlike
 /// the real cos/sin PW, this is a pure complex exponential -- no `cell` wrap (the
@@ -148,8 +135,6 @@ pub struct ComplexPwData {
     /// real cos/sin form (imaginary part identically zero) so the complex composite reduces
     /// to jqmc's real Gamma AO block. `None` = genuine twist -> pure complex exponential.
     pub phase_is_sin: Option<Vec<f64>>,
-    /// Construction-time arithmetic policy (see `AosGtoData::precision_policy`).
-    pub(crate) precision_policy: crate::PrecisionPolicy,
 }
 
 /// PW value at phase `theta = g.r`: real cos/sin (Gamma) or complex exponential (twist).
@@ -201,25 +186,15 @@ impl ComplexPwData {
             gk,
             num_ao,
             phase_is_sin,
-            precision_policy: crate::construction_precision_policy(),
         })
     }
 }
 
 /// Complex PW values `(num_ao, N)`.
 pub fn compute_pw_complex(data: &ComplexPwData, r: &ArrayView2<f64>) -> Array2<Complex64> {
-    compute_pw_complex_with_policy(data, r, data.precision_policy.is_f32("ao_eval"))
-}
-
-pub fn compute_pw_complex_with_policy(
-    data: &ComplexPwData,
-    r: &ArrayView2<f64>,
-    f32_arithmetic: bool,
-) -> Array2<Complex64> {
     let n = r.nrows();
     let mut out = Array2::<Complex64>::zeros((data.num_ao, n));
-    let tau = std::f64::consts::TAU;
-    if !f32_arithmetic && data.phase_is_sin.is_none() {
+    if data.phase_is_sin.is_none() {
         // fp64 Bloch plane waves e^{i theta}: vectorized sin/cos over the points
         // (`sincos_pd_into`, <= 2e-15 absolute), as the real PW path's `cos_pd_into`,
         // instead of one scalar complex `exp` per (PW, point).
@@ -240,40 +215,6 @@ pub fn compute_pw_complex_with_policy(
             let mut row = out.row_mut(k);
             for e in 0..n {
                 row[e] = Complex64::new(cs[e], sn[e]);
-            }
-        }
-        return out;
-    }
-    if f32_arithmetic {
-        // `gk*r` grows with the distance from the home cell, and an f32 product
-        // loses ~|r||gk|*6e-8 rad. Form it in f64 and reduce it modulo 2 pi before
-        // the f32 cast (jqmc `AOs_plane_wave_complex_data._value_in_zone`); the fp32
-        // sin/cos is the vectorizable `fastmath::sincos_f32`
-        // (IMPL-RS-F32-AO-EVAL-SIMD-001).
-        let mut th = vec![0.0_f32; n];
-        for k in 0..data.num_ao {
-            let g = data.gk[k];
-            for e in 0..n {
-                let theta64 = g[0] * r[[e, 0]] + g[1] * r[[e, 1]] + g[2] * r[[e, 2]];
-                th[e] = (theta64 - tau * (theta64 / tau).round()) as f32;
-            }
-            let mut row = out.row_mut(k);
-            match &data.phase_is_sin {
-                None => {
-                    for e in 0..n {
-                        let (sn, cs) = crate::fastmath::sincos_f32(th[e]);
-                        row[e] = Complex64::new(cs as f64, sn as f64);
-                    }
-                }
-                Some(s) => {
-                    let shift = s[k] as f32 * std::f32::consts::FRAC_PI_2;
-                    for e in 0..n {
-                        row[e] = Complex64::new(
-                            crate::fastmath::sincos_f32(th[e] - shift).1 as f64,
-                            0.0,
-                        );
-                    }
-                }
             }
         }
         return out;
@@ -299,18 +240,13 @@ pub fn compute_pw_vgl_complex(
     let n = r.nrows();
     let mk = || Array2::<Complex64>::zeros((data.num_ao, n));
     let (mut val, mut gx, mut gy, mut gz, mut lap) = (mk(), mk(), mk(), mk(), mk());
-    let value_is_f32 = data.precision_policy.is_f32("ao_eval");
     for k in 0..data.num_ao {
         let g = data.gk[k];
         let g2 = g[0] * g[0] + g[1] * g[1] + g[2] * g[2];
         for e in 0..n {
             let theta = g[0] * r[[e, 0]] + g[1] * r[[e, 1]] + g[2] * r[[e, 2]];
             let v = pw_value(&data.phase_is_sin, k, theta);
-            val[[k, e]] = if value_is_f32 {
-                Complex64::new((v.re as f32) as f64, (v.im as f32) as f64)
-            } else {
-                v
-            };
+            val[[k, e]] = v;
             let dt = pw_dtheta(&data.phase_is_sin, k, theta, v);
             gx[[k, e]] = dt * g[0];
             gy[[k, e]] = dt * g[1];
@@ -365,38 +301,6 @@ pub fn fold_complex(
     out
 }
 
-fn fold_complex_f32(
-    data: &AosGtoData,
-    kernel: &Array2<f64>,
-    image_phase: &[Complex64],
-) -> Array2<Complex64> {
-    // Contiguous-row form of the per-element fold: the same `re += pr*v`,
-    // `im += pi*v` accumulation in kernel-AO order, hence the same bits.
-    let n = kernel.ncols();
-    let mut re = vec![0.0_f32; data.num_ao * n];
-    let mut im = vec![0.0_f32; data.num_ao * n];
-    for (kap, image_phase_kap) in image_phase[..data.num_ao_kernel].iter().enumerate() {
-        let home = data.kernel_to_home[kap];
-        let pr = image_phase_kap.re as f32;
-        let pi = image_phase_kap.im as f32;
-        let krow = kernel.row(kap);
-        let (rr, ii) = (
-            &mut re[home * n..(home + 1) * n],
-            &mut im[home * n..(home + 1) * n],
-        );
-        for e in 0..n {
-            let v = krow[e] as f32;
-            rr[e] += pr * v;
-            ii[e] += pi * v;
-        }
-    }
-    let mut out = Vec::with_capacity(data.num_ao * n);
-    for i in 0..data.num_ao * n {
-        out.push(Complex64::new(re[i] as f64, im[i] as f64));
-    }
-    Array2::from_shape_vec((data.num_ao, n), out).expect("fold shape")
-}
-
 /// Complex Bloch AO values `(num_ao, N)`. `image_phase` len `num_ao_kernel`.
 /// Evaluated at unwrapped `r` (image-tiled) -> no restore phase. Matches jqmc
 /// `AOs_*_pgto_complex_data._compute_AOs` to the dynamic-AO-cutoff tolerance.
@@ -405,32 +309,8 @@ pub fn compute_aos_complex(
     image_phase: &[Complex64],
     r: &ArrayView2<f64>,
 ) -> Array2<Complex64> {
-    compute_aos_complex_with_policy(
-        data,
-        image_phase,
-        r,
-        data.precision_policy.is_f32(data.value_zone),
-    )
-}
-
-pub fn compute_aos_complex_with_policy(
-    data: &AosGtoData,
-    image_phase: &[Complex64],
-    r: &ArrayView2<f64>,
-    f32_arithmetic: bool,
-) -> Array2<Complex64> {
-    let kernel = crate::timed!(
-        "cao.kernel",
-        compute_aos_kernel_with_policy(data, r, f32_arithmetic)
-    );
-    crate::timed!(
-        "cao.fold",
-        if f32_arithmetic {
-            fold_complex_f32(data, &kernel, image_phase)
-        } else {
-            fold_complex(data, &kernel, image_phase)
-        }
-    )
+    let kernel = crate::timed!("cao.kernel", compute_aos_kernel(data, r));
+    crate::timed!("cao.fold", fold_complex(data, &kernel, image_phase))
 }
 
 /// Complex Bloch `grad(grad^2AO)` `[dx,dy,dz]` each `(num_ao, N)`, SPHE leaf. Real sphe
@@ -499,88 +379,4 @@ pub fn compute_aos_vgl_complex(
         fold_complex(data, &gz, image_phase),
         fold_complex(data, &lap, image_phase),
     )
-}
-
-#[allow(clippy::type_complexity)]
-pub fn compute_aos_vgl_complex_with_policy(
-    data: &AosGtoData,
-    image_phase: &[Complex64],
-    r: &ArrayView2<f64>,
-    value_f32: bool,
-) -> (
-    Array2<Complex64>,
-    Array2<Complex64>,
-    Array2<Complex64>,
-    Array2<Complex64>,
-    Array2<Complex64>,
-) {
-    let (val, gx, gy, gz, lap) = compute_aos_vgl_kernel(data, r, false);
-    let v = if value_f32 {
-        let rounded = val.mapv(|x| (x as f32) as f64);
-        fold_complex_f32(data, &rounded, image_phase)
-    } else {
-        fold_complex(data, &val, image_phase)
-    };
-    (
-        v,
-        fold_complex(data, &gx, image_phase),
-        fold_complex(data, &gy, image_phase),
-        fold_complex(data, &gz, image_phase),
-        fold_complex(data, &lap, image_phase),
-    )
-}
-
-#[cfg(test)]
-mod fold_f32_tests {
-    use super::*;
-
-    #[test]
-    fn fold_complex_f32_rows_is_bitwise_per_element() {
-        // The contiguous-row fp32 Bloch fold
-        // must reproduce the per-element scatter accumulation written out below bit for bit.
-        // (Signed zeros in the kernel exercise the +0/-0 accumulation.)
-        for n_image in [1, 3, 6] {
-            let d = crate::atomic_orbital::tests::vgl_test_data_l(
-                crate::atomic_orbital::AoKind::Cart,
-                n_image,
-                9.0,
-                false,
-            );
-            let n = 4;
-            let phase: Vec<Complex64> = (0..d.num_ao_kernel)
-                .map(|k| Complex64::new(0.0, 0.37 * k as f64 - 0.5).exp())
-                .collect();
-            let kernel =
-                Array2::from_shape_fn((d.num_ao_kernel, n), |(k, e)| match (k * 3 + e) % 7 {
-                    0 => 0.0,
-                    1 => -0.0,
-                    _ => ((k * 5 + e * 11) % 17) as f64 * 0.013 - 0.1,
-                });
-            let got = fold_complex_f32(&d, &kernel, &phase);
-            let mut re = vec![0.0_f32; d.num_ao * n];
-            let mut im = vec![0.0_f32; d.num_ao * n];
-            for k in 0..d.num_ao_kernel {
-                let h = d.kernel_to_home[k];
-                for e in 0..n {
-                    let v = kernel[[k, e]] as f32;
-                    re[h * n + e] += phase[k].re as f32 * v;
-                    im[h * n + e] += phase[k].im as f32 * v;
-                }
-            }
-            for i in 0..d.num_ao {
-                for e in 0..n {
-                    assert_eq!(
-                        got[[i, e]].re.to_bits(),
-                        (re[i * n + e] as f64).to_bits(),
-                        "re n_image={n_image}"
-                    );
-                    assert_eq!(
-                        got[[i, e]].im.to_bits(),
-                        (im[i * n + e] as f64).to_bits(),
-                        "im n_image={n_image}"
-                    );
-                }
-            }
-        }
-    }
 }

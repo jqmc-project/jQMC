@@ -24,6 +24,9 @@ the test fails if native code did not run.
    the production inter-comm SUM data flow: per-twist values equal standalone Rust
    chains built with the documented per-twist seed, and the BZ values equal the
    documented weighted formula.
+5. ``run_optimize(fix_geminal_rank=2)`` on an AO AGP is refused before sampling (AGPn
+   MO optimization is refused, see issue #1425 for the analysis); the rank-2 AGPn that
+   ``to_AGPn`` makes of it, as that conversion would, samples on the native route.
 
 Verdicts are deterministic; no sampling-error band is used. Full and mixed are
 each judged within their own precision.
@@ -92,6 +95,8 @@ from jqmc._setting import (
     RTOL_PYTHON_FP64_TIGHT,
     RTOL_PYTHON_FP64_ZERO,
 )
+from jqmc.atomic_orbital import compute_overlap_matrix
+from jqmc.determinant import AGP_data, AGPn_data, to_AGPn
 from jqmc.hamiltonians import Hamiltonian_data
 from jqmc.jastrow_factor import Jastrow_data, Jastrow_one_body_data, Jastrow_two_body_data
 from jqmc.jqmc_gfmc import GFMC_n, GFMC_t
@@ -360,6 +365,83 @@ def test_run_optimize_step_rust_equals_xla(case):
     perturbed = dict(xla, q=xla["q"] + 10.0 * (atol + rtol * np.abs(xla["q"])))
     with pytest.raises(AssertionError, match="solved SR update q"):
         _assert_optimize_parity(rust, perturbed, case)
+
+
+@pytest.mark.light
+@pytest.mark.gdd_electron_configuration(mode="required", position_source="production-driver-generated")
+def test_run_optimize_fix_geminal_rank_two_agp_runs_native():
+    """The rank-2 AGPn of an AO AGP samples on the native route; ``run_optimize(fix_geminal_rank=2)`` is refused.
+
+    H2 AE cc-pVDZ with the Pade J1+J2 Jastrow and an AO AGP whose Loewdin natural
+    orbitals have the distinct occupations ``0.5**k``. ``run_optimize`` with
+    ``opt_geminal`` and ``fix_geminal_rank=2`` refuses it before sampling, since the
+    optimization of AGPn MO coefficients is refused (see issue #1425 for the
+    analysis); the optimizer run of this test would return if it is re-enabled.
+    The conversion it would make,
+    ``to_AGPn(agp, n=2)`` (issue #1205: the converted MO coefficients were an
+    F-ordered view, which the native sampler rejected), is sampled directly: the
+    sampling must reach native code, the converted MO coefficients must be C-ordered,
+    and the sampled geminal must be the rank-2 AGPn.
+    """
+    ham = _h2_ae_pade_j12()
+    aos = ham.wavefunction_data.geminal_data.orb_data_up_spin.aos_data
+    overlap = np.asarray(compute_overlap_matrix(aos))
+    eigvals, eigvecs = np.linalg.eigh(overlap)
+    lowdin = eigvecs @ np.diag(eigvals**-0.5) @ eigvecs.T
+    occupations = 0.5 ** np.arange(lowdin.shape[0])
+    # lambda = S^-1/2 diag(o) S^-1/2 has <G|G> = sum_k o_k^2: normalized to N_dn = 1.
+    occupations = occupations / np.sqrt(np.sum(occupations**2))
+    agp = AGP_data.build(
+        num_electron_up=1,
+        num_electron_dn=1,
+        orb_data_up_spin=aos,
+        orb_data_dn_spin=aos,
+        lambda_matrix=lowdin.T @ np.diag(occupations) @ lowdin,
+    )
+    ham = Hamiltonian_data(
+        structure_data=ham.structure_data,
+        coulomb_potential_data=ham.coulomb_potential_data,
+        wavefunction_data=Wavefunction_data(jastrow_data=ham.wavefunction_data.jastrow_data, geminal_data=agp),
+    )
+
+    def sampler(hamiltonian):
+        return MCMC(
+            hamiltonian_data=hamiltonian,
+            Dt=2.0,
+            mcmc_seed=_OPT_SEED,
+            num_walkers=2,
+            comput_position_deriv=False,
+            comput_log_WF_param_deriv=True,
+            comput_e_L_param_deriv=False,
+        )
+
+    with _backend(True):
+        mcmc = sampler(ham)
+        with pytest.raises(ValueError, match=r"opt_geminal is refused for an AGP_data geminal that fix_geminal_rank converts"):
+            mcmc.run_optimize(
+                num_mcmc_steps=10,
+                num_opt_steps=1,
+                num_mcmc_warmup_steps=0,
+                num_mcmc_bin_blocks=2,
+                optimizer_kwargs={"method": "sr", "delta": _OPT_DELTA, "epsilon": _OPT_EPSILON, "cg_flag": False},
+                opt_J1_param=False,
+                opt_J2_param=False,
+                opt_J3_param=False,
+                opt_geminal=True,
+                fix_geminal_rank=2,
+                dump_wavefunction=False,
+                use_device_optimizer=False,
+            )
+        assert mcmc.hamiltonian_data is ham
+        converted = ham.replace(wavefunction_data=ham.wavefunction_data.replace(geminal_data=to_AGPn(agp, n=2)))
+        with native_ctx_spy() as counts:
+            mcmc = sampler(converted)
+            mcmc.run(num_mcmc_steps=10)
+    assert_native_ran(counts, "rank-2 AGPn of an AO AGP")
+    geminal = mcmc.hamiltonian_data.wavefunction_data.geminal_data
+    assert isinstance(geminal, AGPn_data) and geminal.num_mo == 2
+    for spin, orbitals in (("up", geminal.orb_data_up_spin), ("dn", geminal.orb_data_dn_spin)):
+        assert np.asarray(orbitals.mo_coefficients).flags["C_CONTIGUOUS"], f"{spin} MO coefficients are not C-ordered"
 
 
 # --------------------------------------------------------------------------- #

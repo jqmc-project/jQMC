@@ -15,8 +15,9 @@
 # ``.cargo/config.toml``'s ``target-cpu=native`` (cargo reads config from the
 # build's working directory upward, i.e. the repo root -- NOT from the crate's
 # manifest dir, so ``jqmc/rs/.cargo/config.toml`` alone is not seen by pip
-# builds). The public distribution workflow overrides this with baseline CPU
-# code generation when building portable wheels; local builds keep native tuning.
+# builds). The public distribution workflow overrides this with a fixed CPU
+# level per platform (x86-64-v3 on x86_64) when building the published wheels;
+# local builds keep native tuning.
 requires = [
     # >= 77: PEP 639 ``license`` expression and ``license-files`` below.
     "setuptools >= 77",
@@ -276,8 +277,7 @@ markers = [
     "design_pin(name): pins a design invariant; do not delete during routine cleanups",
     "gdd_no_committed_artifact(reason): this metadata/synthetic test materializes no committed source artifact",
     "gdd_synthetic_derivative_receipts(reason): GDD contract test that calls a derivative recorder entry point with synthetic inputs on purpose; not a registered emitter (scripts/check_gdd_derivative_registry.py)",
-    "gdd_electron_configuration(mode, position_source, reason): explicit electron-fixture disposition for GDD materialization",
-    "gdd_physics_object(mode, reason): explicit runtime physics-object disposition for GDD materialization",
+    "gdd_electron_configuration(mode, position_source, reason): declared electron-configuration disposition, validated by table and rendered in the GDD ledgers",
     "gdd_finiteness_evidence(mode, reason): per-case (pytest.param) finiteness-only smoke or stability evidence",
     "gdd_runs_science: GDD contract test that executes real jqmc numerics (JAX or jqmc_rs); measured classification (scripts/gdd_static_preflight.py), deselected from the static GDD preflight and run with the numerical tests",
 ]

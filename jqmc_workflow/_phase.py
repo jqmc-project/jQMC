@@ -7,7 +7,8 @@ combination.
 
 The transition graph and action lists are consumed by *jqmc-workflow* itself
 (guard-rail enforcement via :func:`require_action`) and are available to
-higher-level tools through ``allowed_actions``.
+higher-level tools through ``allowed_actions``.  The helpers query or validate
+these tables; callers own updates to workflow objects and persisted state.
 """
 # Copyright (C) 2024- Kosuke Nakano
 # All rights reserved.
@@ -211,7 +212,11 @@ ALWAYS_ALLOWED_ACTIONS: list[str] = [
 
 
 def can_advance(current: ScientificPhase, target: ScientificPhase) -> bool:
-    """Return ``True`` if *target* is a valid successor of *current*."""
+    """Return whether the transition table contains *current* -> *target*.
+
+    This checks the phase graph only, independently of workflow status or
+    session history.  Explicit self-loops are valid transitions.
+    """
     return target in PHASE_TRANSITIONS.get(current, set())
 
 
@@ -219,11 +224,17 @@ def allowed_actions(
     phase: ScientificPhase,
     status: WorkflowStatus,
 ) -> list[str]:
-    """Return the list of actions allowed for the given *phase* / *status*.
+    """Return a new action list for *phase* and *status*.
 
-    When *status* is ``FAILED`` or ``CANCELLED`` only ``recover_*`` and
-    ``rollback_phase`` actions are kept.  When *status* is ``RUNNING``
-    configuration actions are excluded.
+    Start with the phase's actions in their table order.  For ``FAILED`` or
+    ``CANCELLED``, keep only ``recover_*`` phase actions and append
+    ``rollback_phase``.  For ``RUNNING``, remove ``configure_*`` phase actions.
+    Other statuses leave the phase actions unchanged.
+
+    Append all :data:`ALWAYS_ALLOWED_ACTIONS` after this filtering, regardless
+    of phase or status.  Duplicates are retained, so ``rollback_phase`` appears
+    twice for ``FAILED`` and ``CANCELLED``.  Modifying the returned list does
+    not change either action table.
     """
     phase_actions = list(PHASE_ALLOWED_ACTIONS.get(phase, []))
     if status in (WorkflowStatus.FAILED, WorkflowStatus.CANCELLED):
@@ -239,10 +250,11 @@ def require_action(
     phase: ScientificPhase,
     status: WorkflowStatus,
 ) -> None:
-    """Raise :class:`ValueError` if *action* is not allowed in *phase*/*status*.
+    """Validate *action* against :func:`allowed_actions` for *phase*/*status*.
 
-    Call this at the entry of every MCP-tool -> workflow-method boundary to
-    enforce the guard-rail.
+    Return ``None`` for an allowed action; otherwise raise :class:`ValueError`
+    with the phase, status and allowed list.  This validates the action name
+    only: it neither executes the action nor changes workflow state.
     """
     allowed = allowed_actions(phase, status)
     if action not in allowed:
@@ -252,7 +264,7 @@ def require_action(
 
 
 # ---------------------------------------------------------------------------
-# Phase mutation
+# Transition selection
 # ---------------------------------------------------------------------------
 
 
@@ -260,9 +272,11 @@ def advance_phase(
     current: ScientificPhase,
     target: ScientificPhase,
 ) -> ScientificPhase:
-    """Validate and return *target* as the new phase.
+    """Validate *current* -> *target* and return *target* unchanged.
 
-    Raises :class:`ValueError` if the transition is not allowed.
+    Raise :class:`ValueError` if :func:`can_advance` rejects the transition.
+    The caller is responsible for assigning or persisting the returned phase;
+    this function does not update workflow state or inspect workflow status.
     """
     if not can_advance(current, target):
         raise ValueError(
@@ -273,9 +287,14 @@ def advance_phase(
 
 
 def rollback_phase(current: ScientificPhase) -> ScientificPhase:
-    """Return the most recent predecessor of *current*.
+    """Return the last predecessor in :data:`PHASE_TRANSITIONS` key order.
 
-    Raises :class:`ValueError` if *current* has no predecessor (i.e. INIT).
+    A predecessor is any phase whose target set contains *current*, including
+    *current* itself when it has a self-loop.  Selection follows the table's
+    insertion order, independently of the session's actual phase history.
+
+    Raise :class:`ValueError` when no predecessor exists (``INIT`` in the
+    current table).  The caller owns any update to workflow state.
     """
     predecessors = [p for p, targets in PHASE_TRANSITIONS.items() if current in targets]
     if not predecessors:

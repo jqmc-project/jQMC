@@ -1,0 +1,60 @@
+id: IMPL-MPC-CUTOFF-FIRST-SHELL-001
+kind: implementation
+name: MPC cutoff must keep the first non-zero reciprocal shell
+plain_language: >-
+  mpc_cutoff keeps the reciprocal vectors with G^2/2 <= mpc_cutoff, so a positive cutoff below 0.5 * |G_min|^2, with
+  G_min the shortest non-zero reciprocal lattice vector of the cell, keeps only G = 0 exactly as a zero cutoff does and
+  gives an unconverged, plausible-looking MPC correction. build_mpc_data, with the automatic or an explicit grid, the
+  MCMC, GFMC_t and GFMC_n constructors with mpc enabled, and a CLI run with [coulomb] mpc = true for mcmc, lrdmc-bra and
+  lrdmc-tau reject such a cutoff, both just below the first shell and far below it, with a ValueError that names the
+  rejected cutoff and states the first-shell value, which equals the closed form 0.5 * (2 pi / L)^2 of the cubic test
+  cell; the CLI writes no restart checkpoint. A cutoff just above the first shell is accepted by build_mpc_data and by a
+  CLI MCMC run, which completes and writes its checkpoint. The check is host-side fp64 and identical in both precision
+  modes. A cutoff equal to the first shell is accepted and keeps it: on a non-round orthorhombic and a
+  skewed cell, where a one-ulp difference between the validator's first shell and the FFT grid's |G|^2 once left only
+  G = 0, build_mpc_data with the automatic or an explicit grid builds at the first-shell value (the closed form
+  0.5 * (2 pi / max_d |a_d|)^2, or an exhaustive enumeration of the skewed reciprocal lattice) and at the minimum the
+  rejection of a just-below cutoff states the same V_LR table and V_const as just above the first shell and below the
+  second.
+verdict_methods: [VM-ERROR-DISPOSITION-001, VM-IMPL-REVIEWED-CONTRACT-001]
+required_evidence:
+- verdict_method: VM-ERROR-DISPOSITION-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_mpc_cutoff_validation.py::test_build_mpc_data_rejects_cutoff_below_first_reciprocal_shell
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {cutoff_case: just_below, grid_kind: auto}
+    - {cutoff_case: just_below, grid_kind: explicit}
+    - {cutoff_case: tiny, grid_kind: auto}
+    - {cutoff_case: tiny, grid_kind: explicit}
+  - pytest_node: tests/test_jqmc_kernel/test_mpc_cutoff_validation.py::test_mpc_samplers_reject_cutoff_below_first_reciprocal_shell
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {driver: mcmc}
+    - {driver: gfmc_t}
+    - {driver: gfmc_n}
+  - pytest_node: tests/test_jqmc_kernel/test_mpc_cutoff_validation.py::test_cli_rejects_mpc_cutoff_below_first_reciprocal_shell
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {job_type: mcmc}
+    - {job_type: lrdmc-bra}
+    - {job_type: lrdmc-tau}
+- verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_mpc_cutoff_validation.py::test_build_mpc_data_accepts_cutoff_just_above_first_reciprocal_shell
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]
+  - pytest_node: tests/test_jqmc_kernel/test_mpc_cutoff_validation.py::test_cli_accepts_mpc_cutoff_just_above_first_reciprocal_shell
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]
+  - pytest_node: tests/test_jqmc_kernel/test_mpc_cutoff_validation.py::test_build_mpc_data_keeps_first_reciprocal_shell_at_cutoff_equal_to_it
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {cutoff_case: at_shell, cell_kind: orthorhombic, grid_kind: auto}
+    - {cutoff_case: at_shell, cell_kind: orthorhombic, grid_kind: explicit}
+    - {cutoff_case: at_shell, cell_kind: skewed, grid_kind: auto}
+    - {cutoff_case: at_shell, cell_kind: skewed, grid_kind: explicit}
+    - {cutoff_case: stated_minimum, cell_kind: orthorhombic, grid_kind: auto}
+    - {cutoff_case: stated_minimum, cell_kind: orthorhombic, grid_kind: explicit}
+    - {cutoff_case: stated_minimum, cell_kind: skewed, grid_kind: auto}
+    - {cutoff_case: stated_minimum, cell_kind: skewed, grid_kind: explicit}

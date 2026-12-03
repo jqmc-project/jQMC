@@ -314,7 +314,7 @@ value. Server and job identifiers are illustrative.)
 ### Re-analysis by hand
 
 ```bash
-jqmc-tool vmc analyze-output 02_vmc/output_vmc-*_1_*.out 02_vmc/output_vmc-*_2_*.out
+jqmc-tool vmc analyze-output 02_vmc/jqmc_output.jsonl
 jqmc-tool mcmc compute-energy 03_mcmc/restart.h5 -w 30 -b 10
 jqmc-tool mcmc compute-force 03_mcmc/restart.h5 -w 30 -b 10
 jqmc-tool lrdmc compute-energy 04_lrdmc/restart.h5 -w 30 -b 10 -c 20
@@ -322,7 +322,8 @@ jqmc-tool lrdmc compute-force 04_lrdmc/restart.h5 -w 30 -b 10 -c 20
 ```
 
 The `-w/-b/-c` values match the warmup, bin and weight-collection settings in
-`run_pipelines.py`. VMC optimization (both production runs, abridged):
+`run_pipelines.py`. VMC optimization (both production runs, which
+`jqmc_output.jsonl` holds as two runs; abridged):
 
 ```text
 ------------------------------------------------------

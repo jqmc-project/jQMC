@@ -1,4 +1,4 @@
-"""Basis derivatives of a finite wavefunction at an exactly zero coefficient."""
+"""Basis derivatives of a finite wavefunction at an exactly zero coefficient of a contracted shell."""
 
 # Copyright (C) 2024- Kosuke Nakano
 # All rights reserved.
@@ -72,7 +72,25 @@ def _active_config(ham):
     return ru, rd
 
 
-def _check_derivatives(observable, radial, xla, rust):
+def _zeroed(orb):
+    """``(radial, p)``: primitive ``p`` of the first contracted shell set to exactly zero, or ``None``.
+
+    The contraction keeps a nonzero norm, so the AO stays defined (unit norm). A
+    leaf with one-primitive shells only has no such coefficient; there the
+    all-zero contraction is refused instead.
+    """
+    radial = _aos(orb).radial
+    shells = radial.contracted_shells()
+    if not shells:
+        zero = _aos(orb).replace(radial=radial.replace(coefficients=jnp.asarray(radial.coefficients).at[0].set(0)))
+        with pytest.raises(ValueError, match="nonzero, finite norm"):
+            zero.sanity_check()
+        return None
+    p = int(shells[0][1][0])
+    return radial.replace(coefficients=jnp.asarray(radial.coefficients).at[p].set(0)), p
+
+
+def _check_derivatives(observable, radial, xla, rust, p):
     # AD of the forward observable with the same finite image list and precision.
     # Other live coefficients serve as nonzero controls.
     reference = jax.grad(observable)(radial)
@@ -84,10 +102,11 @@ def _check_derivatives(observable, radial, xla, rust):
         ("ao_eval", "det_eval", "mo_grad", "mo_lap", "det_grad_lap", "jastrow_grad_lap", "wf_kinetic"),
         level="medium",
     )
+    others = np.delete(np.asarray(reference.coefficients), p)
     assert np.isfinite(observable(radial))
-    assert abs(reference.coefficients[0]) > atol
-    assert np.any(np.abs(reference.coefficients[1:]) > atol)
-    assert reference.exponents[0] == 0
+    assert abs(reference.coefficients[p]) > atol
+    assert np.any(np.abs(others) > atol)
+    assert reference.exponents[p] == 0
     np.testing.assert_allclose(comparison_actual, comparison_reference, atol=atol, rtol=rtol)
 
 
@@ -101,8 +120,10 @@ def test_zero_geminal_coefficient(pattern, quantity):
     wf = ham.wavefunction_data
     gd = wf.geminal_data
     orb = gd.orb_data_up_spin
-    radial = _aos(orb).radial
-    radial = radial.replace(coefficients=jnp.asarray(radial.coefficients).at[0].set(0))
+    zeroed = _zeroed(orb)
+    if zeroed is None:
+        return
+    radial, p = zeroed
 
     def geminal(p):
         return gd.replace(orb_data_up_spin=_with_radial(orb, p))
@@ -125,7 +146,7 @@ def test_zero_geminal_coefficient(pattern, quantity):
         xla = grad_T_wrt_basis(actual_gd, jd, ru, rd)[0]
         native = jqmc_rs.grad_eL_wrt_radial_complex if pattern.startswith("twist") else jqmc_rs.grad_eL_wrt_radial
         rust = native(actual_gd, ru, rd, jd)["orb_data_up_spin"]
-    _check_derivatives(observable, radial, xla, rust)
+    _check_derivatives(observable, radial, xla, rust, p)
 
 
 @pytest.mark.light
@@ -145,8 +166,10 @@ def test_zero_j3_coefficient(pattern, quantity):
         matrix = np.column_stack((0.3 * np.eye(size), np.full(size, 0.2)))
         j3 = Jastrow_three_body_data(orb_data=orb, j_matrix=matrix)
     orb = j3.orb_data
-    radial = _aos(orb).radial
-    radial = radial.replace(coefficients=jnp.asarray(radial.coefficients).at[0].set(0))
+    zeroed = _zeroed(orb)
+    if zeroed is None:
+        return
+    radial, p = zeroed
 
     def jastrow(p):
         return jd.replace(jastrow_three_body_data=j3.replace(orb_data=_with_radial(orb, p)))
@@ -166,4 +189,4 @@ def test_zero_j3_coefficient(pattern, quantity):
 
         xla = grad_T_wrt_J3_basis(wf.geminal_data, actual_jd, ru, rd)
         rust = jqmc_rs.grad_eL_wrt_jastrow_3b_radial_complex(wf.geminal_data, actual_jd, ru, rd)
-    _check_derivatives(observable, radial, xla, rust)
+    _check_derivatives(observable, radial, xla, rust, p)

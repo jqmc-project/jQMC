@@ -15,7 +15,6 @@ Submodules
 .. toctree::
    :maxdepth: 4
 
-   jqmc_workflow.forces_parser
    jqmc_workflow.launcher
    jqmc_workflow.lrdmc_ext_workflow
    jqmc_workflow.lrdmc_workflow

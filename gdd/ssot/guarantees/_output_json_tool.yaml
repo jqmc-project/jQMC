@@ -1,0 +1,15 @@
+schema_version: 1
+document:
+  id: jqmc._output_json_tool
+  version: 1
+  lifecycle: cutover
+  title: Machine-readable jqmc-tool output guarantees
+  purpose: Which test guarantees what, by which verdict method, for the records jqmc-tool appends to jqmc_tool_output.jsonl.
+symbol_contract:
+  status: governed
+  default_guarantee_refs:
+  - IMPL-OUTPUT-JSON-TOOL-001
+  overrides: {}
+  critical_private_symbols: []
+guarantees:
+  layout: one-file-per-guarantee

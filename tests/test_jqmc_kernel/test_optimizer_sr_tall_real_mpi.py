@@ -41,9 +41,9 @@ from mpi4py import MPI
 from jqmc._precision import get_tolerance_xla_rust_consistency
 from jqmc._setting import (
     ATOL_BIT_EXACT,
-    ATOL_C9_GAMMA_SR_UPDATE,
+    ATOL_GAMMA_SR_UPDATE,
     ATOL_PYTHON_FP64_LOOSE,
-    RTOL_C9_GAMMA_SR_UPDATE,
+    RTOL_GAMMA_SR_UPDATE,
     RTOL_PYTHON_FP64_LOOSE,
 )
 from jqmc.jqmc_optimizer import (
@@ -114,7 +114,7 @@ def test_two_rank_sharded_tall_chunk_cg_matches_global_dense_oracle():
         actual,
         expected,
         atol=ATOL_PYTHON_FP64_LOOSE,
-        rtol=RTOL_C9_GAMMA_SR_UPDATE,
+        rtol=RTOL_GAMMA_SR_UPDATE,
     )
     assert residual <= ATOL_PYTHON_FP64_LOOSE
 
@@ -233,8 +233,8 @@ def test_unequal_count_two_rank_cpu_and_device_match_valid_dense_oracle():
         np.testing.assert_allclose(
             actual,
             expected,
-            rtol=RTOL_C9_GAMMA_SR_UPDATE,
-            atol=ATOL_C9_GAMMA_SR_UPDATE,
+            rtol=RTOL_GAMMA_SR_UPDATE,
+            atol=ATOL_GAMMA_SR_UPDATE,
         )
 
 
@@ -266,8 +266,8 @@ def test_unequal_count_full_target_uses_valid_gather_and_nonpersistent_dual():
         np.testing.assert_allclose(
             actual.q,
             expected.q,
-            rtol=RTOL_C9_GAMMA_SR_UPDATE,
-            atol=ATOL_C9_GAMMA_SR_UPDATE,
+            rtol=RTOL_GAMMA_SR_UPDATE,
+            atol=ATOL_GAMMA_SR_UPDATE,
         )
 
 
@@ -311,6 +311,10 @@ def test_coordinate_force_jackknife_uses_distributed_allreduce_moments():
     np.testing.assert_allclose(actual_std, np.sqrt(expected_variance), atol=ATOL_BIT_EXACT, rtol=RTOL_PYTHON_FP64_LOOSE)
 
 
+@pytest.mark.skip_mixed_precision(
+    reason="the Rust route computes in fp64 only; mixed precision on it is refused",
+    alternative_guarantee_ref="IMPL-DRVH-RUST-ROUTE-MIXED-REFUSAL-001",
+)
 @pytest.mark.parametrize("case", ["j2-j3-sd-real-source", "complex-tied-lambda-stiefel"])
 def test_rust_coordinate_force_jackknife_matches_device_twin_on_two_ranks(monkeypatch, case):
     """Rust host jackknife (Python MPI reductions) equals the device twin on two ranks with unequal bin counts."""
@@ -366,26 +370,26 @@ def test_production_device_batch_matches_two_rank_cpu_reference_through_reduced_
     np.testing.assert_allclose(
         device.coordinate_force,
         cpu.coordinate_force,
-        rtol=RTOL_C9_GAMMA_SR_UPDATE,
-        atol=ATOL_C9_GAMMA_SR_UPDATE,
+        rtol=RTOL_GAMMA_SR_UPDATE,
+        atol=ATOL_GAMMA_SR_UPDATE,
     )
     np.testing.assert_allclose(
         device.coordinate_force_std,
         cpu.coordinate_force_std,
-        rtol=RTOL_C9_GAMMA_SR_UPDATE,
-        atol=ATOL_C9_GAMMA_SR_UPDATE,
+        rtol=RTOL_GAMMA_SR_UPDATE,
+        atol=ATOL_GAMMA_SR_UPDATE,
     )
     np.testing.assert_allclose(
         device.sr_q,
         cpu.sr_q,
-        rtol=RTOL_C9_GAMMA_SR_UPDATE,
-        atol=ATOL_C9_GAMMA_SR_UPDATE,
+        rtol=RTOL_GAMMA_SR_UPDATE,
+        atol=ATOL_GAMMA_SR_UPDATE,
     )
     np.testing.assert_allclose(
         device.q,
         cpu.q,
-        rtol=RTOL_C9_GAMMA_SR_UPDATE,
-        atol=ATOL_C9_GAMMA_SR_UPDATE,
+        rtol=RTOL_GAMMA_SR_UPDATE,
+        atol=ATOL_GAMMA_SR_UPDATE,
     )
 
 

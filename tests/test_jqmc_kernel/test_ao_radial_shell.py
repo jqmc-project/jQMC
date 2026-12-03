@@ -72,12 +72,14 @@ class TestAORadialShell:
     @pytest.mark.light
     @pytest.mark.parametrize("trexio_file", ["N_ae_ccpvdz_cart.h5", "water_ccecp_ccpvqz.h5", "H2_ae_ccpvdz_cart.h5"])
     def test_expand_round_trips_byte_identical(self, trexio_file: str):
-        """expand(from_aos_data(aos)) reproduces the per-AO exponents/coefficients exactly."""
+        """expand(from_aos_data(aos)) reproduces the per-AO exponents/stored coefficients exactly."""
         aos = _load_aos(trexio_file)
         radial, ao_prim_to_shell_prim = AO_radial_shell_data.from_aos_data(aos)
         exp_full, coef_full = expand_radial_to_ao_prims(radial, ao_prim_to_shell_prim)
         np.testing.assert_array_equal(np.asarray(exp_full), np.asarray(aos.exponents, dtype=np.float64))
-        np.testing.assert_array_equal(np.asarray(coef_full), np.asarray(aos.coefficients, dtype=np.float64))
+        # ``coefficients`` reports the evaluated (unit-norm) contraction; the
+        # radial leaf stores, and expands back to, the stored one.
+        np.testing.assert_array_equal(np.asarray(coef_full), np.asarray(aos._stored_coefficients, dtype=np.float64))
 
     @pytest.mark.light
     @pytest.mark.parametrize("trexio_file", ["N_ae_ccpvdz_cart.h5", "water_ccecp_ccpvqz.h5"])

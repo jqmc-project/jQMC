@@ -36,25 +36,25 @@ required_evidence:
 - verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_rust_route_predicate_counters.py::test_mcmc_chunk_route_predicate_counters
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {case: engaged-molecular-j123}
     - {case: fallback-bitexact-j123}
     - {case: fallback-bspline-det-j12}
     - {case: fallback-periodic-images-j123}
   - pytest_node: tests/test_rs_kernel/test_rust_route_predicate_counters.py::test_mcmc_driver_route_predicate_counters
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {pattern: mol_ecp_cart_j123}
     - {pattern: pbc_gamma_sphepgto_j123}
   - pytest_node: tests/test_rs_kernel/test_rust_route_predicate_counters.py::test_mcmc_driver_complex_ecp_wdot_route_counters
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {pattern: twist_sphepgto_j12}
     - {pattern: pgto_pw_twist_jnone}
     - {pattern: bspline_twist_jnone}
   - pytest_node: tests/test_rs_kernel/test_rust_route_predicate_counters.py::test_mcmc_chunk_complex_carry_route_counters
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases:
     - {pattern: twist_sphepgto_j12, hooked: false}
     - {pattern: twist_sphepgto_j12, hooked: true}

@@ -1,0 +1,13 @@
+id: IMPL-TOOL-AVERAGE-WF-CONTRACTION-NORM-001
+kind: implementation
+name: Averaged contractions keep unit norm
+plain_language: >-
+  vmc average-wf of steps whose contracted shell differs in direction writes the unit-norm direction of the mean
+  contraction.
+verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001]
+required_evidence:
+- verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
+  nodes:
+  - pytest_node: tests/test_jqmc_kernel/test_ao_unit_norm.py::test_average_wf_keeps_the_mean_contraction_at_unit_norm
+    required_precision_modes: [full, mixed]
+    required_parameter_cases: [{}]

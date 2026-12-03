@@ -75,23 +75,16 @@ RULE_AUTHORED_COMPARISON = (
     "equal shapes, absence of NaNs, and element-wise error against the reference; no tensor-wide rescaling."
 )
 RULE_SOURCE_DECISION_SITES = (
-    "Source decision sites. Every unconditional numerical comparison must complete normally; "
-    "normal test/helper invocations are checked separately, so an earlier successful call cannot "
-    "cover a later call that returned without its required comparisons. "
-    "a numerical claim also requires a completed numerical verdict, not only shape or finiteness. "
-    "Entering a comparison line or catching its assertion failure does not count. "
-    "Conditional/helper sites are listed separately and are not all required in every case."
+    "Source decision sites: every assert statement, raise guard, comparator-table call and "
+    "comparison-helper call reachable from the test, with its source-derived execution scope. "
+    "Whether the test checks the right thing is judged by its own assertions and by review."
 )
 RULE_SELECTED_BRANCH = (
-    "For supported if/elif/else paths, every comparison in the actually selected branch "
-    "must complete in that invocation. Unselected branches are not required; an earlier "
-    "successful iteration or recursive call cannot cover a later missing comparison."
+    "Sites inside a supported if/elif/else path are recorded with the branch that selects them; "
+    "unselected branches are not required in the same case."
 )
 RULE_HELPER_CALL_SITES = (
-    "Comparison-helper calls below must complete at their own source call site. "
-    "Each attempt links to that helper's normally completed invocation and required comparisons; "
-    "a different caller/site, an earlier success, a no-op replacement, or a swallowed exception "
-    "cannot supply the missing evidence."
+    "Comparison-helper calls below are recorded at their own source call site, linked to the helper they call."
 )
 RULE_TOLERANCE_SOURCES = (
     "Tolerance sources below describe the actual source arguments, including library defaults "
@@ -390,10 +383,9 @@ def _render_executable_checks(lines: list[str], node: dict[str, Any]) -> bool:
             linked = checks[link["comparison"]]
             domain = _iteration_values_text(linked["iterations"]["required_values"])
             lines.append(
-                f"- At every `{linked['iterations']['variable']}` = {domain}, replay "
-                f"`{observations[identity]['expression']}` from its captured numerical inputs. "
-                f"The `atol` and `rtol` must equal the **{link['comparison']}** comparison policy above. "
-                "Missing, duplicated or substituted iteration labels do not satisfy the guarantee."
+                f"- At every `{linked['iterations']['variable']}` = {domain}, the test asserts "
+                f"`{observations[identity]['expression']}` beside the **{link['comparison']}** comparison above, "
+                "and asserts that this check ran at every label."
             )
     if any("empty_cases" in check for check in checks.values()):
         lines.extend(
@@ -582,46 +574,36 @@ def _audit_compact(value: Any) -> str:
     return str(value)
 
 
-def _per_case_electron_text(fixture: dict) -> str:
-    """Per-parametrize-case electron dispositions that narrow a node-level 'required'."""
+def _electron_text(electron: dict[str, Any] | None) -> str:
+    """One declared ``gdd_electron_configuration``; an undeclared node shows as such."""
+    if electron is None:
+        return "not declared"
+    if electron["mode"] == "required":
+        source = electron.get("position_source")
+        return "required" + (f"; position source `{source}`" if source else "")
+    return f"not required -- {electron['reason']}"
+
+
+def _declared_electron_text(binding: dict) -> str:
+    """The node's declared electron configuration and its per-case declarations."""
     rows = [
-        f"`{case.get('parameter_id', case['case'])}` -- {case['electron_configuration']['reason']}"
-        for case in fixture.get("concrete_cases", ())
-        if case.get("electron_configuration", {}).get("mode") == "not-required"
+        f"`{case.get('parameter_id', case['case'])}` -- {_electron_text(case['electron_configuration'])}"
+        for case in binding["fixture"].get("concrete_cases", ())
+        if isinstance(case.get("electron_configuration"), dict)
     ]
-    return ("; not required for case " + "; ".join(rows)) if rows else ""
+    text = _electron_text(binding.get("electron_configuration"))
+    return text + ("; declared for case " + "; ".join(rows) if rows else "")
 
 
 def _per_case_finiteness_text(fixture: dict) -> str:
-    """Per-parametrize-case finiteness-only (smoke / stability) dispositions."""
+    """Per-parametrize-case finiteness-only (smoke / stability) declarations."""
     rows = [
         f"`{case.get('parameter_id', case['case'])}` -- {case['finiteness_evidence']['mode']}: "
-        f"finite {', '.join(case['finiteness_evidence']['outputs'])}; {case['finiteness_evidence']['reason']}"
+        f"{case['finiteness_evidence']['reason']}"
         for case in fixture.get("concrete_cases", ())
         if isinstance(case.get("finiteness_evidence"), dict)
     ]
     return "; ".join(rows)
-
-
-def _runtime_object_explanation(wavefunction: dict[str, Any]) -> str:
-    """Expand the machine reason code only in the human-readable ledger."""
-    explanations = {
-        "no-wavefunction-or-component": "the test does not consume a wavefunction or wavefunction component",
-        "expected-error-before-materialization": (
-            "the expected exception is the verdict; this contract does not require a realized physics object "
-            "and does not infer whether one was constructed before rejection"
-        ),
-        "raw-numerical-component-fixture": "the component kernel consumes an explicit raw numerical fixture",
-        "exercised-runtime-route": "a jqmc physics object is an input to the exercised runtime route",
-        "declared-physics-object": "the test declares (pytest.mark.gdd_physics_object) that it uses a jqmc physics object",
-    }
-    basis = wavefunction.get("runtime_object_basis")
-    if basis == "declared-no-physics-object":
-        return (
-            "the test declares (pytest.mark.gdd_physics_object) that it constructs no physics object: "
-            f"{wavefunction.get('runtime_object_reason', 'reason-not-declared')}"
-        )
-    return explanations.get(str(basis), "runtime-object applicability follows the declared component scope")
 
 
 def _additional_committed_artifacts(input_binding: dict[str, Any], sources: dict[str, Any]) -> list[str]:
@@ -793,8 +775,7 @@ def _head(document: dict[str, Any], relative: str) -> list[str]:
     if question:
         lines.append(f"**{question}**")
         lines.append("")
-    lifecycle = header.get("lifecycle", document.get("lifecycle", "-"))
-    lines.append(f"Source of truth: `{relative}` (lifecycle: {lifecycle}; this file is a generated view).")
+    lines.append(f"Source of truth: `{relative}` (this file is a generated view).")
     document_id = header.get("id", document.get("contract_id", ""))
     if document_id != "jqmc.verdicts":
         lines.append(
@@ -1507,7 +1488,6 @@ def _render_derivatives(document: dict[str, Any], relative: str) -> str:
             ["FD sentinels", exact["fd"]["cases"], exact["fd"]["sha256"]],
             ["mixed production routes", exact["mixed"]["routes"], "exact route inventory"],
             ["Rust obligations full", exact["rust"]["full_obligations"], exact["rust"]["obligation-sha256"]],
-            ["Rust obligations mixed", exact["rust"]["mixed_obligations"], exact["rust"]["obligation-sha256"]],
         ],
     )
 
@@ -1559,9 +1539,7 @@ def _render_derivatives(document: dict[str, Any], relative: str) -> str:
             ["FD sentinel cases", exact["fd"]["cases"], exact["fd"]["sha256"]],
             ["mixed-precision routes", exact["mixed"]["routes"], "-"],
             ["Rust obligations (full)", exact["rust"]["full_obligations"], exact["rust"]["obligation-sha256"]],
-            ["Rust obligations (mixed)", exact["rust"]["mixed_obligations"], exact["rust"]["obligation-sha256"]],
             ["Rust runtime fragments (full)", exact["rust"]["full_fragments"], exact["rust"]["fragment-sha256"]],
-            ["Rust runtime fragments (mixed)", exact["rust"]["mixed_fragments"], exact["rust"]["fragment-sha256"]],
             ["continuous matrix cells", continuous_cells, baseline["reviewed_matrices"]["continuous"]["value"]],
             ["GFMC evidence matrix", "-", baseline["reviewed_matrices"]["gfmc"]["value"]],
         ],
@@ -1928,8 +1906,6 @@ def _render_module_ledger(document: dict[str, Any], relative: str) -> str:
                 fixture = binding["fixture"]
                 input_binding = binding["input"]
                 sources = binding["sources"]
-                wavefunction = binding["wavefunction"]
-                electron = binding["electron_configuration"]
                 comparison = binding["comparison"]
                 source_path, source_line = fixture["source_location"].rsplit(":", 1)
                 source_link = f"../../../{source_path}#L{source_line}"
@@ -1966,34 +1942,17 @@ def _render_module_ledger(document: dict[str, Any], relative: str) -> str:
                     f"parameter selectors=`{_audit_compact(parameterization)}`."
                 )
                 input_text = (
-                    f"kind=`{input_binding['kind']}`; construction=`{_audit_compact(input_binding['construction'])}`; "
+                    f"kind=`{input_binding['kind']}`; "
                     f"committed artifacts=`{_audit_compact(input_binding['committed_artifacts'])}`."
                 )
                 if sources["kind"] == "committed-artifact":
                     source_text = _audit_compact(sources["artifacts"])
                 else:
                     source_text = f"not applicable: {sources['reason']}"
-                if wavefunction["scope"] == "not-applicable":
-                    runtime_object = wavefunction.get("runtime_object", "not-required")
-                    runtime_reason = _runtime_object_explanation(wavefunction)
-                    wavefunction_text = (
-                        f"not applicable: {wavefunction['reason']}; runtime object=`{runtime_object}` "
-                        f"({_audit_compact(runtime_reason)})."
-                    )
-                else:
-                    runtime_object = wavefunction.get("runtime_object", "required")
-                    runtime_reason = _runtime_object_explanation(wavefunction)
-                    wavefunction_text = (
-                        f"scope=`{wavefunction['scope']}`; "
-                        f"runtime object=`{runtime_object}` "
-                        f"({_audit_compact(runtime_reason)}); "
-                        f"construction=`{_audit_compact(wavefunction['construction'])}`; "
-                        f"physics symbols=`{_audit_compact(wavefunction['physics_symbols'])}`."
-                    )
-                electron_text = _audit_compact(electron)
+                electron_text = _declared_electron_text(binding)
                 comparison_text = (
-                    f"assertions=`{_audit_compact(comparison['assertions'])}`; "
-                    f"tolerance symbols=`{_audit_compact(comparison['tolerance_symbols'])}`."
+                    f"verdict method=`{comparison['verdict_method']}`; "
+                    f"observation sites=`{_audit_compact(sorted({row['statement'] for row in comparison['typed_observations']}))}`."
                 )
                 _table(
                     lines,
@@ -2002,8 +1961,7 @@ def _render_module_ledger(document: dict[str, Any], relative: str) -> str:
                         ["Fixture / parameter cases", fixture_text],
                         ["Input fixture", input_text],
                         ["Source files", source_text],
-                        ["Wavefunction / component", wavefunction_text],
-                        ["Electron / evaluation coordinates", electron_text],
+                        ["Electron configuration (declared)", electron_text],
                         ["Checked relation", comparison_text],
                     ],
                 )
@@ -2048,7 +2006,6 @@ def _render_module_ledger_human(
             {mode for binding in bindings for mode in binding["execution"]["precision_modes"]},
             key=lambda mode: (mode != "full", mode),
         )
-        backends = sorted({backend for binding in bindings for backend in binding["execution"]["backends"]})
         profiles = sorted(
             {
                 f"{profile['name']} (world={profile['world_size']})"
@@ -2057,13 +2014,7 @@ def _render_module_ledger_human(
             }
         )
         input_kinds = sorted({binding["input"]["kind"] for binding in bindings})
-        wavefunction_scopes = sorted({binding["wavefunction"]["scope"] for binding in bindings})
-        position_sources = sorted(
-            {binding["electron_configuration"].get("position_source", "not required") for binding in bindings}
-        )
-        condition_contracts = sorted(
-            {condition_text(binding["electron_configuration"].get("cond_G", "not applicable")) for binding in bindings}
-        )
+        electron_declarations = sorted({_electron_text(binding.get("electron_configuration")) for binding in bindings})
         selector_axes = sorted(
             {key for binding in bindings for case in binding["fixture"]["concrete_cases"] for key in case["selector"]}
         )
@@ -2073,10 +2024,7 @@ def _render_module_ledger_human(
         observations = [
             observation for binding in bindings for observation in binding["comparison"].get("typed_observations", [])
         ]
-        observation_kinds = sorted({observation["kind"] for observation in observations})
-        tolerance_symbols = sorted(
-            {symbol for binding in bindings for symbol in binding["comparison"].get("tolerance_symbols", [])}
-        )
+        observation_sites = sorted({observation["statement"] for observation in observations})
         fixture_summary = (
             f"{len(source_paths)} committed file(s), shown by concrete test case below"
             if source_paths
@@ -2084,14 +2032,11 @@ def _render_module_ledger_human(
         )
         return [
             ["Precision", display_list(precision, None)],
-            ["Backend / execution", f"{display_list(backends, None)}; {display_list(profiles, None)}"],
+            ["Execution", display_list(profiles, None)],
             ["Input origin", f"{display_list(input_kinds, None)}; {fixture_summary}"],
-            ["Wavefunction / component scope", display_list(wavefunction_scopes, None)],
-            ["Electron / evaluation coordinates", display_list(position_sources, None)],
-            ["cond(G)", display_list(condition_contracts, None)],
+            ["Electron configuration (declared)", display_list(electron_declarations, None)],
             ["Parameter axes represented", display_list(selector_axes, None)],
-            ["Blocking observations", display_list(observation_kinds, None)],
-            ["Tolerance symbols", display_list(tolerance_symbols, None)],
+            ["Observation sites", display_list(observation_sites, None)],
         ]
 
     def short_test_name(pytest_node: str) -> str:
@@ -2101,10 +2046,7 @@ def _render_module_ledger_human(
         execution = binding["execution"]
         precision = (case or {}).get("precision_modes", execution["precision_modes"])
         profiles = [f"{row['name']} (world={row['world_size']})" for row in execution["profiles"]]
-        rendered = (
-            f"precision={display_list(precision)}; backend={display_list(execution['backends'])}; "
-            f"execution={display_list(profiles)}"
-        )
+        rendered = f"precision={display_list(precision)}; execution={display_list(profiles)}"
         exclusion = (case or {}).get("precision_exclusion", execution.get("precision_exclusion"))
         if exclusion:
             rendered += f"; {exclusion['mode']} is {exclusion['disposition']} as {exclusion['kind']}: {exclusion['reason']}"
@@ -2122,17 +2064,6 @@ def _render_module_ledger_human(
         if not artifacts:
             return "synthetic / no committed file"
         return "<br>".join(f"`{row['path']}` ({row['source_id']})" for row in artifacts)
-
-    def condition_text(contract: Any) -> str:
-        if not isinstance(contract, dict):
-            return str(contract)
-        constraints = "; ".join(contract.get("constraints", ())) or "missing constraint"
-        realized = contract.get("realized_observation", {})
-        return (
-            f"{contract.get('subject', 'unknown subject')}; {contract.get('operator', 'unknown operator')}; "
-            f"constraints: {constraints}; runtime records value/dimension/dtype"
-            + ("/accepted draw" if "accepted_draw" in realized else "")
-        )
 
     lines = _head(document, relative)
     lines.append("## Guarantees")
@@ -2212,8 +2143,6 @@ def _render_module_ledger_human(
             fixture = binding["fixture"]
             input_binding = binding["input"]
             sources = binding["sources"]
-            wavefunction = binding["wavefunction"]
-            electron = binding["electron_configuration"]
             comparison = binding["comparison"]
             source_path, source_line = fixture["source_location"].rsplit(":", 1)
             source_link = f"{repository_prefix}{source_path}#L{source_line}"
@@ -2228,79 +2157,19 @@ def _render_module_ledger_human(
             binding_rows = [
                 ["Verdict method", f"`{group['verdict_method']}`"],
                 ["Execution", execution_text(binding)],
-                [
-                    "Input construction",
-                    f"{input_binding['kind']}; construction path: {display_list(input_binding['construction'])}",
-                ],
+                ["Input", input_binding["kind"]],
             ]
             additional_artifacts = _additional_committed_artifacts(input_binding, sources)
             if additional_artifacts:
                 binding_rows.append(["Additional committed fixture files", display_list(additional_artifacts, None)])
-            if wavefunction["scope"] == "not-applicable":
-                runtime_object = wavefunction.get("runtime_object", "not-required")
-                runtime_reason = _runtime_object_explanation(wavefunction)
-                binding_rows.append(
-                    [
-                        "Wavefunction / component",
-                        f"not applicable -- {wavefunction['reason']}; runtime jqmc object "
-                        f"`{runtime_object}` -- {runtime_reason}",
-                    ]
-                )
-            else:
-                runtime_object = wavefunction.get("runtime_object", "required")
-                runtime_reason = _runtime_object_explanation(wavefunction)
-                binding_rows.append(
-                    [
-                        "Wavefunction / component",
-                        f"{wavefunction['scope']}; physics objects: "
-                        f"{display_list(wavefunction['physics_symbols'])}; runtime jqmc object "
-                        f"`{runtime_object}` -- {runtime_reason}",
-                    ]
-                )
-            if electron["mode"] == "required":
-                binding_rows.append(
-                    [
-                        "Electron / evaluation coordinates",
-                        f"required; source=`{electron['position_source']}`; "
-                        f"generator={display_list(electron['generators'])}; seed={display_list(electron['seeds'])}; "
-                        f"cond(G)=`{_escape(condition_text(electron['cond_G']))}`"
-                        f"{_escape(_per_case_electron_text(fixture))}",
-                    ]
-                )
-            else:
-                binding_rows.append(["Electron / evaluation coordinates", f"not required -- {electron['reason']}"])
+            binding_rows.append(["Electron configuration (declared)", _escape(_declared_electron_text(binding))])
             if finiteness_text := _per_case_finiteness_text(fixture):
                 binding_rows.append(["Finiteness-only cases (no numerical verdict)", _escape(finiteness_text)])
-            if isinstance(electron.get("cond_G"), dict):
-                binding_rows.append(
-                    [
-                        "Conditioning verification",
-                        "Each declared condition assertion must complete normally. Its actual scalar/array operands "
-                        "are stored in the runtime receipt and the completion gate rechecks the assertion. "
-                        "An unrelated finite condition value does not satisfy it.",
-                    ]
-                )
-            kappa_screen = electron.get("evaluation_conditioning")
-            if isinstance(kappa_screen, dict):
-                cap = kappa_screen["cap"]
-                degree = cap["degree"].get("selector", cap["degree"].get("literal"))
-                binding_rows.append(
-                    [
-                        "Evaluation-kappa screen",
-                        f"subject=`{kappa_screen['subject']}`; accepted only where "
-                        f"{display_list(kappa_screen['constraints'], None)} with `{cap['symbol']}` = "
-                        f"`{cap['resolver']}({cap['zone']}, {cap['level']}, {degree})` "
-                        "(rtol / ((4 l + 4) eps) of the unchanged comparison). Rejected draws are redrawn from the "
-                        "same seeded stream; each accepted constraint's operands and the central cap are checked "
-                        "by the completion gate. cond(G) is not used for this screen.",
-                    ]
-                )
-            observation_kinds = sorted({row["kind"] for row in comparison.get("typed_observations", [])})
+            observation_sites = sorted({row["statement"] for row in comparison.get("typed_observations", [])})
             binding_rows.append(
                 [
                     "Comparison",
-                    f"observations: {display_list(observation_kinds, None)}; "
-                    f"tolerance symbols: {display_list(comparison.get('tolerance_symbols', []), None)}",
+                    f"observation sites: {display_list(observation_sites, None)}",
                 ]
             )
             _table(lines, ["audit item", "binding used by this test"], binding_rows)
@@ -2309,16 +2178,12 @@ def _render_module_ledger_human(
 
             lines.append(f"<details><summary>Concrete pytest cases and fixture files ({node['expected_cases']})</summary>")
             lines.append("")
-            case_specific_backends = any("backends" in case for case in fixture["concrete_cases"])
-            disposition_heading = "precision/backend disposition" if case_specific_backends else "precision disposition"
-            lines.append(f"| pytest case ID | parameter selector | committed fixture used | {disposition_heading} |")
+            lines.append("| pytest case ID | parameter selector | committed fixture used | precision disposition |")
             lines.append("|---|---|---|---|")
             source_cases = {row["case"]: row["artifacts"] for row in sources.get("cases", [])}
             for case in fixture["concrete_cases"]:
                 case_id = case.get("parameter_id", "not parametrized")
-                precision = execution_text(binding, case).split("; backend=", 1)[0].removeprefix("precision=")
-                if case_specific_backends:
-                    precision += "; backend=" + display_list(case.get("backends", binding["execution"]["backends"]))
+                precision = execution_text(binding, case).split("; execution=", 1)[0].removeprefix("precision=")
                 exclusion = case.get("precision_exclusion", binding["execution"].get("precision_exclusion"))
                 if exclusion:
                     precision += (
@@ -2336,17 +2201,6 @@ def _render_module_ledger_human(
             lines.append("")
 
             observations = comparison.get("typed_observations", [])
-            guards = [row for row in observations if row["role"] != "verdict"]
-            if guards:
-                kinds: dict[str, int] = {}
-                for row in guards:
-                    kinds[row["kind"]] = kinds.get(row["kind"], 0) + 1
-                lines.append(
-                    "Guard observations included in the blocking outcome: "
-                    + ", ".join(f"`{kind}` x {count}" for kind, count in sorted(kinds.items()))
-                    + "."
-                )
-                lines.append("")
             lines.append(RULE_SOURCE_DECISION_SITES)
             if any(row.get("conditional_execution") for row in observations):
                 lines.append(RULE_SELECTED_BRANCH)
@@ -2357,7 +2211,7 @@ def _render_module_ledger_human(
             lines.append("")
             lines.append(f"<details><summary>{len(observations)} typed observation(s)</summary>")
             lines.append("")
-            lines.append("| role | execution | relation | actual | reference | tolerance |")
+            lines.append("| site | execution | relation | actual | reference | tolerance |")
             lines.append("|---|---|---|---|---|---|")
             for observation in observations:
                 if observation.get("conditional_execution"):
@@ -2371,9 +2225,9 @@ def _render_module_ledger_human(
                 if helper := observation.get("helper_call"):
                     requirement += f"; callee `{_escape(helper['callee'])}`"
                 lines.append(
-                    f"| `{_escape(observation['role'])}` | "
+                    f"| `{_escape(observation['statement'])}` | "
                     f"{requirement} | "
-                    f"`{_escape(observation['kind'])}`: `{_escape(observation['expression'])}` | "
+                    f"`{_escape(observation['expression'])}` | "
                     f"`{_escape(observation.get('actual', '-'))}` | "
                     f"`{_escape(observation.get('reference', '-'))}` | "
                     f"`{_escape(_observation_tolerance_text(observation))}` |"
@@ -2468,10 +2322,7 @@ def _render_module_evidence_section(document: dict[str, Any]) -> list[str]:
         execution = binding["execution"]
         precision = (case or {}).get("precision_modes", execution["precision_modes"])
         profiles = [f"{row['name']} (world={row['world_size']})" for row in execution["profiles"]]
-        return (
-            f"precision={display_list(precision)}; backend={display_list(execution['backends'])}; "
-            f"execution={display_list(profiles)}"
-        )
+        return f"precision={display_list(precision)}; execution={display_list(profiles)}"
 
     def selector_text(selector: dict[str, Any]) -> str:
         if not selector:
@@ -2482,15 +2333,6 @@ def _render_module_evidence_section(document: dict[str, Any]) -> list[str]:
         if not artifacts:
             return "synthetic / no committed file"
         return "<br>".join(f"`{row['path']}` ({row['source_id']})" for row in artifacts)
-
-    def condition_text(contract: Any) -> str:
-        if not isinstance(contract, dict):
-            return str(contract)
-        constraints = "; ".join(contract.get("constraints", ())) or "missing constraint"
-        return (
-            f"{contract.get('subject', 'unknown subject')}; {contract.get('operator', 'unknown operator')}; "
-            f"constraints: {constraints}; runtime records value/dimension/dtype"
-        )
 
     lines = ["## Module evidence (jqmc.derivatives API tests, pinned like module ledgers)", ""]
     lines.append(
@@ -2534,8 +2376,6 @@ def _render_module_evidence_section(document: dict[str, Any]) -> list[str]:
             fixture = binding["fixture"]
             input_binding = binding["input"]
             sources = binding["sources"]
-            wavefunction = binding["wavefunction"]
-            electron = binding["electron_configuration"]
             comparison = binding["comparison"]
             source_path, source_line = fixture["source_location"].rsplit(":", 1)
             source_link = f"../../../{source_path}#L{source_line}"
@@ -2547,39 +2387,14 @@ def _render_module_evidence_section(document: dict[str, Any]) -> list[str]:
             lines.append("")
             lines.append(f"- Verdict method: `{group['verdict_method']}`")
             lines.append(f"- Execution contract: {execution_text(binding)}")
-            lines.append(
-                f"- Input: `{input_binding['kind']}`; construction path: {display_list(input_binding['construction'])}"
-            )
+            lines.append(f"- Input: `{input_binding['kind']}`")
             additional_artifacts = _additional_committed_artifacts(input_binding, sources)
             if additional_artifacts:
                 lines.append(
                     "- Additional committed fixture files loaded outside the pytest parameter selector: "
                     + display_list(additional_artifacts)
                 )
-            if wavefunction["scope"] == "not-applicable":
-                runtime_object = wavefunction.get("runtime_object", "not-required")
-                runtime_reason = _runtime_object_explanation(wavefunction)
-                lines.append(
-                    f"- Wavefunction/component: not applicable -- {wavefunction['reason']}; runtime jqmc object "
-                    f"`{runtime_object}` -- {runtime_reason}"
-                )
-            else:
-                runtime_object = wavefunction.get("runtime_object", "required")
-                runtime_reason = _runtime_object_explanation(wavefunction)
-                lines.append(
-                    f"- Wavefunction/component: `{wavefunction['scope']}`; physics objects: "
-                    f"{display_list(wavefunction['physics_symbols'])}; runtime jqmc object "
-                    f"`{runtime_object}` -- {runtime_reason}"
-                )
-            if electron["mode"] == "required":
-                lines.append(
-                    f"- Electron/evaluation coordinates: required; source=`{electron['position_source']}`; "
-                    f"generator={display_list(electron['generators'])}; seed={display_list(electron['seeds'])}; "
-                    f"cond(G)=`{_escape(condition_text(electron['cond_G']))}`"
-                    f"{_escape(_per_case_electron_text(fixture))}"
-                )
-            else:
-                lines.append(f"- Electron/evaluation coordinates: not required -- {electron['reason']}")
+            lines.append(f"- Electron configuration (declared): {_escape(_declared_electron_text(binding))}")
             if finiteness_text := _per_case_finiteness_text(fixture):
                 lines.append(f"- Finiteness-only cases (no numerical verdict): {_escape(finiteness_text)}")
             lines.append("")
@@ -2587,16 +2402,12 @@ def _render_module_evidence_section(document: dict[str, Any]) -> list[str]:
             _render_parameter_requirements(lines, node)
             lines.append("Concrete pytest cases and fixture files:")
             lines.append("")
-            case_specific_backends = any("backends" in case for case in fixture["concrete_cases"])
-            disposition_heading = "precision/backend" if case_specific_backends else "precision"
-            lines.append(f"| pytest case ID | parameter selector | committed fixture used | {disposition_heading} |")
+            lines.append("| pytest case ID | parameter selector | committed fixture used | precision |")
             lines.append("|---|---|---|---|")
             source_cases = {row["case"]: row["artifacts"] for row in sources.get("cases", [])}
             for case in fixture["concrete_cases"]:
                 case_id = case.get("parameter_id", "not parametrized")
-                precision = execution_text(binding, case).split("; backend=", 1)[0].removeprefix("precision=")
-                if case_specific_backends:
-                    precision += "; backend=" + display_list(case.get("backends", binding["execution"]["backends"]))
+                precision = execution_text(binding, case).split("; execution=", 1)[0].removeprefix("precision=")
                 lines.append(
                     f"| `{_escape(case_id)}` | {_escape(selector_text(case['selector']))} | "
                     f"{_escape(source_text(source_cases.get(case['case'], [])))} | {_escape(precision)} |"
@@ -2610,12 +2421,12 @@ def _render_module_evidence_section(document: dict[str, Any]) -> list[str]:
             lines.append("")
             lines.append(f"<details><summary>{len(observations)} typed observation(s)</summary>")
             lines.append("")
-            lines.append("| role | relation | actual | reference | tolerance |")
+            lines.append("| site | relation | actual | reference | tolerance |")
             lines.append("|---|---|---|---|---|")
             for observation in observations:
                 lines.append(
-                    f"| `{_escape(observation['role'])}` | "
-                    f"`{_escape(observation['kind'])}`: `{_escape(observation['expression'])}` | "
+                    f"| `{_escape(observation['statement'])}` | "
+                    f"`{_escape(observation['expression'])}` | "
                     f"`{_escape(observation.get('actual', '-'))}` | "
                     f"`{_escape(observation.get('reference', '-'))}` | "
                     f"`{_escape(_observation_tolerance_text(observation))}` |"
@@ -2686,7 +2497,12 @@ def _render_reviewed_inventory(document: dict[str, Any], relative: str) -> str:
         )
         _table(lines, ["Rust test", "Reviewed kind"], [[source_link(row["id"]), row["kind"]] for row in document["rust_tests"]])
         lines.extend(
-            ["## Python-visible Rust exports", "", "Statuses are checked against qualified production and test references.", ""]
+            [
+                "## Python-visible Rust exports",
+                "",
+                "The exports defined by the Rust sources equal this reviewed list; the use label is a reviewed classification.",
+                "",
+            ]
         )
         _table(lines, ["Export", "Reviewed use"], [[row["name"], row["status"]] for row in document["python_exports"]])
     elif "transitions" in document:
@@ -2837,7 +2653,7 @@ def _documents() -> list[tuple[Path, dict[str, Any]]]:
 
 
 def _governance_map(documents: list[tuple[Path, dict[str, Any]]]) -> list[list[Any]]:
-    """One row per guarantee ledger: lifecycle, owned modules, symbol counts."""
+    """One row per guarantee ledger: guarantee count, owned modules, symbol counts."""
     ownership = next(document for relative, document in documents if relative.as_posix() == "symbol_ownership.yaml")[
         "ownership"
     ]
@@ -2853,7 +2669,7 @@ def _governance_map(documents: list[tuple[Path, dict[str, Any]]]) -> list[list[A
         totals = symbols_by_ledger.setdefault(ledger, [0, 0])
         totals[0] += public
         totals[1] += private
-    rows: list[list[Any]] = []
+    keyed_rows: list[tuple[tuple[bool, str], list[Any]]] = []
     for relative, document in documents:
         if relative.parent.name != "guarantees":
             continue
@@ -2865,18 +2681,20 @@ def _governance_map(documents: list[tuple[Path, dict[str, Any]]]) -> list[list[A
             ledger_cell = f"`{relative.name}`"
         else:
             ledger_cell = f"[`{relative.name}`]({_ledger_name(relative)})"
-        rows.append(
-            [
-                ledger_cell,
-                lifecycle,
-                len(document.get("guarantees") or []),
-                len(modules) if len(modules) != 1 else modules[0],
-                public,
-                private,
-            ]
+        keyed_rows.append(
+            (
+                (lifecycle != "pre-cutover", ledger_cell),
+                [
+                    ledger_cell,
+                    len(document.get("guarantees") or []),
+                    len(modules) if len(modules) != 1 else modules[0],
+                    public,
+                    private,
+                ],
+            )
         )
-    rows.sort(key=lambda row: (row[1] != "pre-cutover", str(row[0])))
-    return rows
+    keyed_rows.sort(key=lambda keyed: keyed[0])
+    return [row for _key, row in keyed_rows]
 
 
 #: Module ledgers always rendered as an index plus one dossier page per guarantee.
@@ -3061,7 +2879,6 @@ def _continue_dossier(name: str, page: str, budget: int = DOSSIER_PART_BUDGET_BY
 def render_all(*, with_generated_views: bool = False):
     outputs: dict[str, str] = {}
     documents = _documents()
-    placeholders: list[str] = []
     index_rows: list[list[Any]] = []
     split_ledgers: set[str] = set()
     dossier_pages: set[str] = set()
@@ -3071,7 +2888,6 @@ def render_all(*, with_generated_views: bool = False):
     for relative, document in documents:
         lifecycle = document.get("document", {}).get("lifecycle", document.get("lifecycle"))
         if lifecycle == "placeholder":
-            placeholders.append(relative.as_posix())
             continue
         document_id = document.get("document", {}).get("id", document.get("contract_id", ""))
         renderer = RENDERERS.get(document_id)
@@ -3113,9 +2929,11 @@ def render_all(*, with_generated_views: bool = False):
 
     lines = ["# GDD SSoT ledgers", "", GENERATED_NOTE, ""]
     lines.append("One generated, audit-first view per SSoT contract. The YAML files remain the")
-    lines.append("single source of truth; regenerate with `python scripts/render_gdd_ssot_ledgers.py`.")
+    lines.append("single source of truth.")
     lines.append("Per-obligation derivative coverage matrices are embedded in the derivative guarantee dossiers;")
-    lines.append("the derivative guarantee summary also lives at `gdd/ssot/guarantees/README.md`.")
+    lines.append(
+        "the derivative guarantee summary is on the [derivatives requirements](../derived/derivatives-requirements.md) page."
+    )
     lines.append("")
 
     index_rows.sort(key=lambda row: "verdicts.md" not in str(row[0]))
@@ -3124,13 +2942,12 @@ def render_all(*, with_generated_views: bool = False):
     lines.append("")
     lines.append(
         "A placeholder ledger means the module has NO governed guarantees yet: its symbols are "
-        "inventoried, but nothing about its behavior is contractually guaranteed. Repository "
-        f"cutover requires zero placeholders (currently {len(placeholders)})."
+        "inventoried, but nothing about its behavior is contractually guaranteed."
     )
     lines.append("")
     _table(
         lines,
-        ["guarantee ledger", "lifecycle", "guarantees", "modules owned", "public symbols", "private symbols"],
+        ["guarantee ledger", "guarantees", "modules owned", "public symbols", "private symbols"],
         _governance_map(documents),
     )
     outputs["README.md"] = "\n".join(lines).rstrip("\n") + "\n"

@@ -13,7 +13,9 @@ required_evidence:
   - pytest_node: tests/test_jqmc_kernel/test_integration_gfmc_twist_average.py::TestGFMCTwistAverageDispatches::test_run_twist_average_gfmc_n_kind_smoke
   - pytest_node: tests/test_jqmc_kernel/test_integration_gfmc_twist_average.py::TestGFMCTwistAverageDispatches::test_run_twist_average_gfmc_n_debug_variant_smoke
   - pytest_node: tests/test_jqmc_kernel/test_integration_gfmc_twist_average.py::TestGFMCTwistAverageBZAggregation::test_run_twist_average_gfmc_two_twist_uses_bz_combine
+    required_execution_profiles: [{name: mpi, world_size: 2}]
   - pytest_node: tests/test_jqmc_kernel/test_integration_gfmc_twist_average.py::TestGFMCTwistAverageInputValidation::test_run_twist_average_gfmc_rejects_unknown_kind
   - pytest_node: tests/test_jqmc_kernel/test_integration_gfmc_twist_average.py::TestGFMCTwistAverageInputValidation::test_run_twist_average_gfmc_rejects_empty_hamiltonian_list
   - pytest_node: tests/test_jqmc_kernel/test_integration_gfmc_twist_average.py::TestGFMCTwistAverageInputValidation::test_run_twist_average_gfmc_rejects_weights_length_mismatch
   - pytest_node: tests/test_jqmc_kernel/test_integration_qe_twist_average_mpi.py::TestQETwistAverageMPI::test_twist_average_mcmc_smoke
+    required_execution_profiles: [{name: mpi, world_size: 2}]

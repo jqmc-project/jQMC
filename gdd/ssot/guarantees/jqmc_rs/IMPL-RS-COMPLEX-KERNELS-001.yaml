@@ -11,7 +11,7 @@ required_evidence:
   nodes:
   - pytest_node: tests/test_rs_kernel/test_complex_composite.py::test_composite_lndet_and_kinetic
     executable_checks:
-      d8-i-095:
+      pair-i-095:
         site: tests/test_rs_kernel/test_complex_composite.py::test_composite_lndet_and_kinetic#inequality-2
         comparator: python.inequality
         actual:
@@ -22,12 +22,6 @@ required_evidence:
           expression: k_ref
         precision:
           full:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - wf_kinetic
-            - ao_eval
-            - ao_grad_lap
-          mixed:
             policy: CMP-XLA-RUST-STRICT-001
             zones:
             - wf_kinetic
@@ -53,11 +47,6 @@ required_evidence:
             zones:
             - det_eval
             - ao_eval
-          mixed:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - det_eval
-            - ao_eval
   - pytest_node: tests/test_rs_kernel/test_complex_composite.py::test_composite_Ok_and_dT_dMO
     executable_checks:
       rust-grad-ln-det-mo-up:
@@ -71,12 +60,6 @@ required_evidence:
           expression: ref_ou
         precision:
           full:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_grad
-            - det_grad_lap
-          mixed:
             policy: CMP-XLA-RUST-MEDIUM-001
             zones:
             - ao_eval
@@ -98,12 +81,6 @@ required_evidence:
             - ao_eval
             - mo_grad
             - det_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_grad
-            - det_grad_lap
       rust-grad-kinetic-mo-up:
         site: tests/test_rs_kernel/test_complex_composite.py::test_composite_Ok_and_dT_dMO#inequality-3
         comparator: python.inequality
@@ -115,13 +92,6 @@ required_evidence:
           expression: ref_tu
         precision:
           full:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_grad
-            - det_grad_lap
-            - wf_kinetic
-          mixed:
             policy: CMP-XLA-RUST-MEDIUM-001
             zones:
             - ao_eval
@@ -145,13 +115,6 @@ required_evidence:
             - mo_grad
             - det_grad_lap
             - wf_kinetic
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - mo_grad
-            - det_grad_lap
-            - wf_kinetic
   - pytest_node: tests/test_rs_kernel/test_complex_composite.py::test_composite_farfield_lndet
     executable_checks:
       rust-farfield-ln-det:
@@ -165,11 +128,6 @@ required_evidence:
           expression: ref
         precision:
           full:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - det_eval
-            - ao_eval
-          mixed:
             policy: CMP-XLA-RUST-STRICT-001
             zones:
             - det_eval
@@ -192,15 +150,9 @@ required_evidence:
             - coulomb
             - ao_eval
             - det_eval
-          mixed:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - coulomb
-            - ao_eval
-            - det_eval
   - pytest_node: tests/test_rs_kernel/test_complex_sweep.py::test_complex_sweep_state_consistency
     executable_checks:
-      d8-i-103:
+      pair-i-103:
         site: tests/test_rs_kernel/test_complex_sweep.py::test_complex_sweep_state_consistency#inequality-2
         comparator: python.inequality
         actual:
@@ -215,11 +167,6 @@ required_evidence:
             zones:
             - det_ratio
             - ao_eval
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - det_ratio
-            - ao_eval
         iterations:
           variable: f
           required_values:
@@ -230,7 +177,7 @@ required_evidence:
   - pytest_node: tests/test_rs_kernel/test_complex_sweep.py::test_complex_sweep_acceptance
   - pytest_node: tests/test_rs_kernel/test_complex_sweep.py::test_complex_sweep_e_L_fast
     executable_checks:
-      d8-i-102:
+      pair-i-102:
         site: tests/test_rs_kernel/test_complex_sweep.py::test_complex_sweep_e_L_fast#inequality-1
         comparator: python.inequality
         actual:
@@ -248,18 +195,10 @@ required_evidence:
             - wf_kinetic
             - coulomb
             - ao_eval
-          mixed:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - local_energy
-            - det_ratio
-            - wf_kinetic
-            - coulomb
-            - ao_eval
   - pytest_node: tests/test_rs_kernel/test_complex_sweep.py::test_complex_sweep_as_regularization
   - pytest_node: tests/test_rs_kernel/test_complex_sweep.py::test_native_vmc_complex
     executable_checks:
-      d8-i-104:
+      pair-i-104:
         site: tests/test_rs_kernel/test_complex_sweep.py::test_native_vmc_complex#inequality-1
         comparator: python.inequality
         actual:
@@ -278,15 +217,6 @@ required_evidence:
             - ewald
             - ao_eval
             - jastrow_grad_lap
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - local_energy
-            - wf_kinetic
-            - coulomb
-            - ewald
-            - ao_eval
-            - jastrow_grad_lap
         iterations:
           variable: sample_label
           required_values:
@@ -294,7 +224,7 @@ required_evidence:
           - '1'
   - pytest_node: tests/test_rs_kernel/test_complex_sweep.py::test_complex_sweep_j3
     executable_checks:
-      d8-i-105:
+      pair-i-105:
         site: tests/test_rs_kernel/test_complex_sweep.py::test_complex_sweep_j3#inequality-2
         comparator: python.inequality
         actual:
@@ -305,12 +235,6 @@ required_evidence:
           expression: ref
         precision:
           full:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - det_ratio
-            - ao_eval
-            - jastrow_eval
-          mixed:
             policy: CMP-XLA-RUST-MEDIUM-001
             zones:
             - det_ratio
@@ -342,13 +266,6 @@ required_evidence:
             - wf_kinetic
             - local_energy
             - swct
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - wf_kinetic
-            - local_energy
-            - swct
         iterations:
           variable: tag
           required_values:
@@ -366,13 +283,6 @@ required_evidence:
           expression: ref
         precision:
           full:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - wf_kinetic
-            - local_energy
-            - swct
-          mixed:
             policy: CMP-XLA-RUST-MEDIUM-001
             zones:
             - ao_eval
@@ -402,13 +312,6 @@ required_evidence:
             - wf_kinetic
             - local_energy
             - swct
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - wf_kinetic
-            - local_energy
-            - swct
         iterations:
           variable: tag
           required_values:
@@ -426,13 +329,6 @@ required_evidence:
           expression: ref
         precision:
           full:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - wf_kinetic
-            - local_energy
-            - swct
-          mixed:
             policy: CMP-XLA-RUST-MEDIUM-001
             zones:
             - ao_eval
@@ -464,13 +360,6 @@ required_evidence:
             - wf_kinetic
             - local_energy
             - swct
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - wf_kinetic
-            - local_energy
-            - swct
       comparison-2:
         site: tests/test_rs_kernel/test_complex_signature_ports.py::test_complex_stress_consumes_geminal_inv_and_fast_mesh#comparison-2
         comparator: numpy.testing.assert_allclose
@@ -482,13 +371,6 @@ required_evidence:
           expression: hf_slow
         precision:
           full:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - wf_kinetic
-            - local_energy
-            - swct
-          mixed:
             policy: CMP-XLA-RUST-MEDIUM-001
             zones:
             - ao_eval
@@ -512,13 +394,6 @@ required_evidence:
             - wf_kinetic
             - local_energy
             - swct
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - wf_kinetic
-            - local_energy
-            - swct
       comparison-4:
         site: tests/test_rs_kernel/test_complex_signature_ports.py::test_complex_stress_consumes_geminal_inv_and_fast_mesh#comparison-4
         comparator: numpy.testing.assert_allclose
@@ -530,13 +405,6 @@ required_evidence:
           expression: pp_fresh
         precision:
           full:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - wf_kinetic
-            - local_energy
-            - swct
-          mixed:
             policy: CMP-XLA-RUST-MEDIUM-001
             zones:
             - ao_eval
@@ -560,13 +428,6 @@ required_evidence:
             - wf_kinetic
             - local_energy
             - swct
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - wf_kinetic
-            - local_energy
-            - swct
   - pytest_node: tests/test_rs_kernel/test_complex_signature_ports.py::test_grad_T_wrt_R_complex_is_with_jastrow_capable
     executable_checks:
       comparison-1:
@@ -580,12 +441,6 @@ required_evidence:
           expression: ref
         precision:
           full:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - wf_kinetic
-            - swct
-            - jastrow_grad_lap
-          mixed:
             policy: CMP-XLA-RUST-MEDIUM-001
             zones:
             - wf_kinetic
@@ -615,13 +470,6 @@ required_evidence:
             - wf_kinetic
             - local_energy
             - swct
-          mixed:
-            policy: CMP-XLA-RUST-MEDIUM-001
-            zones:
-            - ao_eval
-            - wf_kinetic
-            - local_energy
-            - swct
         iterations:
           variable: seed_label
           required_values:
@@ -640,12 +488,6 @@ required_evidence:
           expression: ref
         precision:
           full:
-            policy: CMP-XLA-RUST-STRICT-001
-            zones:
-            - coulomb
-            - swct
-            - jastrow_eval
-          mixed:
             policy: CMP-XLA-RUST-STRICT-001
             zones:
             - coulomb

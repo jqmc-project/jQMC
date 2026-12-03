@@ -3,14 +3,16 @@ kind: implementation
 name: Periodic pGTO lattice overlap reuses Cartesian shell products and a Hermitian half
 plain_language: >-
   The Cartesian shell-pair implementation preserves the original primitive-pair closed-form lattice sum,
-  per-pair rho and total-angular cutoff, term_tolerance, off-cell image offsets and Bloch phase. Cartesian
-  and spherical public overlaps at Gamma and a nonzero twist equal an unbatched AO-pair reference at the
-  unchanged strict det_eval tolerance in full and mixed. Interleaved, incomplete Cartesian shells and
-  unequal component coefficients retain the same result. On the fixed s/p/d fixture, the number of
-  one-dimensional primitive integral evaluations is less than half the unbatched count, proving reuse
-  beyond the Hermitian half without a machine-dependent wall-clock threshold. This does not certify a
-  particular speedup on every basis or machine; the committed 401-AO synthetic slab supports separate
-  reproducible timing and is not a production slab geometry.
+  per-pair rho and total-angular cutoff, term_tolerance, off-cell image offsets and Bloch phase; primitive pairs
+  that share (rho, L) are evaluated together over their common image set. Cartesian and spherical public
+  overlaps at Gamma and a nonzero twist equal an unbatched AO-pair reference at the unchanged strict det_eval
+  tolerance in full and mixed, on the fixed s/p/d fixture and on periodic TREXIO leaves (H2, H4, lithium, an
+  oxygen sector cell and all-electron Li cc-pVDZ; Cartesian and spherical, Gamma and twisted). Interleaved,
+  incomplete Cartesian shells and unequal component coefficients retain the same result. On the fixed s/p/d
+  fixture, the number of one-dimensional primitive integrals evaluated (images x axes x power pairs) is less
+  than half the unbatched count, proving reuse beyond the Hermitian half without a machine-dependent wall-clock
+  threshold. This does not certify a particular speedup on every basis or machine; the committed 401-AO
+  synthetic slab supports separate reproducible timing and is not a production slab geometry.
 verdict_methods: [VM-IMPL-REVIEWED-CONTRACT-001]
 required_evidence:
 - verdict_method: VM-IMPL-REVIEWED-CONTRACT-001
@@ -43,3 +45,13 @@ required_evidence:
         precision:
           full: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [det_eval]}
           mixed: {policy: CMP-ZONE-ALLCLOSE-STRICT-001, zones: [det_eval]}
+  - pytest_node: tests/test_jqmc_kernel/test_periodic_overlap_shell_pairs.py::test_periodic_overlap_matches_unbatched_reference_on_trexio_leaves
+    required_precision_modes: [full, mixed]
+    required_parameter_cases:
+    - {fixture: H2_pbc_ae_cart.h5}
+    - {fixture: H2_pbc_ae_k025_sphe.h5}
+    - {fixture: H4_pbc_ae_k025_cart.h5}
+    - {fixture: lithium_cart.h5}
+    - {fixture: lithium_k025.h5}
+    - {fixture: oxygen_tiling_sectors_sphe.h5}
+    - {fixture: Li_pbc_ae_ccpvdz_sphe.h5}

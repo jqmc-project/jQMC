@@ -55,25 +55,17 @@ pytestmark = [pytest.mark.heavy, pytest.mark.with_chdir]
 def _record_intervals(monkeypatch):
     """Observe real driver calls without replacing any result or RNG key."""
     xla, native = [], []
-    original_jit = gfmc.jit
+    compiled = gfmc._run_projection_loop_streaming
     original_build = jqmc_rs.build_obs_ctx
 
-    def recording_jit(fun=None, **options):
-        if fun is None:
-            return functools.partial(recording_jit, **options)
-        compiled = original_jit(fun, **options)
-        if fun.__name__ != "_run_projection_loop_streaming":
-            return compiled
+    @functools.wraps(compiled)
+    def call(*args, **kwargs):
+        result = compiled(*args, **kwargs)
+        jax.block_until_ready(result)
+        xla.append((args, result))
+        return result
 
-        @functools.wraps(compiled)
-        def call(*args, **kwargs):
-            result = compiled(*args, **kwargs)
-            jax.block_until_ready(result)
-            xla.append((args, result))
-            return result
-
-        call.lower = compiled.lower
-        return call
+    call.lower = compiled.lower
 
     class RecordingContext:
         def __init__(self, inner):
@@ -92,7 +84,7 @@ def _record_intervals(monkeypatch):
 
             return call
 
-    monkeypatch.setattr(gfmc, "jit", recording_jit)
+    monkeypatch.setattr(gfmc, "_run_projection_loop_streaming", call)
     monkeypatch.setattr(jqmc_rs, "build_obs_ctx", lambda *args, **kwargs: RecordingContext(original_build(*args, **kwargs)))
     return xla, native
 

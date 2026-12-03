@@ -34,6 +34,7 @@
 
 import errno
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -157,6 +158,42 @@ class TestRankCheckpoint:
         assert opt is not None
         assert opt["method"] == "sr"
         assert opt["hyperparameters"]["delta"] == 1e-2
+
+    @pytest.mark.light
+    @pytest.mark.parametrize("group", ["driver_config", "rng_state", "walker_state", "optimizer_state.hyperparameters"])
+    def test_value_without_hdf5_form_is_refused_at_save(self, tmp_path, group):
+        """A rank-checkpoint value the writer cannot store raises; it is never left out of the file."""
+        data = self._make_sample_data()
+        data["optimizer_state"] = {"method": "sr", "hyperparameters": {"delta": 1e-2}}
+        target = data["optimizer_state"]["hyperparameters"] if group == "optimizer_state.hyperparameters" else data[group]
+        target["unstorable"] = object()
+        with pytest.raises(TypeError, match=rf"{re.escape(group)}\['unstorable'\].*builtins\.object"):
+            save_rank_checkpoint(str(tmp_path / "._restart_rank0.h5"), **data)
+
+    @pytest.mark.light
+    @pytest.mark.parametrize("group", ["driver_config", "rng_state", "walker_state", "optimizer_state.hyperparameters"])
+    def test_numpy_scalar_values_are_saved_and_reloaded(self, tmp_path, group):
+        """NumPy integer and float scalars (accepted settings such as ``num_mcmc_per_measurement``) round-trip.
+
+        They reload with the same value as the Python scalar that the
+        checkpoint reader returns for every attribute.
+        """
+        data = self._make_sample_data()
+        data["optimizer_state"] = {"method": "sr", "hyperparameters": {"delta": 1e-2}}
+        target = data["optimizer_state"]["hyperparameters"] if group == "optimizer_state.hyperparameters" else data[group]
+        stored = {"np_int64": np.int64(16), "np_float64": np.float64(0.125)}
+        target.update(stored)
+        rank_file = str(tmp_path / "._restart_rank0.h5")
+        save_rank_checkpoint(rank_file, **data)
+        merged = str(tmp_path / "restart.h5")
+        _merge_single_rank(rank_file, merged, tmp_path)
+        loaded = load_rank_checkpoint(merged, rank=0)
+        loaded_group = (
+            loaded["optimizer_state"]["hyperparameters"] if group == "optimizer_state.hyperparameters" else loaded[group]
+        )
+        for key, value in stored.items():
+            assert type(loaded_group[key]) is type(value.item()), key
+            assert loaded_group[key] == value.item(), key
 
     @pytest.mark.light
     def test_multi_rank_merge(self, tmp_path):

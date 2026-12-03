@@ -45,7 +45,9 @@ from tests.test_rs_kernel.conftest import native_ctx_spy
 pytestmark = [pytest.mark.heavy, pytest.mark.with_chdir]
 
 
-@pytest.mark.parametrize("backend", ["pw", "bspline", "pgto_cart", "pgto_sphe", "composite_cart", "composite_sphe"])
+@pytest.mark.parametrize(
+    "backend", ["pw", "bspline", "pgto_cart", "pgto_sphe", "composite_cart", "composite_sphe", "composite_bspline"]
+)
 @pytest.mark.parametrize("restricted", [True, False])
 def test_native_tiled_j3_optimization_force_stress_restart(tmp_path, monkeypatch, backend, restricted):
     """Native J3-only update and resumed RNG/energy/force/stress agree with uninterrupted continuation."""

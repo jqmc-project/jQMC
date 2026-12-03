@@ -220,10 +220,11 @@ def test_component_activity_exposes_the_second_composite_child():
     from tests.test_jqmc_kernel._generated_matrix_base import _build_ham_for_cell
     from tests.canonical_wavefunction_fixtures import build_canonical_hamiltonian, canonical_signature
 
-    hamiltonian = _build_ham_for_cell("QEPROJ:pgto+pw:Li_k025:ECP", True, {"j3": "mo"}, "SD")
+    hamiltonian = _build_ham_for_cell("QEPROJ:pgto+pw:Li_k025:ECP", True, None, "SD")
     wavefunction = hamiltonian.wavefunction_data
-    j3 = wavefunction.jastrow_data.jastrow_three_body_data
-    composite = j3.orb_data.aos_data
+    geminal = wavefunction.geminal_data
+    up_orbitals = geminal.orb_data_up_spin
+    composite = up_orbitals.aos_data
     first, second = composite.children
     structure = second.structure_data
     changed_cell = replace(
@@ -233,14 +234,10 @@ def test_component_activity_exposes_the_second_composite_child():
         vec_c=2 * structure.vec_c,
     )
     changed_orbitals = replace(
-        j3.orb_data,
+        up_orbitals,
         aos_data=replace(composite, children=(first, replace(second, structure_data=changed_cell))),
     )
-    changed_j3 = replace(j3, orb_data=changed_orbitals)
-    changed_wavefunction = replace(
-        wavefunction,
-        jastrow_data=replace(wavefunction.jastrow_data, jastrow_three_body_data=changed_j3),
-    )
+    changed_wavefunction = replace(wavefunction, geminal_data=replace(geminal, orb_data_up_spin=changed_orbitals))
     with pytest.raises(AssertionError, match=r"component boundary differs.*\.1"):
         observe_hamiltonian(replace(hamiltonian, wavefunction_data=changed_wavefunction))
 

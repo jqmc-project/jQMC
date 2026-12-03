@@ -1300,7 +1300,7 @@ class TestDTNDriftMeshDense:
         import logging
         from types import SimpleNamespace
 
-        from jqmc.derivatives import fast_mesh, one_move_mesh
+        from jqmc.derivatives import one_move_mesh
 
         sd = _h2_structure()
         dtn = _build_dtn(sd, preset="u_chi_f", cutoff_smoothness=4, seed=3)
@@ -1316,10 +1316,9 @@ class TestDTNDriftMeshDense:
         with caplog.at_level(logging.WARNING, logger="jqmc"):
             assert one_move_mesh.fast_supported(ham) is False
             assert one_move_mesh.fast_supported(ham) is False  # once-guard: no second record
-            assert fast_mesh.supported(ham) is False
         msgs = [r.getMessage() for r in caplog.records if "streamed full-recompute" in r.getMessage()]
-        assert len(msgs) == 2, f"one warning per site expected, got {msgs}"
-        assert any("ECP quadrature" in m for m in msgs) and any("S-prime" in m for m in msgs)
+        assert len(msgs) == 1, f"one warning per site expected, got {msgs}"
+        assert all("ECP quadrature" in m for m in msgs)
         assert all("non-pade/exp J2" in m for m in msgs)
         assert all("DENSE per-config drift stream" in m for m in msgs)
         one_move_mesh._STREAMED_FALLBACK_WARNED.clear()
@@ -1885,7 +1884,7 @@ class TestDTNConstraints:
         """Legacy data with an unconstrained chi linear coefficient is unsafe."""
         sd = _h2_structure()
         legacy = _build_dtn(sd, L=3.0).replace(apply_en_cusp=False)
-        with pytest.raises(ValueError, match=r"chi.*-chi'\(0\)/r.*357518.*VMC optimization"):
+        with pytest.raises(ValueError, match=r"chi.*-chi'\(0\)/r.*variance can diverge.*VMC optimization"):
             legacy.sanity_check()
 
     @pytest.mark.light
@@ -3142,7 +3141,7 @@ class TestDTNPhaseB:
         with h5py.File(legacy_path, "r") as f:
             loaded_legacy = _load_dataclass_from_hdf5(Jastrow_DTN_data, f["dtn"])
         assert loaded_legacy.apply_en_cusp is False
-        with pytest.raises(ValueError, match=r"raw local energy.*357518.*VMC optimization"):
+        with pytest.raises(ValueError, match=r"raw local energy.*variance can diverge.*VMC optimization"):
             loaded_legacy.sanity_check()
 
         # Variational arrays round-tripped exactly.
@@ -3332,7 +3331,7 @@ class TestDTNPhaseB:
         assert jd.jastrow_dtn_data.use_f is True
         legacy_jastrow = jd.replace(jastrow_dtn_data=jd.jastrow_dtn_data.replace(apply_en_cusp=False))
         legacy_ham = ham.replace(wavefunction_data=ham.wavefunction_data.replace(jastrow_data=legacy_jastrow))
-        with pytest.raises(ValueError, match=r"raw local energy.*357518.*VMC optimization"):
+        with pytest.raises(ValueError, match=r"raw local energy.*variance can diverge.*VMC optimization"):
             legacy_ham.sanity_check()
         jax.clear_caches()
 
@@ -3550,7 +3549,7 @@ def _one_line(text: str) -> str:
     return " ".join(re.sub(r"[\u2500-\u257f]", " ", text).split())
 
 
-def _h2_coalescence_slopes(data: Jastrow_DTN_data) -> np.ndarray:
+def _h2_coalescence_slopes(data: Jastrow_DTN_data, nucleus_index: int = 0) -> np.ndarray:
     """Antiparallel e-e and all-electron e-n slopes of the production DTN gradient on H2.
 
     One electron moves along ``+x`` through a coalescence point at offsets
@@ -3559,7 +3558,7 @@ def _h2_coalescence_slopes(data: Jastrow_DTN_data) -> np.ndarray:
     ``h, h/2, h/4`` removes ``O(h)`` and ``O(h^2)`` (as ``_cusp_probe_slopes``).
     Offsets are powers of two, exact in fp32 and fp64.
     """
-    nucleus = np.asarray(data.structure_data.positions, dtype=np.float64)[0]
+    nucleus = np.asarray(data.structure_data.positions, dtype=np.float64)[nucleus_index]
     pair = nucleus + np.array([0.0, 0.5, 0.0])
     x_hat = np.array([1.0, 0.0, 0.0])
 
@@ -3573,7 +3572,7 @@ def _h2_coalescence_slopes(data: Jastrow_DTN_data) -> np.ndarray:
 
     probes = (
         ("dn", pair, pair),  # down electron through the up electron: antiparallel e-e cusp
-        ("up", nucleus, nucleus + np.array([0.0, -0.75, 0.0])),  # up electron through nucleus 0
+        ("up", nucleus, nucleus + np.array([0.0, -0.75, 0.0])),  # up electron through the nucleus
     )
     slopes = []
     for spin, origin, other in probes:
@@ -3583,6 +3582,68 @@ def _h2_coalescence_slopes(data: Jastrow_DTN_data) -> np.ndarray:
         ]
         slopes.append((D[0] - 6.0 * D[1] + 8.0 * D[2]) / 3.0)
     return np.asarray(slopes)
+
+
+def _water_with_vanishing_ecp_on_hydrogens(path: Path) -> None:
+    """Water with the O ccECP kept and each H written as PySCF's vanishing ECP (z_core 0, one zero ang_mom 0 term)."""
+    import h5py
+
+    keys = ("ecp_ang_mom", "ecp_nucleus_index", "ecp_exponent", "ecp_coefficient", "ecp_power")
+    vanishing = {"ecp_ang_mom": 0, "ecp_exponent": 1.0, "ecp_coefficient": 0.0, "ecp_power": 0}
+    with h5py.File(path, "r+") as h:
+        g = h["ecp"]
+        z_core, lmax_p1 = g["ecp_z_core"][()], g["ecp_max_ang_mom_plus_1"][()]
+        hydrogens = [1, 2]
+        assert z_core[0] > 0 and all(z_core[a] == 0 and lmax_p1[a] == 1 for a in hydrogens)
+        keep = g["ecp_nucleus_index"][()] == 0
+        for k in keys:
+            data, dtype = g[k][()], g[k].dtype
+            added = hydrogens if k == "ecp_nucleus_index" else [vanishing[k]] * len(hydrogens)
+            del g[k]
+            g.create_dataset(k, data=np.concatenate([data[keep], np.asarray(added, dtype=dtype)]))
+        g.attrs["ecp_num"] = np.int64(int(np.count_nonzero(keep)) + len(hydrogens))
+
+
+@pytest.mark.light
+@pytest.mark.gdd_electron_configuration(
+    mode="required",
+    position_source="explicit",
+    reason="explicit coalescence probes around the fixture's O and first H nuclei",
+)
+def test_trexio_convert_to_vanishing_ecp_atom_keeps_all_electron_kato_cusp(tmp_path):
+    """An all-electron atom written as PySCF's vanishing ECP keeps the all-electron e-n cusp.
+
+    Water with the O ccECP and each H written as PySCF's vanishing ECP
+    (z_core 0, only zero coefficients), converted with ``trexio convert-to
+    --jastrow-dtn u_chi``. Such an H removes no core and projects nothing, so
+    it is an all-electron hydrogen. Independent reference (Kato): the
+    antiparallel e-e cusp +1/2, the all-electron hydrogen e-n cusp -Z = -1 at
+    the first H and the zero e-n slope at the ECP oxygen, measured as the jump
+    of the production gradient across each coalescence point of the reloaded
+    file. A zero e-n slope at the H would leave its -1/r uncancelled in e_L.
+    """
+    import shutil
+
+    from click.testing import CliRunner
+
+    from jqmc.jqmc_tool import _cli
+
+    trexio_file = tmp_path / "water_ccecp_ccpvqz.h5"
+    shutil.copy(os.path.join(os.path.dirname(_H2_AE_TREXIO), "water_ccecp_ccpvqz.h5"), trexio_file)
+    _water_with_vanishing_ecp_on_hydrogens(trexio_file)
+    hamiltonian_file = tmp_path / "hamiltonian_data.h5"
+    result = CliRunner().invoke(
+        _cli, ["trexio", "convert-to", str(trexio_file), "-o", str(hamiltonian_file), "--jastrow-dtn", "u_chi"]
+    )
+    assert result.exit_code == 0, (result.output, result.exception)
+
+    dtn = Hamiltonian_data.load_from_hdf5(str(hamiltonian_file)).wavefunction_data.jastrow_data.jastrow_dtn_data
+    slopes = np.concatenate([_h2_coalescence_slopes(dtn, nucleus_index=1), _h2_coalescence_slopes(dtn, nucleus_index=0)[1:]])
+    atol, rtol = get_tolerance("jastrow_grad_lap", "strict")
+    np.testing.assert_allclose(
+        slopes, [0.5, -1.0, 0.0], atol=atol, rtol=rtol, err_msg="(ee-antiparallel, en-all-electron H, en-ECP O)"
+    )
+    jax.clear_caches()
 
 
 class TestDTNMolecularCutoffValidation:
@@ -4206,9 +4267,27 @@ class TestDTNElectronNucleusCuspPerSpecies:
             unsafe.sanity_check()
 
     @pytest.mark.light
-    def test_all_electron_species_keeps_its_cusp(self):
-        """AE only: no ECP record, so the nucleus keeps the ``-Z_eff`` cusp."""
-        _sd, data = self._build((3,), ("Li",), ("Li1",), [[0.0, 0.0, 0.0]], (3.0,), (False,))
+    @pytest.mark.parametrize("core_source", ["no-ecp-record", "qe-zero-core-charge"])
+    def test_all_electron_species_keeps_its_cusp(self, core_source):
+        """AE only: no ECP record, so the nucleus keeps the ``-Z_eff`` cusp.
+
+        ``qe-zero-core-charge`` takes the species' effective charge and
+        pseudization from the QE Coulomb builder given an explicit core
+        charge 0 (``--ecp-z-core 0``): an atom that removed no core electron
+        is all-electron, exactly as with no core charges at all.
+        """
+        z_eff, pseudized = (3.0,), (False,)
+        if core_source == "qe-zero-core-charge":
+            from jqmc.qe_to_jqmc import _build_qe_coulomb_potential_data
+
+            sd, _data = self._build((3,), ("Li",), ("Li1",), [[0.0, 0.0, 0.0]], z_eff, pseudized)
+            coulomb, n_ewald = _build_qe_coulomb_potential_data(sd, 3, (0.0,), None)
+            control, _ = _build_qe_coulomb_potential_data(sd, 3, None, None)
+            assert n_ewald == 3
+            assert (coulomb.ecp_flag, control.ecp_flag) == (False, False)
+            np.testing.assert_array_equal(coulomb.pseudized_per_atom, control.pseudized_per_atom)
+            z_eff, pseudized = tuple(coulomb._effective_charges), tuple(coulomb.pseudized_per_atom)
+        _sd, data = self._build((3,), ("Li",), ("Li1",), [[0.0, 0.0, 0.0]], z_eff, pseudized)
         deriv = self._chi_derivative_at_origin(data)
         np.testing.assert_allclose(
             deriv,
@@ -4263,11 +4342,16 @@ class TestDTNElectronNucleusCuspPerSpecies:
         )
 
     @pytest.mark.light
-    def test_mixed_ae_and_ecp_decides_per_species(self):
+    @pytest.mark.parametrize("core_source", ["ecp-records", "qe-explicit-core-charges"])
+    def test_mixed_ae_and_ecp_decides_per_species(self, core_source):
         """Mixed: one AE nucleus and one pseudized nucleus in the SAME structure.
 
         Species are ordered by atomic number, so H (Z=1, all-electron) keeps its cusp
         while Cl (Z=17, z_eff=7) is smooth. A global flag cannot express this.
+        ``qe-explicit-core-charges`` builds the Coulomb block with the QE
+        converter from the explicit per-atom core charges (0, 10)
+        (``--ecp-z-core 0 --ecp-z-core 10``): the core charge 0 leaves H
+        all-electron.
         """
         positions = [[0.0, 0.0, 0.0], [6.0, 0.0, 0.0]]
         sd = Structure_data.build(
@@ -4296,6 +4380,11 @@ class TestDTNElectronNucleusCuspPerSpecies:
             coefficients=(0.0, 0.0),
             powers=(2, 0),
         )
+        if core_source == "qe-explicit-core-charges":
+            from jqmc.qe_to_jqmc import _build_qe_coulomb_potential_data
+
+            coulomb, n_ewald = _build_qe_coulomb_potential_data(sd, 8, (0.0, 10.0), None)
+            assert n_ewald == 8
         coulomb.sanity_check()
         np.testing.assert_array_equal(coulomb.pseudized_per_atom, (False, True))
         args = (

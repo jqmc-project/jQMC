@@ -82,9 +82,9 @@ from jqmc._setting import ATOL_FD_VS_ANALYTIC_TIGHT, RTOL_FD_VS_ANALYTIC_TIGHT
 from jqmc.derivatives import bridge
 from jqmc.determinant import to_AGP
 from jqmc.hamiltonians import Hamiltonian_data
+from tests._pairing_matrix_norm import normalized_pairing, orbital_gram
 from jqmc.jastrow_factor import Jastrow_data, Jastrow_three_body_data
 from jqmc.jqmc_mcmc import MCMC
-from jqmc.molecular_orbital import MOs_data
 from jqmc.trexio_wrapper import read_trexio_file
 from jqmc.wavefunction import Wavefunction_data
 from tests.test_jqmc_kernel.complex_opt_ground_truth_harness import _RT_IDENTITY, _eL_batched, _ln_batched
@@ -100,7 +100,7 @@ _FD_STEP = {"j3_matrix": 1.0, "lambda_matrix": 1e-5}
 
 @functools.lru_cache(maxsize=1)
 def _case():
-    """H2 AE cc-pVDZ, identity-MO J3 and closed-shell AGP at a generic symmetric point."""
+    """H2 AE cc-pVDZ, AO J3 and closed-shell AGP at a generic symmetric point."""
     structure, aos, _mo_up, _mo_dn, sd, coulomb = read_trexio_file(
         os.path.join(_TREXIO, "H2_ae_ccpvdz_cart.h5"), store_tuple=True
     )
@@ -108,11 +108,19 @@ def _case():
     n = int(aos.num_ao)
     jm = 0.1 * rng.standard_normal((n, n + 1))
     jm[:, :n] = 0.5 * (jm[:, :n] + jm[:, :n].T)
-    j3 = Jastrow_three_body_data(orb_data=MOs_data(num_mo=n, aos_data=aos, mo_coefficients=np.eye(n)), j_matrix=jm)
+    j3 = Jastrow_three_body_data(orb_data=aos, j_matrix=jm)
     agp = to_AGP(sd)
     lam = np.asarray(agp.lambda_matrix)
     pert = rng.standard_normal(lam.shape)
-    agp = agp.replace(lambda_matrix=lam + 0.1 * np.max(np.abs(lam)) * 0.5 * (pert + pert.T))
+    # Constructed normalized: <G|G> = N_dn in the AO overlap.
+    lam = normalized_pairing(
+        lam + 0.1 * np.max(np.abs(lam)) * 0.5 * (pert + pert.T),
+        n,
+        int(sd.num_electron_dn),
+        orbital_gram(aos),
+        orbital_gram(aos),
+    )
+    agp = agp.replace(lambda_matrix=lam)
     wf = Wavefunction_data(jastrow_data=Jastrow_data(jastrow_three_body_data=j3), geminal_data=agp)
     ham = Hamiltonian_data(structure_data=structure, wavefunction_data=wf, coulomb_potential_data=coulomb)
     blocks = wf.get_variational_blocks(state_token=("linear-tie-fd", 0), **_MASK)

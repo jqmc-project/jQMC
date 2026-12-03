@@ -115,7 +115,6 @@ class Monitor:
                     "updated": data.get("workflow", {}).get("updated_at", "?"),
                     "error": data.get("workflow", {}).get("error", None),
                     "result": data.get("result", {}),
-                    "estimation": data.get("estimation", {}),
                     "jobs": jobs_list,
                 }
                 self.entries.append(entry)
@@ -223,14 +222,6 @@ class Monitor:
             logger.info("")
             logger.info("  [result]")
             for k, v in result.items():
-                logger.info(f"    {k} = {v}")
-
-        # Show estimation section
-        estimation = e.get("estimation", {})
-        if estimation:
-            logger.info("")
-            logger.info("  [estimation]")
-            for k, v in estimation.items():
                 logger.info(f"    {k} = {v}")
 
         # Show files in the directory

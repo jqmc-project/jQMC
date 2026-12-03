@@ -85,9 +85,8 @@ CUBIC_SIDE = 10.0
 # ``1 - exp(-x)`` cancellation in the full lane.
 SMALL_DISPLACEMENTS = (2.0**-16, 2.0**-26, 2.0**-38)
 # Separations whose exponent y = a * c * r (J1) or a * r (J2) straddles the
-# branch points of the Rust ``one_minus_exp_neg`` helpers (|y| = 1/4 for the
-# f32 Taylor branch, y = ln 2 for the f64 ``exp_m1`` branch) for the
-# parameters below.
+# branch point of the Rust ``one_minus_exp_neg`` helper (y = ln 2, the
+# ``exp_m1`` branch) for the parameters below.
 SWITCH_SEPARATIONS = (0.125, 0.2, 0.3, 0.45, 0.6, 0.9, 1.2)
 J1_PARAMS = (0.75, 1.5)
 J2_PARAMS = (0.75, 1.5)

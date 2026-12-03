@@ -2,7 +2,7 @@
 
 Every other complex-twist ECP parity fixture has one up and one down electron
 (``twist_sphepgto_*``, ``pgto_pw_twist_*``, ``bspline_twist_*``, QE Li_k025
-projections, ``build_twist_mo_j3_ham``). There, the per-electron offsets of the
+projections). There, the per-electron offsets of the
 native complex J3 ECP paths are all zero: the J3 candidate row of an ECP quadrature
 group (``gfmc::compute_ecp_nonlocal_mesh_complex_fast``, ``global_row``), the J3
 candidate-row refresh of the hopped electron in the GFMC interval cache (same

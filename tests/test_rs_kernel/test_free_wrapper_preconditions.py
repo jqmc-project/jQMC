@@ -36,7 +36,6 @@ import numpy as np
 import pytest
 import jqmc_rs
 
-from jqmc._precision import precision_policy_snapshot
 from jqmc.coulomb_potential import icosahedron_sym_mesh_Nv12
 from jqmc.determinant import to_AGP
 from tests.test_rs_kernel._rs_fixtures import rs_ham
@@ -78,7 +77,6 @@ def test_free_real_wrapper_unsupported_input_is_value_error(wrapper, invalid_inp
         )
     if wrapper == "grad_T_bspline_dcell":
         args.append(np.eye(3))
-    with jqmc_rs.NativeConstructionPrecision(precision_policy_snapshot()):
-        with pytest.raises(ValueError, match=message) as error:
-            getattr(jqmc_rs, wrapper)(*args)
+    with pytest.raises(ValueError, match=message) as error:
+        getattr(jqmc_rs, wrapper)(*args)
     assert isinstance(error.value, Exception)

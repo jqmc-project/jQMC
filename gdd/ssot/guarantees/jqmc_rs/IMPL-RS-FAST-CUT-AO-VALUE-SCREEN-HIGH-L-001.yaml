@@ -18,7 +18,7 @@ required_evidence:
 - verdict_method: VM-IMPL-BACKEND-PARITY-001
   nodes:
   - pytest_node: tests/test_rs_kernel/test_fast_cut_value_screen_bound.py::test_fast_value_screens_absolute_for_high_angular_momentum
-    required_precision_modes: [full, mixed]
+    required_precision_modes: [full]
     required_parameter_cases: [{}]
     executable_checks:
       fast-cut-ao-values-high-l-vs-closed-form:
@@ -28,4 +28,3 @@ required_evidence:
         reference: {role: independent-closed-form-ao-values, expression: "ref[kept]"}
         precision:
           full: {policy: CMP-XLA-RUST-STRICT-001, zones: [ao_eval]}
-          mixed: {policy: CMP-XLA-RUST-STRICT-001, zones: [ao_eval]}

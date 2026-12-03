@@ -13,8 +13,9 @@ required_evidence:
 - verdict_method: VM-MATH-REVIEWED-IDENTITY-001
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_twist_normalization.py::test_constant_per_twist_energy_has_zero_shared_force_and_update
+    required_execution_profiles: [{name: mpi, world_size: 2}]
     executable_checks:
-      d8-n-204:
+      pair-n-204:
         site: tests/test_jqmc_kernel/test_optimizer_twist_normalization.py::test_constant_per_twist_energy_has_zero_shared_force_and_update#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -36,7 +37,7 @@ required_evidence:
           - '-0.1'
           - '0.0'
           - '0.1'
-      d8-n-200:
+      pair-n-200:
         site: tests/test_jqmc_kernel/test_optimizer_twist_normalization.py::test_constant_per_twist_energy_has_zero_shared_force_and_update#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -52,7 +53,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-      d8-n-201:
+      pair-n-201:
         site: tests/test_jqmc_kernel/test_optimizer_twist_normalization.py::test_constant_per_twist_energy_has_zero_shared_force_and_update#comparison-3
         comparator: numpy.testing.assert_allclose
         actual:
@@ -68,7 +69,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-      d8-n-202:
+      pair-n-202:
         site: tests/test_jqmc_kernel/test_optimizer_twist_normalization.py::test_constant_per_twist_energy_has_zero_shared_force_and_update#comparison-4
         comparator: numpy.testing.assert_allclose
         actual:
@@ -80,11 +81,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-C9-GAMMA-SR-UPDATE-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-GAMMA-SR-UPDATE-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-C9-GAMMA-SR-UPDATE-R-PYTHON-FP64-ZERO-001
-      d8-n-203:
+            pair: TOL-PAIR-GAMMA-SR-UPDATE-R-PYTHON-FP64-ZERO-001
+      pair-n-203:
         site: tests/test_jqmc_kernel/test_optimizer_twist_normalization.py::test_constant_per_twist_energy_has_zero_shared_force_and_update#comparison-5
         comparator: numpy.testing.assert_allclose
         actual:
@@ -96,13 +97,14 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-C9-GAMMA-SR-UPDATE-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-GAMMA-SR-UPDATE-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-C9-GAMMA-SR-UPDATE-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-GAMMA-SR-UPDATE-R-PYTHON-FP64-ZERO-001
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_twist_normalization.py::test_independent_twist_gauges_do_not_change_update
+    required_execution_profiles: [{name: mpi, world_size: 2}]
     executable_checks:
-      d8-n-205:
+      pair-n-205:
         site: tests/test_jqmc_kernel/test_optimizer_twist_normalization.py::test_independent_twist_gauges_do_not_change_update#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -114,10 +116,10 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-C9-GAMMA-SR-UPDATE-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-GAMMA-SR-UPDATE-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-C9-GAMMA-SR-UPDATE-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-GAMMA-SR-UPDATE-R-PYTHON-FP64-ZERO-001
         iterations:
           variable: name
           required_values:
@@ -127,8 +129,9 @@ required_evidence:
           - sr_q
           - q
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_twist_normalization.py::test_single_twist_planb_identity
+    required_execution_profiles: [{name: mpi, world_size: 2}]
     executable_checks:
-      d8-n-206:
+      pair-n-206:
         site: tests/test_jqmc_kernel/test_optimizer_twist_normalization.py::test_single_twist_planb_identity#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -140,10 +143,10 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-C9-GAMMA-SR-UPDATE-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-GAMMA-SR-UPDATE-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-C9-GAMMA-SR-UPDATE-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-GAMMA-SR-UPDATE-R-PYTHON-FP64-ZERO-001
         iterations:
           variable: name
           required_values:
@@ -154,8 +157,9 @@ required_evidence:
 - verdict_method: VM-MATH-REFERENCE-001
   nodes:
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_twist_normalization.py::test_fixed_bz_gradient_matches_normalized_energy_difference
+    required_execution_profiles: [{name: mpi, world_size: 2}]
     executable_checks:
-      d8-n-207:
+      pair-n-207:
         site: tests/test_jqmc_kernel/test_optimizer_twist_normalization.py::test_fixed_bz_gradient_matches_normalized_energy_difference#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:
@@ -167,11 +171,11 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-FD-VS-ANALYTIC-TIGHT-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-FD-VS-ANALYTIC-TIGHT-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-FD-VS-ANALYTIC-TIGHT-R-PYTHON-FP64-ZERO-001
-      d8-n-208:
+            pair: TOL-PAIR-FD-VS-ANALYTIC-TIGHT-R-PYTHON-FP64-ZERO-001
+      pair-n-208:
         site: tests/test_jqmc_kernel/test_optimizer_twist_normalization.py::test_fixed_bz_gradient_matches_normalized_energy_difference#comparison-2
         comparator: numpy.testing.assert_allclose
         actual:
@@ -187,7 +191,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-      d8-n-209:
+      pair-n-209:
         site: tests/test_jqmc_kernel/test_optimizer_twist_normalization.py::test_fixed_bz_gradient_matches_normalized_energy_difference#comparison-3
         comparator: numpy.testing.assert_allclose
         actual:
@@ -203,7 +207,7 @@ required_evidence:
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
             pair: TOL-PYTHON-FP64-LOOSE-ZERO-001
-      d8-n-210:
+      pair-n-210:
         site: tests/test_jqmc_kernel/test_optimizer_twist_normalization.py::test_fixed_bz_gradient_matches_normalized_energy_difference#comparison-4
         comparator: numpy.testing.assert_allclose
         actual:
@@ -215,13 +219,14 @@ required_evidence:
         precision:
           full:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-C9-GAMMA-SR-UPDATE-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-GAMMA-SR-UPDATE-R-PYTHON-FP64-ZERO-001
           mixed:
             policy: CMP-SOURCE-CENTRAL-PAIR-001
-            pair: TOL-D8-C9-GAMMA-SR-UPDATE-R-PYTHON-FP64-ZERO-001
+            pair: TOL-PAIR-GAMMA-SR-UPDATE-R-PYTHON-FP64-ZERO-001
   - pytest_node: tests/test_jqmc_kernel/test_optimizer_twist_normalization.py::test_shared_force_error_is_quadrature_of_twist_jackknives
+    required_execution_profiles: [{name: mpi, world_size: 2}]
     executable_checks:
-      d8-n-211:
+      pair-n-211:
         site: tests/test_jqmc_kernel/test_optimizer_twist_normalization.py::test_shared_force_error_is_quadrature_of_twist_jackknives#comparison-1
         comparator: numpy.testing.assert_allclose
         actual:

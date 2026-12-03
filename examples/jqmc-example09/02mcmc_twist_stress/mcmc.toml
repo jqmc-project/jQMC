@@ -26,4 +26,4 @@ mpc = true
 mpc_cutoff = 30.0
 
 [precision]
-mode = "mixed"
+mode = "full"

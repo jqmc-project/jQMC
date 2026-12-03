@@ -250,9 +250,8 @@ pub fn grad_j3_jmatrix(
 /// The basis-free core of [`grad_j3_jmatrix`]: `dJ3/dj_matrix` from the J3 ORBITAL
 /// values alone (`(orb_num, N_up)` / `(orb_num, N_dn)`).
 ///
-/// Every J3 leaf -- single-leaf GTO/pGTO, MO-wrapped composite / plane-wave /
-/// B-spline, real or complex-Bloch -- reduces to this once its orbital values are in
-/// hand, because `J3 = Sum_{i<j} A[.,i] M A[.,j] + Sum_i j1col . A[.,i]` depends on the
+/// Every J3 GTO/pGTO leaf, real or complex-storage, reduces to this once its orbital
+/// values are in hand, because `J3 = Sum_{i<j} A[.,i] M A[.,j] + Sum_i j1col . A[.,i]` depends on the
 /// basis ONLY through `A`. The complex twin (`param_grad_twist::grad_j3_jmatrix_complex`)
 /// feeds `Re(A)` here, matching jqmc's `jnp.real(compute_orb(...))` projection.
 pub fn j3_jmatrix_from_orb_values(a_up: &Array2<f64>, a_dn: &Array2<f64>) -> Array2<f64> {

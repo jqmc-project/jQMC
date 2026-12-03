@@ -63,7 +63,6 @@ import jax.numpy as jnp
 jax.config.update("jax_enable_x64", True)
 
 import jqmc_rs
-from jqmc._precision import precision_policy_snapshot
 
 from jqmc._precision import get_tolerance_xla_rust_consistency
 from jqmc.derivatives import assemble
@@ -136,7 +135,6 @@ def _native(ham, ru_b, rd_b, mask, quantity):
         want_force=False,
         want_gfmc=False,
         want_param_deriv=True,
-        precision_policy=precision_policy_snapshot(),
     )
     return _rs_native_c_param_grads(
         ctx,
